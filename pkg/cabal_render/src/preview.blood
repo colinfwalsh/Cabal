@@ -679,3 +679,359 @@ pub fn capture_preview_with_fx(scene: RenderScene, fx: PostProcessConfig) -> Fra
         rgba_bytes: rgba
     }
 }
+
+
+priv struct FastInstance {
+    entity_id: u64
+    min_x: f64
+    min_y: f64
+    min_z: f64
+    max_x: f64
+    max_y: f64
+    max_z: f64
+    cx: f64
+    cy: f64
+    cz: f64
+    inv_hx: f64
+    inv_hy: f64
+    inv_hz: f64
+    ar: f64
+    ag: f64
+    ab: f64
+}
+
+priv struct FastLight {
+    is_directional: bool
+    px: f64
+    py: f64
+    pz: f64
+    dx: f64
+    dy: f64
+    dz: f64
+    r: f64
+    g: f64
+    b: f64
+    intensity: f64
+    range_sq: f64
+    inv_range: f64
+}
+
+/// Branch-lean slab intersection returning `(hit, t)` and early-rejecting against `max_t`.
+priv fn fast_ray_aabb_t(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+    inv_dz: f64,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    t_near: f64,
+    max_t: f64,
+) -> (bool, f64) {
+    let tx1 = (min_x - ox) * inv_dx
+    let tx2 = (max_x - ox) * inv_dx
+    let tmin = std.f64.max(t_near, std.f64.min(tx1, tx2))
+    let tmax = std.f64.min(max_t, std.f64.max(tx1, tx2))
+    if tmax < tmin { return (false, max_t) }
+
+    let ty1 = (min_y - oy) * inv_dy
+    let ty2 = (max_y - oy) * inv_dy
+    let tmin2 = std.f64.max(tmin, std.f64.min(ty1, ty2))
+    let tmax2 = std.f64.min(tmax, std.f64.max(ty1, ty2))
+    if tmax2 < tmin2 { return (false, max_t) }
+
+    let tz1 = (min_z - oz) * inv_dz
+    let tz2 = (max_z - oz) * inv_dz
+    let tmin3 = std.f64.max(tmin2, std.f64.min(tz1, tz2))
+    let tmax3 = std.f64.min(tmax2, std.f64.max(tz1, tz2))
+    if tmax3 < tmin3 { return (false, max_t) }
+
+    (true, tmin3)
+}
+
+priv fn safe_inv_dir(d: f64) -> f64 {
+    if d.abs() > 1.0e-12 {
+        1.0 / d
+    } else if d >= 0.0 {
+        1.0e12
+    } else {
+        -1.0e12
+    }
+}
+
+/// Fast headless agent vision preview: precomputes flat AABB slabs + a scene-wide early-reject
+/// bounding box, uses single-tap analytic Lambertian + ambient shading (skipping per-pixel noise
+/// recipes, 5-tap PCF shadows, and 5-tap Gaussian bloom), and returns a full `FrameCapture`.
+pub fn capture_preview_fast(scene: RenderScene) -> FrameCapture {
+    let width = clamp_render_dim(scene.camera.width, 64u32, 128u32)
+    let height = clamp_render_dim(scene.camera.height, 32u32, 128u32)
+    let basis = camera_basis(scene.camera, width, height)
+
+    let fast_insts: Vec<FastInstance> = Vec.with_capacity(scene.instances.len())
+    let has_bounds = false
+    let s_min_x = 0.0
+    let s_min_y = 0.0
+    let s_min_z = 0.0
+    let s_max_x = 0.0
+    let s_max_y = 0.0
+    let s_max_z = 0.0
+
+    for inst in scene.instances {
+        if !inst.visible { continue }
+        let hx = if inst.half_extents.x.abs() > 1.0e-4 { inst.half_extents.x.abs() } else { 1.0e-4 }
+        let hy = if inst.half_extents.y.abs() > 1.0e-4 { inst.half_extents.y.abs() } else { 1.0e-4 }
+        let hz = if inst.half_extents.z.abs() > 1.0e-4 { inst.half_extents.z.abs() } else { 1.0e-4 }
+        let min_x = inst.position.x - hx
+        let min_y = inst.position.y - hy
+        let min_z = inst.position.z - hz
+        let max_x = inst.position.x + hx
+        let max_y = inst.position.y + hy
+        let max_z = inst.position.z + hz
+
+        if !has_bounds {
+            s_min_x = min_x
+            s_min_y = min_y
+            s_min_z = min_z
+            s_max_x = max_x
+            s_max_y = max_y
+            s_max_z = max_z
+            has_bounds = true
+        } else {
+            if min_x < s_min_x { s_min_x = min_x }
+            if min_y < s_min_y { s_min_y = min_y }
+            if min_z < s_min_z { s_min_z = min_z }
+            if max_x > s_max_x { s_max_x = max_x }
+            if max_y > s_max_y { s_max_y = max_y }
+            if max_z > s_max_z { s_max_z = max_z }
+        }
+
+        let (ar, ag, ab) = match materials.find(inst.material_slug) {
+            .Some(spec) => (spec.albedo.r.to_f64(), spec.albedo.g.to_f64(), spec.albedo.b.to_f64())
+            .None => (0.65f64, 0.65f64, 0.68f64)
+        }
+        fast_insts.push(FastInstance {
+            entity_id: inst.entity_id
+            min_x
+            min_y
+            min_z
+            max_x
+            max_y
+            max_z
+            cx: inst.position.x
+            cy: inst.position.y
+            cz: inst.position.z
+            inv_hx: 1.0 / hx
+            inv_hy: 1.0 / hy
+            inv_hz: 1.0 / hz
+            ar
+            ag
+            ab
+        })
+    }
+
+    let fast_lights: Vec<FastLight> = Vec.with_capacity(scene.lights.len())
+    for light in scene.lights {
+        if !(light.intensity > 0.0) { continue }
+        let is_dir = light.kind == "directional"
+        let d = if is_dir {
+            light.direction.scale(-1.0).normalize()
+        } else {
+            Vec3r.new(0.0, 1.0, 0.0)
+        }
+        let rng = if light.range > 0.0 { light.range } else { 0.0 }
+        fast_lights.push(FastLight {
+            is_directional: is_dir
+            px: light.position.x
+            py: light.position.y
+            pz: light.position.z
+            dx: d.x
+            dy: d.y
+            dz: d.z
+            r: light.color.r
+            g: light.color.g
+            b: light.color.b
+            intensity: light.intensity
+            range_sq: rng * rng
+            inv_range: if rng > 1.0e-5 { 1.0 / rng } else { 0.0 }
+        })
+    }
+
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let pixel_count = w64 * h64
+    let rgba: Vec<u8> = Vec.with_capacity(pixel_count * 4u64)
+    let hit_set: Set<u64> = Set.new<u64>()
+    let luma_sum: f64 = 0.0
+
+    let ox = basis.origin.x
+    let oy = basis.origin.y
+    let oz = basis.origin.z
+    let amb_r = scene.ambient.r
+    let amb_g = scene.ambient.g
+    let amb_b = scene.ambient.b
+    let low_sky_r = 0.08 + amb_r * 0.6
+    let low_sky_g = 0.10 + amb_g * 0.6
+    let low_sky_b = 0.14 + amb_b * 0.6
+    let d_sky_r = (0.24 + amb_r * 0.8) - low_sky_r
+    let d_sky_g = (0.36 + amb_g * 0.8) - low_sky_g
+    let d_sky_b = (0.58 + amb_b * 0.8) - low_sky_b
+    let inv_w = 1.0 / w64.to_f64()
+    let inv_h = 1.0 / h64.to_f64()
+
+    for py in 0u64..h64 {
+        let ndc_y = 1.0 - 2.0 * ((py.to_f64() + 0.5) * inv_h)
+        let sy_scale = ndc_y * basis.tan_half_fov_y
+        let row_dx = basis.forward.x + basis.up.x * sy_scale
+        let row_dy = basis.forward.y + basis.up.y * sy_scale
+        let row_dz = basis.forward.z + basis.up.z * sy_scale
+
+        for px in 0u64..w64 {
+            let ndc_x = 2.0 * ((px.to_f64() + 0.5) * inv_w) - 1.0
+            let sx_scale = ndc_x * basis.tan_half_fov_x
+            let rdx = row_dx + basis.right.x * sx_scale
+            let rdy = row_dy + basis.right.y * sx_scale
+            let rdz = row_dz + basis.right.z * sx_scale
+            let inv_len = 1.0 / std.f64.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+            let dx = rdx * inv_len
+            let dy = rdy * inv_len
+            let dz = rdz * inv_len
+
+            let best_t = basis.far
+            let best_idx: Option<u64> = .None
+
+            if has_bounds {
+                let inv_dx = safe_inv_dir(dx)
+                let inv_dy = safe_inv_dir(dy)
+                let inv_dz = safe_inv_dir(dz)
+                let (scene_hit, _) = fast_ray_aabb_t(
+                    ox, oy, oz, inv_dx, inv_dy, inv_dz,
+                    s_min_x, s_min_y, s_min_z, s_max_x, s_max_y, s_max_z,
+                    basis.near, best_t,
+                )
+                if scene_hit {
+                    for ii in 0u64..fast_insts.len() {
+                        let it: view FastInstance = fast_insts[ii]
+                        let (hit, t) = fast_ray_aabb_t(
+                            ox, oy, oz, inv_dx, inv_dy, inv_dz,
+                            it.min_x, it.min_y, it.min_z, it.max_x, it.max_y, it.max_z,
+                            basis.near, best_t,
+                        )
+                        if hit && t < best_t {
+                            best_t = t
+                            best_idx = .Some(ii)
+                        }
+                    }
+                }
+            }
+
+            let (r8, g8, b8) = match best_idx {
+                .Some(idx) => {
+                    let it: view FastInstance = fast_insts[idx]
+                    let _ = hit_set.insert(it.entity_id)
+                    let hx = ox + dx * best_t
+                    let hy = oy + dy * best_t
+                    let hz = oz + dz * best_t
+                    let rel_x = (hx - it.cx) * it.inv_hx
+                    let rel_y = (hy - it.cy) * it.inv_hy
+                    let rel_z = (hz - it.cz) * it.inv_hz
+                    let ax = rel_x.abs()
+                    let ay = rel_y.abs()
+                    let az = rel_z.abs()
+                    let (nx, ny, nz) = if ax >= ay && ax >= az {
+                        (if rel_x >= 0.0 { 1.0f64 } else { -1.0f64 }, 0.0f64, 0.0f64)
+                    } else if ay >= ax && ay >= az {
+                        (0.0f64, if rel_y >= 0.0 { 1.0f64 } else { -1.0f64 }, 0.0f64)
+                    } else {
+                        (0.0f64, 0.0f64, if rel_z >= 0.0 { 1.0f64 } else { -1.0f64 })
+                    }
+
+                    let lr = amb_r * it.ar
+                    let lg = amb_g * it.ag
+                    let lb = amb_b * it.ab
+
+                    for fl in fast_lights {
+                        if fl.is_directional {
+                            let ndotl = std.f64.max(0.0, nx * fl.dx + ny * fl.dy + nz * fl.dz)
+                            if ndotl > 0.0 {
+                                let sc = ndotl * fl.intensity
+                                lr += it.ar * fl.r * sc
+                                lg += it.ag * fl.g * sc
+                                lb += it.ab * fl.b * sc
+                            }
+                        } else {
+                            let ldx = fl.px - hx
+                            let ldy = fl.py - hy
+                            let ldz = fl.pz - hz
+                            let d2 = ldx * ldx + ldy * ldy + ldz * ldz
+                            if fl.range_sq <= 0.0 || d2 < fl.range_sq {
+                                let dist = std.f64.sqrt(d2)
+                                let ndotl = if dist > 1.0e-5 {
+                                    std.f64.max(0.0, (nx * ldx + ny * ldy + nz * ldz) / dist)
+                                } else {
+                                    1.0
+                                }
+                                if ndotl > 0.0 {
+                                    let edge = if fl.inv_range > 0.0 {
+                                        std.f64.clamp(1.0 - dist * fl.inv_range, 0.0, 1.0)
+                                    } else {
+                                        1.0
+                                    }
+                                    let sc = ndotl * fl.intensity * edge / (1.0 + 0.15 * d2)
+                                    lr += it.ar * fl.r * sc
+                                    lg += it.ag * fl.g * sc
+                                    lb += it.ab * fl.b * sc
+                                }
+                            }
+                        }
+                    }
+
+                    // Fast Reinhard + sqrt gamma (~2.0) quantization with zero `pow()` calls.
+                    let tr = std.f64.sqrt(std.f64.clamp(lr / (1.0 + std.f64.max(0.0, lr)), 0.0, 1.0))
+                    let tg = std.f64.sqrt(std.f64.clamp(lg / (1.0 + std.f64.max(0.0, lg)), 0.0, 1.0))
+                    let tb = std.f64.sqrt(std.f64.clamp(lb / (1.0 + std.f64.max(0.0, lb)), 0.0, 1.0))
+                    (quantize_u8(tr), quantize_u8(tg), quantize_u8(tb))
+                }
+                .None => {
+                    let t = std.f64.clamp(0.5 * (dy + 1.0), 0.0, 1.0)
+                    (
+                        quantize_u8(low_sky_r + d_sky_r * t),
+                        quantize_u8(low_sky_g + d_sky_g * t),
+                        quantize_u8(low_sky_b + d_sky_b * t),
+                    )
+                }
+            }
+
+            rgba.push(r8)
+            rgba.push(g8)
+            rgba.push(b8)
+            rgba.push(255u8)
+            luma_sum += (0.2126 * r8.to_f64() + 0.7152 * g8.to_f64() + 0.0722 * b8.to_f64()) / 255.0
+        }
+    }
+
+    let avg_luma = if pixel_count > 0u64 { luma_sum / pixel_count.to_f64() } else { 0.0 }
+    let digest = std.hash.blake3(rgba.view_of())
+    let pixel_hash = bytes_to_hex(digest)
+    let ascii_preview = build_ascii_preview(rgba.view_of(), width, height)
+
+    let visible_ids: Vec<u64> = []
+    for id in hit_set.items_view() {
+        visible_ids.push(id)
+    }
+    visible_ids.sort_by { a, b => a.cmp(b) }
+
+    FrameCapture {
+        width
+        height
+        pixel_hash
+        avg_luma
+        visible_entity_ids: visible_ids
+        ascii_preview
+        rgba_bytes: rgba
+    }
+}
