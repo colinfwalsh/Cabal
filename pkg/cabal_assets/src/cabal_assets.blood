@@ -1,9 +1,344 @@
-namespace cabal_assets;
+namespace cabal_assets
 
 pub fn version() -> str {
     "0.1.0"
 }
 
-test "assets placeholder" {
-    assert version() == "0.1.0"
+/// Supported engine asset categories.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum AssetKind {
+    Mesh,
+    Material,
+    Shader,
+    AudioClip,
+    AnimationClip,
+    Prefab,
+    Scene,
+    Texture,
+    Script,
+}
+
+/// Content-addressed metadata record for a registered engine asset.
+@derive(Eq, std.Json)
+pub struct AssetRecord {
+    pub id: str = ""
+    pub path: str = ""
+    pub kind: AssetKind = .Mesh
+    pub content_hash: str = ""
+    pub version: u64 = 1
+    pub tags: Vec<str> = []
+    pub metadata_json: str = "{}"
+}
+
+/// Errors returned by asset registry and dependency DAG operations.
+@derive(Eq, Show, std.Json)
+pub enum AssetError {
+    AssetNotFound { id: str },
+    CyclicDependency { asset_id: str, depends_on: str },
+    GraphFailure { detail: str },
+}
+
+/// Single asset entry in a topologically ordered cook manifest.
+@derive(Eq, std.Json)
+pub struct CookManifestEntry {
+    pub record: AssetRecord
+    pub dependencies: Vec<str> = []
+}
+
+/// Serializable cook manifest emitted by `cook_manifest_json`.
+@derive(Eq, std.Json)
+pub struct CookManifest {
+    pub protocol: str = "cabal-cook/0.1"
+    pub load_order: Vec<str> = []
+    pub assets: Vec<CookManifestEntry> = []
+}
+
+/// Content-addressed asset registry backed by an acyclic `graph.DiGraph` dependency DAG.
+/// Directed edges point from `depends_on -> asset_id` so topological order places dependencies
+/// before dependents and BFS from a changed asset yields its transitive invalidation set.
+pub struct AssetRegistry {
+    priv records: Map<str, AssetRecord> = Map.new()
+    priv node_ids: Map<str, graph.NodeId> = Map.new()
+    priv dag: graph.DiGraph<str, ()> = graph.DiGraph.new()
+}
+
+pub fn AssetRegistry.new() -> AssetRegistry {
+    AssetRegistry {
+        records: Map.new(),
+        node_ids: Map.new(),
+        dag: graph.DiGraph.new(),
+    }
+}
+
+priv const HEX_CHARS: [u8; 16] = b"0123456789abcdef"
+
+/// Computes a deterministic 64-character lowercase hex BLAKE3 digest for arbitrary asset bytes.
+pub fn content_hash_bytes(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.hash.blake3(bytes)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let byte: u8 = digest[i]
+        let hi: u64 = (byte >> 4).to_u64()
+        let lo: u64 = (byte & 0x0Fu8).to_u64()
+        out.push_byte(HEX_CHARS[hi])
+        out.push_byte(HEX_CHARS[lo])
+    }
+    out.to_str() ?? ""
+}
+
+/// Computes a deterministic 64-character lowercase hex BLAKE3 digest for UTF-8 asset text.
+pub fn content_hash_str(text: str) -> str {
+    content_hash_bytes(text)
+}
+
+pub fn asset_count(reg: AssetRegistry) -> u64 {
+    reg.records.len()
+}
+
+pub fn contains_asset(reg: AssetRegistry, id: str) -> bool {
+    reg.records.contains(id)
+}
+
+pub fn get_asset(reg: AssetRegistry, id: str) -> Option<AssetRecord> {
+    reg.records.lookup(id)
+}
+
+/// Registers a new asset or updates an existing asset record.
+/// When an existing asset's `content_hash` changes, its `version` is incremented automatically.
+/// Existing dependency edges for the asset ID are preserved across updates.
+pub fn register_asset(mut reg: AssetRegistry, move rec: AssetRecord) -> u64 {
+    let id: str = rec.id.clone()
+    let next_ver: u64 = match reg.records.get_view(id) {
+        .Some(existing) => {
+            if rec.content_hash != existing.content_hash {
+                existing.version + 1
+            } else {
+                existing.version
+            }
+        },
+        .None => if rec.version == 0 { 1 } else { rec.version },
+    }
+
+    let updated: AssetRecord = AssetRecord {
+        id: rec.id,
+        path: rec.path,
+        kind: rec.kind,
+        content_hash: rec.content_hash,
+        version: next_ver,
+        tags: rec.tags,
+        metadata_json: rec.metadata_json,
+    }
+
+    if !reg.node_ids.contains(id) {
+        let maybe_node: Result<graph.NodeId, graph.Error> = try reg.dag.add_node(id.clone())
+        if maybe_node is .Ok(nid) {
+            reg.node_ids.insert(id.clone(), nid)
+        }
+    }
+    reg.records.insert(move id, move updated)
+    next_ver
+}
+
+priv fn lookup_node(reg: AssetRegistry, id: str) -> graph.NodeId fails { AssetError } {
+    match reg.node_ids.get_view(id) {
+        .Some(nid) => nid,
+        .None => fail AssetError.AssetNotFound { id: id.clone() },
+    }
+}
+
+/// Declares that `asset_id` depends on `depends_on`.
+/// Rejects self-dependencies and any edge that would introduce a cycle with `AssetError.CyclicDependency`.
+pub fn add_dependency(mut reg: AssetRegistry, asset_id: str, depends_on: str) fails { AssetError } {
+    let asset_node: graph.NodeId = lookup_node(reg, asset_id)?
+    let dep_node: graph.NodeId = lookup_node(reg, depends_on)?
+
+    if asset_id == depends_on {
+        fail AssetError.CyclicDependency {
+            asset_id: asset_id.clone(),
+            depends_on: depends_on.clone(),
+        }
+    }
+    if reg.dag.contains_edge(dep_node, asset_node) {
+        return
+    }
+
+    let creates_cycle: bool = try {
+        reg.dag.has_path(asset_node, dep_node)?
+    } catch {
+        err => fail AssetError.GraphFailure { detail: "path check failed: $err" },
+    }
+    if creates_cycle {
+        fail AssetError.CyclicDependency {
+            asset_id: asset_id.clone(),
+            depends_on: depends_on.clone(),
+        }
+    }
+
+    try {
+        let _ = reg.dag.add_edge(dep_node, asset_node, ())?
+    } catch {
+        err => fail AssetError.GraphFailure { detail: "add_edge failed: $err" },
+    }
+}
+
+/// Removes a direct dependency edge `depends_on -> asset_id`, returning `true` if it existed.
+pub fn remove_dependency(mut reg: AssetRegistry, asset_id: str, depends_on: str) -> bool fails { AssetError } {
+    let asset_node: graph.NodeId = lookup_node(reg, asset_id)?
+    let dep_node: graph.NodeId = lookup_node(reg, depends_on)?
+    let .Some(edge_id) = reg.dag.find_edge(dep_node, asset_node) else {
+        return false
+    }
+    try {
+        let _ = reg.dag.remove_edge(edge_id)?
+        true
+    } catch {
+        err => fail AssetError.GraphFailure { detail: "remove_edge failed: $err" },
+    }
+}
+
+/// Returns direct dependencies of `asset_id` in sorted deterministic order.
+pub fn dependencies_of(reg: AssetRegistry, asset_id: str) -> Vec<str> fails { AssetError } {
+    let asset_node: graph.NodeId = lookup_node(reg, asset_id)?
+    let in_nodes: Vec<graph.NodeId> = try {
+        reg.dag.in_neighbors(asset_node)?
+    } catch {
+        err => fail AssetError.GraphFailure { detail: "in_neighbors failed: $err" },
+    }
+    let out: Vec<str> = Vec.with_capacity(in_nodes.len())
+    for i in 0..in_nodes.len() {
+        if reg.dag.node_weight(in_nodes[i]) is .Some(name_view) {
+            out.push(name_view.to_owned())
+        }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Returns direct dependents of `asset_id` in sorted deterministic order.
+pub fn dependents_of(reg: AssetRegistry, asset_id: str) -> Vec<str> fails { AssetError } {
+    let asset_node: graph.NodeId = lookup_node(reg, asset_id)?
+    let out_nodes: Vec<graph.NodeId> = try {
+        reg.dag.neighbors(asset_node)?
+    } catch {
+        err => fail AssetError.GraphFailure { detail: "neighbors failed: $err" },
+    }
+    let out: Vec<str> = Vec.with_capacity(out_nodes.len())
+    for i in 0..out_nodes.len() {
+        if reg.dag.node_weight(out_nodes[i]) is .Some(name_view) {
+            out.push(name_view.to_owned())
+        }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Returns a valid topological cook/load order via `graph.DiGraph.toposort`,
+/// placing every dependency strictly before its dependents.
+pub fn load_order(reg: AssetRegistry) -> Vec<str> fails { AssetError } {
+    let ordered_nodes: Vec<graph.NodeId> = try {
+        reg.dag.toposort()?
+    } catch {
+        graph.Error.Cycle { node } => {
+            let cyc_id: str = match reg.dag.node_weight(node) {
+                .Some(w) => w.to_owned(),
+                .None => "",
+            }
+            fail AssetError.CyclicDependency { asset_id: cyc_id.clone(), depends_on: cyc_id }
+        },
+        err => fail AssetError.GraphFailure { detail: "toposort failed: $err" },
+    }
+    let out: Vec<str> = Vec.with_capacity(ordered_nodes.len())
+    for i in 0..ordered_nodes.len() {
+        if reg.dag.node_weight(ordered_nodes[i]) is .Some(name_view) {
+            out.push(name_view.to_owned())
+        }
+    }
+    out
+}
+
+/// Returns the transitive invalidation set of all assets affected when `changed_asset_id` changes,
+/// computed via `graph.DiGraph.bfs` along outgoing dependent edges (excluding `changed_asset_id` itself).
+pub fn dirty_dependents(reg: AssetRegistry, changed_asset_id: str) -> Vec<str> {
+    let .Some(start_node) = reg.node_ids.get_view(changed_asset_id) else {
+        return []
+    }
+    let reached_res: Result<Vec<graph.NodeId>, graph.Error> = try reg.dag.bfs(start_node)
+    let .Ok(reached) = reached_res else {
+        return []
+    }
+    let out: Vec<str> = []
+    for i in 0..reached.len() {
+        let nid: graph.NodeId = reached[i]
+        if nid == start_node {
+            continue
+        }
+        if reg.dag.node_weight(nid) is .Some(name_view) {
+            out.push(name_view.to_owned())
+        }
+    }
+    out
+}
+
+/// Returns all registered assets matching `kind`, sorted deterministically by asset `id`.
+pub fn query_by_kind(reg: AssetRegistry, kind: AssetKind) -> Vec<AssetRecord> {
+    let out: Vec<AssetRecord> = []
+    reg.records.for_each { _, rec =>
+        if rec.kind == kind {
+            out.push(rec.clone())
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// Returns all registered assets containing `tag`, sorted deterministically by asset `id`.
+pub fn query_by_tag(reg: AssetRegistry, tag: str) -> Vec<AssetRecord> {
+    let out: Vec<AssetRecord> = []
+    reg.records.for_each { _, rec =>
+        if rec.tags.contains(tag) {
+            out.push(rec.clone())
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// Returns all registered assets sorted deterministically by asset `id`.
+pub fn list_assets(reg: AssetRegistry) -> Vec<AssetRecord> {
+    let out: Vec<AssetRecord> = []
+    reg.records.for_each { _, rec => out.push(rec.clone()) }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// Builds a topologically ordered `CookManifest` for the registry.
+pub fn cook_manifest(reg: AssetRegistry) -> CookManifest fails { AssetError } {
+    let order: Vec<str> = load_order(reg)?
+    let entries: Vec<CookManifestEntry> = Vec.with_capacity(order.len())
+    for i in 0..order.len() {
+        let id: str = order[i].clone()
+        let .Some(rec) = reg.records.lookup(id) else {
+            fail AssetError.AssetNotFound { id }
+        }
+        let deps: Vec<str> = dependencies_of(reg, id)?
+        entries.push(CookManifestEntry { record: rec, dependencies: deps })
+    }
+    CookManifest {
+        protocol: "cabal-cook/0.1",
+        load_order: order,
+        assets: entries,
+    }
+}
+
+/// Serializes the topologically ordered cook manifest as canonical JSON.
+pub fn cook_manifest_json(reg: AssetRegistry) -> str {
+    let manifest_res: Result<CookManifest, AssetError> = try cook_manifest(reg)
+    match manifest_res {
+        .Ok(m) => std.json.encode(m),
+        .Err(_) => std.json.encode(CookManifest {
+            protocol: "cabal-cook/0.1",
+            load_order: [],
+            assets: [],
+        }),
+    }
 }
