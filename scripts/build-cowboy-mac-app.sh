@@ -21,7 +21,8 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 COWBOY_RES_DIR="$RESOURCES_DIR/cowboy"
-BINARY_PATH="$MACOS_DIR/HighNoonCabal"
+BINARY_PATH="$MACOS_DIR/HighNoonCabalBin"
+LAUNCHER_PATH="$MACOS_DIR/HighNoonCabal"
 PLIST_PATH="$CONTENTS_DIR/Info.plist"
 ICON_SRC="$REPO_ROOT/assets/cowboy/hero_cycles.png"
 ASSETS_SRC_DIR="$REPO_ROOT/assets/cowboy"
@@ -34,6 +35,16 @@ echo "==> Building native macOS Metal binary (cabal_cowboy_mac.main)..."
     blood build cabal_cowboy_mac.main --release -o "$BINARY_PATH"
 )
 chmod +x "$BINARY_PATH"
+
+cat > "$LAUNCHER_PATH" <<'LAUNCHEOF'
+#!/bin/sh
+set -eu
+DIR="$(cd "$(dirname "$0")" && pwd)"
+export CABAL_COWBOY_ASSETS="$DIR/../Resources/cowboy"
+cd "$DIR/.."
+exec "$DIR/HighNoonCabalBin" "$@"
+LAUNCHEOF
+chmod +x "$LAUNCHER_PATH"
 
 echo "==> Bundling all 8 Baku/Blender 5.3 sculpted .glb meshes into Resources/cowboy/..."
 GLB_FILES=(
@@ -52,6 +63,7 @@ for glb in "${GLB_FILES[@]}"; do
         exit 1
     fi
     cp "$ASSETS_SRC_DIR/$glb" "$COWBOY_RES_DIR/$glb"
+    chmod 0644 "$COWBOY_RES_DIR/$glb"
 done
 
 ICON_PLIST_ENTRY=""
