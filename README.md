@@ -2,7 +2,7 @@
 
 **An agent-first 3D game engine written in [Blood](https://github.com/anomalyco/blood).**
 
-Cabal is designed from the ground up with **AI agents as the primary control surface**, implementing full Unity & Unreal subsystem parity across **12 Blood workspace packages**, **89 self-describing JSON-RPC 2.0 methods**, **143 verified unit & formal property tests**, a headless CLI/RPC server (`cabal`), and a native macOS Metal GPU editor (`cabal_studio`).
+Cabal is designed from the ground up with **AI agents as the primary control surface**, implementing full Unity & Unreal subsystem pillars across **15 Blood workspace packages**, **89 self-describing JSON-RPC 2.0 methods**, **168 verified unit & formal property tests**, a headless CLI/RPC server (`cabal`), a native macOS Metal GPU editor (`cabal_studio`), and a playable 3D game demo shipped as both a native macOS `.app` (`CabalDemo.app`) and a pure-Blood HTTP Web App (`cabal-web`).
 
 ![Cabal Pure-Blood Shadowed OpenPBR + ACES + Bloom Demo Render](docs/assets/demo_render.png)
 
@@ -33,8 +33,29 @@ Cabal is designed from the ground up with **AI agents as the primary control sur
 | `pkg/cabal_vfx` | Skeletal FK/Pose Blending, Analytic 2-Bone & FABRIK IK, `pkg/noise` Curl-Turbulence VFX Particles, Procedural FBM Terrain & Biomes | 16 (4 `verify`) |
 | `pkg/cabal_net` | `pkg/lz4` Compressed Snapshots, Rollback Netcode, Spatial Replication Graph, Deterministic `SimNetChannel`, 5-Target Build Packager | 17 (3 `verify`) |
 | `pkg/cabal_runtime` | Unified Engine Runtime, Deterministic Multi-System Tick, Loom Scope Enforcement, 89-Method JSON-RPC 2.0 Control Surface | 14 |
+| `pkg/cabal_arena` | Playable 3D Demo Game (**Cabal Arena: Loom Siege** — physics orb, NavMesh A* Sentinels, Brass Beacons, VFX, Loom director) | 12 |
 | `apps/cabal_cli` | Native `cabal` CLI (`describe`, `demo`, `render-png`, `serve`) | — |
 | `apps/cabal_studio` | Native Metal GPU Desktop Editor & Live Loom Membrane Visualizer (`pkg/ui` + `pkg/ui/app`) | 6 (headless UI) |
+| `apps/cabal_demo_mac` | Playable Native macOS Metal `.app` Demo (`dist/CabalDemo.app` via `scripts/build-mac-app.sh`) | 6 (headless UI) |
+| `apps/cabal_demo_web` | Playable Pure-Blood `pkg/http` Web App (`dist/cabal-web`, live PNG viewport + Loom radar + 89-method RPC console) | 7 (loopback HTTP) |
+
+## Playable Demo: Cabal Arena — Loom Siege (macOS App & Web App)
+
+![Cabal Arena Live Pure-Blood Render](docs/assets/arena_render.png)
+
+**Controls (both Mac & Web):** `WASD` / Arrow keys to roll the Crimson Orb, `Space` to jump over NavMesh A* Sentinel guards, collect all 3 Brass Relic Beacons to win, `C` to trigger **Cabal Loom 50/50 Spatial Frontier Cleaving**, `B` to drop a dynamic physics crate via JSON-RPC, `V` to switch Chase/Overhead camera, `P` to Play/Pause, `R` to Reset.
+
+```sh
+# 1) Native macOS Metal App (.app bundle)
+bash scripts/build-mac-app.sh
+open dist/CabalDemo.app
+
+# 2) Pure-Blood HTTP Web App (live 3D PNG viewport + Loom radar + 89-method RPC console)
+export PATH="$HOME/.blood/bin:$PATH"
+blood build cabal_demo_web.main --release -o dist/cabal-web
+./dist/cabal-web 8080
+# Open http://127.0.0.1:8080 in your browser
+```
 
 ## Quick Start
 
