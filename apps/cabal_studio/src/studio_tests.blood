@@ -1,0 +1,194 @@
+namespace cabal_studio
+
+test "studio version and initial multi-agent scene state" {
+    assert version() == "0.1.0"
+    let s = init_studio_state()
+
+    // 4 registered Loom agents with unsplit courtyard work (100 / 0).
+    let snap = cabal_loom.snapshot(s.engine.loom)
+    assert snap.membranes.len() == 4u64
+    assert !s.cleaved
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_architect") == 100u64
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_helper") == 0u64
+    assert cabal_loom.total_remaining_weight(s.engine.loom) == 100u64
+
+    // Rich 3D scene populated exclusively via JSON-RPC.
+    assert cabal_core.entity_count(s.engine.world) == 8u64
+    assert s.engine.world.tick == 0u64
+    assert s.shadows_enabled
+    assert s.bloom_enabled
+
+    // Initial render capture + LOD budget valid.
+    assert s.last_capture.width == VIEWPORT_CAPTURE_W
+    assert s.last_capture.height == VIEWPORT_CAPTURE_H
+    assert s.last_capture.rgba_bytes.len() == (VIEWPORT_CAPTURE_W * VIEWPORT_CAPTURE_H * 4u32).to_u64()
+    assert !s.last_capture.pixel_hash.is_empty()
+    assert s.last_capture.visible_entity_ids.len() >= 3u64
+    assert !s.last_capture.ascii_preview.is_empty()
+    assert s.last_lod.total_meshlets_submitted > 0u64
+
+    // Event log recorded BoundaryCapsule and ConflictPulse.
+    let saw_capsule = false
+    let saw_conflict = false
+    for entry in s.event_log {
+        if entry.contains("BoundaryCapsule") { saw_capsule = true }
+        if entry.contains("ConflictPulse") { saw_conflict = true }
+    }
+    assert saw_capsule
+    assert saw_conflict
+}
+
+test "studio step simulation advances physics and refreshes capture" {
+    let s = init_studio_state()
+    let balls = cabal_core.query_by_name(s.engine.world, "crimson_ball")
+    assert balls.len() == 1u64
+    let ball_id = balls[0u64]
+    let y0 = cabal_core.compute_world_transform(s.engine.world, ball_id).position.y
+
+    apply_msg(mut s, StudioMsg.StepOneTick)
+    assert s.engine.world.tick == 1u64
+    let y1 = cabal_core.compute_world_transform(s.engine.world, ball_id).position.y
+    assert y1 < y0
+
+    apply_msg(mut s, StudioMsg.StepTenTicks)
+    assert s.engine.world.tick == 11u64
+    let y11 = cabal_core.compute_world_transform(s.engine.world, ball_id).position.y
+    assert y11 < y1
+    assert s.last_capture.rgba_bytes.len() == (VIEWPORT_CAPTURE_W * VIEWPORT_CAPTURE_H * 4u32).to_u64()
+}
+
+test "studio TriggerSplitBid cleaves courtyard 100 -> 50/50 with disjoint OwnSets" {
+    let s = init_studio_state()
+    assert !s.cleaved
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_architect") == 100u64
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_helper") == 0u64
+
+    apply_msg(mut s, StudioMsg.TriggerSplitBid)
+    assert s.cleaved
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_architect") == 50u64
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_helper") == 50u64
+    assert cabal_loom.total_remaining_weight(s.engine.loom) == 100u64
+
+    // Both agents now hold strictly disjoint spatial halves.
+    let .Some(arch_m) = cabal_loom.get_membrane(s.engine.loom, "level_architect") else { assert false; return }
+    let .Some(help_m) = cabal_loom.get_membrane(s.engine.loom, "level_helper") else { assert false; return }
+    assert arch_m.own_set.len() == 1u64
+    assert help_m.own_set.len() == 1u64
+    assert !cabal_loom.regions_intersect(arch_m.own_set[0u64], help_m.own_set[0u64])
+
+    // FrontierHandoff logged.
+    let saw_handoff = false
+    for entry in s.event_log {
+        if entry.contains("FrontierHandoff") { saw_handoff = true }
+    }
+    assert saw_handoff
+
+    // Re-triggering SplitBid is safe and preserves 50/50 weights.
+    apply_msg(mut s, StudioMsg.TriggerSplitBid)
+    assert s.cleaved
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_architect") == 50u64
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_helper") == 50u64
+}
+
+test "studio ToggleShadows and ToggleBloom deterministically alter render pixel_hash" {
+    let s = init_studio_state()
+    let hash_both_on = s.last_capture.pixel_hash.clone()
+
+    // Toggle shadows OFF -> pixel_hash must change.
+    apply_msg(mut s, StudioMsg.ToggleShadows)
+    assert !s.shadows_enabled
+    let hash_no_shadows = s.last_capture.pixel_hash.clone()
+    assert hash_no_shadows != hash_both_on
+
+    // Toggle shadows back ON -> exact bit-identical pixel_hash restored.
+    apply_msg(mut s, StudioMsg.ToggleShadows)
+    assert s.shadows_enabled
+    assert s.last_capture.pixel_hash == hash_both_on
+
+    // Toggle Bloom + ACES OFF -> pixel_hash must change.
+    apply_msg(mut s, StudioMsg.ToggleBloom)
+    assert !s.bloom_enabled
+    let hash_no_bloom = s.last_capture.pixel_hash.clone()
+    assert hash_no_bloom != hash_both_on
+
+    // Toggle Bloom + ACES back ON -> exact bit-identical pixel_hash restored.
+    apply_msg(mut s, StudioMsg.ToggleBloom)
+    assert s.bloom_enabled
+    assert s.last_capture.pixel_hash == hash_both_on
+}
+
+test "studio SelectNextEntity, SelectEntity, and ResetScene transitions" {
+    let s = init_studio_state()
+    let initial_hash = s.last_capture.pixel_hash.clone()
+    let n = cabal_core.entity_count(s.engine.world)
+    assert n == 8u64
+
+    let start_idx = s.selected_entity_idx
+    apply_msg(mut s, StudioMsg.SelectNextEntity)
+    assert s.selected_entity_idx == (start_idx + 1u64) % n
+
+    // Wrap all the way around.
+    for _ in 0u64..(n - 1u64) {
+        apply_msg(mut s, StudioMsg.SelectNextEntity)
+    }
+    assert s.selected_entity_idx == start_idx
+
+    apply_msg(mut s, StudioMsg.SelectEntity { index: 999u64 })
+    assert s.selected_entity_idx == n - 1u64
+
+    // Mutate state heavily, then ResetScene.
+    apply_msg(mut s, StudioMsg.StepTenTicks)
+    apply_msg(mut s, StudioMsg.TriggerSplitBid)
+    apply_msg(mut s, StudioMsg.ToggleShadows)
+    apply_msg(mut s, StudioMsg.ToggleBloom)
+    assert s.engine.world.tick == 10u64
+    assert s.cleaved
+    assert !s.shadows_enabled
+    assert !s.bloom_enabled
+
+    apply_msg(mut s, StudioMsg.ResetScene)
+    assert s.engine.world.tick == 0u64
+    assert !s.cleaved
+    assert s.shadows_enabled
+    assert s.bloom_enabled
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_architect") == 100u64
+    assert cabal_loom.agent_remaining_weight(s.engine.loom, "level_helper") == 0u64
+    assert s.last_capture.pixel_hash == initial_hash
+}
+
+test "studio headless GPU UI layout renders with Window.headless and FakeShell" {
+    let s = init_studio_state()
+
+    // 1. Headless Metal framebuffer encoder test (`ui.Window.headless(.Dark)`).
+    let scene_hw = ui.Scene.open<StudioMsg>(512u64, 1280.0, 800.0)
+    scene_hw.prefer(.Instant)
+    let headless_win = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+
+    let k1 = scene_hw.step_with(s, mut headless_win, text, draw)
+    assert !(k1 is .Idle)
+    assert headless_win.core.fb.quads.len() > 20u64
+    assert headless_win.core.fb.runs.len() > 20u64
+    assert headless_win.core.fb.tris.len() > 64u64
+
+    // Mutate state (cleave + step + toggle shadows) and re-render headless frame.
+    apply_msg(mut s, StudioMsg.TriggerSplitBid)
+    apply_msg(mut s, StudioMsg.StepTenTicks)
+    apply_msg(mut s, StudioMsg.ToggleShadows)
+    scene_hw.invalidate()
+    let k2 = scene_hw.step_with(s, mut headless_win, text, draw)
+    assert !(k2 is .Idle)
+    assert headless_win.core.fb.quads.len() > 20u64
+    assert headless_win.core.fb.tris.len() > 64u64
+
+    // 2. FakeShell zero-window layout & hit-route verification.
+    let scene_fake = ui.Scene.open<StudioMsg>(512u64, 1280.0, 800.0)
+    scene_fake.prefer(.Instant)
+    let fake_sh = ui.FakeShell {}
+    let k3 = scene_fake.step_with(s, mut fake_sh, text, draw)
+    assert !(k3 is .Idle)
+    assert fake_sh.presented >= 1u64
+    assert fake_sh.quads > 20u64
+    assert fake_sh.runs > 20u64
+    assert fake_sh.hits >= 5u64
+}

@@ -1,0 +1,567 @@
+namespace cabal_studio
+
+/// Interactive UI messages dispatched by Cabal Studio toolbar, inspector, viewport, and Loom controls.
+@derive(Copy, Eq)
+pub enum StudioMsg {
+    StepOneTick
+    StepTenTicks
+    TriggerSplitBid
+    ToggleShadows
+    ToggleBloom
+    SelectNextEntity
+    SelectEntity { index: u64 }
+    ResetScene
+}
+
+/// Live interactive editor state backed by `cabal_runtime.Engine`, `cabal_render`, and `cabal_loom`.
+pub struct StudioState {
+    pub engine: cabal_runtime.Engine
+    pub selected_entity_idx: u64
+    pub shadows_enabled: bool
+    pub bloom_enabled: bool
+    pub cleaved: bool
+    pub last_capture: cabal_render.FrameCapture
+    pub last_lod: cabal_render.VirtualizedFrameBudget
+    pub last_contacts: u64
+    pub last_triggers: u64
+    pub rpc_seq: i64
+    pub event_log: Vec<str>
+}
+
+pub const VIEWPORT_CAPTURE_W: u32 = 64u32
+pub const VIEWPORT_CAPTURE_H: u32 = 32u32
+priv const MAX_EVENT_LOG: u64 = 32u64
+
+@derive(Copy, std.Json)
+priv struct RpcSpawnInner {
+    entity_u64: u64
+}
+
+@derive(Copy, std.Json)
+priv struct RpcSpawnEnvelope {
+    result: RpcSpawnInner
+}
+
+@derive(std.Json)
+priv struct RpcSplitResultInner {
+    handoff: Option<cabal_loom.FrontierHandoff> = .None
+}
+
+@derive(std.Json)
+priv struct RpcSplitEnvelope {
+    result: RpcSplitResultInner
+}
+
+@derive(std.Json)
+priv struct RpcErrorInner {
+    code: i32
+    message: str
+}
+
+@derive(std.Json)
+priv struct RpcErrorEnvelope {
+    error: RpcErrorInner
+}
+
+/// Builds the active `cabal_render.PostProcessConfig` from the Studio FX toggles.
+priv fn studio_post_process_config(shadows_enabled: bool, bloom_enabled: bool) -> cabal_render.PostProcessConfig {
+    cabal_render.PostProcessConfig {
+        enabled: true
+        exposure: 1.1
+        bloom_enabled
+        bloom_threshold: 0.72
+        bloom_intensity: 0.45
+        aces_tonemap: bloom_enabled
+        vignette_strength: 0.22
+        shadows_enabled
+        shadow_bias: 0.005
+    }
+}
+
+priv fn push_log(mut log: Vec<str>, entry: str) {
+    if log.len() >= MAX_EVENT_LOG {
+        let trimmed: Vec<str> = Vec.with_capacity(MAX_EVENT_LOG)
+        for i in 1u64..log.len() {
+            trimmed.push(log[i].clone())
+        }
+        log = trimmed
+    }
+    log.push(entry.clone())
+}
+
+priv fn send_rpc(mut engine: cabal_runtime.Engine, mut seq: i64, method: str, params_json: str) -> str {
+    let id = seq
+    seq += 1i64
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params_json}}"
+    cabal_runtime.handle_rpc(mut engine, req)
+}
+
+priv fn parse_spawned_id(resp: str) -> u64 {
+    try {
+        let env = std.json.decode<RpcSpawnEnvelope>(resp)?
+        env.result.entity_u64
+    } catch {
+        std.json.Bad { .. } => 0u64,
+    }
+}
+
+priv fn hash_prefix(hash: str, max_chars: u64) -> str {
+    let n = hash.len()
+    if n <= max_chars {
+        hash.clone()
+    } else {
+        let end = hash.floor_char_boundary(max_chars)
+        hash[0..end].clone()
+    }
+}
+
+/// Formats a finite `f64` to 2 decimal places for compact UI telemetry labels.
+pub fn fmt_f2(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "0.00"
+    }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if frac < 10u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+/// Formats a finite `f64` to 3 decimal places for luminance/error metrics.
+pub fn fmt_f3(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "0.000"
+    }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if frac < 10u64 {
+        "${sign}${whole}.00${frac}"
+    } else if frac < 100u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+/// Re-extracts the 3D scene from `s.engine`, renders the RGBA + ASCII preview with current FX,
+/// and updates the virtualized meshlet LOD budget.
+pub fn refresh_viewport(mut s: StudioState) {
+    let scene = cabal_runtime.extract_render_scene(s.engine, VIEWPORT_CAPTURE_W, VIEWPORT_CAPTURE_H)
+    let fx = studio_post_process_config(s.shadows_enabled, s.bloom_enabled)
+    s.last_capture = cabal_render.capture_preview_with_fx(scene, fx)
+    s.last_lod = cabal_render.plan_lod_and_meshlets(scene, 1.5)
+}
+
+/// Initializes a complete multi-agent Cabal Studio session exclusively through `handle_rpc`:
+/// - Registers 4 Cabal Loom agents (`level_architect`, `level_helper`, `physics_engineer`, `media_director`).
+/// - Claims disjoint spatial & subsystem leases and enqueues a splittable 100-weight courtyard region.
+/// - Spawns the 3D showcase scene (ground plane, marble pedestal, crimson dynamic ball, brass beacon,
+///   trigger gate, active camera, directional sun light, spring-animated point light, spatial audio).
+/// - Publishes an initial `BoundaryCapsule` and records an out-of-scope `ConflictPulse` probe.
+pub fn init_studio_state() -> StudioState {
+    let engine = cabal_runtime.Engine.new()
+    let seq: i64 = 1i64
+    let log: Vec<str> = []
+
+    // 1. Register 4 Loom agents.
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "loom.register_agent",
+        "{\"agent\":\"level_architect\",\"capabilities\":[\"spatial\",\"geometry\"],\"throughput_rate\":10}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "loom.register_agent",
+        "{\"agent\":\"level_helper\",\"capabilities\":[\"spatial\",\"geometry\"],\"throughput_rate\":10}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "loom.register_agent",
+        "{\"agent\":\"physics_engineer\",\"capabilities\":[\"physics\"],\"throughput_rate\":10}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "loom.register_agent",
+        "{\"agent\":\"media_director\",\"capabilities\":[\"lighting\",\"audio\",\"animation\"],\"throughput_rate\":10}",
+    )
+    push_log(mut log, "RPC loom.register_agent x4 (architect, helper, physics, media)")
+
+    // 2. Claim disjoint OwnSet leases and WatchSet subscription.
+    let arena_box = cabal_loom.ScopeRegion.SpatialBox {
+        min_x: -20.0
+        min_y: -2.0
+        min_z: -20.0
+        max_x: 20.0
+        max_y: 20.0
+        max_z: 20.0
+    }
+    let arena_json = std.json.encode(arena_box)
+    let phys_json = std.json.encode(cabal_loom.ScopeRegion.Subsystem { name: "physics" })
+    let light_json = std.json.encode(cabal_loom.ScopeRegion.Subsystem { name: "lighting" })
+    let audio_json = std.json.encode(cabal_loom.ScopeRegion.Subsystem { name: "audio" })
+
+    let _ = send_rpc(mut engine, mut seq, "loom.claim_lease", "{\"agent\":\"level_architect\",\"scope\":${arena_json}}")
+    let _ = send_rpc(mut engine, mut seq, "loom.claim_lease", "{\"agent\":\"physics_engineer\",\"scope\":${phys_json}}")
+    let _ = send_rpc(mut engine, mut seq, "loom.claim_lease", "{\"agent\":\"media_director\",\"scope\":${light_json}}")
+    let _ = send_rpc(mut engine, mut seq, "loom.claim_lease", "{\"agent\":\"media_director\",\"scope\":${audio_json}}")
+    let _ = send_rpc(mut engine, mut seq, "loom.add_watch", "{\"agent\":\"media_director\",\"scope\":${arena_json}}")
+
+    // 3. Enqueue splittable spatial work item (weight 100) for live SplitBid cleaving.
+    let work_item = cabal_loom.WorkItem {
+        id: "build_main_courtyard"
+        scope: arena_box.clone()
+        weight: 100u64
+        capability_tag: "spatial"
+        splittable: true
+    }
+    let work_json = std.json.encode(work_item)
+    let _ = send_rpc(mut engine, mut seq, "loom.enqueue_work", "{\"agent\":\"level_architect\",\"item\":${work_json}}")
+    push_log(mut log, "RPC loom.enqueue_work level_architect w=100 [-20..20]")
+
+    // 4. Spawn 3D scene via JSON-RPC.
+    // 4a. Ground plane.
+    let ground_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"ground_plane\",\"tag\":\"terrain\",\"position\":{\"x\":-0.5,\"y\":-0.25,\"z\":0.0},\"agent\":\"level_architect\"}",
+    )
+    let ground_id = parse_spawned_id(ground_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_mesh",
+        "{\"entity_id\":${ground_id},\"mesh_asset\":\"mesh_ground\",\"material_slug\":\"concrete_cast\",\"bounds_half_extents\":{\"x\":12.0,\"y\":0.25,\"z\":12.0},\"agent\":\"level_architect\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_collider",
+        "{\"entity_id\":${ground_id},\"shape_kind\":\"plane\",\"normal\":{\"x\":0.0,\"y\":1.0,\"z\":0.0},\"offset\":0.0,\"agent\":\"physics_engineer\"}",
+    )
+
+    // 4b. Marble pedestal.
+    let ped_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"marble_pedestal\",\"tag\":\"architecture\",\"position\":{\"x\":-2.0,\"y\":0.5,\"z\":0.0},\"agent\":\"level_architect\"}",
+    )
+    let ped_id = parse_spawned_id(ped_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_mesh",
+        "{\"entity_id\":${ped_id},\"mesh_asset\":\"mesh_pedestal\",\"material_slug\":\"marble_carrara\",\"bounds_half_extents\":{\"x\":1.2,\"y\":0.5,\"z\":1.2},\"agent\":\"level_architect\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_collider",
+        "{\"entity_id\":${ped_id},\"shape_kind\":\"box\",\"half_extents\":{\"x\":1.2,\"y\":0.5,\"z\":1.2},\"agent\":\"physics_engineer\"}",
+    )
+
+    // 4c. Crimson dynamic ball dropped above marble pedestal.
+    let ball_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"crimson_ball\",\"tag\":\"dynamic_prop\",\"position\":{\"x\":-2.0,\"y\":4.2,\"z\":0.0},\"agent\":\"level_architect\"}",
+    )
+    let ball_id = parse_spawned_id(ball_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_mesh",
+        "{\"entity_id\":${ball_id},\"mesh_asset\":\"mesh_sphere\",\"material_slug\":\"lacquer_crimson\",\"bounds_half_extents\":{\"x\":0.6,\"y\":0.6,\"z\":0.6},\"agent\":\"level_architect\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_rigid_body",
+        "{\"entity_id\":${ball_id},\"mass\":2.0,\"restitution\":0.45,\"friction\":0.4,\"use_gravity\":true,\"agent\":\"physics_engineer\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_collider",
+        "{\"entity_id\":${ball_id},\"shape_kind\":\"sphere\",\"radius\":0.6,\"agent\":\"physics_engineer\"}",
+    )
+
+    // 4d. Brass beacon + spatial audio chime (sits in east half once cleaved).
+    let beacon_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"brass_beacon\",\"tag\":\"landmark\",\"position\":{\"x\":2.5,\"y\":1.0,\"z\":0.0},\"agent\":\"level_architect\"}",
+    )
+    let beacon_id = parse_spawned_id(beacon_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_mesh",
+        "{\"entity_id\":${beacon_id},\"mesh_asset\":\"mesh_beacon\",\"material_slug\":\"brass_brushed\",\"bounds_half_extents\":{\"x\":0.7,\"y\":1.0,\"z\":0.7},\"agent\":\"level_architect\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_collider",
+        "{\"entity_id\":${beacon_id},\"shape_kind\":\"box\",\"half_extents\":{\"x\":0.7,\"y\":1.0,\"z\":0.7},\"agent\":\"physics_engineer\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_audio_source",
+        "{\"entity_id\":${beacon_id},\"clip_asset\":\"pluck_chime\",\"volume\":0.85,\"pitch\":523.25,\"max_distance\":40.0,\"spatial\":true,\"playing\":true,\"looping\":false,\"agent\":\"media_director\"}",
+    )
+
+    // 4e. Trigger gate.
+    let trig_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"drop_trigger_gate\",\"tag\":\"trigger\",\"position\":{\"x\":-2.0,\"y\":2.4,\"z\":0.0},\"agent\":\"level_architect\"}",
+    )
+    let trig_id = parse_spawned_id(trig_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_collider",
+        "{\"entity_id\":${trig_id},\"shape_kind\":\"box\",\"half_extents\":{\"x\":1.5,\"y\":0.5,\"z\":1.5},\"is_trigger\":true,\"agent\":\"physics_engineer\"}",
+    )
+
+    // 4f. Active main camera.
+    let cam_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"main_camera\",\"tag\":\"camera\",\"position\":{\"x\":0.0,\"y\":2.2,\"z\":9.5}}",
+    )
+    let cam_id = parse_spawned_id(cam_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_camera",
+        "{\"entity_id\":${cam_id},\"fov_deg\":55.0,\"near\":0.1,\"far\":200.0,\"active\":true}",
+    )
+
+    // 4g. Directional sun light + spring-animated point light.
+    let sun_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"sun_light\",\"tag\":\"light\",\"position\":{\"x\":4.0,\"y\":12.0,\"z\":6.0}}",
+    )
+    let sun_id = parse_spawned_id(sun_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_light",
+        "{\"entity_id\":${sun_id},\"kind\":\"directional\",\"color\":{\"r\":1.0,\"g\":0.96,\"b\":0.88,\"a\":1.0},\"intensity\":1.4,\"agent\":\"media_director\"}",
+    )
+
+    let point_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"beacon_light\",\"tag\":\"light\",\"position\":{\"x\":2.5,\"y\":3.0,\"z\":2.0}}",
+    )
+    let point_id = parse_spawned_id(point_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "world.set_light",
+        "{\"entity_id\":${point_id},\"kind\":\"point\",\"color\":{\"r\":1.0,\"g\":0.78,\"b\":0.45,\"a\":1.0},\"intensity\":1.6,\"range\":25.0,\"agent\":\"media_director\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        "media.add_spring",
+        "{\"spring\":{\"target_entity\":${point_id},\"property\":\"light.intensity\",\"current\":1.6,\"velocity\":0.0,\"target\":3.5,\"preset\":\"settle\"}}",
+    )
+    push_log(mut log, "RPC world.spawn x8 + lights + camera + spatial audio")
+
+    // 5. Publish BoundaryCapsule from level_architect -> routed to media_director via WatchSet.
+    let capsule = cabal_loom.BoundaryCapsule {
+        producer: "level_architect"
+        scope: arena_box
+        version: 1u64
+        contract_hash: "courtyard-v1"
+        exports: ["marble_pedestal@(-2,0.5,0)", "crimson_ball@(-2,4.2,0)", "brass_beacon@(2.5,1,0)"]
+        invariants: ["ground_y == 0.0", "disjoint_spatial_leases"]
+    }
+    let cap_json = std.json.encode(capsule)
+    let _ = send_rpc(mut engine, mut seq, "loom.publish_capsule", "{\"capsule\":${cap_json}}")
+    push_log(mut log, "LOOM BoundaryCapsule courtyard-v1 -> media_director")
+
+    // 6. Probe out-of-scope write guard (level_helper has no lease yet -> -32010 ConflictPulse).
+    let denied_resp = send_rpc(
+        mut engine,
+        mut seq,
+        "world.spawn",
+        "{\"name\":\"unauthorized_prop\",\"position\":{\"x\":-5.0,\"y\":1.0,\"z\":0.0},\"agent\":\"level_helper\"}",
+    )
+    let denied_code = try {
+        let err_env = std.json.decode<RpcErrorEnvelope>(denied_resp)?
+        err_env.error.code
+    } catch {
+        std.json.Bad { .. } => 0i32,
+    }
+    if denied_code == -32010i32 {
+        push_log(mut log, "LOOM ConflictPulse (-32010) level_helper denied [-5,1,0]")
+    }
+
+    // Initial physics sync + viewport capture.
+    let _ = cabal_runtime.step_simulation(mut engine, 0u64)
+    let init_scene = cabal_runtime.extract_render_scene(engine, VIEWPORT_CAPTURE_W, VIEWPORT_CAPTURE_H)
+    let init_fx = studio_post_process_config(true, true)
+    let init_capture = cabal_render.capture_preview_with_fx(init_scene, init_fx)
+    let init_lod = cabal_render.plan_lod_and_meshlets(init_scene, 1.5)
+    push_log(mut log, "RENDER capture 64x32 hash=${hash_prefix(init_capture.pixel_hash, 12u64)}")
+
+    StudioState {
+        engine
+        selected_entity_idx: 2u64
+        shadows_enabled: true
+        bloom_enabled: true
+        cleaved: false
+        last_capture: init_capture
+        last_lod: init_lod
+        last_contacts: 0u64
+        last_triggers: 0u64
+        rpc_seq: seq
+        event_log: log
+    }
+}
+
+/// Applies one `StudioMsg` state transition deterministically.
+pub fn apply_msg(mut s: StudioState, move msg: StudioMsg) {
+    match move msg {
+        .StepOneTick => {
+            let summary = cabal_runtime.step_simulation(mut s.engine, 1u64)
+            s.last_contacts = summary.contacts.len()
+            s.last_triggers = summary.triggers.len()
+            refresh_viewport(mut s)
+            push_log(
+                mut s.event_log,
+                "SIM +1 tick=${summary.tick} contacts=${s.last_contacts} triggers=${s.last_triggers}",
+            )
+        },
+        .StepTenTicks => {
+            let summary = cabal_runtime.step_simulation(mut s.engine, 10u64)
+            s.last_contacts = summary.contacts.len()
+            s.last_triggers = summary.triggers.len()
+            refresh_viewport(mut s)
+            push_log(
+                mut s.event_log,
+                "SIM +10 tick=${summary.tick} contacts=${s.last_contacts} ke=${fmt_f2(summary.total_kinetic_energy)}",
+            )
+        },
+        .TriggerSplitBid => {
+            if s.cleaved {
+                push_log(mut s.event_log, "LOOM SplitBid skipped (courtyard already cleaved 50/50)")
+                return
+            }
+            let resp = send_rpc(
+                mut s.engine,
+                mut s.rpc_seq,
+                "loom.submit_split_bid",
+                "{\"bidder\":\"level_helper\",\"max_weight\":60}",
+            )
+            let decoded = try {
+                Option<RpcSplitEnvelope>.Some(std.json.decode<RpcSplitEnvelope>(resp)?)
+            } catch {
+                std.json.Bad { .. } => Option<RpcSplitEnvelope>.None,
+            }
+            match decoded {
+                .Some(env) => match env.result.handoff {
+                    .Some(h) => {
+                        s.cleaved = true
+                        let d_w = cabal_loom.agent_remaining_weight(s.engine.loom, "level_architect")
+                        let b_w = cabal_loom.agent_remaining_weight(s.engine.loom, "level_helper")
+                        push_log(
+                            mut s.event_log,
+                            "LOOM FrontierHandoff ${h.donor}->${h.bidder} w=${h.transferred_weight} (${d_w}/${b_w}) ep=${h.epoch}",
+                        )
+                    },
+                    .None => {
+                        push_log(mut s.event_log, "RPC loom.submit_split_bid: no eligible donor")
+                    },
+                },
+                .None => {
+                    push_log(mut s.event_log, "RPC loom.submit_split_bid: decode error")
+                },
+            }
+        },
+        .ToggleShadows => {
+            s.shadows_enabled = !s.shadows_enabled
+            refresh_viewport(mut s)
+            let state_lbl = if s.shadows_enabled { "ON" } else { "OFF" }
+            push_log(
+                mut s.event_log,
+                "FX Shadows=${state_lbl} hash=${hash_prefix(s.last_capture.pixel_hash, 12u64)}",
+            )
+        },
+        .ToggleBloom => {
+            s.bloom_enabled = !s.bloom_enabled
+            refresh_viewport(mut s)
+            let state_lbl = if s.bloom_enabled { "ON" } else { "OFF" }
+            push_log(
+                mut s.event_log,
+                "FX Bloom+ACES=${state_lbl} hash=${hash_prefix(s.last_capture.pixel_hash, 12u64)}",
+            )
+        },
+        .SelectNextEntity => {
+            let count = cabal_core.entity_count(s.engine.world)
+            if count == 0u64 {
+                s.selected_entity_idx = 0u64
+                return
+            }
+            s.selected_entity_idx = (s.selected_entity_idx + 1u64) % count
+            let ids = cabal_core.list_entities(s.engine.world)
+            let name = match cabal_core.get_name(s.engine.world, ids[s.selected_entity_idx]) {
+                .Some(nc) => nc.name.clone(),
+                .None => "entity_${s.selected_entity_idx}",
+            }
+            push_log(mut s.event_log, "INSPECT selected [${s.selected_entity_idx}] ${name}")
+        },
+        .SelectEntity { index } => {
+            let count = cabal_core.entity_count(s.engine.world)
+            if count == 0u64 {
+                s.selected_entity_idx = 0u64
+                return
+            }
+            let clamped = if index >= count { count - 1u64 } else { index }
+            s.selected_entity_idx = clamped
+            let ids = cabal_core.list_entities(s.engine.world)
+            let name = match cabal_core.get_name(s.engine.world, ids[clamped]) {
+                .Some(nc) => nc.name.clone(),
+                .None => "entity_${clamped}",
+            }
+            push_log(mut s.event_log, "INSPECT selected [${clamped}] ${name}")
+        },
+        .ResetScene => {
+            s = init_studio_state()
+            push_log(mut s.event_log, "STUDIO scene reset to tick=0 (unsplit 100/0)")
+        },
+    }
+}
+
+/// `ui.app.run` update callback forwarding messages to `apply_msg`.
+pub fn on(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds<StudioMsg>) {
+    apply_msg(mut s, move msg)
+}
