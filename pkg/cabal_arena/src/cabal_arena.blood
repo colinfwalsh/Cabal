@@ -1,9 +1,1344 @@
-namespace cabal_arena;
+namespace cabal_arena
 
+/// Semantic version of `pkg/cabal_arena`.
 pub fn version() -> str {
     "0.1.0"
 }
 
-test "arena placeholder" {
-    assert version() == "0.1.0"
+priv const MAX_EVENT_LOG: u64 = 12u64
+priv const PLAYER_RADIUS: f64 = 0.75
+priv const PLAYER_MASS: f64 = 1.5
+priv const PLAYER_MAX_HORIZ_SPEED: f64 = 10.5
+priv const PLAYER_MOVE_IMPULSE: f64 = 9.0
+priv const PLAYER_JUMP_IMPULSE: f64 = 12.5
+priv const PLAYER_JUMP_MAX_Y: f64 = 1.35
+priv const BEACON_COLLECT_DIST: f64 = 1.75
+priv const BEACON_SCORE: u64 = 100u64
+priv const SENTINEL_HIT_DIST: f64 = 1.35
+priv const SENTINEL_JUMP_CLEAR_Y: f64 = 2.0
+priv const SENTINEL_SPEED: f64 = 3.2
+priv const SENTINEL_RADIUS: f64 = 0.65
+priv const SENTINEL_Y: f64 = 0.85
+priv const INVULN_DURATION_TICKS: u64 = 30u64
+priv const MAX_HP: u64 = 3u64
+priv const TELEMETRY_RENDER_W: u32 = 32u32
+priv const TELEMETRY_RENDER_H: u32 = 16u32
+
+@derive(Copy, std.Json)
+priv struct RpcSpawnInner {
+    entity_u64: u64
+}
+
+@derive(Copy, std.Json)
+priv struct RpcSpawnEnvelope {
+    result: RpcSpawnInner
+}
+
+@derive(std.Json)
+priv struct RpcSplitResultInner {
+    handoff: Option<cabal_loom.FrontierHandoff> = .None
+}
+
+@derive(std.Json)
+priv struct RpcSplitEnvelope {
+    result: RpcSplitResultInner
+}
+
+@derive(std.Json)
+priv struct RpcErrorInner {
+    code: i32
+    message: str
+}
+
+@derive(std.Json)
+priv struct RpcErrorEnvelope {
+    error: RpcErrorInner
+}
+
+@derive(std.Json)
+priv struct RpcMethodPeek {
+    method: str = ""
+}
+
+priv fn push_log(mut log: Vec<str>, entry: str) {
+    if log.len() >= MAX_EVENT_LOG {
+        let trimmed: Vec<str> = Vec.with_capacity(MAX_EVENT_LOG)
+        let start = log.len() + 1u64 - MAX_EVENT_LOG
+        for i in start..log.len() {
+            trimmed.push(log[i].clone())
+        }
+        log = trimmed
+    }
+    log.push(entry.clone())
+}
+
+priv fn send_rpc(
+    mut engine: cabal_runtime.Engine,
+    mut seq: i64,
+    mut calls: u64,
+    method: str,
+    params_json: str,
+) -> str {
+    let id = seq
+    seq += 1i64
+    calls += 1u64
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params_json}}"
+    cabal_runtime.handle_rpc(mut engine, req)
+}
+
+priv fn parse_spawned_id(resp: str) -> u64 {
+    try {
+        let env = std.json.decode<RpcSpawnEnvelope>(resp)?
+        env.result.entity_u64
+    } catch {
+        std.json.Bad { .. } => 0u64,
+    }
+}
+
+priv fn has_rpc_error(resp: str) -> bool {
+    try {
+        let _ = std.json.decode<RpcErrorEnvelope>(resp)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn build_post_fx(shadows_enabled: bool, bloom_enabled: bool) -> cabal_render.PostProcessConfig {
+    cabal_render.PostProcessConfig {
+        enabled: true
+        exposure: 1.08
+        bloom_enabled
+        bloom_threshold: 0.78
+        bloom_intensity: 0.42
+        aces_tonemap: true
+        vignette_strength: 0.22
+        shadows_enabled
+        shadow_bias: 0.005
+    }
+}
+
+priv fn entity_position(engine: cabal_runtime.Engine, entity_u64: u64) -> cabal_core.Vec3Data {
+    let eid = cabal_core.EntityId.from_u64(entity_u64)
+    if cabal_core.is_alive(engine.world, eid) {
+        cabal_core.compute_world_transform(engine.world, eid).position
+    } else {
+        cabal_core.Vec3Data.zero()
+    }
+}
+
+priv fn entity_velocity(engine: cabal_runtime.Engine, entity_u64: u64) -> cabal_core.Vec3Data {
+    let eid = cabal_core.EntityId.from_u64(entity_u64)
+    match cabal_core.get_rigid_body(engine.world, eid) {
+        .Some(rb) => rb.linear_vel,
+        .None => cabal_core.Vec3Data.zero(),
+    }
+}
+
+/// Builds a right-handed look-at quaternion whose local `-Z` points from `pos` toward `target`.
+priv fn look_at_quat(pos: cabal_render.Vec3r, target: cabal_render.Vec3r) -> cabal_core.QuatData {
+    let raw_fwd = target.sub(pos)
+    let fwd = if raw_fwd.length_sq() > 1.0e-12 {
+        raw_fwd.normalize()
+    } else {
+        cabal_render.Vec3r.new(0.0, 0.0, -1.0)
+    }
+    let up_hint = cabal_render.Vec3r.new(0.0, 1.0, 0.0)
+    let raw_right = fwd.cross(up_hint)
+    let right = if raw_right.length_sq() > 1.0e-12 {
+        raw_right.normalize()
+    } else {
+        cabal_render.Vec3r.new(1.0, 0.0, 0.0)
+    }
+    let up = right.cross(fwd).normalize()
+    // Rotation matrix columns: col0 = right, col1 = up, col2 = -fwd.
+    let m00 = right.x
+    let m01 = up.x
+    let m02 = -fwd.x
+    let m10 = right.y
+    let m11 = up.y
+    let m12 = -fwd.y
+    let m20 = right.z
+    let m21 = up.z
+    let m22 = -fwd.z
+
+    let trace = m00 + m11 + m22
+    let qx: f64 = 0.0
+    let qy: f64 = 0.0
+    let qz: f64 = 0.0
+    let qw: f64 = 1.0
+    if trace > 0.0 {
+        let s = std.f64.sqrt(trace + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f64.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        qw = (m21 - m12) / s
+        qx = 0.25 * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    } else if m11 > m22 {
+        let s = std.f64.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = 0.25 * s
+        qz = (m12 + m21) / s
+    } else {
+        let s = std.f64.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = 0.25 * s
+    }
+    let len = std.f64.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if len > 1.0e-12 {
+        cabal_core.QuatData.new(qx / len, qy / len, qz / len, qw / len)
+    } else {
+        cabal_core.QuatData.identity()
+    }
+}
+
+priv fn camera_pose_for(
+    mode: CameraMode,
+    player_pos: cabal_core.Vec3Data,
+) -> (cabal_render.Vec3r, cabal_render.Vec3r) {
+    match mode {
+        .Chase => (
+            cabal_render.Vec3r.new(player_pos.x * 0.7, 6.2, player_pos.z + 9.5),
+            cabal_render.Vec3r.new(player_pos.x, 0.8, player_pos.z - 1.0),
+        ),
+        .Overhead => (
+            cabal_render.Vec3r.new(0.0, 13.5, 14.5),
+            cabal_render.Vec3r.new(0.0, 0.5, 0.0),
+        ),
+    }
+}
+
+priv fn sync_camera_entity(mut g: ArenaGame) {
+    let p_pos = entity_position(g.engine, g.player_id)
+    let (cam_pos, cam_target) = camera_pose_for(g.camera_mode, p_pos)
+    let rot = look_at_quat(cam_pos, cam_target)
+    let cam_eid = cabal_core.EntityId.from_u64(g.camera_id)
+    if cabal_core.is_alive(g.engine.world, cam_eid) {
+        let t = cabal_core.TransformComp {
+            position: cabal_core.Vec3Data.new(cam_pos.x, cam_pos.y, cam_pos.z)
+            rotation: rot
+            scale: cabal_core.Vec3Data.one()
+        }
+        if (try cabal_core.set_transform(mut g.engine.world, cam_eid, move t)).is_err() {
+            return
+        }
+    }
+}
+
+priv fn build_render_scene(g: ArenaGame, width: u32, height: u32) -> cabal_render.RenderScene {
+    let scene = cabal_runtime.extract_render_scene(g.engine, width, height)
+    let p_pos = entity_position(g.engine, g.player_id)
+    let (cam_pos, cam_target) = camera_pose_for(g.camera_mode, p_pos)
+    scene.camera.position = cam_pos
+    scene.camera.target = cam_target
+    scene.camera.up = cabal_render.Vec3r.new(0.0, 1.0, 0.0)
+    scene.camera.fov_deg = 55.0
+    scene
+}
+
+priv fn refresh_telemetry(mut g: ArenaGame) {
+    let scene = build_render_scene(g, TELEMETRY_RENDER_W, TELEMETRY_RENDER_H)
+    let fx = build_post_fx(g.shadows_enabled, g.bloom_enabled)
+    let cap = cabal_render.capture_preview_with_fx(scene, fx)
+    g.last_pixel_hash = cap.pixel_hash
+    g.last_avg_luma = cap.avg_luma
+
+    let (listener, sources) = cabal_runtime.extract_audio_listener_and_sources(g.engine)
+    let probe = cabal_media.render_spatial_probe(listener, sources, 100u64)
+    g.last_audio_lufs = probe.integrated_lufs
+}
+
+priv fn nearest_walkable_pos(nav: cabal_ai.NavMesh, target: cabal_ai.Vec3a) -> cabal_ai.Vec3a {
+    if cabal_ai.is_walkable_world(nav, target) {
+        return target
+    }
+    let best = target
+    let best_d2 = 1.0e18
+    let found = false
+    for r in 0u32..nav.config.rows {
+        for c in 0u32..nav.config.cols {
+            if cabal_ai.is_cell_walkable(nav, c, r) {
+                let cand = cabal_ai.cell_to_world(nav.config, c, r, target.y)
+                let dx = cand.x - target.x
+                let dz = cand.z - target.z
+                let d2 = dx * dx + dz * dz
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best = cand
+                    found = true
+                }
+            }
+        }
+    }
+    if found { best } else { target }
+}
+
+priv fn repath_sentinels(mut g: ArenaGame, force: bool) {
+    let .Some(nav) = g.engine.navmesh else {
+        return
+    }
+    let p_pos = entity_position(g.engine, g.player_id)
+    let raw_goal = cabal_ai.Vec3a.new(p_pos.x, SENTINEL_Y, p_pos.z)
+    let safe_goal = nearest_walkable_pos(nav, raw_goal)
+
+    for i in 0u64..g.engine.crowd.len() {
+        let cur_goal = g.engine.crowd[i].goal
+        let dx = cur_goal.x - safe_goal.x
+        let dz = cur_goal.z - safe_goal.z
+        let goal_moved = (dx * dx + dz * dz) > 0.5625
+        if force || g.engine.crowd[i].path.is_empty() || goal_moved {
+            let start = nearest_walkable_pos(nav, g.engine.crowd[i].position)
+            let pr = cabal_ai.find_path(nav, start, safe_goal)
+            g.engine.crowd[i].goal = safe_goal
+            if pr.found && !pr.waypoints.is_empty() {
+                let next_idx: u64 = if pr.waypoints.len() > 1u64 { 1u64 } else { 0u64 }
+                g.engine.crowd[i].path = move pr.waypoints
+                g.engine.crowd[i].waypoint_idx = next_idx
+            }
+        }
+    }
+}
+
+priv fn sync_crowd_to_sentinels(mut g: ArenaGame) {
+    let count = std.num.min(g.sentinel_ids.len(), g.engine.crowd.len())
+    for i in 0u64..count {
+        let pos = g.engine.crowd[i].position
+        let eid = cabal_core.EntityId.from_u64(g.sentinel_ids[i])
+        if cabal_core.is_alive(g.engine.world, eid) {
+            let t = cabal_core.TransformComp {
+                position: cabal_core.Vec3Data.new(pos.x, SENTINEL_Y, pos.z)
+                rotation: cabal_core.QuatData.identity()
+                scale: cabal_core.Vec3Data.one()
+            }
+            if (try cabal_core.set_transform(mut g.engine.world, eid, move t)).is_err() {
+                continue
+            }
+        }
+    }
+}
+
+priv fn count_vfx_alive(vfx: cabal_vfx.VfxSystem) -> u64 {
+    let alive: u64 = 0u64
+    for em in vfx.emitters {
+        for p in em.particles {
+            if p.alive {
+                alive += 1u64
+            }
+        }
+    }
+    alive
+}
+
+priv fn dist3d(a: cabal_core.Vec3Data, b: cabal_core.Vec3Data) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn make_spark_emitter(id: str, x: f64, y: f64, z: f64, rate: f64, max_p: u32, seed: u64) -> cabal_vfx.EmitterConfig {
+    cabal_vfx.EmitterConfig {
+        id: id.clone()
+        position: cabal_vfx.Vec3v.new(x, y, z)
+        shape: cabal_vfx.EmitterShape.Sphere { radius: 0.35 }
+        spawn_rate: rate
+        max_particles: max_p
+        lifetime_min: 0.5
+        lifetime_max: 1.2
+        speed_min: 1.2
+        speed_max: 3.4
+        gravity: cabal_vfx.Vec3v.new(0.0, -3.5, 0.0)
+        drag: 0.6
+        turbulence_strength: 0.75
+        turbulence_freq: 1.5
+        size_start: 0.16
+        size_end: 0.03
+        color_start: cabal_vfx.Vec3v.new(1.0, 0.82, 0.30)
+        color_end: cabal_vfx.Vec3v.new(0.95, 0.28, 0.08)
+        seed
+    }
+}
+
+priv fn spawn_static_box(
+    mut engine: cabal_runtime.Engine,
+    mut seq: i64,
+    mut calls: u64,
+    name: str,
+    tag: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    mesh_hx: f64,
+    mesh_hy: f64,
+    mesh_hz: f64,
+    col_hy: f64,
+    material_slug: str,
+) -> u64 {
+    let resp = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.spawn",
+        "{\"name\":\"${name}\",\"tag\":\"${tag}\",\"position\":{\"x\":${x},\"y\":${y},\"z\":${z}},\"agent\":\"level_architect\"}",
+    )
+    let id = parse_spawned_id(resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_mesh",
+        "{\"entity_id\":${id},\"mesh_asset\":\"mesh_box\",\"material_slug\":\"${material_slug}\",\"bounds_half_extents\":{\"x\":${mesh_hx},\"y\":${mesh_hy},\"z\":${mesh_hz}},\"agent\":\"level_architect\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_collider",
+        "{\"entity_id\":${id},\"shape_kind\":\"box\",\"half_extents\":{\"x\":${mesh_hx},\"y\":${col_hy},\"z\":${mesh_hz}},\"agent\":\"physics_engineer\"}",
+    )
+    id
+}
+
+/// Constructs a brand-new deterministic **Cabal Arena: Loom Siege** game session.
+pub fn ArenaGame.new() -> ArenaGame {
+    let engine = cabal_runtime.Engine.new()
+    let seq: i64 = 1i64
+    let calls: u64 = 0u64
+    let log: Vec<str> = []
+
+    // 1. Register Cabal Loom 4-agent director.
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "loom.register_agent",
+        "{\"agent\":\"level_architect\",\"capabilities\":[\"spatial\",\"geometry\"],\"throughput_rate\":10}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "loom.register_agent",
+        "{\"agent\":\"level_helper\",\"capabilities\":[\"spatial\",\"geometry\"],\"throughput_rate\":10}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "loom.register_agent",
+        "{\"agent\":\"physics_engineer\",\"capabilities\":[\"physics\"],\"throughput_rate\":10}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "loom.register_agent",
+        "{\"agent\":\"media_director\",\"capabilities\":[\"lighting\",\"audio\",\"animation\"],\"throughput_rate\":10}",
+    )
+
+    let arena_box = cabal_loom.ScopeRegion.SpatialBox {
+        min_x: -12.0
+        min_y: -1.0
+        min_z: -12.0
+        max_x: 12.0
+        max_y: 12.0
+        max_z: 12.0
+    }
+    let arena_json = std.json.encode(arena_box)
+    let phys_json = std.json.encode(cabal_loom.ScopeRegion.Subsystem { name: "physics" })
+    let light_json = std.json.encode(cabal_loom.ScopeRegion.Subsystem { name: "lighting" })
+    let audio_json = std.json.encode(cabal_loom.ScopeRegion.Subsystem { name: "audio" })
+
+    let _ = send_rpc(mut engine, mut seq, mut calls, "loom.claim_lease", "{\"agent\":\"level_architect\",\"scope\":${arena_json}}")
+    let _ = send_rpc(mut engine, mut seq, mut calls, "loom.claim_lease", "{\"agent\":\"physics_engineer\",\"scope\":${phys_json}}")
+    let _ = send_rpc(mut engine, mut seq, mut calls, "loom.claim_lease", "{\"agent\":\"media_director\",\"scope\":${light_json}}")
+    let _ = send_rpc(mut engine, mut seq, mut calls, "loom.claim_lease", "{\"agent\":\"media_director\",\"scope\":${audio_json}}")
+    let _ = send_rpc(mut engine, mut seq, mut calls, "loom.add_watch", "{\"agent\":\"media_director\",\"scope\":${arena_json}}")
+
+    let work_item = cabal_loom.WorkItem {
+        id: "arena_courtyard_sector"
+        scope: arena_box.clone()
+        weight: 100u64
+        capability_tag: "spatial"
+        splittable: true
+    }
+    let work_json = std.json.encode(work_item)
+    let _ = send_rpc(mut engine, mut seq, mut calls, "loom.enqueue_work", "{\"agent\":\"level_architect\",\"item\":${work_json}}")
+    push_log(mut log, "LOOM 4 agents online; architect owns [-12..12] (w=100)")
+
+    // 2. Ground plane (24m x 24m waxed terrazzo marble courtyard at y=0).
+    let ground_resp = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.spawn",
+        "{\"name\":\"arena_ground\",\"tag\":\"terrain\",\"position\":{\"x\":0.0,\"y\":-0.25,\"z\":0.0},\"agent\":\"level_architect\"}",
+    )
+    let ground_id = parse_spawned_id(ground_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_mesh",
+        "{\"entity_id\":${ground_id},\"mesh_asset\":\"mesh_ground\",\"material_slug\":\"terrazzo_waxed\",\"bounds_half_extents\":{\"x\":12.0,\"y\":0.25,\"z\":12.0},\"agent\":\"level_architect\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_collider",
+        "{\"entity_id\":${ground_id},\"shape_kind\":\"plane\",\"normal\":{\"x\":0.0,\"y\":1.0,\"z\":0.0},\"offset\":0.0,\"agent\":\"physics_engineer\"}",
+    )
+
+    // 3. Four arena boundary walls along x = +-11.5 and z = +-11.5.
+    let obstacles: Vec<ObstacleInfo> = []
+    let _ = spawn_static_box(mut engine, mut seq, mut calls, "wall_north", "wall", 0.0, 0.75, -11.5, 12.0, 0.75, 0.5, 3.0, "plaster_lime")
+    let _ = spawn_static_box(mut engine, mut seq, mut calls, "wall_south", "wall", 0.0, 0.75, 11.5, 12.0, 0.75, 0.5, 3.0, "plaster_lime")
+    let _ = spawn_static_box(mut engine, mut seq, mut calls, "wall_west", "wall", -11.5, 0.75, 0.0, 0.5, 0.75, 11.0, 3.0, "timber_weathered")
+    let _ = spawn_static_box(mut engine, mut seq, mut calls, "wall_east", "wall", 11.5, 0.75, 0.0, 0.5, 0.75, 11.0, 3.0, "timber_weathered")
+
+    // 4. Three interior cover pillars.
+    let _ = spawn_static_box(mut engine, mut seq, mut calls, "central_monolith", "pillar", 0.0, 1.0, 0.0, 1.2, 1.0, 1.2, 1.0, "marble_carrara")
+    obstacles.push(ObstacleInfo { name: "central_monolith", x: 0.0, z: 0.0, hx: 1.2, hz: 1.2 })
+
+    let _ = spawn_static_box(mut engine, mut seq, mut calls, "pillar_west", "pillar", -5.0, 0.9, -2.5, 1.0, 0.9, 1.0, 0.9, "oak_quartersawn")
+    obstacles.push(ObstacleInfo { name: "pillar_west", x: -5.0, z: -2.5, hx: 1.0, hz: 1.0 })
+
+    let _ = spawn_static_box(mut engine, mut seq, mut calls, "pillar_east", "pillar", 5.0, 0.9, 2.5, 1.0, 0.9, 1.0, 0.9, "oak_quartersawn")
+    obstacles.push(ObstacleInfo { name: "pillar_east", x: 5.0, z: 2.5, hx: 1.0, hz: 1.0 })
+
+    obstacles.push(ObstacleInfo { name: "wall_north", x: 0.0, z: -11.5, hx: 12.0, hz: 0.5 })
+    obstacles.push(ObstacleInfo { name: "wall_south", x: 0.0, z: 11.5, hx: 12.0, hz: 0.5 })
+    obstacles.push(ObstacleInfo { name: "wall_west", x: -11.5, z: 0.0, hx: 0.5, hz: 11.0 })
+    obstacles.push(ObstacleInfo { name: "wall_east", x: 11.5, z: 0.0, hx: 0.5, hz: 11.0 })
+
+    // 5. Player orb (dynamic rigidbody sphere).
+    let player_resp = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.spawn",
+        "{\"name\":\"player_orb\",\"tag\":\"player\",\"position\":{\"x\":0.0,\"y\":1.0,\"z\":7.5},\"agent\":\"level_architect\"}",
+    )
+    let player_id = parse_spawned_id(player_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_mesh",
+        "{\"entity_id\":${player_id},\"mesh_asset\":\"mesh_sphere\",\"material_slug\":\"enamel_rolled_crimson\",\"bounds_half_extents\":{\"x\":${PLAYER_RADIUS},\"y\":${PLAYER_RADIUS},\"z\":${PLAYER_RADIUS}},\"agent\":\"level_architect\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_rigid_body",
+        "{\"entity_id\":${player_id},\"mass\":${PLAYER_MASS},\"restitution\":0.45,\"friction\":0.35,\"linear_damping\":1.6,\"use_gravity\":true,\"agent\":\"physics_engineer\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_collider",
+        "{\"entity_id\":${player_id},\"shape_kind\":\"sphere\",\"radius\":${PLAYER_RADIUS},\"agent\":\"physics_engineer\"}",
+    )
+
+    // 6. Three collectible brass relic beacons.
+    let beacon_names: Vec<str> = ["beacon_nw", "beacon_ne", "beacon_north"]
+    let beacon_xs: Vec<f64> = [-7.5, 7.5, 0.0]
+    let beacon_zs: Vec<f64> = [-6.5, -6.5, -8.5]
+    let beacon_ids: Vec<u64> = []
+    let beacon_collected: Vec<bool> = []
+    for bi in 0u64..3u64 {
+        let bname = beacon_names[bi].clone()
+        let bx = beacon_xs[bi]
+        let bz = beacon_zs[bi]
+        let bresp = send_rpc(
+            mut engine,
+            mut seq,
+            mut calls,
+            "world.spawn",
+            "{\"name\":\"${bname}\",\"tag\":\"beacon\",\"position\":{\"x\":${bx},\"y\":0.9,\"z\":${bz}},\"agent\":\"level_architect\"}",
+        )
+        let bid = parse_spawned_id(bresp)
+        let _ = send_rpc(
+            mut engine,
+            mut seq,
+            mut calls,
+            "world.set_mesh",
+            "{\"entity_id\":${bid},\"mesh_asset\":\"mesh_beacon\",\"material_slug\":\"brass_brushed\",\"bounds_half_extents\":{\"x\":0.55,\"y\":0.9,\"z\":0.55},\"agent\":\"level_architect\"}",
+        )
+        let _ = send_rpc(
+            mut engine,
+            mut seq,
+            mut calls,
+            "world.set_collider",
+            "{\"entity_id\":${bid},\"shape_kind\":\"box\",\"half_extents\":{\"x\":0.55,\"y\":0.9,\"z\":0.55},\"is_trigger\":true,\"agent\":\"physics_engineer\"}",
+        )
+        beacon_ids.push(bid)
+        beacon_collected.push(false)
+    }
+
+    // 7. Two autonomous AI sentinel guards.
+    let sentinel_names: Vec<str> = ["sentinel_west", "sentinel_east"]
+    let sentinel_xs: Vec<f64> = [-7.5, 7.5]
+    let sentinel_zs: Vec<f64> = [1.0, -1.0]
+    let sentinel_ids: Vec<u64> = []
+    for si in 0u64..2u64 {
+        let sname = sentinel_names[si].clone()
+        let sx = sentinel_xs[si]
+        let sz = sentinel_zs[si]
+        let sresp = send_rpc(
+            mut engine,
+            mut seq,
+            mut calls,
+            "world.spawn",
+            "{\"name\":\"${sname}\",\"tag\":\"sentinel\",\"position\":{\"x\":${sx},\"y\":${SENTINEL_Y},\"z\":${sz}},\"agent\":\"level_architect\"}",
+        )
+        let sid = parse_spawned_id(sresp)
+        let _ = send_rpc(
+            mut engine,
+            mut seq,
+            mut calls,
+            "world.set_mesh",
+            "{\"entity_id\":${sid},\"mesh_asset\":\"mesh_sentinel\",\"material_slug\":\"cast_iron_painted\",\"bounds_half_extents\":{\"x\":0.65,\"y\":0.85,\"z\":0.65},\"agent\":\"level_architect\"}",
+        )
+        let _ = send_rpc(
+            mut engine,
+            mut seq,
+            mut calls,
+            "world.set_collider",
+            "{\"entity_id\":${sid},\"shape_kind\":\"box\",\"half_extents\":{\"x\":0.65,\"y\":0.85,\"z\":0.65},\"is_trigger\":true,\"agent\":\"physics_engineer\"}",
+        )
+        sentinel_ids.push(sid)
+    }
+
+    // 8. Bake real cabal_ai.NavMesh auto-avoiding the 3 cover pillars & boundary walls.
+    let nav_cfg = cabal_ai.NavMeshConfig {
+        origin_x: -12.0
+        origin_z: -12.0
+        cell_size: 1.0
+        cols: 24u32
+        rows: 24u32
+        agent_radius: 0.6
+        allow_diagonals: true
+    }
+    let nav_obstacles = cabal_runtime.extract_nav_obstacles(engine)
+    let nav = cabal_ai.bake_navmesh(nav_cfg, nav_obstacles, [])
+    engine.navmesh = .Some(nav)
+
+    for si in 0u64..2u64 {
+        let sid = sentinel_ids[si]
+        let start = cabal_ai.Vec3a.new(sentinel_xs[si], SENTINEL_Y, sentinel_zs[si])
+        let goal = cabal_ai.Vec3a.new(0.0, SENTINEL_Y, 7.5)
+        engine.crowd.push(cabal_ai.CrowdAgent {
+            entity_id: sid
+            position: start
+            velocity: cabal_ai.Vec3a.ZERO
+            goal
+            max_speed: SENTINEL_SPEED
+            radius: SENTINEL_RADIUS
+            path: []
+            waypoint_idx: 0u64
+        })
+    }
+    push_log(mut log, "AI NavMesh 24x24 baked; 2 sentinels pursuing player")
+
+    // 9. Warm directional sunlight + pulsing point light above central monolith + spatial audio chime.
+    let sun_resp = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.spawn",
+        "{\"name\":\"sun_light\",\"tag\":\"light\",\"position\":{\"x\":6.0,\"y\":14.0,\"z\":8.0}}",
+    )
+    let sun_id = parse_spawned_id(sun_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_light",
+        "{\"entity_id\":${sun_id},\"kind\":\"directional\",\"color\":{\"r\":1.0,\"g\":0.95,\"b\":0.86,\"a\":1.0},\"intensity\":1.45,\"agent\":\"media_director\"}",
+    )
+
+    let pt_resp = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.spawn",
+        "{\"name\":\"monolith_pulse_light\",\"tag\":\"light\",\"position\":{\"x\":0.0,\"y\":3.6,\"z\":0.0}}",
+    )
+    let central_light_id = parse_spawned_id(pt_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_light",
+        "{\"entity_id\":${central_light_id},\"kind\":\"point\",\"color\":{\"r\":1.0,\"g\":0.76,\"b\":0.38,\"a\":1.0},\"intensity\":2.0,\"range\":22.0,\"agent\":\"media_director\"}",
+    )
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "media.add_spring",
+        "{\"spring\":{\"target_entity\":${central_light_id},\"property\":\"light.intensity\",\"current\":2.0,\"velocity\":0.0,\"target\":2.8,\"preset\":\"bouncy\"}}",
+    )
+
+    let chime_resp = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.spawn",
+        "{\"name\":\"arena_chime\",\"tag\":\"audio\",\"position\":{\"x\":0.0,\"y\":2.0,\"z\":0.0}}",
+    )
+    let chime_audio_id = parse_spawned_id(chime_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_audio_source",
+        "{\"entity_id\":${chime_audio_id},\"clip_asset\":\"pluck_chime\",\"volume\":0.85,\"pitch\":523.25,\"max_distance\":40.0,\"spatial\":true,\"playing\":true,\"looping\":false,\"agent\":\"media_director\"}",
+    )
+
+    // 10. Active main camera.
+    let cam_resp = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.spawn",
+        "{\"name\":\"arena_camera\",\"tag\":\"camera\",\"position\":{\"x\":0.0,\"y\":6.2,\"z\":17.0}}",
+    )
+    let camera_id = parse_spawned_id(cam_resp)
+    let _ = send_rpc(
+        mut engine,
+        mut seq,
+        mut calls,
+        "world.set_camera",
+        "{\"entity_id\":${camera_id},\"fov_deg\":55.0,\"near\":0.1,\"far\":200.0,\"active\":true}",
+    )
+
+    // 11. VFX spark emitters (central monolith + player trail).
+    cabal_vfx.add_emitter(
+        mut engine.vfx,
+        make_spark_emitter("monolith_sparks", 0.0, 2.2, 0.0, 24.0, 48u32, 101u64),
+    )
+    cabal_vfx.add_emitter(
+        mut engine.vfx,
+        make_spark_emitter("player_sparks", 0.0, 1.0, 7.5, 18.0, 32u32, 202u64),
+    )
+    // Warm up VFX briefly so sparks are immediately visible at tick 0.
+    let _ = cabal_vfx.step_all(mut engine.vfx, 0.12)
+
+    // 12. Publish initial Loom boundary capsule.
+    let init_cap = cabal_loom.BoundaryCapsule {
+        producer: "level_architect"
+        scope: arena_box
+        version: 1u64
+        contract_hash: "arena-loom-siege-v1"
+        exports: ["central_monolith@(0,1,0)", "beacon_nw", "beacon_ne", "beacon_north"]
+        invariants: ["arena_bounds_[-12,12]", "navmesh_24x24_pillars_avoided"]
+    }
+    let cap_json = std.json.encode(init_cap)
+    let _ = send_rpc(mut engine, mut seq, mut calls, "loom.publish_capsule", "{\"capsule\":${cap_json}}")
+
+    // Sync ECS -> physics and configure default cinematic post-FX.
+    engine.post_fx = build_post_fx(true, true)
+    cabal_runtime.sync_ecs_to_physics(mut engine)
+    push_log(mut log, "Arena ready: collect 3 brass relics, evade 2 sentinels!")
+
+    let game = ArenaGame {
+        engine
+        status: GameStatus.Playing
+        score: 0u64
+        hp: MAX_HP
+        max_hp: MAX_HP
+        invuln_ticks: 0u64
+        player_id
+        camera_id
+        central_light_id
+        chime_audio_id
+        beacon_ids
+        beacon_names
+        beacon_collected
+        sentinel_ids
+        sentinel_names
+        crate_ids: []
+        crate_owners: []
+        obstacles
+        camera_mode: CameraMode.Chase
+        shadows_enabled: true
+        bloom_enabled: true
+        loom_cleaved: false
+        rpc_calls: calls
+        rpc_seq: seq
+        crate_spawn_seq: 0u64
+        last_pixel_hash: ""
+        last_avg_luma: 0.0
+        last_audio_lufs: -60.0
+        event_log: log
+    }
+
+    repath_sentinels(mut game, true)
+    sync_camera_entity(mut game)
+    refresh_telemetry(mut game)
+    game
+}
+
+/// Resets the entire arena, physics, AI, VFX, audio, and Loom state to a fresh match.
+pub fn reset(mut g: ArenaGame) {
+    g = ArenaGame.new()
+}
+
+priv fn apply_player_velocity_delta(
+    mut g: ArenaGame,
+    dvx: f64,
+    dvy: f64,
+    dvz: f64,
+    clamp_horiz: bool,
+    lift_vy_floor: bool,
+) {
+    cabal_runtime.sync_ecs_to_physics(mut g.engine)
+    let eid = cabal_core.EntityId.from_u64(g.player_id)
+    let .Some(rb) = cabal_core.get_rigid_body(g.engine.world, eid) else {
+        return
+    }
+    let vx = rb.linear_vel.x + dvx
+    let vy = if lift_vy_floor && rb.linear_vel.y < 0.0 {
+        dvy
+    } else {
+        rb.linear_vel.y + dvy
+    }
+    let vz = rb.linear_vel.z + dvz
+
+    if clamp_horiz {
+        let h_sq = vx * vx + vz * vz
+        let max_sq = PLAYER_MAX_HORIZ_SPEED * PLAYER_MAX_HORIZ_SPEED
+        if h_sq > max_sq && h_sq > 1.0e-12 {
+            let scale = PLAYER_MAX_HORIZ_SPEED / std.f64.sqrt(h_sq)
+            vx *= scale
+            vz *= scale
+        }
+    }
+
+    let updated = cabal_core.RigidBodyComp {
+        mass: rb.mass
+        linear_vel: cabal_core.Vec3Data.new(vx, vy, vz)
+        angular_vel: rb.angular_vel
+        is_kinematic: rb.is_kinematic
+        use_gravity: rb.use_gravity
+        linear_damping: rb.linear_damping
+        restitution: rb.restitution
+        friction: rb.friction
+    }
+    if (try cabal_core.set_rigid_body(mut g.engine.world, eid, move updated)).is_err() {
+        return
+    }
+    let _ = cabal_physics.set_velocity(mut g.engine.physics, g.player_id, cabal_physics.Vec3f.new(vx, vy, vz))
+}
+
+/// Applies a horizontal movement impulse to the player orb (clamped to max run speed) and steps 3 ticks.
+pub fn move_player(mut g: ArenaGame, dx: f64, dz: f64) {
+    if !(g.status is .Playing) {
+        return
+    }
+    let mag = std.f64.sqrt(dx * dx + dz * dz)
+    if mag > 1.0e-9 && std.f64.is_finite(mag) {
+        let scale = if mag > 1.0 { 1.0 / mag } else { 1.0 }
+        let dvx = (dx * scale * PLAYER_MOVE_IMPULSE) / PLAYER_MASS
+        let dvz = (dz * scale * PLAYER_MOVE_IMPULSE) / PLAYER_MASS
+        apply_player_velocity_delta(mut g, dvx, 0.0, dvz, true, false)
+    }
+    step_arena(mut g, 3u64)
+}
+
+/// Applies an upward jump impulse if the player orb is near the courtyard floor (`y <= 1.35`) and steps 2 ticks.
+pub fn jump_player(mut g: ArenaGame) {
+    if !(g.status is .Playing) {
+        return
+    }
+    let p_pos = entity_position(g.engine, g.player_id)
+    if p_pos.y <= PLAYER_JUMP_MAX_Y {
+        let dvy = PLAYER_JUMP_IMPULSE / PLAYER_MASS
+        apply_player_velocity_delta(mut g, 0.0, dvy, 0.0, false, true)
+        push_log(mut g.event_log, "Player orb jumped! (vy += 8.33 m/s)")
+    }
+    step_arena(mut g, 2u64)
+}
+
+priv fn freeze_sentinels(mut g: ArenaGame) {
+    for agent in mut g.engine.crowd {
+        agent.max_speed = 0.0
+        agent.velocity = cabal_ai.Vec3a.ZERO
+    }
+}
+
+/// Advances physics, NavMesh Sentinel AI pathing + crowd steering, VFX sparks,
+/// beacon collection checks, sentinel collision checks, and camera tracking by `ticks` ticks.
+pub fn step_arena(mut g: ArenaGame, ticks: u64) {
+    for _ in 0u64..ticks {
+        // Oscillate the central monolith point-light spring target every 30 ticks.
+        if g.engine.world.tick % 30u64 == 0u64 {
+            let target_intensity = if (g.engine.world.tick / 30u64) % 2u64 == 0u64 { 2.8 } else { 1.3 }
+            let _ = g.engine.sequencer.set_spring_target(
+                g.central_light_id,
+                "light.intensity",
+                target_intensity,
+            )
+        }
+
+        if g.status is .Playing {
+            let periodic = g.engine.world.tick % 6u64 == 0u64
+            repath_sentinels(mut g, periodic)
+        }
+
+        let _ = cabal_runtime.step_simulation(mut g.engine, 1u64)
+        sync_crowd_to_sentinels(mut g)
+
+        // Move player spark trail emitter to follow the player orb.
+        let p_pos = entity_position(g.engine, g.player_id)
+        for ei in 0u64..g.engine.vfx.emitters.len() {
+            if g.engine.vfx.emitters[ei].config.id == "player_sparks" {
+                g.engine.vfx.emitters[ei].config.position = cabal_vfx.Vec3v.new(p_pos.x, p_pos.y, p_pos.z)
+            }
+        }
+
+        if g.invuln_ticks > 0u64 {
+            g.invuln_ticks -= 1u64
+        }
+
+        if g.status is .Playing {
+            // 1. Check brass relic beacon collection.
+            let collected_now: u64 = 0u64
+            for bi in 0u64..g.beacon_ids.len() {
+                if g.beacon_collected[bi] {
+                    collected_now += 1u64
+                    continue
+                }
+                let b_pos = entity_position(g.engine, g.beacon_ids[bi])
+                if dist3d(p_pos, b_pos) <= BEACON_COLLECT_DIST {
+                    g.beacon_collected[bi] = true
+                    g.score += BEACON_SCORE
+                    collected_now += 1u64
+
+                    // Hide collected beacon mesh.
+                    let b_eid = cabal_core.EntityId.from_u64(g.beacon_ids[bi])
+                    if cabal_core.get_mesh_renderer(g.engine.world, b_eid) is .Some(mr) {
+                        let hidden_mr = cabal_core.MeshRendererComp {
+                            mesh_asset: mr.mesh_asset
+                            material_slug: mr.material_slug
+                            shader_id: mr.shader_id
+                            cast_shadows: false
+                            visible: false
+                            bounds_half_extents: mr.bounds_half_extents
+                        }
+                        if (try cabal_core.set_mesh_renderer(mut g.engine.world, b_eid, move hidden_mr)).is_err() {
+                            push_log(mut g.event_log, "WARN failed to hide collected beacon mesh")
+                        }
+                    }
+
+                    // Spawn VFX spark burst at beacon location.
+                    let burst_id = "beacon_burst_${bi}_${g.engine.world.tick}"
+                    cabal_vfx.add_emitter(
+                        mut g.engine.vfx,
+                        make_spark_emitter(burst_id, b_pos.x, b_pos.y + 0.3, b_pos.z, 120.0, 24u32, 700u64 + bi * 31u64),
+                    )
+                    let _ = cabal_vfx.step_all(mut g.engine.vfx, 0.08)
+
+                    // Trigger spatial chime audio source at the collected beacon's position.
+                    let chime_eid = cabal_core.EntityId.from_u64(g.chime_audio_id)
+                    if cabal_core.is_alive(g.engine.world, chime_eid) {
+                        let ct = cabal_core.TransformComp.from_position(b_pos)
+                        if (try cabal_core.set_transform(mut g.engine.world, chime_eid, move ct)).is_err() {
+                            push_log(mut g.event_log, "WARN failed to move spatial chime")
+                        }
+                        let pitch = 523.25 + (collected_now.to_f64() * 88.0)
+                        let aud = cabal_core.AudioSourceComp {
+                            clip_asset: "pluck_chime"
+                            volume: 0.92
+                            pitch
+                            max_distance: 45.0
+                            spatial: true
+                            playing: true
+                            looping: false
+                        }
+                        if (try cabal_core.set_audio_source(mut g.engine.world, chime_eid, move aud)).is_err() {
+                            push_log(mut g.event_log, "WARN failed to update spatial chime")
+                        }
+                    }
+
+                    let bname = g.beacon_names[bi].clone()
+                    push_log(mut g.event_log, "Collected ${bname}! Score=${g.score} (${collected_now}/${g.beacon_ids.len()})")
+                }
+            }
+
+            if collected_now == g.beacon_ids.len() && !g.beacon_ids.is_empty() {
+                g.status = GameStatus.Victory
+                freeze_sentinels(mut g)
+                push_log(mut g.event_log, "VICTORY! All ${collected_now} brass relics secured!")
+            }
+        }
+
+        // 2. Check Sentinel collision (jumping above y = 2.0 clears sentinels cleanly!).
+        if g.status is .Playing && g.invuln_ticks == 0u64 && p_pos.y < SENTINEL_JUMP_CLEAR_Y {
+            for si in 0u64..g.sentinel_ids.len() {
+                let s_pos = entity_position(g.engine, g.sentinel_ids[si])
+                let d = dist3d(p_pos, s_pos)
+                if d <= SENTINEL_HIT_DIST {
+                    if g.hp > 0u64 {
+                        g.hp -= 1u64
+                    }
+                    g.invuln_ticks = INVULN_DURATION_TICKS
+
+                    // Knock player orb away from sentinel.
+                    let kx = p_pos.x - s_pos.x
+                    let kz = p_pos.z - s_pos.z
+                    let klen = std.f64.sqrt(kx * kx + kz * kz)
+                    let (nx, nz): (f64, f64) = if klen > 1.0e-6 { (kx / klen, kz / klen) } else { (0.0, 1.0) }
+                    apply_player_velocity_delta(mut g, nx * 5.0, 2.2, nz * 5.0, true, false)
+
+                    let sname = g.sentinel_names[si].clone()
+                    push_log(mut g.event_log, "Hit by ${sname}! HP=${g.hp}/${g.max_hp}")
+                    if g.hp == 0u64 {
+                        g.status = GameStatus.Caught
+                        freeze_sentinels(mut g)
+                        push_log(mut g.event_log, "CAUGHT! Sentinels overwhelmed the player orb.")
+                    }
+                    break
+                }
+            }
+        }
+
+        sync_camera_entity(mut g)
+    }
+
+    refresh_telemetry(mut g)
+}
+
+/// Executes `loom.submit_split_bid` via JSON-RPC so `level_helper` cleaves the arena 50/50
+/// (`[-12..0]` vs `[0..12]`) with a live watch seam.
+pub fn cleave_loom(mut g: ArenaGame) -> bool {
+    let resp = send_rpc(
+        mut g.engine,
+        mut g.rpc_seq,
+        mut g.rpc_calls,
+        "loom.submit_split_bid",
+        "{\"bidder\":\"level_helper\",\"max_weight\":60}",
+    )
+    let handoff = try {
+        let env = std.json.decode<RpcSplitEnvelope>(resp)?
+        env.result.handoff
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match handoff {
+        .Some(h) => {
+            g.loom_cleaved = true
+            push_log(
+                mut g.event_log,
+                "LOOM cleaved: ${h.donor} -> ${h.bidder} (w=${h.transferred_weight}, epoch=${h.epoch})",
+            )
+            refresh_telemetry(mut g)
+            true
+        },
+        .None => {
+            push_log(mut g.event_log, "LOOM split_bid: no splittable frontier remaining")
+            false
+        },
+    }
+}
+
+/// Drops a new dynamic `walnut_dark` physics crate from `y = 5.0` at a deterministic coordinate
+/// inside the owning agent's Cabal Loom spatial lease, verified via `cabal_runtime.handle_rpc`.
+pub fn spawn_agent_crate(mut g: ArenaGame) -> bool {
+    let slot = g.crate_spawn_seq % 8u64
+    let (cx, cz, is_east): (f64, f64, bool) = match slot {
+        0u64 => (-3.5, 4.0, false),
+        1u64 => (3.5, -4.0, true),
+        2u64 => (-8.0, 5.0, false),
+        3u64 => (8.0, 5.0, true),
+        4u64 => (-3.0, -6.5, false),
+        5u64 => (3.0, 6.5, true),
+        6u64 => (-8.5, -2.5, false),
+        _ => (8.5, -2.5, true),
+    }
+    let owner_agent = if g.loom_cleaved && is_east {
+        "level_helper"
+    } else {
+        "level_architect"
+    }
+    let crate_num = g.crate_spawn_seq + 1u64
+    let cname = "loom_crate_${crate_num}"
+
+    let spawn_resp = send_rpc(
+        mut g.engine,
+        mut g.rpc_seq,
+        mut g.rpc_calls,
+        "world.spawn",
+        "{\"name\":\"${cname}\",\"tag\":\"crate\",\"position\":{\"x\":${cx},\"y\":5.0,\"z\":${cz}},\"agent\":\"${owner_agent}\"}",
+    )
+    if has_rpc_error(spawn_resp) {
+        push_log(mut g.event_log, "LOOM denied crate spawn by ${owner_agent}")
+        return false
+    }
+    let cid = parse_spawned_id(spawn_resp)
+    if cid == 0u64 {
+        return false
+    }
+
+    let _ = send_rpc(
+        mut g.engine,
+        mut g.rpc_seq,
+        mut g.rpc_calls,
+        "world.set_mesh",
+        "{\"entity_id\":${cid},\"mesh_asset\":\"mesh_crate\",\"material_slug\":\"walnut_dark\",\"bounds_half_extents\":{\"x\":0.55,\"y\":0.55,\"z\":0.55},\"agent\":\"${owner_agent}\"}",
+    )
+    let _ = send_rpc(
+        mut g.engine,
+        mut g.rpc_seq,
+        mut g.rpc_calls,
+        "world.set_rigid_body",
+        "{\"entity_id\":${cid},\"mass\":2.0,\"restitution\":0.35,\"friction\":0.5,\"linear_damping\":0.4,\"use_gravity\":true,\"agent\":\"physics_engineer\"}",
+    )
+    let _ = send_rpc(
+        mut g.engine,
+        mut g.rpc_seq,
+        mut g.rpc_calls,
+        "world.set_collider",
+        "{\"entity_id\":${cid},\"shape_kind\":\"box\",\"half_extents\":{\"x\":0.55,\"y\":0.55,\"z\":0.55},\"agent\":\"physics_engineer\"}",
+    )
+    let _ = send_rpc(
+        mut g.engine,
+        mut g.rpc_seq,
+        mut g.rpc_calls,
+        "world.set_agent_note",
+        "{\"entity_id\":${cid},\"owner_agent\":\"${owner_agent}\",\"intent\":\"loom_authorized_crate_drop\"}",
+    )
+
+    cabal_runtime.sync_ecs_to_physics(mut g.engine)
+    g.crate_ids.push(cid)
+    g.crate_owners.push(owner_agent.clone())
+    g.crate_spawn_seq += 1u64
+    push_log(mut g.event_log, "Spawned ${cname} by ${owner_agent} @ (${cx}, 5.0, ${cz})")
+    refresh_telemetry(mut g)
+    true
+}
+
+/// Toggles 5-tap PCF shadow occlusion on/off and returns the new state.
+pub fn toggle_shadows(mut g: ArenaGame) -> bool {
+    g.shadows_enabled = !g.shadows_enabled
+    g.engine.post_fx = build_post_fx(g.shadows_enabled, g.bloom_enabled)
+    let state = if g.shadows_enabled { "ON" } else { "OFF" }
+    push_log(mut g.event_log, "FX Shadows toggled ${state}")
+    refresh_telemetry(mut g)
+    g.shadows_enabled
+}
+
+/// Toggles HDR Gaussian bloom on/off and returns the new state.
+pub fn toggle_bloom(mut g: ArenaGame) -> bool {
+    g.bloom_enabled = !g.bloom_enabled
+    g.engine.post_fx = build_post_fx(g.shadows_enabled, g.bloom_enabled)
+    let state = if g.bloom_enabled { "ON" } else { "OFF" }
+    push_log(mut g.event_log, "FX Bloom toggled ${state}")
+    refresh_telemetry(mut g)
+    g.bloom_enabled
+}
+
+/// Switches between `CameraMode.Chase` and `CameraMode.Overhead` and returns the new mode.
+pub fn toggle_camera(mut g: ArenaGame) -> CameraMode {
+    g.camera_mode = match g.camera_mode {
+        .Chase => CameraMode.Overhead,
+        .Overhead => CameraMode.Chase,
+    }
+    sync_camera_entity(mut g)
+    let label = match g.camera_mode {
+        .Chase => "Chase",
+        .Overhead => "Overhead",
+    }
+    push_log(mut g.event_log, "Camera switched to ${label}")
+    refresh_telemetry(mut g)
+    g.camera_mode
+}
+
+/// Passes any raw JSON-RPC 2.0 request straight into `g.engine` via `cabal_runtime.handle_rpc` and logs it.
+pub fn execute_rpc(mut g: ArenaGame, raw_json: str) -> str {
+    g.rpc_calls += 1u64
+    let method_name = try {
+        let peek = std.json.decode<RpcMethodPeek>(raw_json)?
+        if peek.method.is_empty() { "raw" } else { peek.method }
+    } catch {
+        std.json.Bad { .. } => "raw",
+    }
+    let resp = cabal_runtime.handle_rpc(mut g.engine, raw_json)
+    push_log(mut g.event_log, "RPC ${method_name} (#${g.rpc_calls})")
+    resp
+}
+
+/// Captures a complete JSON-ready `ArenaSnapshot` of gameplay, physics, AI, VFX, audio, and Loom state.
+pub fn snapshot(g: ArenaGame) -> ArenaSnapshot {
+    let p_pos = entity_position(g.engine, g.player_id)
+    let p_vel = entity_velocity(g.engine, g.player_id)
+
+    let beacons: Vec<BeaconInfo> = Vec.with_capacity(g.beacon_ids.len())
+    let beacons_collected: u64 = 0u64
+    for bi in 0u64..g.beacon_ids.len() {
+        let b_pos = entity_position(g.engine, g.beacon_ids[bi])
+        let col = g.beacon_collected[bi]
+        if col {
+            beacons_collected += 1u64
+        }
+        beacons.push(BeaconInfo {
+            entity_u64: g.beacon_ids[bi]
+            name: g.beacon_names[bi].clone()
+            x: b_pos.x
+            y: b_pos.y
+            z: b_pos.z
+            collected: col
+        })
+    }
+
+    let sentinels: Vec<SentinelInfo> = Vec.with_capacity(g.sentinel_ids.len())
+    for si in 0u64..g.sentinel_ids.len() {
+        let s_pos = entity_position(g.engine, g.sentinel_ids[si])
+        let wps: Vec<f64> = []
+        if si < g.engine.crowd.len() {
+            for wp in g.engine.crowd[si].path {
+                wps.push(wp.x)
+                wps.push(wp.z)
+            }
+        }
+        sentinels.push(SentinelInfo {
+            entity_u64: g.sentinel_ids[si]
+            name: g.sentinel_names[si].clone()
+            x: s_pos.x
+            y: s_pos.y
+            z: s_pos.z
+            dist_to_player: dist3d(p_pos, s_pos)
+            waypoints_xz: move wps
+        })
+    }
+
+    let crates: Vec<CrateInfo> = Vec.with_capacity(g.crate_ids.len())
+    for ci in 0u64..g.crate_ids.len() {
+        let c_pos = entity_position(g.engine, g.crate_ids[ci])
+        crates.push(CrateInfo {
+            entity_u64: g.crate_ids[ci]
+            owner_agent: g.crate_owners[ci].clone()
+            x: c_pos.x
+            y: c_pos.y
+            z: c_pos.z
+        })
+    }
+
+    let loom_snap = cabal_loom.snapshot(g.engine.loom)
+    let membranes: Vec<MembraneBoxInfo> = []
+    for m in loom_snap.membranes {
+        let rem_w = cabal_loom.agent_remaining_weight(g.engine.loom, m.agent)
+        let press = cabal_loom.agent_pressure_bp(g.engine.loom, m.agent)
+        let added_spatial = false
+        for reg in m.own_set {
+            match reg {
+                .SpatialBox { min_x, min_z, max_x, max_z, .. } => {
+                    membranes.push(MembraneBoxInfo {
+                        agent: m.agent.clone()
+                        min_x
+                        min_z
+                        max_x
+                        max_z
+                        remaining_weight: rem_w
+                        pressure_bp: press
+                        is_spatial: true
+                    })
+                    added_spatial = true
+                },
+                _ => {},
+            }
+        }
+        if !added_spatial {
+            membranes.push(MembraneBoxInfo {
+                agent: m.agent.clone()
+                min_x: 0.0
+                min_z: 0.0
+                max_x: 0.0
+                max_z: 0.0
+                remaining_weight: rem_w
+                pressure_bp: press
+                is_spatial: false
+            })
+        }
+    }
+
+    let obstacles: Vec<ObstacleInfo> = Vec.with_capacity(g.obstacles.len())
+    for obs in g.obstacles {
+        obstacles.push(obs.clone())
+    }
+    let event_log: Vec<str> = Vec.with_capacity(g.event_log.len())
+    for ev in g.event_log {
+        event_log.push(ev.clone())
+    }
+
+    ArenaSnapshot {
+        tick: g.engine.world.tick
+        status: g.status
+        score: g.score
+        hp: g.hp
+        max_hp: g.max_hp
+        invuln_ticks: g.invuln_ticks
+        beacons_collected
+        beacons_total: g.beacon_ids.len()
+        player_x: p_pos.x
+        player_y: p_pos.y
+        player_z: p_pos.z
+        player_vx: p_vel.x
+        player_vy: p_vel.y
+        player_vz: p_vel.z
+        camera_mode: g.camera_mode
+        shadows_enabled: g.shadows_enabled
+        bloom_enabled: g.bloom_enabled
+        loom_cleaved: g.loom_cleaved
+        beacons
+        sentinels
+        crates
+        obstacles
+        membranes
+        vfx_alive: count_vfx_alive(g.engine.vfx)
+        entity_count: cabal_core.entity_count(g.engine.world)
+        rpc_calls: g.rpc_calls
+        loom_epoch: loom_snap.epoch
+        world_hash: cabal_core.snapshot_hash(g.engine.world)
+        pixel_hash: g.last_pixel_hash.clone()
+        avg_luma: g.last_avg_luma
+        audio_lufs: g.last_audio_lufs
+        event_log
+    }
+}
+
+/// Encodes `snapshot(g)` as a compact JSON string for web and native HUD consumers.
+pub fn snapshot_json(g: ArenaGame) -> str {
+    std.json.encode(snapshot(g))
+}
+
+/// Renders the live 3D arena frame using the active Chase/Overhead camera and shadow/ACES/bloom FX.
+pub fn render_frame(g: ArenaGame, width: u32, height: u32) -> cabal_render.FrameCapture {
+    let scene = build_render_scene(g, width, height)
+    let fx = build_post_fx(g.shadows_enabled, g.bloom_enabled)
+    cabal_render.capture_preview_with_fx(scene, fx)
+}
+
+/// Renders the live 3D arena frame and encodes it into a valid PNG byte stream via `pkg/image`.
+pub fn render_png(
+    g: ArenaGame,
+    width: u32,
+    height: u32,
+) -> cabal_render.PngCaptureReport fails { cabal_render.RenderExportError } {
+    let scene = build_render_scene(g, width, height)
+    let fx = build_post_fx(g.shadows_enabled, g.bloom_enabled)
+    cabal_render.capture_preview_png(scene, fx)?
 }

@@ -1,0 +1,376 @@
+namespace cabal_arena
+
+@derive(std.Json)
+priv struct RpcDescribeInner {
+    method_count: u64
+    engine: str
+}
+
+@derive(std.Json)
+priv struct RpcDescribeEnvelope {
+    result: RpcDescribeInner
+}
+
+@derive(std.Json)
+priv struct RpcStatusEnvelope {
+    result: cabal_runtime.EngineStatus
+}
+
+test "version and initialization creates full arena world, AI NavMesh, VFX, and 4 Loom agents" {
+    assert version() == "0.1.0"
+    let g = ArenaGame.new()
+    let s = snapshot(g)
+
+    assert s.tick == 0u64
+    assert s.status is .Playing
+    assert s.score == 0u64
+    assert s.hp == 3u64
+    assert s.max_hp == 3u64
+    assert s.beacons_total == 3u64
+    assert s.beacons_collected == 0u64
+    assert s.beacons.len() == 3u64
+    assert s.sentinels.len() == 2u64
+    assert s.obstacles.len() == 7u64
+    assert s.crates.is_empty()
+    assert s.camera_mode is .Chase
+    assert s.shadows_enabled
+    assert s.bloom_enabled
+    assert !s.loom_cleaved
+    assert s.vfx_alive > 0u64
+    // Ground + 4 walls + 3 pillars + player + 3 beacons + 2 sentinels + 2 lights + audio + camera = 18 entities
+    assert s.entity_count == 18u64
+    assert s.rpc_calls > 0u64
+    assert !s.world_hash.is_empty()
+    assert !s.pixel_hash.is_empty()
+    assert std.f64.is_finite(s.avg_luma)
+    assert std.f64.is_finite(s.audio_lufs)
+    assert g.engine.navmesh.is_some()
+
+    // 4 Loom agents registered; level_architect holds full [-12..12] box with weight 100.
+    assert s.membranes.len() == 4u64
+    let spatial_count: u64 = 0u64
+    for m in s.membranes {
+        if m.is_spatial {
+            spatial_count += 1u64
+            assert m.agent == "level_architect"
+            assert m.min_x == -12.0 && m.max_x == 12.0
+            assert m.min_z == -12.0 && m.max_z == 12.0
+            assert m.remaining_weight == 100u64
+        }
+    }
+    assert spatial_count == 1u64
+
+    // Snapshot JSON round-trips cleanly.
+    let encoded = snapshot_json(g)
+    let decoded = try {
+        std.json.decode<ArenaSnapshot>(encoded)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert decoded == s
+}
+
+test "move_player and step_arena move player orb physically and update world_hash" {
+    let g = ArenaGame.new()
+    let before = snapshot(g)
+
+    move_player(mut g, 1.0, -0.5)
+    step_arena(mut g, 12u64)
+
+    let after = snapshot(g)
+    assert after.tick == 15u64
+    assert after.player_x > before.player_x + 0.5
+    assert after.player_z < before.player_z - 0.2
+    assert after.world_hash != before.world_hash
+}
+
+test "jump_player lifts player orb into air and gravity brings it back to floor" {
+    let g = ArenaGame.new()
+    // Let orb settle onto the ground first (radius 0.75).
+    step_arena(mut g, 25u64)
+    let grounded = snapshot(g)
+    assert grounded.player_y <= 0.95
+
+    jump_player(mut g)
+    let after_jump = snapshot(g)
+    assert after_jump.player_y > grounded.player_y
+    assert after_jump.player_vy > 1.0
+
+    // Peak well above sentinel clearance height (y > 2.0) during flight.
+    let max_y = after_jump.player_y
+    for _ in 0u64..35u64 {
+        step_arena(mut g, 1u64)
+        let cur = snapshot(g)
+        if cur.player_y > max_y {
+            max_y = cur.player_y
+        }
+    }
+    assert max_y > 2.0
+
+    // Gravity brings orb back down to the floor.
+    step_arena(mut g, 70u64)
+    let landed = snapshot(g)
+    assert landed.player_y < 1.15
+    assert landed.player_y >= 0.65
+}
+
+test "driving player orb to a beacon collects it and awards 100 score" {
+    let g = ArenaGame.new()
+    // Target beacon_north at (0.0, 0.9, -8.5) by navigating around central monolith (at 0, 0).
+    for _ in 0u64..80u64 {
+        let cur = snapshot(g)
+        if cur.beacons_collected >= 1u64 {
+            break
+        }
+        let target_x: f64 = if cur.player_z > -2.5 { 2.8 } else { 0.0 }
+        let target_z: f64 = -8.5
+        let dx = target_x - cur.player_x
+        let dz = target_z - cur.player_z
+        move_player(mut g, dx, dz)
+    }
+
+    let s = snapshot(g)
+    assert s.beacons_collected >= 1u64
+    assert s.score >= 100u64
+    // Beacon mesh is hidden once collected.
+    let found_collected = false
+    for b in s.beacons {
+        if b.collected {
+            found_collected = true
+            let eid = cabal_core.EntityId.from_u64(b.entity_u64)
+            if cabal_core.get_mesh_renderer(g.engine.world, eid) is .Some(mr) {
+                assert !mr.visible
+            }
+        }
+    }
+    assert found_collected
+}
+
+test "collecting all 3 beacons triggers Victory status with score 300" {
+    let g = ArenaGame.new()
+    // Steer player sequentially to beacon_nw (-7.5, -6.5), beacon_north (0.0, -8.5), beacon_ne (7.5, -6.5).
+    let targets_x: Vec<f64> = [-3.0, -7.5, -7.5, 0.0, 7.5]
+    let targets_z: Vec<f64> = [1.0, -2.5, -6.5, -8.5, -6.5]
+    let wp_idx: u64 = 0u64
+    for _ in 0u64..260u64 {
+        let cur = snapshot(g)
+        if cur.status is .Victory {
+            break
+        }
+        // Jump occasionally if a sentinel gets close so we stay alive while sweeping all 3 relics.
+        for sent in cur.sentinels {
+            if sent.dist_to_player < 2.2 && cur.player_y <= 1.35 {
+                jump_player(mut g)
+            }
+        }
+        let cur2 = snapshot(g)
+        if cur2.status is .Victory {
+            break
+        }
+        if wp_idx < targets_x.len() {
+            let tx = targets_x[wp_idx]
+            let tz = targets_z[wp_idx]
+            let dx = tx - cur2.player_x
+            let dz = tz - cur2.player_z
+            if dx * dx + dz * dz < 1.5 {
+                wp_idx += 1u64
+            } else {
+                move_player(mut g, dx, dz)
+            }
+        } else {
+            step_arena(mut g, 2u64)
+        }
+    }
+    let final_s = snapshot(g)
+    assert final_s.beacons_collected == 3u64
+    assert final_s.score == 300u64
+    assert final_s.status is .Victory
+}
+
+test "standing still lets sentinels catch the player with invuln cooldown until Caught" {
+    let g = ArenaGame.new()
+    let saw_damage = false
+    for _ in 0u64..400u64 {
+        step_arena(mut g, 2u64)
+        let cur = snapshot(g)
+        if cur.hp < cur.max_hp && cur.invuln_ticks > 0u64 {
+            saw_damage = true
+        }
+        if cur.status is .Caught {
+            break
+        }
+    }
+    let s = snapshot(g)
+    assert saw_damage
+    assert s.hp == 0u64
+    assert s.status is .Caught
+}
+
+test "arena boundary walls keep player orb inside the 24m courtyard" {
+    let g = ArenaGame.new()
+    for _ in 0u64..60u64 {
+        move_player(mut g, 1.0, 1.0)
+    }
+    let s = snapshot(g)
+    assert s.player_x <= 11.5 && s.player_x >= -11.5
+    assert s.player_z <= 11.5 && s.player_z >= -11.5
+}
+
+test "sentinels compute valid A* NavMesh waypoints around pillars and move toward player" {
+    let g = ArenaGame.new()
+    let s0 = snapshot(g)
+    assert s0.sentinels.len() == 2u64
+    for sent in s0.sentinels {
+        assert sent.waypoints_xz.len() >= 4u64
+        assert sent.waypoints_xz.len() % 2u64 == 0u64
+    }
+
+    let west_d0 = s0.sentinels[0].dist_to_player
+    let east_d0 = s0.sentinels[1].dist_to_player
+
+    step_arena(mut g, 45u64)
+    let s1 = snapshot(g)
+    // Both sentinels actively close distance toward the player orb.
+    assert s1.sentinels[0].dist_to_player < west_d0 - 0.5
+    assert s1.sentinels[1].dist_to_player < east_d0 - 0.5
+    // All waypoints remain on walkable NavMesh cells (avoiding pillars).
+    if g.engine.navmesh is .Some(nav) {
+        for sent in s1.sentinels {
+            let n_pts = sent.waypoints_xz.len() / 2u64
+            for k in 0u64..n_pts {
+                let wx = sent.waypoints_xz[k * 2u64]
+                let wz = sent.waypoints_xz[k * 2u64 + 1u64]
+                assert cabal_ai.is_walkable_world(nav, cabal_ai.Vec3a.new(wx, 0.85, wz))
+            }
+        }
+    }
+}
+
+test "cleave_loom splits level_architect weight 50/50 with level_helper into 2 disjoint halves" {
+    let g = ArenaGame.new()
+    let ok = cleave_loom(mut g)
+    assert ok
+
+    let s = snapshot(g)
+    assert s.loom_cleaved
+    assert s.loom_epoch >= 1u64
+
+    let found_arch = false
+    let found_helper = false
+    let arch_max_x = 0.0
+    let helper_min_x = 0.0
+    for m in s.membranes {
+        if m.agent == "level_architect" && m.is_spatial {
+            found_arch = true
+            assert m.remaining_weight == 50u64
+            assert m.min_x == -12.0 && m.max_x == 0.0
+            arch_max_x = m.max_x
+        }
+        if m.agent == "level_helper" && m.is_spatial {
+            found_helper = true
+            assert m.remaining_weight == 50u64
+            assert m.min_x == 0.0 && m.max_x == 12.0
+            helper_min_x = m.min_x
+        }
+    }
+    assert found_arch
+    assert found_helper
+    assert arch_max_x <= helper_min_x
+}
+
+test "spawn_agent_crate spawns dynamic walnut_dark crates via RPC under Loom authorization" {
+    let g = ArenaGame.new()
+    let _ = cleave_loom(mut g)
+    let before_entities = snapshot(g).entity_count
+
+    assert spawn_agent_crate(mut g)
+    assert spawn_agent_crate(mut g)
+
+    let s = snapshot(g)
+    assert s.crates.len() == 2u64
+    assert s.entity_count == before_entities + 2u64
+    assert s.crates[0].owner_agent == "level_architect"
+    assert s.crates[1].owner_agent == "level_helper"
+    assert s.crates[0].y == 5.0
+    assert s.crates[1].y == 5.0
+
+    // Crates fall under gravity when stepped.
+    step_arena(mut g, 35u64)
+    let s2 = snapshot(g)
+    assert s2.crates[0].y < 4.0
+    assert s2.crates[1].y < 4.0
+}
+
+test "render_frame, render_png, toggles, and reset work deterministically" {
+    let g = ArenaGame.new()
+    let frame = render_frame(g, 64u32, 32u32)
+    assert frame.width == 64u32
+    assert frame.height == 32u32
+    assert frame.rgba_bytes.len() == 64u64 * 32u64 * 4u64
+    assert !frame.pixel_hash.is_empty()
+    assert frame.visible_entity_ids.len() > 0u64
+
+    let png_rep = try {
+        render_png(g, 64u32, 32u32)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert png_rep.width == 64u32
+    assert png_rep.height == 32u32
+    assert png_rep.png_bytes.len() > 8u64
+    assert png_rep.png_bytes[0] == 137u8
+    assert png_rep.png_bytes[1] == 80u8
+    assert png_rep.png_bytes[2] == 78u8
+    assert png_rep.png_bytes[3] == 71u8
+
+    assert !toggle_shadows(mut g)
+    assert !toggle_bloom(mut g)
+    assert toggle_camera(mut g) is .Overhead
+    let frame_overhead = render_frame(g, 64u32, 32u32)
+    assert frame_overhead.pixel_hash != frame.pixel_hash
+
+    reset(mut g)
+    let s_reset = snapshot(g)
+    assert s_reset.tick == 0u64
+    assert s_reset.camera_mode is .Chase
+    assert s_reset.shadows_enabled
+    assert s_reset.bloom_enabled
+}
+
+test "execute_rpc supports engine.describe (89 methods) and engine.status" {
+    let g = ArenaGame.new()
+    let desc_raw = execute_rpc(
+        mut g,
+        "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"engine.describe\"}",
+    )
+    let desc_env = try {
+        std.json.decode<RpcDescribeEnvelope>(desc_raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert desc_env.result.method_count == 89u64
+
+    let status_raw = execute_rpc(
+        mut g,
+        "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"engine.status\"}",
+    )
+    let status_env = try {
+        std.json.decode<RpcStatusEnvelope>(status_raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert status_env.result.entity_count == 18u64
+    assert status_env.result.tick == 0u64
+}
