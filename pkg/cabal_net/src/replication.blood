@@ -1,0 +1,183 @@
+namespace cabal_net
+
+/// Spatial interest volume and per-tick entity budget for one connected peer.
+@derive(Copy, Eq, std.Json)
+pub struct ClientInterest {
+    pub peer_id: u32 = 0
+    pub focus_x: f64 = 0.0
+    pub focus_y: f64 = 0.0
+    pub focus_z: f64 = 0.0
+    pub radius: f64 = 100.0
+    pub max_entities_per_tick: u32 = 64
+}
+
+/// Converts the client's focus position into a `math.Vec3`.
+pub fn ClientInterest.focus_vec3(c: ClientInterest) -> math.Vec3 {
+    math.Vec3.new(c.focus_x.to_f32(), c.focus_y.to_f32(), c.focus_z.to_f32())
+}
+
+/// World entity candidate for spatial replication.
+@derive(Eq, std.Json)
+pub struct ReplicatedEntity {
+    pub entity_id: u64 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub priority: f64 = 1.0
+    pub state_hash: str = ""
+    pub payload_json: str = "{}"
+}
+
+/// Converts the entity's position into a `math.Vec3`.
+pub fn ReplicatedEntity.position_vec3(e: ReplicatedEntity) -> math.Vec3 {
+    math.Vec3.new(e.x.to_f32(), e.y.to_f32(), e.z.to_f32())
+}
+
+/// Replication packet summary built for one peer on one tick.
+@derive(Eq, std.Json)
+pub struct ReplicationPacket {
+    pub peer_id: u32 = 0
+    pub tick: u64 = 0
+    pub entity_ids: Vec<u64> = []
+    pub skipped_unchanged: u64 = 0
+    pub culled_out_of_range: u64 = 0
+    pub compressed_bytes: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct ReplicationCandidate {
+    entity_index: u64
+    entity_id: u64
+    priority: f64
+    dist_sq: f64
+}
+
+/// Canonical `last_sent_hashes` key for `(peer_id, entity_id)`.
+pub fn replication_hash_key(peer_id: u32, entity_id: u64) -> str {
+    "${peer_id}:${entity_id}"
+}
+
+priv fn cmp_f64_asc(a: f64, b: f64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_candidates(a: ReplicationCandidate, b: ReplicationCandidate) -> Ordering {
+    // Highest priority first, then closest squared distance, then lowest entity_id.
+    let p_ord = cmp_f64_asc(b.priority, a.priority)
+    if p_ord != Ordering.Equal {
+        return p_ord
+    }
+    let d_ord = cmp_f64_asc(a.dist_sq, b.dist_sq)
+    if d_ord != Ordering.Equal {
+        return d_ord
+    }
+    a.entity_id.cmp(b.entity_id)
+}
+
+/// Builds per-client spatial replication packets with radius culling, delta hash suppression,
+/// deterministic priority/distance ranking, entity count capping, and LZ4 wire compression sizing.
+pub fn build_replication_packets(
+    tick: u64,
+    clients: Vec<ClientInterest>,
+    entities: Vec<ReplicatedEntity>,
+    mut last_sent_hashes: Map<str, str>,
+) -> Vec<ReplicationPacket> {
+    let packets: Vec<ReplicationPacket> = []
+    for ci in 0..clients.len() {
+        let client = clients[ci]
+        let radius_valid = client.radius.is_finite() && client.radius >= 0.0
+        let focus_valid = client.focus_x.is_finite() && client.focus_y.is_finite() && client.focus_z.is_finite()
+        let radius_sq: f64 = if radius_valid { client.radius * client.radius } else { -1.0 }
+
+        let candidates: Vec<ReplicationCandidate> = []
+        let skipped_unchanged: u64 = 0
+        let culled_out_of_range: u64 = 0
+
+        for ei in 0..entities.len() {
+            let ent = entities[ei]
+            if !radius_valid || !focus_valid || !ent.x.is_finite() || !ent.y.is_finite() || !ent.z.is_finite() {
+                culled_out_of_range += 1
+                continue
+            }
+            let dx = ent.x - client.focus_x
+            let dy = ent.y - client.focus_y
+            let dz = ent.z - client.focus_z
+            let dist_sq = dx * dx + dy * dy + dz * dz
+            if !dist_sq.is_finite() || dist_sq > radius_sq {
+                culled_out_of_range += 1
+                continue
+            }
+
+            let key = replication_hash_key(client.peer_id, ent.entity_id)
+            if last_sent_hashes.get_view(key) is .Some(prev_hash) && prev_hash == ent.state_hash {
+                skipped_unchanged += 1
+                continue
+            }
+
+            let eff_prio: f64 = if ent.priority.is_finite() { ent.priority } else { 0.0 }
+            candidates.push(ReplicationCandidate {
+                entity_index: ei,
+                entity_id: ent.entity_id,
+                priority: eff_prio,
+                dist_sq,
+            })
+        }
+
+        candidates.sort_by { a, b => cmp_candidates(a, b) }
+
+        let cap: u64 = client.max_entities_per_tick.to_u64()
+        let take_count: u64 = if candidates.len() < cap { candidates.len() } else { cap }
+
+        let entity_ids: Vec<u64> = []
+        let wire_buf = std.bytes.Bytes.new()
+        wire_buf.push_str("{\"tick\":")
+        wire_buf.push_u64(tick)
+        wire_buf.push_str(",\"peer\":")
+        wire_buf.push_u64(client.peer_id.to_u64())
+        wire_buf.push_str(",\"entities\":[")
+
+        for k in 0..take_count {
+            let cand = candidates[k]
+            let ent = entities[cand.entity_index]
+            entity_ids.push(ent.entity_id)
+
+            let key = replication_hash_key(client.peer_id, ent.entity_id)
+            last_sent_hashes.insert(move key, ent.state_hash.clone())
+
+            if k > 0 {
+                wire_buf.push_byte(',')
+            }
+            wire_buf.push_str("{\"id\":")
+            wire_buf.push_u64(ent.entity_id)
+            wire_buf.push_str(",\"hash\":\"")
+            wire_buf.push_str(ent.state_hash)
+            wire_buf.push_str("\",\"payload\":")
+            wire_buf.push_str(ent.payload_json)
+            wire_buf.push_byte('}')
+        }
+        wire_buf.push_str("]}")
+
+        let compressed_bytes: u64 = if take_count == 0 {
+            0
+        } else {
+            let compressed = lz4.compress_frame(wire_buf)
+            compressed.len()
+        }
+
+        packets.push(ReplicationPacket {
+            peer_id: client.peer_id,
+            tick,
+            entity_ids,
+            skipped_unchanged,
+            culled_out_of_range,
+            compressed_bytes,
+        })
+    }
+    packets
+}

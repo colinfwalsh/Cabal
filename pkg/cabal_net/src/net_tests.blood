@@ -1,0 +1,484 @@
+namespace cabal_net
+
+test "version returns semver string" {
+    assert version() == "0.1.0"
+}
+
+test "lz4 snapshot compress and decompress round-trip" {
+    let raw = "{\"tick\":42,\"entities\":[{\"id\":1,\"x\":1.0,\"y\":2.0},{\"id\":2,\"x\":1.0,\"y\":2.0},{\"id\":3,\"x\":1.0,\"y\":2.0},{\"id\":4,\"x\":1.0,\"y\":2.0},{\"id\":5,\"x\":1.0,\"y\":2.0}]}"
+    let snap = compress_snapshot(42, "abc123", raw)?
+    assert snap.tick == 42
+    assert snap.state_hash == "abc123"
+    assert snap.raw_len == raw.len()
+    assert snap.compressed_len == snap.payload.len()
+    assert snap.compressed_len < snap.raw_len
+    assert snapshot_compression_ratio(snap) < 1.0
+
+    let restored = decompress_snapshot(snap)?
+    assert restored == raw
+}
+
+test "lz4 snapshot empty and unicode utf8 round-trip" {
+    let empty_snap = compress_snapshot(0, "empty", "")?
+    assert empty_snap.raw_len == 0
+    assert snapshot_compression_ratio(empty_snap) == 0.0
+    assert decompress_snapshot(empty_snap)? == ""
+
+    let unicode = "{\"hero\":\"Cabal-\u{2694}-\u{00E9}-\u{6F22}\",\"hp\":100}"
+    let uni_snap = compress_snapshot(7, "uni_hash", unicode)?
+    assert decompress_snapshot(uni_snap)? == unicode
+}
+
+test "lz4 snapshot detects length mismatch, corruption, and invalid utf8" {
+    let snap = compress_snapshot(1, "h1", "{\"a\":1}")?
+
+    let bad_comp_len = CompressedSnapshot {
+        tick: snap.tick,
+        state_hash: snap.state_hash.clone(),
+        raw_len: snap.raw_len,
+        compressed_len: snap.compressed_len + 1,
+        payload: snap.payload.clone(),
+    }
+    let bad_comp_res = try decompress_snapshot(bad_comp_len)
+    assert bad_comp_res is .Err(NetError.LengthMismatch { .. })
+
+    let bad_raw_len = CompressedSnapshot {
+        tick: snap.tick,
+        state_hash: snap.state_hash.clone(),
+        raw_len: snap.raw_len + 5,
+        compressed_len: snap.compressed_len,
+        payload: snap.payload.clone(),
+    }
+    let bad_raw_res = try decompress_snapshot(bad_raw_len)
+    assert bad_raw_res is .Err(NetError.LengthMismatch { .. })
+
+    let corrupt_payload: Vec<u8> = [0xFFu8, 0x00u8, 0xAAu8, 0x55u8]
+    let corrupt_snap = CompressedSnapshot {
+        tick: 1,
+        state_hash: "h1",
+        raw_len: 4,
+        compressed_len: corrupt_payload.len(),
+        payload: corrupt_payload,
+    }
+    let corrupt_res = try decompress_snapshot(corrupt_snap)
+    assert corrupt_res is .Err(NetError.DecompressionFailed { .. })
+
+    // Valid LZ4 frame wrapping invalid UTF-8 bytes must fail with InvalidUtf8.
+    let invalid_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8]
+    let bad_utf8_lz4 = lz4.compress_frame(invalid_utf8)
+    let bad_utf8_snap = CompressedSnapshot {
+        tick: 2,
+        state_hash: "h2",
+        raw_len: 3,
+        compressed_len: bad_utf8_lz4.len(),
+        payload: bad_utf8_lz4,
+    }
+    let bad_utf8_res = try decompress_snapshot(bad_utf8_snap)
+    assert bad_utf8_res is .Err(NetError.InvalidUtf8 { .. })
+}
+
+test "rollback input prediction defaults and repeats last confirmed input" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+
+    // Before any confirmed input for peer 2, prediction returns "{}".
+    let p0 = predict_input(sess, 2, 0)
+    assert p0.tick == 0
+    assert p0.peer_id == 2
+    assert p0.input_json == "{}"
+    assert p0.predicted
+
+    // Receive authoritative input for peer 2 at tick 0 before local steps tick 0.
+    let plan0 = receive_remote_input(mut sess, 2, 0, "{\"dx\":1}")
+    assert !plan0.needed
+
+    // Predicting tick 0 returns the authoritative frame; tick 1 repeats it as predicted.
+    let p0_auth = predict_input(sess, 2, 0)
+    assert !p0_auth.predicted
+    assert p0_auth.input_json == "{\"dx\":1}"
+
+    let p1 = predict_input(sess, 2, 1)
+    assert p1.predicted
+    assert p1.input_json == "{\"dx\":1}"
+}
+
+test "rollback detects input misprediction, computes resimulate ticks, and advances confirmed tick" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+
+    // Tick 0: both peers confirmed without misprediction.
+    let plan_t0 = receive_remote_input(mut sess, 2, 0, "{\"move\":1}")
+    assert !plan_t0.needed
+    record_local_input(mut sess, 0, "{\"move\":1}")
+    assert sess.has_confirmed_tick
+    assert sess.confirmed_tick == 0
+    assert sess.current_tick == 0
+
+    // Local advances to ticks 1, 2, 3 while peer 2 is predicted as "{\"move\":1}".
+    record_local_input(mut sess, 1, "{\"move\":1}")
+    record_local_input(mut sess, 2, "{\"move\":1}")
+    record_local_input(mut sess, 3, "{\"move\":1}")
+    assert sess.current_tick == 3
+    assert sess.confirmed_tick == 0
+
+    // Tick 1 remote input matches prediction -> no rollback, confirmed_tick advances to 1.
+    let plan_t1 = receive_remote_input(mut sess, 2, 1, "{\"move\":1}")
+    assert !plan_t1.needed
+    assert sess.confirmed_tick == 1
+    assert sess.misprediction_count == 0
+    assert sess.rollback_count == 0
+
+    // Tick 2 remote input differs from prediction -> rollback to tick 2, resimulate 3 - 2 + 1 = 2 ticks!
+    let plan_t2 = receive_remote_input(mut sess, 2, 2, "{\"move\":-1,\"jump\":true}")
+    assert plan_t2.needed
+    assert plan_t2.rollback_to_tick == 2
+    assert plan_t2.resimulate_ticks == 2
+    assert plan_t2.reason == "input_misprediction"
+    assert sess.misprediction_count == 1
+    assert sess.rollback_count == 1
+    assert sess.confirmed_tick == 2
+
+    // After rollback, peer 2's predicted input for tick 3 was refreshed to "{\"move\":-1,\"jump\":true}".
+    let plan_t3 = receive_remote_input(mut sess, 2, 3, "{\"move\":-1,\"jump\":true}")
+    assert !plan_t3.needed
+    assert sess.confirmed_tick == 3
+    assert sess.misprediction_count == 1
+}
+
+test "rollback out-of-order inputs hold confirmed_tick until gap is filled" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    record_local_input(mut sess, 0, "{}")
+    record_local_input(mut sess, 1, "{}")
+    record_local_input(mut sess, 2, "{}")
+
+    let _ = receive_remote_input(mut sess, 2, 0, "{}")
+    assert sess.has_confirmed_tick && sess.confirmed_tick == 0
+
+    // Tick 2 arrives before tick 1: confirmed_tick stays at 0.
+    let _ = receive_remote_input(mut sess, 2, 2, "{}")
+    assert sess.confirmed_tick == 0
+
+    // Tick 1 arrives: confirmed_tick advances through 1 and 2.
+    let _ = receive_remote_input(mut sess, 2, 1, "{}")
+    assert sess.confirmed_tick == 2
+}
+
+test "rollback checkpoint ring buffer saves, reloads, and evicts oldest" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 3)
+
+    save_checkpoint(mut sess, 10, "h10", "{\"tick\":10,\"hp\":100}")?
+    save_checkpoint(mut sess, 11, "h11", "{\"tick\":11,\"hp\":95}")?
+    save_checkpoint(mut sess, 12, "h12", "{\"tick\":12,\"hp\":90}")?
+    assert sess.checkpoints.len() == 3
+
+    // Saving tick 13 evicts oldest tick 10 (max_rollback_window = 3).
+    save_checkpoint(mut sess, 13, "h13", "{\"tick\":13,\"hp\":85}")?
+    assert sess.checkpoints.len() == 3
+    assert load_checkpoint(sess, 10)? is .None
+
+    let loaded11 = load_checkpoint(sess, 11)?
+    assert loaded11 == .Some("{\"tick\":11,\"hp\":95}")
+    let loaded13 = load_checkpoint(sess, 13)?
+    assert loaded13 == .Some("{\"tick\":13,\"hp\":85}")
+
+    // Overwriting an existing tick updates its payload without growing the ring.
+    save_checkpoint(mut sess, 12, "h12_v2", "{\"tick\":12,\"hp\":92}")?
+    assert sess.checkpoints.len() == 3
+    assert load_checkpoint(sess, 12)? == .Some("{\"tick\":12,\"hp\":92}")
+}
+
+test "desync detection compares hashes only for matching ticks" {
+    assert !check_desync(10, "deadbeef", 10, "deadbeef")
+    assert check_desync(10, "deadbeef", 10, "cafebabe")
+    assert !check_desync(10, "deadbeef", 11, "cafebabe")
+}
+
+test "spatial replication graph culls, prioritizes, caps, and suppresses deltas" {
+    let client = ClientInterest {
+        peer_id: 7,
+        focus_x: 0.0,
+        focus_y: 0.0,
+        focus_z: 0.0,
+        radius: 10.0,
+        max_entities_per_tick: 2,
+    }
+    let focus_v = client.focus_vec3()
+    assert focus_v.x == 0.0f32
+
+    let entities: Vec<ReplicatedEntity> = [
+        ReplicatedEntity {
+            entity_id: 1,
+            x: 3.0,
+            y: 4.0,
+            z: 0.0,
+            priority: 1.0,
+            state_hash: "h1_a",
+            payload_json: "{\"p\":1}",
+        },
+        ReplicatedEntity {
+            entity_id: 2,
+            x: 6.0,
+            y: 8.0,
+            z: 0.0,
+            priority: 10.0,
+            state_hash: "h2_a",
+            payload_json: "{\"p\":2}",
+        },
+        ReplicatedEntity {
+            entity_id: 3,
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            priority: 1.0,
+            state_hash: "h3_a",
+            payload_json: "{\"p\":3}",
+        },
+        ReplicatedEntity {
+            entity_id: 4,
+            x: 10.1,
+            y: 0.0,
+            z: 0.0,
+            priority: 99.0,
+            state_hash: "h4_a",
+            payload_json: "{\"p\":4}",
+        },
+    ]
+    assert entities[2].position_vec3().x == 1.0f32
+
+    let last_hashes: Map<str, str> = Map.new()
+
+    // Tick 1: entity 4 is culled (dist 10.1 > 10.0). Entity 2 is exact boundary (dist 10.0 <= 10.0).
+    // Ranking among in-range [1, 2, 3]: entity 2 (prio 10.0), entity 3 (prio 1.0, dist 1.0), entity 1 (prio 1.0, dist 5.0).
+    // Cap is 2 -> sends [2, 3], defers 1.
+    let pkts1 = build_replication_packets(1, [client], entities.clone(), mut last_hashes)
+    assert pkts1.len() == 1
+    let p1 = pkts1[0]
+    assert p1.peer_id == 7
+    assert p1.tick == 1
+    assert p1.culled_out_of_range == 1
+    assert p1.skipped_unchanged == 0
+    assert p1.entity_ids.len() == 2
+    assert p1.entity_ids[0] == 2
+    assert p1.entity_ids[1] == 3
+    assert p1.compressed_bytes > 0
+
+    // Tick 2: entities unchanged -> 2 and 3 skipped via delta suppression, deferred entity 1 now sent!
+    let pkts2 = build_replication_packets(2, [client], entities.clone(), mut last_hashes)
+    let p2 = pkts2[0]
+    assert p2.culled_out_of_range == 1
+    assert p2.skipped_unchanged == 2
+    assert p2.entity_ids.len() == 1
+    assert p2.entity_ids[0] == 1
+    assert p2.compressed_bytes > 0
+
+    // Tick 3: all in-range entities now unchanged -> 0 entities sent, compressed_bytes == 0.
+    let pkts3 = build_replication_packets(3, [client], entities, mut last_hashes)
+    let p3 = pkts3[0]
+    assert p3.culled_out_of_range == 1
+    assert p3.skipped_unchanged == 3
+    assert p3.entity_ids.is_empty()
+    assert p3.compressed_bytes == 0
+}
+
+test "sim net channel fixed latency, deterministic drop, and ordering" {
+    let ch = SimNetChannel.new(NetSimConfig {
+        latency_ticks: 3,
+        jitter_ticks: 0,
+        drop_rate_bp: 0,
+        seed: 99,
+    })
+
+    send_packet(mut ch, 1, 2, 10, [1u8, 2u8, 3u8])
+    send_packet(mut ch, 1, 2, 10, [4u8, 5u8])
+    assert ch.sent_count == 2
+    assert ch.dropped_count == 0
+    assert ch.in_flight.len() == 2
+
+    // Not delivered before tick 13.
+    let early = poll_delivered(mut ch, 12)
+    assert early.is_empty()
+
+    // Both delivered at tick 13 in sequence order.
+    let delivered = poll_delivered(mut ch, 13)
+    assert delivered.len() == 2
+    assert delivered[0].seq == 0
+    assert delivered[0].deliver_tick == 13
+    assert delivered[0].payload == [1u8, 2u8, 3u8]
+    assert delivered[1].seq == 1
+    assert delivered[1].payload == [4u8, 5u8]
+    assert ch.delivered_count == 2
+    assert ch.in_flight.is_empty()
+
+    // 100% drop rate drops every packet.
+    let lossy = SimNetChannel.new(NetSimConfig {
+        latency_ticks: 1,
+        jitter_ticks: 2,
+        drop_rate_bp: 10_000,
+        seed: 7,
+    })
+    for i in 0u64..10 {
+        send_packet(mut lossy, 1, 2, i, [i.to_u8()])
+    }
+    assert lossy.sent_count == 10
+    assert lossy.dropped_count == 10
+    assert poll_delivered(mut lossy, 100).is_empty()
+}
+
+test "cross-platform build packager supports all 5 targets including wasm32" {
+    let targets: Vec<BuildTarget> = [
+        BuildTarget.MacosArm64,
+        BuildTarget.LinuxX86_64,
+        BuildTarget.LinuxArm64,
+        BuildTarget.WindowsX86_64,
+        BuildTarget.Wasm32,
+    ]
+    let expected_triples: Vec<str> = [
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "wasm32-unknown-unknown",
+    ]
+    let expected_exts: Vec<str> = ["", "", "", ".exe", ".wasm"]
+
+    let bundle_json = "{\"entities\":[{\"id\":1,\"mesh\":\"hero\"},{\"id\":2,\"mesh\":\"hero\"},{\"id\":3,\"mesh\":\"hero\"},{\"id\":4,\"mesh\":\"hero\"}]}"
+
+    for i in 0..targets.len() {
+        let req = BuildRequest {
+            app_name: "star_arena",
+            entry: "apps/star_arena/src/main.blood",
+            target: targets[i],
+            profile: BuildProfile.Release,
+            scene_name: "arena_01",
+            asset_ids: ["tex_albedo", "mesh_hero", "audio_bgm", "mesh_hero"],
+            bundle_json: bundle_json.clone(),
+        }
+        let plan = plan_and_pack_build(req)?
+        assert plan.target_triple == expected_triples[i]
+        assert plan.output_artifact == "dist/${expected_triples[i]}/release/star_arena${expected_exts[i]}"
+        assert plan.blood_command == "blood build apps/star_arena/src/main.blood --target ${expected_triples[i]} --release -o ${plan.output_artifact}"
+        assert plan.asset_count == 3
+        assert plan.raw_bundle_bytes > bundle_json.len()
+        assert plan.compressed_bundle_bytes > 0
+        assert plan.compressed_bundle_bytes < plan.raw_bundle_bytes
+        assert plan.bundle_hash.len() == 64
+        assert plan.reproducible
+    }
+
+    // Reproducibility: permuted asset_ids yield identical bundle_hash and sizes.
+    let req_a = BuildRequest {
+        app_name: "demo",
+        entry: "src/main.blood",
+        target: BuildTarget.Wasm32,
+        profile: BuildProfile.Dev,
+        scene_name: "intro",
+        asset_ids: ["b", "a", "c"],
+        bundle_json: "{\"v\":1}",
+    }
+    let req_b = BuildRequest {
+        app_name: "demo",
+        entry: "src/main.blood",
+        target: BuildTarget.Wasm32,
+        profile: BuildProfile.Dev,
+        scene_name: "intro",
+        asset_ids: ["c", "b", "a"],
+        bundle_json: "{\"v\":1}",
+    }
+    let plan_a = plan_and_pack_build(req_a)?
+    let plan_b = plan_and_pack_build(req_b)?
+    assert plan_a == plan_b
+    assert plan_a.blood_command.contains("--dev")
+    assert plan_a.output_artifact.ends_with(".wasm")
+
+    // Empty app_name rejected.
+    let bad_req = BuildRequest {
+        app_name: "  ",
+        entry: "src/main.blood",
+        target: BuildTarget.MacosArm64,
+        profile: BuildProfile.Dev,
+        scene_name: "intro",
+        asset_ids: [],
+        bundle_json: "{}",
+    }
+    let bad_req_res = try plan_and_pack_build(bad_req)
+    assert bad_req_res is .Err(NetError.InvalidBuildRequest { .. })
+}
+
+test "all public types round-trip cleanly through std.Json" {
+    let snap = compress_snapshot(5, "hash5", "{\"ok\":true}")?
+    let snap_rt: CompressedSnapshot = std.json.decode(std.json.encode(snap))?
+    assert snap_rt == snap
+
+    let sess = RollbackSession.new(1, [1u32, 2u32], 4)
+    record_local_input(mut sess, 0, "{\"a\":1}")
+    let plan = receive_remote_input(mut sess, 2, 0, "{\"a\":2}")
+    let plan_rt: RollbackPlan = std.json.decode(std.json.encode(plan))?
+    assert plan_rt == plan
+    let sess_rt: RollbackSession = std.json.decode(std.json.encode(sess))?
+    assert sess_rt == sess
+
+    let ch = SimNetChannel.new(NetSimConfig {
+        latency_ticks: 2,
+        jitter_ticks: 1,
+        drop_rate_bp: 500,
+        seed: 42,
+    })
+    send_packet(mut ch, 1, 2, 0, [9u8, 8u8])
+    let ch_rt: SimNetChannel = std.json.decode(std.json.encode(ch))?
+    assert ch_rt == ch
+
+    let req = BuildRequest {
+        app_name: "game",
+        entry: "src/main.blood",
+        target: BuildTarget.Wasm32,
+        profile: BuildProfile.Release,
+        scene_name: "main",
+        asset_ids: ["a1"],
+        bundle_json: "{}",
+    }
+    let req_rt: BuildRequest = std.json.decode(std.json.encode(req))?
+    assert req_rt == req
+    let pkg = plan_and_pack_build(req)?
+    let pkg_rt: BuildPackagePlan = std.json.decode(std.json.encode(pkg))?
+    assert pkg_rt == pkg
+}
+
+test "end-to-end rollback session over simulated latency channel reloads checkpoint and converges" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    let ch = SimNetChannel.new(NetSimConfig {
+        latency_ticks: 2,
+        jitter_ticks: 0,
+        drop_rate_bp: 0,
+        seed: 1234,
+    })
+
+    // Tick 0: both peers send "{}" so tick 0 confirms cleanly.
+    record_local_input(mut sess, 0, "{\"p1\":1}")
+    let p0 = receive_remote_input(mut sess, 2, 0, "{\"p2\":0}")
+    assert p0.needed
+    save_checkpoint(mut sess, 0, "hash_t0", "{\"tick\":0,\"p1\":1,\"p2\":0}")?
+
+    // Peer 2 sends input for tick 1 with latency 2 -> arrives at tick 3.
+    let remote_t1: Vec<u8> = std.bytes.of_str("{\"p2\":5}")
+    send_packet(mut ch, 2, 1, 1, move remote_t1)
+
+    // Local steps ticks 1, 2, 3 while predicting peer 2 stays at "{\"p2\":0}".
+    record_local_input(mut sess, 1, "{\"p1\":2}")
+    save_checkpoint(mut sess, 1, "hash_t1_pred", "{\"tick\":1,\"p1\":2,\"p2\":0}")?
+    record_local_input(mut sess, 2, "{\"p1\":3}")
+    save_checkpoint(mut sess, 2, "hash_t2_pred", "{\"tick\":2,\"p1\":3,\"p2\":0}")?
+    record_local_input(mut sess, 3, "{\"p1\":4}")
+
+    assert poll_delivered(mut ch, 2).is_empty()
+    let arrived = poll_delivered(mut ch, 3)
+    assert arrived.len() == 1
+    let remote_json = std.text.from_utf8_slice(arrived[0].payload)?
+    let plan = receive_remote_input(mut sess, arrived[0].from_peer, 1, remote_json)
+    assert plan.needed
+    assert plan.rollback_to_tick == 1
+    assert plan.resimulate_ticks == 3
+    assert plan.reason == "input_misprediction"
+
+    // Reload checkpoint from tick 0 (before mispredicted tick 1) to resimulate cleanly.
+    let restored = load_checkpoint(sess, 0)?
+    assert restored == .Some("{\"tick\":0,\"p1\":1,\"p2\":0}")
+    assert !check_desync(1, "hash_t1_authoritative", 1, "hash_t1_authoritative")
+}

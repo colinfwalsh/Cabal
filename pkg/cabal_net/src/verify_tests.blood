@@ -1,0 +1,262 @@
+namespace cabal_net
+
+priv fn draw_f64_tenths(mut t: std.Tape, lo: i64, hi: i64) -> f64 {
+    t.int_span(lo, hi).to_f64() * 0.1
+}
+
+test "verify lz4 snapshot round-trip across arbitrary generated payloads" {
+    let opts = verify.CampaignOptions {
+        seed: 2026,
+        trials: 64,
+        max_steps: 16,
+        shrink_replays: 64,
+        name: "net_lz4_snapshot_roundtrip",
+    }
+
+    let proof = verify.simulate("net_lz4_snapshot_roundtrip", opts) { mut tape, mut _reach =>
+        let tick = tape.uint_span(0, 100_000)
+        let mode = tape.pick(3)
+        let raw: str = if mode == 0 {
+            tape.utf8(256)
+        } else if mode == 1 {
+            tape.ascii(512)
+        } else {
+            // Repetitive JSON-like state snapshots to exercise LZ4 back-references.
+            let chunk = tape.ascii(48)
+            let reps = tape.uint_span(1, 12)
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"frames\":[")
+            for i in 0..reps {
+                if i > 0 {
+                    buf.push_byte(',')
+                }
+                buf.push_str(chunk)
+            }
+            buf.push_str("]}")
+            buf.to_str() ?? ""
+        }
+
+        let hash = blake3_hex(raw)
+        let snap_res = try compress_snapshot(tick, hash, raw)
+        let .Ok(snap) = snap_res else {
+            return verify.Check.fail(
+                "compress",
+                verify.FailureKind.Custom("compress_failed"),
+                "compress_snapshot unexpectedly failed on valid UTF-8 payload",
+            )
+        }
+
+        if snap.raw_len != raw.len() || snap.compressed_len != snap.payload.len() {
+            return verify.Check.fail(
+                "lengths",
+                verify.FailureKind.Custom("metadata_mismatch"),
+                "snapshot metadata lengths did not match actual raw or payload lengths",
+            )
+        }
+
+        let dec_res = try decompress_snapshot(snap)
+        let .Ok(restored) = dec_res else {
+            return verify.Check.fail(
+                "decompress",
+                verify.FailureKind.Custom("decompress_failed"),
+                "decompress_snapshot unexpectedly failed on freshly compressed snapshot",
+            )
+        }
+
+        if restored != raw {
+            return verify.Check.fail(
+                "roundtrip",
+                verify.FailureKind.Custom("payload_mismatch"),
+                "decompress_snapshot(compress_snapshot(s)) != s",
+            )
+        }
+        verify.Check.Pass
+    }
+
+    assert proof is .Sampled { .. }
+}
+
+test "verify replication graph radius and max_entities_per_tick invariants" {
+    let opts = verify.CampaignOptions {
+        seed: 7777,
+        trials: 48,
+        max_steps: 24,
+        shrink_replays: 64,
+        name: "net_replication_bounds",
+    }
+
+    let proof = verify.simulate("net_replication_bounds", opts) { mut tape, mut _reach =>
+        let client_count = tape.uint_span(1, 4)
+        let clients: Vec<ClientInterest> = []
+        for ci in 0..client_count {
+            clients.push(ClientInterest {
+                peer_id: (ci + 1).to_u32(),
+                focus_x: draw_f64_tenths(mut tape, -100, 100),
+                focus_y: draw_f64_tenths(mut tape, -100, 100),
+                focus_z: draw_f64_tenths(mut tape, -100, 100),
+                radius: draw_f64_tenths(mut tape, 0, 150),
+                max_entities_per_tick: tape.uint_span(0, 12).to_u32(),
+            })
+        }
+
+        let ent_count = tape.uint_span(0, 24)
+        let entities: Vec<ReplicatedEntity> = []
+        for ei in 0..ent_count {
+            let h_tag = tape.uint_span(0, 10_000)
+            entities.push(ReplicatedEntity {
+                entity_id: ei + 1,
+                x: draw_f64_tenths(mut tape, -150, 150),
+                y: draw_f64_tenths(mut tape, -150, 150),
+                z: draw_f64_tenths(mut tape, -150, 150),
+                priority: draw_f64_tenths(mut tape, 0, 100),
+                state_hash: "h_${ei}_${h_tag}",
+                payload_json: "{\"id\":${ei + 1}}",
+            })
+        }
+
+        let last_hashes: Map<str, str> = Map.new()
+        let pkts = build_replication_packets(1, clients, entities, mut last_hashes)
+        if pkts.len() != clients.len() {
+            return verify.Check.fail(
+                "packet_count",
+                verify.FailureKind.Custom("client_packet_mismatch"),
+                "build_replication_packets did not emit one packet per client",
+            )
+        }
+
+        for ci in 0..clients.len() {
+            let client = clients[ci]
+            let pkt = pkts[ci]
+            if pkt.entity_ids.len() > client.max_entities_per_tick.to_u64() {
+                return verify.Check.fail(
+                    "max_entities",
+                    verify.FailureKind.Custom("exceeded_max_entities_per_tick"),
+                    "replication packet exceeded client.max_entities_per_tick",
+                )
+            }
+
+            let radius_sq = client.radius * client.radius
+            for si in 0..pkt.entity_ids.len() {
+                let eid = pkt.entity_ids[si]
+                let ent = entities[eid - 1]
+                let dx = ent.x - client.focus_x
+                let dy = ent.y - client.focus_y
+                let dz = ent.z - client.focus_z
+                let dist_sq = dx * dx + dy * dy + dz * dz
+                if dist_sq > radius_sq {
+                    return verify.Check.fail(
+                        "radius",
+                        verify.FailureKind.Custom("out_of_radius_entity_replicated"),
+                        "replication graph emitted an entity outside client.radius",
+                    )
+                }
+            }
+        }
+
+        // Second tick with identical state must never re-send any entity already sent on tick 1.
+        let pkts2 = build_replication_packets(2, clients, entities, mut last_hashes)
+        for ci in 0..clients.len() {
+            let sent1 = pkts[ci].entity_ids
+            let sent2 = pkts2[ci].entity_ids
+            if sent2.len() > clients[ci].max_entities_per_tick.to_u64() {
+                return verify.Check.fail(
+                    "max_entities_t2",
+                    verify.FailureKind.Custom("exceeded_max_entities_per_tick"),
+                    "second-tick replication packet exceeded client.max_entities_per_tick",
+                )
+            }
+            for j in 0..sent2.len() {
+                if sent1.contains(sent2[j]) {
+                    return verify.Check.fail(
+                        "delta_suppression",
+                        verify.FailureKind.Custom("unchanged_entity_resent"),
+                        "unchanged entity was re-sent despite matching state_hash",
+                    )
+                }
+            }
+        }
+        verify.Check.Pass
+    }
+
+    assert proof is .Sampled { .. }
+}
+
+test "verify sim net channel deterministic delivery and latency bounds" {
+    let opts = verify.CampaignOptions {
+        seed: 4242,
+        trials: 48,
+        max_steps: 24,
+        shrink_replays: 64,
+        name: "net_sim_channel_determinism",
+    }
+
+    let proof = verify.simulate("net_sim_channel_determinism", opts) { mut tape, mut _reach =>
+        let cfg = NetSimConfig {
+            latency_ticks: tape.uint_span(0, 10),
+            jitter_ticks: tape.uint_span(0, 8),
+            drop_rate_bp: tape.uint_span(0, 10_000).to_u32(),
+            seed: tape.uint_span(0, 1_000_000),
+        }
+
+        let ch_a = SimNetChannel.new(cfg)
+        let ch_b = SimNetChannel.new(cfg)
+
+        let total_ticks = tape.uint_span(4, 24)
+        for tick in 0..total_ticks {
+            let burst = tape.uint_span(0, 4)
+            for _b in 0..burst {
+                let from_peer = tape.uint_span(1, 4).to_u32()
+                let to_peer = tape.uint_span(1, 4).to_u32()
+                let payload = tape.bytes(24)
+                send_packet(mut ch_a, from_peer, to_peer, tick, payload.clone())
+                send_packet(mut ch_b, from_peer, to_peer, tick, move payload)
+            }
+
+            let del_a = poll_delivered(mut ch_a, tick)
+            let del_b = poll_delivered(mut ch_b, tick)
+
+            if del_a != del_b {
+                return verify.Check.fail(
+                    "determinism",
+                    verify.FailureKind.Custom("delivery_mismatch"),
+                    "identical SimNetChannel configs produced divergent deliveries",
+                )
+            }
+
+            for i in 0..del_a.len() {
+                let p = del_a[i]
+                let min_tick = p.send_tick + cfg.latency_ticks
+                let max_tick = min_tick + cfg.jitter_ticks
+                if p.deliver_tick < min_tick || p.deliver_tick > max_tick || p.deliver_tick > tick {
+                    return verify.Check.fail(
+                        "latency_bounds",
+                        verify.FailureKind.Custom("invalid_deliver_tick"),
+                        "delivered packet violated [send_tick + latency, send_tick + latency + jitter] bound",
+                    )
+                }
+            }
+        }
+
+        // Flush remaining in-flight packets after final tick.
+        let flush_tick = total_ticks + cfg.latency_ticks + cfg.jitter_ticks + 1
+        let rem_a = poll_delivered(mut ch_a, flush_tick)
+        let rem_b = poll_delivered(mut ch_b, flush_tick)
+        if rem_a != rem_b || ch_a != ch_b {
+            return verify.Check.fail(
+                "flush_determinism",
+                verify.FailureKind.Custom("channel_state_mismatch"),
+                "SimNetChannel final states diverged",
+            )
+        }
+        if ch_a.dropped_count + ch_a.delivered_count + ch_a.in_flight.len() != ch_a.sent_count {
+            return verify.Check.fail(
+                "conservation",
+                verify.FailureKind.Custom("packet_count_violation"),
+                "dropped + delivered + in_flight != sent_count",
+            )
+        }
+        verify.Check.Pass
+    }
+
+    assert proof is .Sampled { .. }
+}
