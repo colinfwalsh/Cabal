@@ -1,0 +1,296 @@
+namespace cabal_render
+
+/// Configuration for the Phase 3 HDR post-processing stack and shadow occlusion.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PostProcessConfig {
+    pub enabled: bool = true
+    pub exposure: f64 = 1.0
+    pub bloom_enabled: bool = true
+    pub bloom_threshold: f64 = 0.85
+    pub bloom_intensity: f64 = 0.35
+    pub aces_tonemap: bool = true
+    pub vignette_strength: f64 = 0.25
+    pub shadows_enabled: bool = true
+    pub shadow_bias: f64 = 0.005
+}
+
+/// Returns the default cinematic post-processing and shadow configuration.
+pub fn PostProcessConfig.default_config() -> PostProcessConfig {
+    PostProcessConfig {}
+}
+
+priv fn sanitize_hdr_channel(x: f64) -> f64 {
+    if std.f64.is_nan(x) || x <= 0.0 {
+        0.0
+    } else if std.f64.is_infinite(x) {
+        1.0e6
+    } else {
+        x
+    }
+}
+
+/// Narkowicz (2015) ACES filmic tonemapping fit on a single linear HDR channel -> `[0, 1]` linear.
+priv fn aces_filmic_linear_channel(raw: f64) -> f64 {
+    if std.f64.is_nan(raw) || raw <= 0.0 {
+        return 0.0
+    }
+    if std.f64.is_infinite(raw) || raw >= 1.0e6 {
+        return 1.0
+    }
+    let a = 2.51
+    let b = 0.03
+    let c = 2.43
+    let d = 0.59
+    let e = 0.14
+    let num = raw * (a * raw + b)
+    let den = raw * (c * raw + d) + e
+    if !(den > 0.0) || !std.f64.is_finite(num) || !std.f64.is_finite(den) {
+        return 1.0
+    }
+    std.f64.clamp(num / den, 0.0, 1.0)
+}
+
+/// Standard IEC 61966-2-1 linear-to-sRGB transfer function.
+priv fn linear_to_srgb_channel(v: f64) -> f64 {
+    let c = std.f64.clamp(v, 0.0, 1.0)
+    if c >= 1.0 {
+        1.0
+    } else if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        std.f64.clamp(1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055, 0.0, 1.0)
+    }
+}
+
+/// Applies the Narkowicz ACES filmic tonemapping curve followed by sRGB gamma encoding.
+/// Maps any non-negative HDR RGB value (including extreme highlights) smoothly into `[0, 1]`.
+pub fn aces_filmic(c: RgbColor) -> RgbColor {
+    let lr = aces_filmic_linear_channel(c.r)
+    let lg = aces_filmic_linear_channel(c.g)
+    let lb = aces_filmic_linear_channel(c.b)
+    RgbColor {
+        r: linear_to_srgb_channel(lr)
+        g: linear_to_srgb_channel(lg)
+        b: linear_to_srgb_channel(lb)
+    }
+}
+
+priv fn quantize_gamma22_u8(linear: f64) -> u8 {
+    let c = std.f64.clamp(linear, 0.0, 1.0)
+    let encoded = std.f64.pow(c, 1.0 / 2.2)
+    (std.f64.clamp(encoded, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+priv fn clamp_coord_i64(v: i64, max_exclusive: u64) -> u64 {
+    if v <= 0i64 {
+        0u64
+    } else {
+        let u = v.to_u64()
+        if u >= max_exclusive { max_exclusive - 1u64 } else { u }
+    }
+}
+
+/// Runs a separable 5-tap Gaussian blur (`sigma ~ 1.0`) over an RGB `f64` image buffer.
+priv fn separable_gaussian_blur_rgb(src: [f64], width: u64, height: u64) -> Vec<f64> {
+    let total = width * height * 3u64
+    let horiz: Vec<f64> = Vec.with_capacity(total)
+    let w0 = 0.06136
+    let w1 = 0.24477
+    let w2 = 0.38774
+
+    // Horizontal pass.
+    for y in 0..height {
+        let row_base = y * width
+        for x in 0..width {
+            let xi = x.to_i64()
+            let x_m2 = clamp_coord_i64(xi - 2i64, width)
+            let x_m1 = clamp_coord_i64(xi - 1i64, width)
+            let x_p1 = clamp_coord_i64(xi + 1i64, width)
+            let x_p2 = clamp_coord_i64(xi + 2i64, width)
+
+            let i_m2 = (row_base + x_m2) * 3u64
+            let i_m1 = (row_base + x_m1) * 3u64
+            let i_0 = (row_base + x) * 3u64
+            let i_p1 = (row_base + x_p1) * 3u64
+            let i_p2 = (row_base + x_p2) * 3u64
+
+            for ch in 0u64..3u64 {
+                let acc = src[i_m2 + ch] * w0
+                    + src[i_m1 + ch] * w1
+                    + src[i_0 + ch] * w2
+                    + src[i_p1 + ch] * w1
+                    + src[i_p2 + ch] * w0
+                horiz.push(acc)
+            }
+        }
+    }
+
+    // Vertical pass.
+    let out: Vec<f64> = Vec.with_capacity(total)
+    for y in 0..height {
+        let yi = y.to_i64()
+        let y_m2 = clamp_coord_i64(yi - 2i64, height) * width
+        let y_m1 = clamp_coord_i64(yi - 1i64, height) * width
+        let y_0 = y * width
+        let y_p1 = clamp_coord_i64(yi + 1i64, height) * width
+        let y_p2 = clamp_coord_i64(yi + 2i64, height) * width
+
+        for x in 0..width {
+            let i_m2 = (y_m2 + x) * 3u64
+            let i_m1 = (y_m1 + x) * 3u64
+            let i_0 = (y_0 + x) * 3u64
+            let i_p1 = (y_p1 + x) * 3u64
+            let i_p2 = (y_p2 + x) * 3u64
+
+            for ch in 0u64..3u64 {
+                let acc = horiz[i_m2 + ch] * w0
+                    + horiz[i_m1 + ch] * w1
+                    + horiz[i_0 + ch] * w2
+                    + horiz[i_p1 + ch] * w1
+                    + horiz[i_p2 + ch] * w0
+                out.push(acc)
+            }
+        }
+    }
+    out
+}
+
+/// Applies exposure scaling, bright-pass bloom extraction + separable Gaussian blur blend,
+/// ACES filmic tonemapping, radial vignette falloff, and gamma 2.2 quantization to RGBA8.
+pub fn apply_post_process(
+    width: u32,
+    height: u32,
+    hdr_rgb: Vec<f64>,
+    config: PostProcessConfig,
+) -> Vec<u8> {
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let pixel_count = w64 * h64
+    if pixel_count == 0u64 {
+        return []
+    }
+
+    let rgba: Vec<u8> = Vec.with_capacity(pixel_count * 4u64)
+    let src_len = hdr_rgb.len()
+
+    // Bypass path: clamp linear HDR directly and apply gamma 2.2 quantization.
+    if !config.enabled {
+        for pi in 0..pixel_count {
+            let base = pi * 3u64
+            let r = if base < src_len { sanitize_hdr_channel(hdr_rgb[base]) } else { 0.0 }
+            let g = if base + 1u64 < src_len { sanitize_hdr_channel(hdr_rgb[base + 1u64]) } else { 0.0 }
+            let b = if base + 2u64 < src_len { sanitize_hdr_channel(hdr_rgb[base + 2u64]) } else { 0.0 }
+            rgba.push(quantize_gamma22_u8(r))
+            rgba.push(quantize_gamma22_u8(g))
+            rgba.push(quantize_gamma22_u8(b))
+            rgba.push(255u8)
+        }
+        return rgba
+    }
+
+    let exposure = if std.f64.is_finite(config.exposure) && config.exposure > 0.0 {
+        config.exposure
+    } else {
+        0.0
+    }
+
+    // Step 1: Exposure scaling into working linear HDR buffer.
+    let exposed: Vec<f64> = Vec.with_capacity(pixel_count * 3u64)
+    for pi in 0..pixel_count {
+        let base = pi * 3u64
+        let r = if base < src_len { sanitize_hdr_channel(hdr_rgb[base]) * exposure } else { 0.0 }
+        let g = if base + 1u64 < src_len { sanitize_hdr_channel(hdr_rgb[base + 1u64]) * exposure } else { 0.0 }
+        let b = if base + 2u64 < src_len { sanitize_hdr_channel(hdr_rgb[base + 2u64]) * exposure } else { 0.0 }
+        exposed.push(r)
+        exposed.push(g)
+        exposed.push(b)
+    }
+
+    // Step 2: Bright-pass threshold extraction + separable Gaussian blur blend.
+    let bloom_intensity = if std.f64.is_finite(config.bloom_intensity) && config.bloom_intensity > 0.0 {
+        config.bloom_intensity
+    } else {
+        0.0
+    }
+    let do_bloom = config.bloom_enabled && bloom_intensity > 0.0
+    let bloom_buf: Vec<f64> = if do_bloom {
+        let thresh = if std.f64.is_finite(config.bloom_threshold) && config.bloom_threshold > 0.0 {
+            config.bloom_threshold
+        } else {
+            0.0
+        }
+        let bright: Vec<f64> = Vec.with_capacity(pixel_count * 3u64)
+        for pi in 0..pixel_count {
+            let base = pi * 3u64
+            let r = exposed[base]
+            let g = exposed[base + 1u64]
+            let b = exposed[base + 2u64]
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let peak = std.f64.max(r, std.f64.max(g, b))
+            let energy = std.f64.max(lum, peak)
+            if energy > thresh && energy > 1.0e-6 {
+                let scale = (energy - thresh) / energy
+                bright.push(r * scale)
+                bright.push(g * scale)
+                bright.push(b * scale)
+            } else {
+                bright.push(0.0)
+                bright.push(0.0)
+                bright.push(0.0)
+            }
+        }
+        separable_gaussian_blur_rgb(bright.view_of(), w64, h64)
+    } else {
+        []
+    }
+
+    let vig_strength = if std.f64.is_finite(config.vignette_strength) {
+        std.f64.clamp(config.vignette_strength, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let wf = w64.to_f64()
+    let hf = h64.to_f64()
+
+    // Step 3-5: Bloom composite, ACES/Reinhard tonemap, radial vignette, and gamma 2.2 RGBA8 output.
+    for py in 0..h64 {
+        let ny = ((py.to_f64() + 0.5) / hf) * 2.0 - 1.0
+        let ny2 = ny * ny
+        for px in 0..w64 {
+            let nx = ((px.to_f64() + 0.5) / wf) * 2.0 - 1.0
+            let r2 = nx * nx + ny2
+            let vig = std.f64.clamp(1.0 - vig_strength * (r2 * 0.5), 0.0, 1.0)
+
+            let base = (py * w64 + px) * 3u64
+            let r = exposed[base]
+            let g = exposed[base + 1u64]
+            let b = exposed[base + 2u64]
+            if do_bloom {
+                r += bloom_buf[base] * bloom_intensity
+                g += bloom_buf[base + 1u64] * bloom_intensity
+                b += bloom_buf[base + 2u64] * bloom_intensity
+            }
+
+            let (tr, tg, tb) = if config.aces_tonemap {
+                (
+                    aces_filmic_linear_channel(r),
+                    aces_filmic_linear_channel(g),
+                    aces_filmic_linear_channel(b),
+                )
+            } else {
+                (
+                    r / (1.0 + std.f64.max(0.0, r)),
+                    g / (1.0 + std.f64.max(0.0, g)),
+                    b / (1.0 + std.f64.max(0.0, b)),
+                )
+            }
+
+            rgba.push(quantize_gamma22_u8(tr * vig))
+            rgba.push(quantize_gamma22_u8(tg * vig))
+            rgba.push(quantize_gamma22_u8(tb * vig))
+            rgba.push(255u8)
+        }
+    }
+
+    rgba
+}

@@ -316,3 +316,328 @@ pub fn submit_gpu_frame(scene: RenderScene) -> FrameSubmissionReport needs { gpu
         fence_completed
     }
 }
+
+/// Structured report for a Phase 3 multi-pass GPU render graph submission
+/// (`shadow_pass` -> `geometry_pass` -> `post_process_pass`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct MultiPassReport {
+    pub shadow_draws: u64
+    pub geometry_draws: u64
+    pub post_pass_executed: bool
+    pub total_passes: u64
+    pub fence_completed: bool
+    pub lod_meshlets: u64
+}
+
+priv const CABAL_SHADOW_WGSL: str = "
+struct FrameUniforms {
+  cam_pos_fov: vec4f,
+  cam_target_time: vec4f,
+  ambient_near: vec4f,
+  far_counts: vec4u,
+}
+@group(0) @binding(0) var<uniform> u_frame: FrameUniforms;
+@vertex fn vs_shadow(@location(0) pos: vec4f) -> @builtin(position) vec4f { return pos; }
+@fragment fn fs_shadow() -> @location(0) f32 { return u_frame.ambient_near.w; }
+"
+
+priv const CABAL_GEOM_HDR_WGSL: str = "
+struct FrameUniforms {
+  cam_pos_fov: vec4f,
+  cam_target_time: vec4f,
+  ambient_near: vec4f,
+  far_counts: vec4u,
+}
+@group(0) @binding(0) var<uniform> u_frame: FrameUniforms;
+@group(0) @binding(2) var t_shadow: texture_2d<f32>;
+@vertex fn vs_geom(@location(0) pos: vec4f) -> @builtin(position) vec4f { return pos; }
+@fragment fn fs_geom() -> @location(0) vec4f { return vec4f(u_frame.ambient_near.xyz, 1.0); }
+"
+
+priv const CABAL_POST_WGSL: str = "
+struct PostUniforms {
+  exposure_bloom_vignette: vec4f,
+  shadow_flags: vec4f,
+}
+@group(0) @binding(0) var<uniform> u_post: PostUniforms;
+@group(0) @binding(1) var t_hdr: texture_2d<f32>;
+@vertex fn vs_post(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
+  let x = f32((vid & 1u) << 2u) - 1.0;
+  let y = f32((vid & 2u) << 1u) - 1.0;
+  return vec4f(x, y, 0.0, 1.0);
+}
+@fragment fn fs_post() -> @location(0) vec4f { return vec4f(u_post.exposure_bloom_vignette.xxx, 1.0); }
+"
+
+priv fn pack_post_uniforms(fx: PostProcessConfig) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    push_f32_le(mut out, fx.exposure)
+    push_f32_le(mut out, fx.bloom_threshold)
+    push_f32_le(mut out, fx.bloom_intensity)
+    push_f32_le(mut out, fx.vignette_strength)
+    push_f32_le(mut out, fx.shadow_bias)
+    push_f32_le(mut out, if fx.enabled { 1.0 } else { 0.0 })
+    push_f32_le(mut out, if fx.bloom_enabled { 1.0 } else { 0.0 })
+    push_f32_le(mut out, if fx.aces_tonemap { 1.0 } else { 0.0 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Executes a 3-pass AAA render graph (`shadow_pass` -> `geometry_pass` -> `post_process_pass`)
+/// through `gpu.Gpu` linear handles, allocating and releasing a shadow depth target (`R16Float`),
+/// HDR color target (`Rgba16Float`), and swapchain target (`Rgba8Unorm`) with zero leaked handles
+/// on both success and injected-fault paths (verified under `gpu.Gpu.Sim`).
+pub fn submit_multipass_gpu_frame(
+    scene: RenderScene,
+    fx: PostProcessConfig,
+) -> MultiPassReport needs { gpu.Gpu } fails { gpu.Error } {
+    let (draws, _culled) = collect_planned_draws(scene)
+    let lod_budget = plan_lod_and_meshlets(scene, 1.0)
+    let geometry_draws = draws.len()
+    let shadow_draws = if fx.shadows_enabled { geometry_draws } else { 0u64 }
+
+    let target_w = clamp_render_dim(scene.camera.width, 64u32, 4096u32)
+    let target_h = clamp_render_dim(scene.camera.height, 32u32, 4096u32)
+    let shadow_dim = clamp_render_dim(
+        if target_w >= target_h { target_w } else { target_h },
+        64u32,
+        1024u32,
+    )
+
+    let uniform_data = pack_frame_uniforms(scene, geometry_draws)
+    let post_uniform_data = pack_post_uniforms(fx)
+    let instance_data = pack_instance_buffer(scene, draws.view_of())
+    let vertex_data = pack_unit_cube_vertices()
+
+    let uniform_bytes = uniform_data.len()
+    let post_uniform_bytes = post_uniform_data.len()
+    let instance_bytes = instance_data.len()
+    let vertex_bytes = vertex_data.len()
+
+    let uniform_usage = gpu.BufferUsage.empty().with(gpu.BUF_UNIFORM).with(gpu.BUF_COPY_DST)
+    let uniform_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: uniform_bytes
+        usage: uniform_usage
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move uniform_buf)
+    gpu.Gpu.write_buffer(mut uniform_buf, 0u64, uniform_data.view_of())?
+
+    let post_uniform_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: post_uniform_bytes
+        usage: uniform_usage
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move post_uniform_buf)
+    gpu.Gpu.write_buffer(mut post_uniform_buf, 0u64, post_uniform_data.view_of())?
+
+    let instance_usage = gpu.BufferUsage.empty().with(gpu.BUF_STORAGE).with(gpu.BUF_COPY_DST)
+    let instance_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: instance_bytes
+        usage: instance_usage
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move instance_buf)
+    gpu.Gpu.write_buffer(mut instance_buf, 0u64, instance_data.view_of())?
+
+    let vertex_usage = gpu.BufferUsage.empty().with(gpu.BUF_VERTEX).with(gpu.BUF_COPY_DST)
+    let vertex_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: vertex_bytes
+        usage: vertex_usage
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move vertex_buf)
+    gpu.Gpu.write_buffer(mut vertex_buf, 0u64, vertex_data.view_of())?
+
+    // Render targets: shadow depth target (R16Float), HDR color target (Rgba16Float), swapchain (Rgba8Unorm).
+    let sampled_rt_usage = gpu.TextureUsage.empty().with(gpu.TEX_RENDER_ATTACHMENT).with(gpu.TEX_SAMPLED)
+    let shadow_tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: shadow_dim
+        height: shadow_dim
+        format: .R16Float
+        usage: sampled_rt_usage
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move shadow_tex)
+
+    let hdr_tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: target_w
+        height: target_h
+        format: .Rgba16Float
+        usage: sampled_rt_usage
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move hdr_tex)
+
+    let swapchain_usage = gpu.TextureUsage.empty().with(gpu.TEX_RENDER_ATTACHMENT).with(gpu.TEX_COPY_SRC)
+    let swapchain_tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: target_w
+        height: target_h
+        format: .Rgba8Unorm
+        usage: swapchain_usage
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move swapchain_tex)
+
+    // Shaders & pipelines for the 3 passes.
+    let shadow_shader = gpu.Gpu.compile_shader(.Wgsl, CABAL_SHADOW_WGSL)?
+    defer gpu.Gpu.destroy_shader(move shadow_shader)
+    let shadow_pipe = gpu.Gpu.create_render_pipeline(
+        shadow_shader,
+        "vs_shadow",
+        "fs_shadow",
+        gpu.RenderPipelineDesc {
+            color_format: .R16Float
+            vertex_stride: 16u32
+            cull: .Front
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move shadow_pipe)
+
+    let geom_shader = gpu.Gpu.compile_shader(.Wgsl, CABAL_GEOM_HDR_WGSL)?
+    defer gpu.Gpu.destroy_shader(move geom_shader)
+    let geom_pipe = gpu.Gpu.create_render_pipeline(
+        geom_shader,
+        "vs_geom",
+        "fs_geom",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            vertex_stride: 16u32
+            cull: .Back
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move geom_pipe)
+
+    let post_shader = gpu.Gpu.compile_shader(.Wgsl, CABAL_POST_WGSL)?
+    defer gpu.Gpu.destroy_shader(move post_shader)
+    let post_pipe = gpu.Gpu.create_render_pipeline(
+        post_shader,
+        "vs_post",
+        "fs_post",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba8Unorm
+            vertex_stride: 0u32
+            cull: .None
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move post_pipe)
+
+    // Bind groups for each pass.
+    let shadow_bg_b = gpu.Gpu.begin_bind_group()?
+    try {
+        gpu.Gpu.bind_buffer(mut shadow_bg_b, 0u32, uniform_buf, 0u64, uniform_bytes)?
+        gpu.Gpu.bind_buffer(mut shadow_bg_b, 1u32, instance_buf, 0u64, instance_bytes)?
+    } catch {
+        e => {
+            gpu.Gpu.discard_bind_group(move shadow_bg_b)
+            fail e
+        }
+    }
+    let shadow_bg = gpu.Gpu.build_bind_group(move shadow_bg_b)?
+    defer gpu.Gpu.destroy_bind_group(move shadow_bg)
+
+    let geom_bg_b = gpu.Gpu.begin_bind_group()?
+    try {
+        gpu.Gpu.bind_buffer(mut geom_bg_b, 0u32, uniform_buf, 0u64, uniform_bytes)?
+        gpu.Gpu.bind_buffer(mut geom_bg_b, 1u32, instance_buf, 0u64, instance_bytes)?
+        gpu.Gpu.bind_texture(mut geom_bg_b, 2u32, shadow_tex)?
+    } catch {
+        e => {
+            gpu.Gpu.discard_bind_group(move geom_bg_b)
+            fail e
+        }
+    }
+    let geom_bg = gpu.Gpu.build_bind_group(move geom_bg_b)?
+    defer gpu.Gpu.destroy_bind_group(move geom_bg)
+
+    let post_bg_b = gpu.Gpu.begin_bind_group()?
+    try {
+        gpu.Gpu.bind_buffer(mut post_bg_b, 0u32, post_uniform_buf, 0u64, post_uniform_bytes)?
+        gpu.Gpu.bind_texture(mut post_bg_b, 1u32, hdr_tex)?
+    } catch {
+        e => {
+            gpu.Gpu.discard_bind_group(move post_bg_b)
+            fail e
+        }
+    }
+    let post_bg = gpu.Gpu.build_bind_group(move post_bg_b)?
+    defer gpu.Gpu.destroy_bind_group(move post_bg)
+
+    // Record all 3 passes sequentially on one command encoder.
+    let enc0 = gpu.Gpu.begin_encoder()?
+
+    // Pass 1: shadow_pass -> shadow_tex
+    let shadow_clear = gpu.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let pass1 = gpu.Gpu.begin_render(move enc0, shadow_tex, .Clear, .Store, shadow_clear)?
+    let err1: Option<gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass1, shadow_pipe)?
+        gpu.Gpu.set_render_bind_group(mut pass1, 0u32, shadow_bg)?
+        gpu.Gpu.set_vertex_buffer(mut pass1, 0u32, vertex_buf, 0u64, vertex_bytes)?
+        for di in 0..shadow_draws {
+            gpu.Gpu.draw(mut pass1, 36u32, 1u32, 0u32, di.to_u32())?
+        }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let enc1 = gpu.Gpu.end_render(move pass1)?
+    if err1 is .Some(err) {
+        gpu.Gpu.discard_encoder(move enc1)
+        fail err
+    }
+
+    // Pass 2: geometry_pass -> hdr_tex
+    let geom_clear = gpu.ClearColor {
+        r: std.f64.clamp(scene.ambient.r, 0.0, 1.0).to_f32()
+        g: std.f64.clamp(scene.ambient.g, 0.0, 1.0).to_f32()
+        b: std.f64.clamp(scene.ambient.b, 0.0, 1.0).to_f32()
+        a: 1.0f32
+    }
+    let pass2 = gpu.Gpu.begin_render(move enc1, hdr_tex, .Clear, .Store, geom_clear)?
+    let err2: Option<gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass2, geom_pipe)?
+        gpu.Gpu.set_render_bind_group(mut pass2, 0u32, geom_bg)?
+        gpu.Gpu.set_vertex_buffer(mut pass2, 0u32, vertex_buf, 0u64, vertex_bytes)?
+        for di in 0..geometry_draws {
+            gpu.Gpu.draw(mut pass2, 36u32, 1u32, 0u32, di.to_u32())?
+        }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let enc2 = gpu.Gpu.end_render(move pass2)?
+    if err2 is .Some(err) {
+        gpu.Gpu.discard_encoder(move enc2)
+        fail err
+    }
+
+    // Pass 3: post_process_pass -> swapchain_tex (fullscreen triangle)
+    let post_clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    let pass3 = gpu.Gpu.begin_render(move enc2, swapchain_tex, .Clear, .Store, post_clear)?
+    let err3: Option<gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass3, post_pipe)?
+        gpu.Gpu.set_render_bind_group(mut pass3, 0u32, post_bg)?
+        gpu.Gpu.draw(mut pass3, 3u32, 1u32, 0u32, 0u32)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let enc3 = gpu.Gpu.end_render(move pass3)?
+    if err3 is .Some(err) {
+        gpu.Gpu.discard_encoder(move enc3)
+        fail err
+    }
+
+    let cmd = gpu.Gpu.finish(move enc3)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+    let fence_completed = gpu.Gpu.poll_fence(fence)
+
+    MultiPassReport {
+        shadow_draws
+        geometry_draws
+        post_pass_executed: true
+        total_passes: 3u64
+        fence_completed
+        lod_meshlets: lod_budget.total_meshlets_submitted
+    }
+}
