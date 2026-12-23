@@ -1,0 +1,426 @@
+namespace cabal_vfx
+
+/// Emission volume shape for a deterministic particle emitter.
+@derive(Copy, Eq, std.Json)
+pub enum EmitterShape {
+    Point
+    Sphere { radius: f64 }
+    Cone { angle_deg: f64, radius: f64 }
+    Box { half_extents: Vec3v }
+}
+
+/// Deterministic configuration for a particle VFX emitter.
+@derive(Eq, std.Json)
+pub struct EmitterConfig {
+    pub id: str
+    pub position: Vec3v = Vec3v.ZERO
+    pub shape: EmitterShape = EmitterShape.Point
+    pub spawn_rate: f64 = 10.0
+    pub max_particles: u32 = 256
+    pub lifetime_min: f64 = 0.5
+    pub lifetime_max: f64 = 1.5
+    pub speed_min: f64 = 1.0
+    pub speed_max: f64 = 3.0
+    pub gravity: Vec3v = Vec3v { x: 0.0, y: -9.81, z: 0.0 }
+    pub drag: f64 = 0.0
+    pub turbulence_strength: f64 = 0.0
+    pub turbulence_freq: f64 = 1.0
+    pub size_start: f64 = 1.0
+    pub size_end: f64 = 0.0
+    pub color_start: Vec3v = Vec3v.ONE
+    pub color_end: Vec3v = Vec3v.ZERO
+    pub seed: u64 = 1
+}
+
+/// Single simulated particle instance.
+@derive(Eq, std.Json)
+pub struct Particle {
+    pub position: Vec3v
+    pub velocity: Vec3v
+    pub age: f64
+    pub lifetime: f64
+    pub size: f64
+    pub color: Vec3v
+    pub alive: bool
+}
+
+/// Stateful deterministic VFX emitter.
+@derive(Eq, std.Json)
+pub struct VfxEmitter {
+    pub config: EmitterConfig
+    pub particles: Vec<Particle>
+    pub spawn_accum: f64 = 0.0
+    pub rng_state: u64 = 1
+    pub time_sec: f64 = 0.0
+}
+
+/// Summary returned after advancing a `VfxEmitter` by one step.
+@derive(Eq, std.Json)
+pub struct VfxStepSummary {
+    pub emitter_id: str
+    pub alive_count: u64
+    pub spawned: u64
+    pub expired: u64
+    pub bounds_min: Vec3v
+    pub bounds_max: Vec3v
+}
+
+/// Multi-emitter deterministic VFX system.
+@derive(Eq, std.Json)
+pub struct VfxSystem {
+    pub emitters: Vec<VfxEmitter>
+}
+
+@overflow(wrap)
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15u64
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31)
+}
+
+priv fn init_rng_state(seed: u64) -> u64 {
+    let s = seed ^ 0xa076_1d64_78bd_642fu64
+    if s == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { s }
+}
+
+priv fn rng_unit_f64(mut state: u64) -> f64 {
+    let r = splitmix64_next(mut state)
+    (r >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+priv fn rng_range_f64(mut state: u64, lo: f64, hi: f64) -> f64 {
+    let a = min_f64(lo, hi)
+    let b = max_f64(lo, hi)
+    a + (b - a) * rng_unit_f64(mut state)
+}
+
+priv fn rng_unit_sphere(mut state: u64) -> Vec3v {
+    let u = rng_unit_f64(mut state)
+    let v = rng_unit_f64(mut state)
+    let z = 1.0 - 2.0 * u
+    let r = std.f64.sqrt(max_f64(0.0, 1.0 - z * z))
+    let phi = std.f64.TAU * v
+    let (s, c) = std.f64.sin_cos(phi)
+    Vec3v.new(r * c, z, r * s)
+}
+
+priv fn sample_spawn_offset_and_dir(shape: EmitterShape, mut state: u64) -> (Vec3v, Vec3v) {
+    match shape {
+        .Point => {
+            (Vec3v.ZERO, rng_unit_sphere(mut state))
+        }
+        .Sphere { radius } => {
+            let r = max_f64(sanitize_f64(radius, 0.0), 0.0)
+            let dir = rng_unit_sphere(mut state)
+            let dist = r * std.f64.cbrt(rng_unit_f64(mut state))
+            (dir.scale(dist), dir)
+        }
+        .Cone { angle_deg, radius } => {
+            let r = max_f64(sanitize_f64(radius, 0.0), 0.0)
+            let half_angle = clamp_f64(sanitize_f64(angle_deg, 15.0), 0.0, 180.0) * (std.f64.PI / 180.0)
+            let disk_theta = std.f64.TAU * rng_unit_f64(mut state)
+            let disk_r = r * std.f64.sqrt(rng_unit_f64(mut state))
+            let (ds, dc) = std.f64.sin_cos(disk_theta)
+            let offset = Vec3v.new(disk_r * dc, 0.0, disk_r * ds)
+
+            let cos_max = std.f64.cos(half_angle)
+            let cos_a = lerp_f64(cos_max, 1.0, rng_unit_f64(mut state))
+            let sin_a = std.f64.sqrt(max_f64(0.0, 1.0 - cos_a * cos_a))
+            let phi = std.f64.TAU * rng_unit_f64(mut state)
+            let (ps, pc) = std.f64.sin_cos(phi)
+            let dir = Vec3v.new(sin_a * pc, cos_a, sin_a * ps).normalize_or_zero()
+            let final_dir = if dir.length_sq() > 0.5 { dir } else { Vec3v.UNIT_Y }
+            (offset, final_dir)
+        }
+        .Box { half_extents } => {
+            let h = sanitize_vec3(half_extents, Vec3v.ZERO)
+            let hx = max_f64(h.x, 0.0)
+            let hy = max_f64(h.y, 0.0)
+            let hz = max_f64(h.z, 0.0)
+            let ox = (2.0 * rng_unit_f64(mut state) - 1.0) * hx
+            let oy = (2.0 * rng_unit_f64(mut state) - 1.0) * hy
+            let oz = (2.0 * rng_unit_f64(mut state) - 1.0) * hz
+            (Vec3v.new(ox, oy, oz), rng_unit_sphere(mut state))
+        }
+    }
+}
+
+/// Constructs a new `VfxEmitter` initialized deterministically from `config.seed`.
+pub fn VfxEmitter.new(move config: EmitterConfig) -> VfxEmitter {
+    let rng = init_rng_state(config.seed)
+    VfxEmitter {
+        config,
+        particles: [],
+        spawn_accum: 0.0,
+        rng_state: rng,
+        time_sec: 0.0,
+    }
+}
+
+priv fn compute_emitter_bounds(em: VfxEmitter) -> (u64, Vec3v, Vec3v) {
+    let alive_count: u64 = 0
+    let bmin = sanitize_vec3(em.config.position, Vec3v.ZERO)
+    let bmax = bmin
+    for i in 0..em.particles.len() {
+        if em.particles[i].alive {
+            let pos = em.particles[i].position
+            if alive_count == 0 {
+                bmin = pos
+                bmax = pos
+            } else {
+                bmin = Vec3v.min(bmin, pos)
+                bmax = Vec3v.max(bmax, pos)
+            }
+            alive_count += 1
+        }
+    }
+    (alive_count, bmin, bmax)
+}
+
+/// Advances a `VfxEmitter` deterministically by `dt` seconds:
+/// ages & expires particles, integrates gravity, `pkg/noise` curl turbulence,
+/// and exponential drag, interpolates size & color over `age / lifetime`,
+/// and spawns new particles up to `config.max_particles`.
+pub fn step_emitter(mut em: VfxEmitter, dt: f64) -> VfxStepSummary {
+    if !dt.is_finite() || dt <= 0.0 {
+        let (alive, bmin, bmax) = compute_emitter_bounds(em)
+        return VfxStepSummary {
+            emitter_id: em.config.id.clone(),
+            alive_count: alive,
+            spawned: 0,
+            expired: 0,
+            bounds_min: bmin,
+            bounds_max: bmax,
+        }
+    }
+
+    em.time_sec += dt
+
+    let max_cap = em.config.max_particles.to_u64()
+    let grav = sanitize_vec3(em.config.gravity, Vec3v.ZERO)
+    let drag = max_f64(sanitize_f64(em.config.drag, 0.0), 0.0)
+    let damp = if drag > 0.0 { std.f64.exp(-drag * dt) } else { 1.0 }
+    let turb_str = sanitize_f64(em.config.turbulence_strength, 0.0)
+    let turb_freq = max_f64(sanitize_f64(em.config.turbulence_freq, 1.0), 0.0)
+    let turb_noise = noise.Noise { seed: (em.config.seed & 0xFFFF_FFFFu64).to_u32() }
+    let size_start = sanitize_f64(em.config.size_start, 1.0)
+    let size_end = sanitize_f64(em.config.size_end, 0.0)
+    let color_start = sanitize_vec3(em.config.color_start, Vec3v.ONE)
+    let color_end = sanitize_vec3(em.config.color_end, Vec3v.ZERO)
+
+    let expired: u64 = 0
+    let survivors: Vec<Particle> = Vec.with_capacity(em.particles.len())
+
+    for p in em.particles {
+        if !p.alive {
+            continue
+        }
+        let next_age = p.age + dt
+        if !p.lifetime.is_finite() || p.lifetime <= 0.0 || next_age >= p.lifetime {
+            expired += 1
+            continue
+        }
+        if survivors.len() >= max_cap {
+            expired += 1
+            continue
+        }
+
+        let acc = grav
+        if turb_str != 0.0 && turb_freq > 0.0 {
+            let sx = ((p.position.x + em.time_sec * 0.25) * turb_freq).to_f32()
+            let sy = (p.position.y * turb_freq).to_f32()
+            let sz = ((p.position.z - em.time_sec * 0.25) * turb_freq).to_f32()
+            let curl = turb_noise.curl3(sx, sy, sz)
+            let curl_v = Vec3v.new(curl.x.to_f64(), curl.y.to_f64(), curl.z.to_f64())
+            if curl_v.is_finite() {
+                acc = acc.add(curl_v.scale(turb_str))
+            }
+        }
+
+        let vel = p.velocity.add(acc.scale(dt)).scale(damp)
+        let pos = p.position.add(vel.scale(dt))
+        let age_t = clamp_f64(next_age / p.lifetime, 0.0, 1.0)
+        let size = lerp_f64(size_start, size_end, age_t)
+        let color = Vec3v.lerp(color_start, color_end, age_t)
+
+        survivors.push(move Particle {
+            position: pos,
+            velocity: vel,
+            age: next_age,
+            lifetime: p.lifetime,
+            size,
+            color,
+            alive: true,
+        })
+    }
+
+    em.particles = move survivors
+
+    // Spawn new particles deterministically without exceeding `max_particles`.
+    let rate = max_f64(sanitize_f64(em.config.spawn_rate, 0.0), 0.0)
+    em.spawn_accum += rate * dt
+    let want_spawn: u64 = if em.spawn_accum >= 1.0 {
+        std.f64.floor(em.spawn_accum).to_u64()
+    } else {
+        0u64
+    }
+    em.spawn_accum -= want_spawn.to_f64()
+
+    let alive_now = em.particles.len()
+    let avail = if max_cap > alive_now { max_cap - alive_now } else { 0u64 }
+    let to_spawn = if want_spawn < avail { want_spawn } else { avail }
+
+    let lt_min = max_f64(sanitize_f64(em.config.lifetime_min, 0.1), 1e-4)
+    let lt_max = max_f64(sanitize_f64(em.config.lifetime_max, lt_min), lt_min)
+    let sp_min = max_f64(sanitize_f64(em.config.speed_min, 0.0), 0.0)
+    let sp_max = max_f64(sanitize_f64(em.config.speed_max, sp_min), sp_min)
+    let origin = sanitize_vec3(em.config.position, Vec3v.ZERO)
+    let rng = em.rng_state
+
+    for _ in 0..to_spawn {
+        let (offset, dir) = sample_spawn_offset_and_dir(em.config.shape, mut rng)
+        let lifetime = rng_range_f64(mut rng, lt_min, lt_max)
+        let speed = rng_range_f64(mut rng, sp_min, sp_max)
+        em.particles.push(move Particle {
+            position: origin.add(offset),
+            velocity: dir.scale(speed),
+            age: 0.0,
+            lifetime,
+            size: size_start,
+            color: color_start,
+            alive: true,
+        })
+    }
+    em.rng_state = rng
+
+    let (alive_count, bounds_min, bounds_max) = compute_emitter_bounds(em)
+    VfxStepSummary {
+        emitter_id: em.config.id.clone(),
+        alive_count,
+        spawned: to_spawn,
+        expired,
+        bounds_min,
+        bounds_max,
+    }
+}
+
+priv fn push_emitter_bytes(mut buf: std.bytes.Bytes, em: VfxEmitter) {
+    buf.push_u64_le(em.config.id.len())
+    buf.push_str(em.config.id)
+    push_vec3_le(mut buf, em.config.position)
+    match em.config.shape {
+        .Point => {
+            buf.push_byte(0u8)
+        }
+        .Sphere { radius } => {
+            buf.push_byte(1u8)
+            push_f64_le(mut buf, radius)
+        }
+        .Cone { angle_deg, radius } => {
+            buf.push_byte(2u8)
+            push_f64_le(mut buf, angle_deg)
+            push_f64_le(mut buf, radius)
+        }
+        .Box { half_extents } => {
+            buf.push_byte(3u8)
+            push_vec3_le(mut buf, half_extents)
+        }
+    }
+    push_f64_le(mut buf, em.config.spawn_rate)
+    buf.push_u32_le(em.config.max_particles)
+    push_f64_le(mut buf, em.config.lifetime_min)
+    push_f64_le(mut buf, em.config.lifetime_max)
+    push_f64_le(mut buf, em.config.speed_min)
+    push_f64_le(mut buf, em.config.speed_max)
+    push_vec3_le(mut buf, em.config.gravity)
+    push_f64_le(mut buf, em.config.drag)
+    push_f64_le(mut buf, em.config.turbulence_strength)
+    push_f64_le(mut buf, em.config.turbulence_freq)
+    push_f64_le(mut buf, em.config.size_start)
+    push_f64_le(mut buf, em.config.size_end)
+    push_vec3_le(mut buf, em.config.color_start)
+    push_vec3_le(mut buf, em.config.color_end)
+    buf.push_u64_le(em.config.seed)
+    push_f64_le(mut buf, em.spawn_accum)
+    buf.push_u64_le(em.rng_state)
+    push_f64_le(mut buf, em.time_sec)
+    buf.push_u64_le(em.particles.len())
+    for p in em.particles {
+        push_vec3_le(mut buf, p.position)
+        push_vec3_le(mut buf, p.velocity)
+        push_f64_le(mut buf, p.age)
+        push_f64_le(mut buf, p.lifetime)
+        push_f64_le(mut buf, p.size)
+        push_vec3_le(mut buf, p.color)
+        buf.push_byte(if p.alive { 1u8 } else { 0u8 })
+    }
+}
+
+/// Deterministic 64-character hex BLAKE3 digest of a single `VfxEmitter`.
+pub fn emitter_hash(em: VfxEmitter) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256 + em.particles.len() * 96)
+    buf.push_str("cabal_vfx.emitter.v1")
+    push_emitter_bytes(mut buf, em)
+    let digest = std.hash.blake3(buf)
+    std.enc.hex_32(digest)
+}
+
+/// Creates an empty `VfxSystem`.
+pub fn VfxSystem.new() -> VfxSystem {
+    VfxSystem { emitters: [] }
+}
+
+/// Adds or replaces an emitter in `sys`, keeping emitters sorted by `id` for determinism.
+pub fn VfxSystem.add_emitter(mut sys: VfxSystem, move config: EmitterConfig) {
+    let em = VfxEmitter.new(move config)
+    for i in 0..sys.emitters.len() {
+        if sys.emitters[i].config.id == em.config.id {
+            sys.emitters[i] = move em
+            return
+        }
+    }
+    sys.emitters.push(move em)
+    let j = sys.emitters.len() - 1
+    while j > 0 && sys.emitters[j].config.id < sys.emitters[j - 1].config.id {
+        sys.emitters.swap(j, j - 1)
+        j -= 1
+    }
+}
+
+/// Steps every emitter in `sys` by `dt` seconds and returns per-emitter summaries.
+pub fn VfxSystem.step_all(mut sys: VfxSystem, dt: f64) -> Vec<VfxStepSummary> {
+    let out: Vec<VfxStepSummary> = Vec.with_capacity(sys.emitters.len())
+    for em in mut sys.emitters {
+        let summary = step_emitter(mut em, dt)
+        out.push(move summary)
+    }
+    out
+}
+
+/// Computes a deterministic 64-character hex BLAKE3 digest of the entire `VfxSystem`.
+pub fn VfxSystem.state_hash(sys: VfxSystem) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + sys.emitters.len() * 256)
+    buf.push_str("cabal_vfx.system.v1")
+    buf.push_u64_le(sys.emitters.len())
+    for i in 0..sys.emitters.len() {
+        push_emitter_bytes(mut buf, sys.emitters[i])
+    }
+    let digest = std.hash.blake3(buf)
+    std.enc.hex_32(digest)
+}
+
+// Free-function API matching the cabal_vfx contract.
+
+pub fn add_emitter(mut sys: VfxSystem, move config: EmitterConfig) {
+    sys.add_emitter(move config)
+}
+
+pub fn step_all(mut sys: VfxSystem, dt: f64) -> Vec<VfxStepSummary> {
+    sys.step_all(dt)
+}
+
+pub fn state_hash(sys: VfxSystem) -> str {
+    sys.state_hash()
+}
