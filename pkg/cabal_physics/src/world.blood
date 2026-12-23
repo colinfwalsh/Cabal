@@ -1,0 +1,678 @@
+namespace cabal_physics
+
+priv const POSITIONAL_SLOP: f64 = 0.0005
+priv const POSITIONAL_PERCENT: f64 = 0.8
+priv const SLEEP_VEL_SQ_THRESHOLD: f64 = 0.0001
+priv const MAX_CELLS_PER_BODY_F64: f64 = 64.0
+priv const MAX_GRID_COORD_F64: f64 = 1_000_000_000_000_000.0
+
+/// Deterministic 3D rigid-body physics world.
+/// Bodies are stored sorted by `entity_id` to ensure bit-identical simulation,
+/// broadphase pair generation, solver order, query tie-breaking, and state hashing.
+@derive(std.Json)
+pub struct PhysicsWorld {
+    pub config: PhysicsConfig
+    pub step_count: u64
+    pub bodies: Vec<BodyState>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CellKey {
+    x: i64
+    y: i64
+    z: i64
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct BodyPair {
+    a: u64
+    b: u64
+}
+
+priv struct SolverContact {
+    idx_a: u64
+    idx_b: u64
+    contact: Contact
+    restitution: f64
+    friction: f64
+    target_sep: f64
+    accum_jn: f64
+    accum_jt: Vec3f
+}
+
+pub fn PhysicsWorld.new(config: PhysicsConfig) -> PhysicsWorld {
+    let clean_cfg = PhysicsConfig {
+        gravity: sanitize_vec3(config.gravity, Vec3f { x: 0.0, y: -9.81, z: 0.0 }),
+        solver_iterations: if config.solver_iterations == 0 { 1 } else { config.solver_iterations },
+        cell_size: if config.cell_size > 1e-6 && config.cell_size.is_finite() {
+            config.cell_size
+        } else {
+            4.0
+        },
+    }
+    PhysicsWorld {
+        config: clean_cfg,
+        step_count: 0,
+        bodies: [],
+    }
+}
+
+pub fn PhysicsWorld.default_world() -> PhysicsWorld {
+    PhysicsWorld.new(PhysicsConfig.default_config())
+}
+
+pub fn PhysicsWorld.body_count(pw: PhysicsWorld) -> u64 {
+    pw.bodies.len()
+}
+
+/// Binary searches `pw.bodies` by `entity_id`.
+/// Returns `(found, index)` where `index` is either the match or insertion slot.
+priv fn find_body_slot(pw: PhysicsWorld, entity_id: u64) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi: u64 = pw.bodies.len()
+    loop (lo: u64 = lo, hi: u64 = hi) {
+        if lo >= hi {
+            break (false, lo)
+        }
+        let mid = lo + (hi - lo) / 2
+        let cur = pw.bodies[mid].entity_id
+        if cur == entity_id {
+            break (true, mid)
+        } else if cur < entity_id {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+priv fn build_body_state(desc: BodyDesc) -> BodyState {
+    let shape = sanitize_shape(desc.shape)
+    let pos = sanitize_vec3(desc.position, Vec3f.ZERO)
+    let vel = sanitize_vec3(desc.velocity, Vec3f.ZERO)
+    let is_plane = shape is .Plane { .. }
+    let effective_kind = if is_plane { BodyKind.Static } else { desc.kind }
+    let raw_mass = sanitize_f64(desc.mass, 1.0)
+    let mass = if effective_kind is .Dynamic && raw_mass > 0.0 { raw_mass } else { 0.0 }
+    let inv_mass = if mass > 0.0 { 1.0 / mass } else { 0.0 }
+    let restitution = clamp_f64(sanitize_f64(desc.restitution, 0.0), 0.0, 1.0)
+    let friction = max_f64(sanitize_f64(desc.friction, 0.5), 0.0)
+    let linear_damping = max_f64(sanitize_f64(desc.linear_damping, 0.0), 0.0)
+    let bounds = compute_bounds(pos, shape)
+    BodyState {
+        entity_id: desc.entity_id,
+        kind: effective_kind,
+        position: pos,
+        velocity: if effective_kind is .Static { Vec3f.ZERO } else { vel },
+        mass,
+        inv_mass,
+        restitution,
+        friction,
+        linear_damping,
+        use_gravity: desc.use_gravity,
+        is_trigger: desc.is_trigger,
+        shape,
+        bounds,
+        grounded: false,
+        sleeping: false,
+        force_accum: Vec3f.ZERO,
+    }
+}
+
+pub fn PhysicsWorld.upsert_body(mut pw: PhysicsWorld, move desc: BodyDesc) {
+    let state = build_body_state(desc)
+    let (found, idx) = find_body_slot(pw, state.entity_id)
+    if found {
+        pw.bodies[idx] = state
+    } else {
+        let len = pw.bodies.len()
+        pw.bodies.push(move state)
+        // Shift new element left into sorted `entity_id` slot.
+        let i: u64 = len
+        while i > idx {
+            pw.bodies.swap(i - 1, i)
+            i -= 1
+        }
+    }
+}
+
+pub fn PhysicsWorld.remove_body(mut pw: PhysicsWorld, entity_id: u64) -> bool {
+    let (found, idx) = find_body_slot(pw, entity_id)
+    if !found {
+        return false
+    }
+    pw.bodies.try_remove(idx) is .Some(_)
+}
+
+pub fn PhysicsWorld.get_body(pw: PhysicsWorld, entity_id: u64) -> Option<BodyState> {
+    let (found, idx) = find_body_slot(pw, entity_id)
+    if found {
+        .Some(pw.bodies[idx].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn PhysicsWorld.apply_force(mut pw: PhysicsWorld, entity_id: u64, force: Vec3f) -> bool {
+    if !force.is_finite() {
+        return false
+    }
+    let (found, idx) = find_body_slot(pw, entity_id)
+    if !found {
+        return false
+    }
+    if pw.bodies[idx].inv_mass <= 0.0 {
+        return false
+    }
+    pw.bodies[idx].force_accum = pw.bodies[idx].force_accum.add(force)
+    pw.bodies[idx].sleeping = false
+    true
+}
+
+pub fn PhysicsWorld.apply_impulse(mut pw: PhysicsWorld, entity_id: u64, impulse: Vec3f) -> bool {
+    if !impulse.is_finite() {
+        return false
+    }
+    let (found, idx) = find_body_slot(pw, entity_id)
+    if !found {
+        return false
+    }
+    let inv_m = pw.bodies[idx].inv_mass
+    if inv_m <= 0.0 {
+        return false
+    }
+    pw.bodies[idx].velocity = pw.bodies[idx].velocity.add(impulse.scale(inv_m))
+    pw.bodies[idx].sleeping = false
+    true
+}
+
+pub fn PhysicsWorld.set_velocity(mut pw: PhysicsWorld, entity_id: u64, vel: Vec3f) -> bool {
+    if !vel.is_finite() {
+        return false
+    }
+    let (found, idx) = find_body_slot(pw, entity_id)
+    if !found {
+        return false
+    }
+    if pw.bodies[idx].kind is .Static {
+        return false
+    }
+    pw.bodies[idx].velocity = vel
+    if vel.length_sq() > 0.0 {
+        pw.bodies[idx].sleeping = false
+    }
+    true
+}
+
+priv fn should_pair_bodies(a: BodyState, b: BodyState) -> bool {
+    // Static-static pairs never collide or trigger.
+    if a.kind is .Static && b.kind is .Static {
+        return false
+    }
+    true
+}
+
+priv fn broadphase_pairs(pw: PhysicsWorld) -> Vec<BodyPair> {
+    let n = pw.bodies.len()
+    if n < 2 {
+        return []
+    }
+    let inv_cell = 1.0 / pw.config.cell_size
+    let planes: Vec<u64> = []
+    let bounded: Vec<u64> = []
+    let oversized: Vec<u64> = []
+    let grid: Map<CellKey, Vec<u64>> = Map.new()
+
+    for i in 0..n {
+        if pw.bodies[i].shape is .Plane { .. } {
+            planes.push(i)
+        } else {
+            bounded.push(i)
+            let b_bounds = pw.bodies[i].bounds
+            let f_min_x = std.f64.floor(b_bounds.min.x * inv_cell)
+            let f_max_x = std.f64.floor(b_bounds.max.x * inv_cell)
+            let f_min_y = std.f64.floor(b_bounds.min.y * inv_cell)
+            let f_max_y = std.f64.floor(b_bounds.max.y * inv_cell)
+            let f_min_z = std.f64.floor(b_bounds.min.z * inv_cell)
+            let f_max_z = std.f64.floor(b_bounds.max.z * inv_cell)
+
+            let span_x = f_max_x - f_min_x + 1.0
+            let span_y = f_max_y - f_min_y + 1.0
+            let span_z = f_max_z - f_min_z + 1.0
+            let out_of_range =
+                std.f64.abs(f_min_x) > MAX_GRID_COORD_F64 ||
+                std.f64.abs(f_max_x) > MAX_GRID_COORD_F64 ||
+                std.f64.abs(f_min_y) > MAX_GRID_COORD_F64 ||
+                std.f64.abs(f_max_y) > MAX_GRID_COORD_F64 ||
+                std.f64.abs(f_min_z) > MAX_GRID_COORD_F64 ||
+                std.f64.abs(f_max_z) > MAX_GRID_COORD_F64
+            let too_large =
+                out_of_range ||
+                !span_x.is_finite() || !span_y.is_finite() || !span_z.is_finite() ||
+                span_x <= 0.0 || span_y <= 0.0 || span_z <= 0.0 ||
+                span_x > MAX_CELLS_PER_BODY_F64 ||
+                span_y > MAX_CELLS_PER_BODY_F64 ||
+                span_z > MAX_CELLS_PER_BODY_F64 ||
+                span_x * span_y * span_z > MAX_CELLS_PER_BODY_F64
+
+            if too_large {
+                oversized.push(i)
+            } else {
+                let min_x = f_min_x.to_i64()
+                let max_x = f_max_x.to_i64()
+                let min_y = f_min_y.to_i64()
+                let max_y = f_max_y.to_i64()
+                let min_z = f_min_z.to_i64()
+                let max_z = f_max_z.to_i64()
+                let cx = min_x
+                while cx <= max_x {
+                    let cy = min_y
+                    while cy <= max_y {
+                        let cz = min_z
+                        while cz <= max_z {
+                            let key = CellKey { x: cx, y: cy, z: cz }
+                            grid.push_entry(key, i)
+                            cz += 1
+                        }
+                        cy += 1
+                    }
+                    cx += 1
+                }
+            }
+        }
+    }
+
+    let raw_pairs: Vec<BodyPair> = []
+
+    // 1. Cell-local candidate pairs
+    grid.for_each { _key, bucket =>
+        let blen = bucket.len()
+        if blen >= 2 {
+            for p in 0..blen {
+                let ia = bucket[p]
+                for q in (p + 1)..blen {
+                    let ib = bucket[q]
+                    if should_pair_bodies(pw.bodies[ia], pw.bodies[ib]) &&
+                        pw.bodies[ia].bounds.intersects(pw.bodies[ib].bounds) {
+                        let lo = if ia < ib { ia } else { ib }
+                        let hi = if ia < ib { ib } else { ia }
+                        raw_pairs.push(BodyPair { a: lo, b: hi })
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Oversized bounded bodies vs all bounded bodies
+    for oi in 0..oversized.len() {
+        let ia = oversized[oi]
+        for bi in 0..bounded.len() {
+            let ib = bounded[bi]
+            if ia != ib {
+                if should_pair_bodies(pw.bodies[ia], pw.bodies[ib]) &&
+                    pw.bodies[ia].bounds.intersects(pw.bodies[ib].bounds) {
+                    let lo = if ia < ib { ia } else { ib }
+                    let hi = if ia < ib { ib } else { ia }
+                    raw_pairs.push(BodyPair { a: lo, b: hi })
+                }
+            }
+        }
+    }
+
+    // 3. Infinite planes vs all non-plane bodies
+    for pi in 0..planes.len() {
+        let ia = planes[pi]
+        for bi in 0..bounded.len() {
+            let ib = bounded[bi]
+            if should_pair_bodies(pw.bodies[ia], pw.bodies[ib]) {
+                let lo = if ia < ib { ia } else { ib }
+                let hi = if ia < ib { ib } else { ia }
+                raw_pairs.push(BodyPair { a: lo, b: hi })
+            }
+        }
+    }
+
+    // Sort and deduplicate for guaranteed deterministic ordering.
+    raw_pairs.sort()
+    let unique: Vec<BodyPair> = Vec.with_capacity(raw_pairs.len())
+    for i in 0..raw_pairs.len() {
+        let cur = raw_pairs[i]
+        if i == 0 || cur != raw_pairs[i - 1] {
+            unique.push(cur)
+        }
+    }
+    unique
+}
+
+priv fn compute_energy_and_active(pw: PhysicsWorld) -> (u64, f64) {
+    let active: u64 = 0
+    let ke: f64 = 0.0
+    for i in 0..pw.bodies.len() {
+        if pw.bodies[i].kind is .Dynamic && pw.bodies[i].inv_mass > 0.0 {
+            if !pw.bodies[i].sleeping {
+                active += 1
+            }
+            ke += 0.5 * pw.bodies[i].mass * pw.bodies[i].velocity.length_sq()
+        }
+    }
+    (active, ke)
+}
+
+/// Advances the physics world by `dt` seconds using semi-implicit Euler integration,
+/// spatial-grid broadphase, narrowphase contact generation, iterative sequential impulses,
+/// Coulomb friction, and Baumgarte/slop positional projection.
+pub fn PhysicsWorld.step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
+    if !dt.is_finite() || dt <= 0.0 {
+        let (active, ke) = compute_energy_and_active(pw)
+        return StepReport {
+            contacts: [],
+            triggers: [],
+            active_dynamic_count: active,
+            total_kinetic_energy: ke,
+            step_index: pw.step_count,
+            dt: 0.0,
+        }
+    }
+
+    let n = pw.bodies.len()
+    let grav = pw.config.gravity
+
+    // 1. Semi-implicit Euler: integrate forces -> velocity, then velocity -> position.
+    for i in 0..n {
+        pw.bodies[i].grounded = false
+        let kind = pw.bodies[i].kind
+        let inv_m = pw.bodies[i].inv_mass
+        if kind is .Dynamic && inv_m > 0.0 {
+            let acc_force = pw.bodies[i].force_accum.scale(inv_m)
+            let acc = if pw.bodies[i].use_gravity {
+                acc_force.add(grav)
+            } else {
+                acc_force
+            }
+            let v = pw.bodies[i].velocity.add(acc.scale(dt))
+            let damp_k = pw.bodies[i].linear_damping
+            let v_damped = if damp_k > 0.0 {
+                v.scale(1.0 / (1.0 + damp_k * dt))
+            } else {
+                v
+            }
+            pw.bodies[i].velocity = v_damped
+            pw.bodies[i].position = pw.bodies[i].position.add(v_damped.scale(dt))
+            pw.bodies[i].force_accum = Vec3f.ZERO
+            pw.bodies[i].bounds = compute_bounds(pw.bodies[i].position, pw.bodies[i].shape)
+        } else if kind is .Kinematic {
+            pw.bodies[i].position = pw.bodies[i].position.add(pw.bodies[i].velocity.scale(dt))
+            pw.bodies[i].bounds = compute_bounds(pw.bodies[i].position, pw.bodies[i].shape)
+        }
+    }
+
+    // 2. Broadphase & narrowphase contact generation.
+    let pairs = broadphase_pairs(pw)
+    let solver_contacts: Vec<SolverContact> = []
+    let triggers: Vec<Contact> = []
+    let rest_vel_thresh = grav.length() * dt * 1.5
+
+    for p in 0..pairs.len() {
+        let pair = pairs[p]
+        if detect_contact(pw.bodies[pair.a], pw.bodies[pair.b]) is .Some(c) {
+            if c.is_trigger {
+                triggers.push(move c)
+            } else {
+                // Grounded detection: normal points A -> B, so A is pushed along -normal and B along +normal.
+                if pw.bodies[pair.a].kind is .Dynamic && c.normal.y < -0.5 {
+                    pw.bodies[pair.a].grounded = true
+                }
+                if pw.bodies[pair.b].kind is .Dynamic && c.normal.y > 0.5 {
+                    pw.bodies[pair.b].grounded = true
+                }
+
+                let e = max_f64(pw.bodies[pair.a].restitution, pw.bodies[pair.b].restitution)
+                let mu = std.f64.sqrt(pw.bodies[pair.a].friction * pw.bodies[pair.b].friction)
+                let rv_init = pw.bodies[pair.b].velocity.sub(pw.bodies[pair.a].velocity)
+                let vn_init = rv_init.dot(c.normal)
+                let target_sep = if vn_init < -rest_vel_thresh {
+                    -e * vn_init
+                } else {
+                    0.0
+                }
+                solver_contacts.push(SolverContact {
+                    idx_a: pair.a,
+                    idx_b: pair.b,
+                    contact: move c,
+                    restitution: e,
+                    friction: mu,
+                    target_sep,
+                    accum_jn: 0.0,
+                    accum_jt: Vec3f.ZERO,
+                })
+            }
+        }
+    }
+
+    // 3. Iterative Sequential Impulse Solver (normal + Coulomb friction).
+    let iters = pw.config.solver_iterations
+    let c_len = solver_contacts.len()
+    for _iter in 0..iters {
+        for ci in 0..c_len {
+            let ia = solver_contacts[ci].idx_a
+            let ib = solver_contacts[ci].idx_b
+            let inv_ma = pw.bodies[ia].inv_mass
+            let inv_mb = pw.bodies[ib].inv_mass
+            let inv_sum = inv_ma + inv_mb
+            if inv_sum <= 0.0 {
+                continue
+            }
+
+            let normal = solver_contacts[ci].contact.normal
+            let rv = pw.bodies[ib].velocity.sub(pw.bodies[ia].velocity)
+            let vn = rv.dot(normal)
+            let delta_jn = (solver_contacts[ci].target_sep - vn) / inv_sum
+            let old_jn = solver_contacts[ci].accum_jn
+            let new_jn = max_f64(old_jn + delta_jn, 0.0)
+            let apply_jn = new_jn - old_jn
+            solver_contacts[ci].accum_jn = new_jn
+
+            if apply_jn != 0.0 {
+                let imp_n = normal.scale(apply_jn)
+                if inv_ma > 0.0 {
+                    pw.bodies[ia].velocity = pw.bodies[ia].velocity.sub(imp_n.scale(inv_ma))
+                }
+                if inv_mb > 0.0 {
+                    pw.bodies[ib].velocity = pw.bodies[ib].velocity.add(imp_n.scale(inv_mb))
+                }
+            }
+
+            // Coulomb friction along tangential relative velocity.
+            let mu = solver_contacts[ci].friction
+            if mu > 0.0 && new_jn > 0.0 {
+                let rv2 = pw.bodies[ib].velocity.sub(pw.bodies[ia].velocity)
+                let vn2 = rv2.dot(normal)
+                let vt = rv2.sub(normal.scale(vn2))
+                let vt_len = vt.length()
+                if vt_len > 1e-12 {
+                    let tangent = vt.scale(1.0 / vt_len)
+                    let delta_jt = -vt_len / inv_sum
+                    let old_jt = solver_contacts[ci].accum_jt
+                    let cand_jt = old_jt.add(tangent.scale(delta_jt))
+                    let max_jt = mu * new_jn
+                    let cand_len = cand_jt.length()
+                    let clamped_jt = if cand_len > max_jt && cand_len > 1e-12 {
+                        cand_jt.scale(max_jt / cand_len)
+                    } else {
+                        cand_jt
+                    }
+                    let apply_jt = clamped_jt.sub(old_jt)
+                    solver_contacts[ci].accum_jt = clamped_jt
+                    if inv_ma > 0.0 {
+                        pw.bodies[ia].velocity = pw.bodies[ia].velocity.sub(apply_jt.scale(inv_ma))
+                    }
+                    if inv_mb > 0.0 {
+                        pw.bodies[ib].velocity = pw.bodies[ib].velocity.add(apply_jt.scale(inv_mb))
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Positional Baumgarte/slop projection to prevent sinking.
+    for ci in 0..c_len {
+        let ia = solver_contacts[ci].idx_a
+        let ib = solver_contacts[ci].idx_b
+        let inv_ma = pw.bodies[ia].inv_mass
+        let inv_mb = pw.bodies[ib].inv_mass
+        let inv_sum = inv_ma + inv_mb
+        if inv_sum <= 0.0 {
+            continue
+        }
+        let pen_err = max_f64(solver_contacts[ci].contact.penetration - POSITIONAL_SLOP, 0.0)
+        if pen_err > 0.0 {
+            let corr = (pen_err * POSITIONAL_PERCENT) / inv_sum
+            let push = solver_contacts[ci].contact.normal.scale(corr)
+            if inv_ma > 0.0 {
+                pw.bodies[ia].position = pw.bodies[ia].position.sub(push.scale(inv_ma))
+                pw.bodies[ia].bounds = compute_bounds(pw.bodies[ia].position, pw.bodies[ia].shape)
+            }
+            if inv_mb > 0.0 {
+                pw.bodies[ib].position = pw.bodies[ib].position.add(push.scale(inv_mb))
+                pw.bodies[ib].bounds = compute_bounds(pw.bodies[ib].position, pw.bodies[ib].shape)
+            }
+        }
+    }
+
+    // 5. Finalize contacts, sleeping flags, and energy report.
+    let contacts: Vec<Contact> = Vec.with_capacity(c_len)
+    for ci in 0..c_len {
+        let c = Contact {
+            entity_a: solver_contacts[ci].contact.entity_a,
+            entity_b: solver_contacts[ci].contact.entity_b,
+            point: solver_contacts[ci].contact.point,
+            normal: solver_contacts[ci].contact.normal,
+            penetration: solver_contacts[ci].contact.penetration,
+            impulse: solver_contacts[ci].accum_jn,
+            is_trigger: false,
+        }
+        contacts.push(move c)
+    }
+
+    for i in 0..n {
+        if pw.bodies[i].kind is .Dynamic && pw.bodies[i].inv_mass > 0.0 {
+            let v_sq = pw.bodies[i].velocity.length_sq()
+            pw.bodies[i].sleeping = pw.bodies[i].grounded && v_sq < SLEEP_VEL_SQ_THRESHOLD
+        } else {
+            pw.bodies[i].sleeping = true
+        }
+    }
+
+    pw.step_count += 1
+    let (active, ke) = compute_energy_and_active(pw)
+    StepReport {
+        contacts,
+        triggers,
+        active_dynamic_count: active,
+        total_kinetic_energy: ke,
+        step_index: pw.step_count,
+        dt,
+    }
+}
+
+priv fn push_f64_le(mut buf: std.bytes.Bytes, x: f64) {
+    buf.push_u64_le(x.to_bits())
+}
+
+priv fn push_vec3_le(mut buf: std.bytes.Bytes, v: Vec3f) {
+    push_f64_le(mut buf, v.x)
+    push_f64_le(mut buf, v.y)
+    push_f64_le(mut buf, v.z)
+}
+
+/// Computes a deterministic 64-character hex BLAKE3 hash of the entire physics world state.
+pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + pw.bodies.len() * 192)
+    buf.push_str("cabal_physics.v1")
+    push_vec3_le(mut buf, pw.config.gravity)
+    buf.push_u32_le(pw.config.solver_iterations)
+    push_f64_le(mut buf, pw.config.cell_size)
+    buf.push_u64_le(pw.step_count)
+    buf.push_u64_le(pw.bodies.len())
+
+    for i in 0..pw.bodies.len() {
+        buf.push_u64_le(pw.bodies[i].entity_id)
+        let kind_tag: u8 = match pw.bodies[i].kind {
+            .Dynamic => 0,
+            .Static => 1,
+            .Kinematic => 2,
+        }
+        buf.push_byte(kind_tag)
+        push_vec3_le(mut buf, pw.bodies[i].position)
+        push_vec3_le(mut buf, pw.bodies[i].velocity)
+        push_f64_le(mut buf, pw.bodies[i].mass)
+        push_f64_le(mut buf, pw.bodies[i].inv_mass)
+        push_f64_le(mut buf, pw.bodies[i].restitution)
+        push_f64_le(mut buf, pw.bodies[i].friction)
+        push_f64_le(mut buf, pw.bodies[i].linear_damping)
+        let flags: u8 =
+            (if pw.bodies[i].use_gravity { 1u8 } else { 0u8 }) |
+            (if pw.bodies[i].is_trigger { 2u8 } else { 0u8 }) |
+            (if pw.bodies[i].grounded { 4u8 } else { 0u8 }) |
+            (if pw.bodies[i].sleeping { 8u8 } else { 0u8 })
+        buf.push_byte(flags)
+        match pw.bodies[i].shape {
+            .Sphere { radius } => {
+                buf.push_byte(0u8)
+                push_f64_le(mut buf, radius)
+            }
+            .Box { half_extents } => {
+                buf.push_byte(1u8)
+                push_vec3_le(mut buf, half_extents)
+            }
+            .Plane { normal, offset } => {
+                buf.push_byte(2u8)
+                push_vec3_le(mut buf, normal)
+                push_f64_le(mut buf, offset)
+            }
+            .Capsule { radius, half_height } => {
+                buf.push_byte(3u8)
+                push_f64_le(mut buf, radius)
+                push_f64_le(mut buf, half_height)
+            }
+        }
+        push_vec3_le(mut buf, pw.bodies[i].force_accum)
+    }
+
+    let digest = std.hash.blake3(buf)
+    std.enc.hex_32(digest)
+}
+
+// Free-function API matching the cabal_physics contract.
+
+pub fn upsert_body(mut pw: PhysicsWorld, move desc: BodyDesc) {
+    pw.upsert_body(move desc)
+}
+
+pub fn remove_body(mut pw: PhysicsWorld, entity_id: u64) -> bool {
+    pw.remove_body(entity_id)
+}
+
+pub fn get_body(pw: PhysicsWorld, entity_id: u64) -> Option<BodyState> {
+    pw.get_body(entity_id)
+}
+
+pub fn apply_force(mut pw: PhysicsWorld, entity_id: u64, force: Vec3f) -> bool {
+    pw.apply_force(entity_id, force)
+}
+
+pub fn apply_impulse(mut pw: PhysicsWorld, entity_id: u64, impulse: Vec3f) -> bool {
+    pw.apply_impulse(entity_id, impulse)
+}
+
+pub fn set_velocity(mut pw: PhysicsWorld, entity_id: u64, vel: Vec3f) -> bool {
+    pw.set_velocity(entity_id, vel)
+}
+
+pub fn step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
+    pw.step(dt)
+}
+
+pub fn state_hash(pw: PhysicsWorld) -> str {
+    pw.state_hash()
+}
