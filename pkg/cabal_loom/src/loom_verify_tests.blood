@@ -1,0 +1,462 @@
+namespace cabal_loom
+
+priv fn draw_region(mut t: std.Tape) -> ScopeRegion {
+    let kind = t.pick(5)
+    if kind == 0 {
+        let x0 = t.int_span(-40, 40).to_f64()
+        let y0 = t.int_span(-40, 40).to_f64()
+        let z0 = t.int_span(-40, 40).to_f64()
+        let dx = t.uint_span(2, 40).to_f64()
+        let dy = t.uint_span(2, 40).to_f64()
+        let dz = t.uint_span(2, 40).to_f64()
+        ScopeRegion.SpatialBox {
+            min_x: x0,
+            min_y: y0,
+            min_z: z0,
+            max_x: x0 + dx,
+            max_y: y0 + dy,
+            max_z: z0 + dz,
+        }
+    } else if kind == 1 {
+        ScopeRegion.EntitySubtree { root_id: t.uint_span(1, 8) }
+    } else if kind == 2 {
+        let sub = t.pick(5)
+        let name = if sub == 0 {
+            "physics"
+        } else if sub == 1 {
+            "render"
+        } else if sub == 2 {
+            "audio"
+        } else if sub == 3 {
+            "ecs"
+        } else {
+            "assets"
+        }
+        ScopeRegion.Subsystem { name }
+    } else if kind == 3 {
+        let p = t.pick(5)
+        let prefix = if p == 0 {
+            "pkg/a/"
+        } else if p == 1 {
+            "pkg/a/sub/"
+        } else if p == 2 {
+            "pkg/b/"
+        } else if p == 3 {
+            "pkg/ab/"
+        } else {
+            "pkg/"
+        }
+        ScopeRegion.PathPrefix { prefix }
+    } else {
+        ScopeRegion.Global
+    }
+}
+
+priv fn agent_name_for(idx: u64) -> str {
+    if idx == 0 {
+        "a0"
+    } else if idx == 1 {
+        "a1"
+    } else if idx == 2 {
+        "a2"
+    } else {
+        "a3"
+    }
+}
+
+priv fn leases_are_mutually_exclusive(mesh: LoomMesh) -> bool {
+    for i in 0..mesh.membranes.len() {
+        for j in (i + 1)..mesh.membranes.len() {
+            for ra in mesh.membranes[i].own_set {
+                for rb in mesh.membranes[j].own_set {
+                    if regions_intersect(ra, rb) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn all_work_ids_unique(mesh: LoomMesh) -> bool {
+    let seen: Vec<str> = []
+    for f in mesh.frontiers {
+        for item in f.items {
+            if seen.contains(item.id) {
+                return false
+            }
+            seen.push(item.id.clone())
+        }
+    }
+    true
+}
+
+test "verify: lease mutual exclusion under arbitrary claim release and cleave sequences" {
+    verify.property(
+        verify.TrialOptions { trials: 150, name: "loom_lease_mutual_exclusion" },
+    ) { mut t =>
+        let mesh = LoomMesh.new()
+        for a in 0u64..4 {
+            let rate = t.uint_span(10, 200)
+            let _ = try register_agent(mut mesh, agent_name_for(a), ["general", "spatial"], rate)
+        }
+        let steps = t.uint_span(5, 28)
+        let ok = loop (step: u64 = 0) {
+            if step >= steps {
+                break true
+            }
+            let op = t.pick(6)
+            let who = agent_name_for(t.pick(4))
+            if op == 0 {
+                let reg = draw_region(mut t)
+                let _ = try claim_lease(mut mesh, who, reg)
+            } else if op == 1 {
+                if get_membrane(mesh, who) is .Some(m) && !m.own_set.is_empty() {
+                    let pick_i = t.pick(m.own_set.len())
+                    release_lease(mut mesh, who, m.own_set[pick_i])
+                }
+            } else if op == 2 {
+                let reg = draw_region(mut t)
+                let w = t.uint_span(2, 60)
+                let splittable = t.bool()
+                let _ = try enqueue_work(
+                    mut mesh,
+                    who,
+                    WorkItem {
+                        id: "item_${step}",
+                        scope: reg,
+                        weight: w,
+                        capability_tag: "spatial",
+                        splittable,
+                    },
+                )
+            } else if op == 3 {
+                let budget = t.uint_span(1, 80)
+                let _ = submit_split_bid(mut mesh, who, budget)
+            } else if op == 4 {
+                let lo = t.uint_span(0, 400)
+                let hi = lo + t.uint_span(50, 800)
+                let _ = rebalance_all(mut mesh, lo, hi)
+            } else {
+                // Complete first work item if agent has any.
+                if find_frontier_index(mesh, who) is .Some(f_idx) {
+                    if !mesh.frontiers[f_idx].items.is_empty() {
+                        let id = mesh.frontiers[f_idx].items[0].id.clone()
+                        let _ = try complete_work(mut mesh, who, id)
+                    }
+                }
+            }
+            if !leases_are_mutually_exclusive(mesh) {
+                break false
+            }
+            continue(step + 1)
+        }
+        ok
+    }
+}
+
+test "verify: exact work-weight conservation across enqueue complete split-bid and rebalance" {
+    verify.property(
+        verify.TrialOptions { trials: 150, name: "loom_work_conservation" },
+    ) { mut t =>
+        let mesh = LoomMesh.new()
+        for a in 0u64..4 {
+            let rate = t.uint_span(25, 250)
+            let _ = try register_agent(mut mesh, agent_name_for(a), ["general", "spatial"], rate)
+        }
+        let total_enqueued: u64 = 0
+        let total_completed: u64 = 0
+        let steps = t.uint_span(8, 32)
+        let ok = loop (step: u64 = 0) {
+            if step >= steps {
+                break true
+            }
+            let op = t.pick(5)
+            let who = agent_name_for(t.pick(4))
+            if op <= 1 {
+                // Enqueue either a disjoint spatial box or distinct subsystem work item.
+                let use_box = t.bool()
+                let reg = if use_box {
+                    let base = (step * 20).to_f64()
+                    ScopeRegion.SpatialBox {
+                        min_x: base,
+                        min_y: 0.0,
+                        min_z: 0.0,
+                        max_x: base + 16.0,
+                        max_y: 16.0,
+                        max_z: 16.0,
+                    }
+                } else {
+                    ScopeRegion.Subsystem { name: "sub_${step}" }
+                }
+                let w = t.uint_span(1, 120)
+                let splittable = use_box && t.bool()
+                let added = (try enqueue_work(
+                    mut mesh,
+                    who,
+                    WorkItem {
+                        id: "w_${step}",
+                        scope: reg,
+                        weight: w,
+                        capability_tag: "spatial",
+                        splittable,
+                    },
+                )).is_ok()
+                if added {
+                    total_enqueued += w
+                }
+            } else if op == 2 {
+                if find_frontier_index(mesh, who) is .Some(f_idx) {
+                    let n = mesh.frontiers[f_idx].items.len()
+                    if n > 0 {
+                        let pick_i = t.pick(n)
+                        let id = mesh.frontiers[f_idx].items[pick_i].id.clone()
+                        let done = (try complete_work(mut mesh, who, id)).ok() ?? 0
+                        total_completed += done
+                    }
+                }
+            } else if op == 3 {
+                let budget = t.uint_span(1, 200)
+                let _ = submit_split_bid(mut mesh, who, budget)
+            } else {
+                let lo = t.uint_span(0, 300)
+                let hi = lo + t.uint_span(10, 600)
+                let _ = rebalance_all(mut mesh, lo, hi)
+            }
+
+            let rem = total_remaining_weight(mesh)
+            let sum_agents = agent_remaining_weight(mesh, "a0")
+                + agent_remaining_weight(mesh, "a1")
+                + agent_remaining_weight(mesh, "a2")
+                + agent_remaining_weight(mesh, "a3")
+            if rem != sum_agents {
+                break false
+            }
+            if total_completed != mesh.completed_weight {
+                break false
+            }
+            if rem + total_completed != total_enqueued {
+                break false
+            }
+            if !all_work_ids_unique(mesh) || !leases_are_mutually_exclusive(mesh) {
+                break false
+            }
+            continue(step + 1)
+        }
+        ok
+    }
+}
+
+test "verify: spatial box split disjointness and exact coverage" {
+    verify.property(
+        verify.TrialOptions { trials: 200, name: "loom_spatial_split_partition" },
+    ) { mut t =>
+        let x0 = t.int_span(-500, 500).to_f64()
+        let y0 = t.int_span(-500, 500).to_f64()
+        let z0 = t.int_span(-500, 500).to_f64()
+        let dx = t.uint_span(2, 400).to_f64()
+        let dy = t.uint_span(2, 400).to_f64()
+        let dz = t.uint_span(2, 400).to_f64()
+        let b = ScopeRegion.SpatialBox {
+            min_x: x0,
+            min_y: y0,
+            min_z: z0,
+            max_x: x0 + dx,
+            max_y: y0 + dy,
+            max_z: z0 + dz,
+        }
+        let .Some(pair) = split_spatial_box(b) else {
+            return false
+        }
+        if regions_intersect(pair.left, pair.right) {
+            return false
+        }
+        if !region_contains(b, pair.left) || !region_contains(b, pair.right) {
+            return false
+        }
+        // Volume must match exactly (integer-grid coordinates split cleanly by 0.5).
+        let v_orig = spatial_box_volume(b)
+        let v_sum = spatial_box_volume(pair.left) + spatial_box_volume(pair.right)
+        if std.f64.abs(v_orig - v_sum) > 1e-6 {
+            return false
+        }
+        // Every sampled point in [min, max) must fall into left XOR right.
+        let pts_ok = loop (p: u64 = 0) {
+            if p >= 12 {
+                break true
+            }
+            let fx = (t.uint_span(0, 999).to_f64()) / 1000.0
+            let fy = (t.uint_span(0, 999).to_f64()) / 1000.0
+            let fz = (t.uint_span(0, 999).to_f64()) / 1000.0
+            let px = x0 + dx * fx
+            let py = y0 + dy * fy
+            let pz = z0 + dz * fz
+            let pt = ScopeRegion.SpatialBox {
+                min_x: px,
+                min_y: py,
+                min_z: pz,
+                max_x: px,
+                max_y: py,
+                max_z: pz,
+            }
+            let in_l = regions_intersect(pair.left, pt)
+            let in_r = regions_intersect(pair.right, pt)
+            if in_l == in_r {
+                break false
+            }
+            continue(p + 1)
+        }
+        if !pts_ok {
+            return false
+        }
+        // Second-level recursive split must keep all 4 quadrants pairwise disjoint.
+        if split_spatial_box(pair.left) is .Some(pl) && split_spatial_box(pair.right) is .Some(pr) {
+            let quads = [pl.left, pl.right, pr.left, pr.right]
+            for i in 0..quads.len() {
+                if !region_contains(b, quads[i]) {
+                    return false
+                }
+                for j in (i + 1)..quads.len() {
+                    if regions_intersect(quads[i], quads[j]) {
+                        return false
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+test "verify: zero-leakage interest-filtered routing soundness" {
+    verify.property(
+        verify.TrialOptions { trials: 150, name: "loom_zero_leakage_routing" },
+    ) { mut t =>
+        let mesh = LoomMesh.new()
+        for a in 0u64..4 {
+            let _ = try register_agent(mut mesh, agent_name_for(a), ["general"], 100)
+        }
+        // Populate random leases and watches.
+        let setup_ops = t.uint_span(4, 16)
+        for _ in 0..setup_ops {
+            let who = agent_name_for(t.pick(4))
+            let reg = draw_region(mut t)
+            if t.bool() {
+                let _ = try claim_lease(mut mesh, who, reg)
+            } else {
+                add_watch(mut mesh, who, reg)
+            }
+        }
+        // Drain setup LeaseEvent / ConflictPulse traffic.
+        for a in 0u64..4 {
+            let _ = poll_inbox(mut mesh, agent_name_for(a))
+        }
+
+        // Publish arbitrary envelopes and verify exact zero-leakage delivery.
+        let pubs = t.uint_span(3, 12)
+        let ok = loop (p: u64 = 0) {
+            if p >= pubs {
+                break true
+            }
+            let sender = agent_name_for(t.pick(4))
+            let coord = draw_region(mut t)
+            let env_id = publish(
+                mut mesh,
+                sender,
+                coord,
+                MessageKind.Directive,
+                "h_${p}",
+                "{}",
+            )
+            let round_ok = loop (a: u64 = 0) {
+                if a >= 4 {
+                    break true
+                }
+                let name = agent_name_for(a)
+                let msgs = poll_inbox(mut mesh, name)
+                let should_receive = if name == sender {
+                    false
+                } else if get_membrane(mesh, name) is .Some(m) {
+                    region_list_intersects(m.own_set, coord)
+                        || region_list_intersects(m.watch_set, coord)
+                } else {
+                    false
+                }
+                if should_receive {
+                    if msgs.len() != 1 || msgs[0].id != env_id || msgs[0].target is .Some(_) {
+                        break false
+                    }
+                } else {
+                    if !msgs.is_empty() {
+                        break false
+                    }
+                }
+                continue(a + 1)
+            }
+            if !round_ok {
+                break false
+            }
+            continue(p + 1)
+        }
+        ok
+    }
+}
+
+test "verify: monotonic capsule versioning and duplicate suppression" {
+    verify.property(
+        verify.TrialOptions { trials: 100, name: "loom_monotonic_capsules" },
+    ) { mut t =>
+        let mesh = LoomMesh.new()
+        let _ = try register_agent(mut mesh, "prod", ["ecs"], 100)
+        let _ = try register_agent(mut mesh, "watch", ["render"], 100)
+        let _ = try register_agent(mut mesh, "other", ["audio"], 100)
+
+        let scope = ScopeRegion.Subsystem { name: "ecs" }
+        add_watch(mut mesh, "watch", scope)
+        add_watch(mut mesh, "other", ScopeRegion.Subsystem { name: "audio" })
+
+        let prev_hash: str = ""
+        let expected_ver: u64 = 0
+        let steps = t.uint_span(4, 20)
+        let ok = loop (s: u64 = 0) {
+            if s >= steps {
+                break true
+            }
+            let h_pick = t.pick(4)
+            let hash = "h_${h_pick}"
+            let published = publish_capsule(
+                mut mesh,
+                BoundaryCapsule {
+                    producer: "prod",
+                    scope: scope.clone(),
+                    version: 1,
+                    contract_hash: hash.clone(),
+                    exports: ["sym_${s}"],
+                    invariants: ["inv"],
+                },
+            )
+            let watch_msgs = poll_inbox(mut mesh, "watch")
+            let other_msgs = poll_inbox(mut mesh, "other")
+            if !other_msgs.is_empty() {
+                break false
+            }
+            if expected_ver > 0 && hash == prev_hash {
+                if published || !watch_msgs.is_empty() {
+                    break false
+                }
+            } else {
+                expected_ver += 1
+                prev_hash = hash
+                if !published || watch_msgs.len() != 1 {
+                    break false
+                }
+                let caps = get_capsules_for(mesh, "watch")
+                if caps.len() != 1 || caps[0].version != expected_ver {
+                    break false
+                }
+            }
+            continue(s + 1)
+        }
+        ok
+    }
+}

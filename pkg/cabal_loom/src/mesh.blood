@@ -1,0 +1,383 @@
+namespace cabal_loom
+
+priv fn find_membrane_index(mesh: LoomMesh, agent: str) -> Option<u64> {
+    for i in 0..mesh.membranes.len() {
+        if mesh.membranes[i].agent == agent {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_inbox_index(mesh: LoomMesh, agent: str) -> Option<u64> {
+    for i in 0..mesh.inboxes.len() {
+        if mesh.inboxes[i].agent == agent {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_frontier_index(mesh: LoomMesh, agent: str) -> Option<u64> {
+    for i in 0..mesh.frontiers.len() {
+        if mesh.frontiers[i].agent == agent {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn region_list_intersects(regions: Vec<ScopeRegion>, coord: ScopeRegion) -> bool {
+    for r in regions {
+        if regions_intersect(r, coord) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn region_list_contains_exact(regions: Vec<ScopeRegion>, target: ScopeRegion) -> bool {
+    for r in regions {
+        if r == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_watch_internal(mut mesh: LoomMesh, agent_idx: u64, scope: ScopeRegion) {
+    if !is_valid_region(scope) {
+        return
+    }
+    if !region_list_contains_exact(mesh.membranes[agent_idx].watch_set, scope) {
+        mesh.membranes[agent_idx].watch_set.push(scope.clone())
+    }
+}
+
+priv fn deliver_to_agent(mut mesh: LoomMesh, target: str, move env: Envelope) {
+    if find_inbox_index(mesh, target) is .Some(idx) {
+        mesh.inboxes[idx].messages.push(move env)
+    }
+}
+
+priv fn alloc_envelope_id(mut mesh: LoomMesh) -> u64 {
+    let id = mesh.next_envelope_id
+    mesh.next_envelope_id += 1
+    id
+}
+
+/// Registers an active agent with an empty `ScopeMembrane`, inbox, and frontier.
+pub fn register_agent(
+    mut mesh: LoomMesh,
+    agent: str,
+    move capabilities: Vec<str>,
+    throughput_rate: u64,
+) fails { LoomError } {
+    if find_membrane_index(mesh, agent) is .Some(_) {
+        fail LoomError.AgentAlreadyRegistered { agent: agent.clone() }
+    }
+    let effective_rate = if throughput_rate == 0 { 1 } else { throughput_rate }
+    mesh.membranes.push(ScopeMembrane {
+        agent: agent.clone(),
+        own_set: [],
+        watch_set: [],
+        capabilities: move capabilities,
+        throughput_rate: effective_rate,
+    })
+    mesh.inboxes.push(AgentInbox { agent: agent.clone(), messages: [] })
+    mesh.frontiers.push(AgentFrontier { agent: agent.clone(), items: [] })
+}
+
+/// Removes an agent along with its membrane, leases, inbox, and frontier.
+/// Returns `true` if the agent existed and was removed.
+pub fn unregister_agent(mut mesh: LoomMesh, agent: str) -> bool {
+    let .Some(m_idx) = find_membrane_index(mesh, agent) else {
+        return false
+    }
+    let _ = mesh.membranes.try_remove(m_idx)
+    if find_inbox_index(mesh, agent) is .Some(i_idx) {
+        let _ = mesh.inboxes.try_remove(i_idx)
+    }
+    if find_frontier_index(mesh, agent) is .Some(f_idx) {
+        let _ = mesh.frontiers.try_remove(f_idx)
+    }
+    mesh.epoch += 1
+    true
+}
+
+/// Returns a cloned snapshot of an agent's current `ScopeMembrane`.
+pub fn get_membrane(mesh: LoomMesh, agent: str) -> Option<ScopeMembrane> {
+    let .Some(idx) = find_membrane_index(mesh, agent) else {
+        return .None
+    }
+    .Some(mesh.membranes[idx].clone())
+}
+
+/// Claims an exclusive write lease on `scope` for `agent`.
+///
+/// Enforces strict mutual exclusion: if any other active agent owns an
+/// intersecting region, automatically emits a `ConflictPulse` envelope routed
+/// ONLY to `agent` and the conflicting holder, then fails with
+/// `LoomError.LeaseConflict`.
+pub fn claim_lease(
+    mut mesh: LoomMesh,
+    agent: str,
+    scope: ScopeRegion,
+) -> LeaseReceipt fails { LoomError } {
+    if !is_valid_region(scope) {
+        fail LoomError.InvalidScope { detail: "invalid or non-finite scope region" }
+    }
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        fail LoomError.AgentNotFound { agent: agent.clone() }
+    }
+    for i in 0..mesh.membranes.len() {
+        if i == agent_idx {
+            continue
+        }
+        for r in mesh.membranes[i].own_set {
+            if regions_intersect(r, scope) {
+                let holder = mesh.membranes[i].agent.clone()
+                let conflicting_lease = r.clone()
+                mesh.epoch += 1
+                let conflict_payload = std.json.encode(ConflictDetail {
+                    requester: agent.clone(),
+                    holder: holder.clone(),
+                    requested: scope.clone(),
+                    conflicting_lease,
+                    remediation: "request sub-lease, widen watch_set, or rebase after handoff",
+                })
+                let _ = send_direct(
+                    mut mesh,
+                    agent,
+                    agent,
+                    scope,
+                    MessageKind.ConflictPulse,
+                    "",
+                    conflict_payload,
+                )
+                let _ = send_direct(
+                    mut mesh,
+                    agent,
+                    holder,
+                    scope,
+                    MessageKind.ConflictPulse,
+                    "",
+                    conflict_payload,
+                )
+                fail LoomError.LeaseConflict { holder, requested: scope.clone() }
+            }
+        }
+    }
+    if !region_list_contains_exact(mesh.membranes[agent_idx].own_set, scope) {
+        mesh.membranes[agent_idx].own_set.push(scope.clone())
+    }
+    mesh.epoch += 1
+    let epoch = mesh.epoch
+    let event_payload = std.json.encode(LeaseEventPayload {
+        action: "claimed",
+        agent: agent.clone(),
+        scope: scope.clone(),
+        epoch,
+    })
+    let _ = publish(mut mesh, agent, scope, MessageKind.LeaseEvent, "", event_payload)
+    LeaseReceipt { agent: agent.clone(), scope: scope.clone(), epoch }
+}
+
+/// Releases an exact leased region from `agent`'s `own_set` and notifies
+/// matching watchers via a `LeaseEvent` envelope.
+pub fn release_lease(mut mesh: LoomMesh, agent: str, scope: ScopeRegion) {
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        return
+    }
+    let removed = loop (i: u64 = 0) {
+        if i >= mesh.membranes[agent_idx].own_set.len() {
+            break false
+        }
+        if mesh.membranes[agent_idx].own_set[i] == scope {
+            let _ = mesh.membranes[agent_idx].own_set.try_remove(i)
+            break true
+        }
+        continue(i + 1)
+    }
+    if removed {
+        mesh.epoch += 1
+        let epoch = mesh.epoch
+        let event_payload = std.json.encode(LeaseEventPayload {
+            action: "released",
+            agent: agent.clone(),
+            scope: scope.clone(),
+            epoch,
+        })
+        let _ = publish(mut mesh, agent, scope, MessageKind.LeaseEvent, "", event_payload)
+    }
+}
+
+/// Adds a read-only watch region to `agent`'s `watch_set`.
+pub fn add_watch(mut mesh: LoomMesh, agent: str, scope: ScopeRegion) {
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        return
+    }
+    add_watch_internal(mut mesh, agent_idx, scope)
+}
+
+/// Returns `true` if `target` is completely contained within at least one
+/// region in `agent`'s `own_set`.
+pub fn authorize_write(mesh: LoomMesh, agent: str, target: ScopeRegion) -> bool {
+    if !is_valid_region(target) {
+        return false
+    }
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        return false
+    }
+    for owned in mesh.membranes[agent_idx].own_set {
+        if region_contains(owned, target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Publishes an interest-filtered envelope at `coord`.
+///
+/// Zero-Broadcast Guarantee: delivers ONLY to active agents `B != sender`
+/// where `coord` intersects `B.own_set` OR `B.watch_set`.
+pub fn publish(
+    mut mesh: LoomMesh,
+    sender: str,
+    coord: ScopeRegion,
+    kind: MessageKind,
+    contract_hash: str,
+    payload_json: str,
+) -> u64 {
+    let id = alloc_envelope_id(mut mesh)
+    let epoch = mesh.epoch
+    if !is_valid_region(coord) {
+        return id
+    }
+    for i in 0..mesh.membranes.len() {
+        if mesh.membranes[i].agent == sender {
+            continue
+        }
+        let interested = region_list_intersects(mesh.membranes[i].own_set, coord)
+            || region_list_intersects(mesh.membranes[i].watch_set, coord)
+        if interested {
+            let recipient = mesh.membranes[i].agent.clone()
+            let env = Envelope {
+                id,
+                epoch,
+                sender: sender.clone(),
+                target: .None,
+                coord: coord.clone(),
+                kind,
+                contract_hash: contract_hash.clone(),
+                payload_json: payload_json.clone(),
+            }
+            deliver_to_agent(mut mesh, recipient, move env)
+        }
+    }
+    id
+}
+
+/// Sends a directly targeted envelope exclusively to `target`.
+pub fn send_direct(
+    mut mesh: LoomMesh,
+    sender: str,
+    target: str,
+    coord: ScopeRegion,
+    kind: MessageKind,
+    contract_hash: str,
+    payload_json: str,
+) -> u64 {
+    let id = alloc_envelope_id(mut mesh)
+    let epoch = mesh.epoch
+    let env = Envelope {
+        id,
+        epoch,
+        sender: sender.clone(),
+        target: .Some(target.clone()),
+        coord: coord.clone(),
+        kind,
+        contract_hash: contract_hash.clone(),
+        payload_json: payload_json.clone(),
+    }
+    deliver_to_agent(mut mesh, target, move env)
+    id
+}
+
+/// Drains and returns all pending envelopes from `agent`'s inbox in FIFO order.
+pub fn poll_inbox(mut mesh: LoomMesh, agent: str) -> Vec<Envelope> {
+    let .Some(idx) = find_inbox_index(mesh, agent) else {
+        return []
+    }
+    std.mem.replace(mut mesh.inboxes[idx].messages, [])
+}
+
+/// Stores or updates the latest `BoundaryCapsule` for `(capsule.producer, capsule.scope)`.
+///
+/// Suppresses duplicate delivery and returns `false` if an existing capsule for
+/// the same `(producer, scope)` already carries an identical `contract_hash`.
+/// Otherwise increments the monotonic version, routes a `MessageKind.BoundaryCapsule`
+/// envelope only to matching watchers/owners (`!= producer`), and returns `true`.
+pub fn publish_capsule(mut mesh: LoomMesh, move capsule: BoundaryCapsule) -> bool {
+    if !is_valid_region(capsule.scope) {
+        return false
+    }
+    let existing_idx = loop (i: u64 = 0) {
+        if i >= mesh.capsules.len() {
+            break Option<u64>.None
+        }
+        if mesh.capsules[i].producer == capsule.producer && mesh.capsules[i].scope == capsule.scope {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+    let next_version = match existing_idx {
+        .Some(idx) => {
+            if mesh.capsules[idx].contract_hash == capsule.contract_hash {
+                return false
+            }
+            mesh.capsules[idx].version + 1
+        },
+        .None => if capsule.version == 0 { 1 } else { capsule.version },
+    }
+    let stored = BoundaryCapsule {
+        producer: capsule.producer.clone(),
+        scope: capsule.scope.clone(),
+        version: next_version,
+        contract_hash: capsule.contract_hash.clone(),
+        exports: capsule.exports.clone(),
+        invariants: capsule.invariants.clone(),
+    }
+    let payload_json = std.json.encode(stored)
+    let producer = stored.producer.clone()
+    let scope = stored.scope.clone()
+    let hash = stored.contract_hash.clone()
+    match existing_idx {
+        .Some(idx) => {
+            let _ = std.mem.replace(mut mesh.capsules[idx], move stored)
+        },
+        .None => {
+            mesh.capsules.push(move stored)
+        },
+    }
+    mesh.epoch += 1
+    let _ = publish(mut mesh, producer, scope, MessageKind.BoundaryCapsule, hash, payload_json)
+    true
+}
+
+/// Returns all stored `BoundaryCapsule`s whose scope intersects `agent`'s
+/// `watch_set` or `own_set`.
+pub fn get_capsules_for(mesh: LoomMesh, agent: str) -> Vec<BoundaryCapsule> {
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        return []
+    }
+    let out: Vec<BoundaryCapsule> = []
+    for cap in mesh.capsules {
+        let interested = region_list_intersects(mesh.membranes[agent_idx].watch_set, cap.scope)
+            || region_list_intersects(mesh.membranes[agent_idx].own_set, cap.scope)
+        if interested {
+            out.push(cap.clone())
+        }
+    }
+    out
+}

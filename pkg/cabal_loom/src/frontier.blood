@@ -1,0 +1,673 @@
+namespace cabal_loom
+
+priv fn capability_matches(item_tag: str, bidder_caps: Vec<str>) -> bool {
+    if item_tag == "" || item_tag == "general" {
+        return true
+    }
+    for cap in bidder_caps {
+        if cap == item_tag || cap == "general" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn work_item_id_exists(mesh: LoomMesh, item_id: str) -> bool {
+    for f in mesh.frontiers {
+        for item in f.items {
+            if item.id == item_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn frontier_weight_at(mesh: LoomMesh, idx: u64) -> u64 {
+    let total: u64 = 0
+    for item in mesh.frontiers[idx].items {
+        total += item.weight
+    }
+    total
+}
+
+priv fn pressure_bp_for(remaining_weight: u64, throughput_rate: u64) -> u64 {
+    let rate = if throughput_rate == 0 { 1 } else { throughput_rate }
+    let max_safe = std.u64.MAX / 1000
+    if remaining_weight >= max_safe {
+        std.u64.MAX / rate
+    } else {
+        (remaining_weight * 1000) / rate
+    }
+}
+
+priv fn find_exact_lease_index(own_set: Vec<ScopeRegion>, target: ScopeRegion) -> Option<u64> {
+    for i in 0..own_set.len() {
+        if own_set[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn any_other_agent_owns_intersecting(
+    mesh: LoomMesh,
+    skip_a: u64,
+    skip_b: u64,
+    scope: ScopeRegion,
+) -> bool {
+    for i in 0..mesh.membranes.len() {
+        if i == skip_a || i == skip_b {
+            continue
+        }
+        if region_list_intersects(mesh.membranes[i].own_set, scope) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn can_transfer_whole_item(
+    mesh: LoomMesh,
+    donor_idx: u64,
+    bidder_idx: u64,
+    item_idx: u64,
+) -> bool {
+    let scope = mesh.frontiers[donor_idx].items[item_idx].scope
+    let .Some(lease_idx) = find_exact_lease_index(mesh.membranes[donor_idx].own_set, scope) else {
+        return false
+    }
+    for j in 0..mesh.membranes[donor_idx].own_set.len() {
+        if j != lease_idx && regions_intersect(mesh.membranes[donor_idx].own_set[j], scope) {
+            return false
+        }
+    }
+    for k in 0..mesh.frontiers[donor_idx].items.len() {
+        if k != item_idx && regions_intersect(mesh.frontiers[donor_idx].items[k].scope, scope) {
+            return false
+        }
+    }
+    !any_other_agent_owns_intersecting(mesh, donor_idx, bidder_idx, scope)
+}
+
+priv fn can_split_item_spatially(
+    mesh: LoomMesh,
+    donor_idx: u64,
+    bidder_idx: u64,
+    item_idx: u64,
+    left: ScopeRegion,
+    right: ScopeRegion,
+) -> bool {
+    let scope = mesh.frontiers[donor_idx].items[item_idx].scope
+    if regions_intersect(left, right) {
+        return false
+    }
+    if !region_contains(scope, left) || !region_contains(scope, right) {
+        return false
+    }
+    let .Some(lease_idx) = find_exact_lease_index(mesh.membranes[donor_idx].own_set, scope) else {
+        return false
+    }
+    for j in 0..mesh.membranes[donor_idx].own_set.len() {
+        if j != lease_idx && regions_intersect(mesh.membranes[donor_idx].own_set[j], right) {
+            return false
+        }
+    }
+    for k in 0..mesh.frontiers[donor_idx].items.len() {
+        if k != item_idx && regions_intersect(mesh.frontiers[donor_idx].items[k].scope, right) {
+            return false
+        }
+    }
+    !any_other_agent_owns_intersecting(mesh, donor_idx, bidder_idx, right)
+}
+
+priv fn donor_has_cleavable_work(
+    mesh: LoomMesh,
+    donor_idx: u64,
+    bidder_idx: u64,
+    max_weight: u64,
+) -> bool {
+    let count = mesh.frontiers[donor_idx].items.len()
+    if count == 0 || max_weight == 0 {
+        return false
+    }
+    for k in 0..count {
+        let item = mesh.frontiers[donor_idx].items[k]
+        if !capability_matches(item.capability_tag, mesh.membranes[bidder_idx].capabilities) {
+            continue
+        }
+        if count > 1 && item.weight > 0 && item.weight <= max_weight {
+            if can_transfer_whole_item(mesh, donor_idx, bidder_idx, k) {
+                return true
+            }
+        }
+        if item.splittable && item.weight >= 2 {
+            if split_spatial_box(item.scope) is .Some(pair) {
+                if can_split_item_spatially(mesh, donor_idx, bidder_idx, k, pair.left, pair.right) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_handoff_capsules(
+    mesh: LoomMesh,
+    donor: str,
+    transferred_scopes: Vec<ScopeRegion>,
+    seam_scope: ScopeRegion,
+) -> Vec<BoundaryCapsule> {
+    let out: Vec<BoundaryCapsule> = []
+    for cap in mesh.capsules {
+        if cap.producer != donor {
+            continue
+        }
+        let touches = regions_intersect(cap.scope, seam_scope)
+            || region_list_intersects(transferred_scopes, cap.scope)
+        if touches {
+            out.push(cap.clone())
+        }
+    }
+    out
+}
+
+priv fn transfer_whole_item_at(
+    mut mesh: LoomMesh,
+    donor_idx: u64,
+    bidder_idx: u64,
+    item_idx: u64,
+    mut transferred_items: Vec<WorkItem>,
+    mut transferred_scopes: Vec<ScopeRegion>,
+) -> u64 {
+    let .Some(item) = mesh.frontiers[donor_idx].items.try_remove(item_idx) else {
+        return 0
+    }
+    let scope = item.scope.clone()
+    let weight = item.weight
+    if find_exact_lease_index(mesh.membranes[donor_idx].own_set, scope) is .Some(lease_idx) {
+        let _ = mesh.membranes[donor_idx].own_set.try_remove(lease_idx)
+    }
+    if !region_list_contains_exact(mesh.membranes[bidder_idx].own_set, scope) {
+        mesh.membranes[bidder_idx].own_set.push(scope.clone())
+    }
+    add_watch_internal(mut mesh, donor_idx, scope)
+    transferred_scopes.push(move scope)
+    transferred_items.push(move item)
+    weight
+}
+
+priv fn cleave_for_bidder(
+    mut mesh: LoomMesh,
+    bidder: str,
+    max_weight: u64,
+    min_donor_pressure_bp: u64,
+) -> Option<FrontierHandoff> {
+    if max_weight == 0 {
+        return .None
+    }
+    let .Some(bidder_idx) = find_membrane_index(mesh, bidder) else {
+        return .None
+    }
+    let bidder_weight = frontier_weight_at(mesh, bidder_idx)
+    let bidder_bp = pressure_bp_for(bidder_weight, mesh.membranes[bidder_idx].throughput_rate)
+
+    let best_donor: Option<u64> = .None
+    let best_bp: u64 = 0
+    let best_weight: u64 = 0
+    for i in 0..mesh.membranes.len() {
+        if i == bidder_idx {
+            continue
+        }
+        let d_weight = frontier_weight_at(mesh, i)
+        if d_weight == 0 {
+            continue
+        }
+        let d_bp = pressure_bp_for(d_weight, mesh.membranes[i].throughput_rate)
+        if d_bp == 0 || d_bp <= bidder_bp || d_bp < min_donor_pressure_bp {
+            continue
+        }
+        if !donor_has_cleavable_work(mesh, i, bidder_idx, max_weight) {
+            continue
+        }
+        let better = match best_donor {
+            .None => true,
+            .Some(_) => d_bp > best_bp || (d_bp == best_bp && d_weight > best_weight),
+        }
+        if better {
+            best_donor = .Some(i)
+            best_bp = d_bp
+            best_weight = d_weight
+        }
+    }
+
+    let .Some(donor_idx) = best_donor else {
+        return .None
+    }
+
+    let half_donor = if best_weight / 2 == 0 { 1 } else { best_weight / 2 }
+    let target_budget = if max_weight < half_donor { max_weight } else { half_donor }
+
+    let transferred_items: Vec<WorkItem> = []
+    let transferred_scopes: Vec<ScopeRegion> = []
+    let transferred_weight: u64 = 0
+    let split_seam: Option<ScopeRegion> = .None
+
+    // Pass 1: Pop matching whole tail work items up to target_budget while leaving donor >= 1 item.
+    loop (scan: u64 = mesh.frontiers[donor_idx].items.len()) {
+        if scan == 0 || transferred_weight >= target_budget {
+            break
+        }
+        if mesh.frontiers[donor_idx].items.len() <= 1 {
+            break
+        }
+        let idx = scan - 1
+        let item = mesh.frontiers[donor_idx].items[idx]
+        let fits = item.weight > 0
+            && transferred_weight + item.weight <= target_budget
+            && capability_matches(item.capability_tag, mesh.membranes[bidder_idx].capabilities)
+            && can_transfer_whole_item(mesh, donor_idx, bidder_idx, idx)
+        if fits {
+            transferred_weight += transfer_whole_item_at(
+                mut mesh,
+                donor_idx,
+                bidder_idx,
+                idx,
+                mut transferred_items,
+                mut transferred_scopes,
+            )
+        }
+        continue(idx)
+    }
+
+    // Pass 2: Spatially cleave a matching splittable SpatialBox item if budget remains.
+    if transferred_weight < target_budget {
+        loop (scan: u64 = mesh.frontiers[donor_idx].items.len()) {
+            if scan == 0 {
+                break
+            }
+            let idx = scan - 1
+            let can_try = mesh.frontiers[donor_idx].items[idx].splittable
+                && mesh.frontiers[donor_idx].items[idx].weight >= 2
+                && capability_matches(
+                    mesh.frontiers[donor_idx].items[idx].capability_tag,
+                    mesh.membranes[bidder_idx].capabilities,
+                )
+            if can_try {
+                let orig_scope = mesh.frontiers[donor_idx].items[idx].scope.clone()
+                if split_spatial_box(orig_scope) is .Some(pair) {
+                    if can_split_item_spatially(
+                        mesh,
+                        donor_idx,
+                        bidder_idx,
+                        idx,
+                        pair.left,
+                        pair.right,
+                    ) {
+                        let orig_weight = mesh.frontiers[donor_idx].items[idx].weight
+                        let half_item = orig_weight / 2
+                        let rem_budget = target_budget - transferred_weight
+                        let give_w = if half_item <= rem_budget { half_item } else { rem_budget }
+                        if give_w >= 1 && give_w < orig_weight {
+                            let keep_w = orig_weight - give_w
+                            let orig_id = mesh.frontiers[donor_idx].items[idx].id.clone()
+                            let orig_cap = mesh.frontiers[donor_idx].items[idx].capability_tag.clone()
+                            let seq = mesh.next_split_seq
+                            mesh.next_split_seq += 1
+
+                            let left_scope = pair.left.clone()
+                            let right_scope = pair.right.clone()
+
+                            // Shrink donor item and lease atomically to `left_scope`.
+                            mesh.frontiers[donor_idx].items[idx].scope = left_scope.clone()
+                            mesh.frontiers[donor_idx].items[idx].weight = keep_w
+                            if find_exact_lease_index(
+                                mesh.membranes[donor_idx].own_set,
+                                orig_scope,
+                            ) is .Some(lease_idx) {
+                                let _ = std.mem.replace(
+                                    mut mesh.membranes[donor_idx].own_set[lease_idx],
+                                    left_scope.clone(),
+                                )
+                            }
+
+                            // Grant `right_scope` lease to bidder and install mutual WatchSet seam.
+                            if !region_list_contains_exact(
+                                mesh.membranes[bidder_idx].own_set,
+                                right_scope,
+                            ) {
+                                mesh.membranes[bidder_idx].own_set.push(right_scope.clone())
+                            }
+                            add_watch_internal(mut mesh, donor_idx, right_scope)
+                            add_watch_internal(mut mesh, bidder_idx, left_scope)
+
+                            let cleaved_item = WorkItem {
+                                id: "${orig_id}#cleave_${seq}",
+                                scope: right_scope.clone(),
+                                weight: give_w,
+                                capability_tag: orig_cap,
+                                splittable: true,
+                            }
+                            split_seam = .Some(right_scope.clone())
+                            transferred_scopes.push(move right_scope)
+                            transferred_items.push(move cleaved_item)
+                            transferred_weight += give_w
+                            break
+                        }
+                    }
+                }
+            }
+            continue(idx)
+        }
+    }
+
+    // Pass 3: Fallback to smallest eligible whole item within max_weight if nothing transferred yet.
+    if transferred_items.is_empty() && mesh.frontiers[donor_idx].items.len() > 1 {
+        let best_item: Option<u64> = .None
+        let best_item_w: u64 = std.u64.MAX
+        for k in 0..mesh.frontiers[donor_idx].items.len() {
+            let item = mesh.frontiers[donor_idx].items[k]
+            if item.weight > 0
+                && item.weight <= max_weight
+                && capability_matches(item.capability_tag, mesh.membranes[bidder_idx].capabilities)
+                && can_transfer_whole_item(mesh, donor_idx, bidder_idx, k)
+            {
+                if item.weight <= best_item_w {
+                    best_item = .Some(k)
+                    best_item_w = item.weight
+                }
+            }
+        }
+        if best_item is .Some(pick_idx) {
+            transferred_weight += transfer_whole_item_at(
+                mut mesh,
+                donor_idx,
+                bidder_idx,
+                pick_idx,
+                mut transferred_items,
+                mut transferred_scopes,
+            )
+        }
+    }
+
+    if transferred_items.is_empty() {
+        return .None
+    }
+
+    // Ensure mutual WatchSet seam covers donor's remaining scope when whole items moved.
+    if split_seam is .None && !mesh.membranes[donor_idx].own_set.is_empty() {
+        let donor_anchor = mesh.membranes[donor_idx].own_set[0].clone()
+        add_watch_internal(mut mesh, bidder_idx, donor_anchor)
+    }
+
+    for item in transferred_items {
+        mesh.frontiers[bidder_idx].items.push(item.clone())
+    }
+
+    mesh.epoch += 1
+    let epoch = mesh.epoch
+    let donor_name = mesh.membranes[donor_idx].agent.clone()
+    let bidder_name = mesh.membranes[bidder_idx].agent.clone()
+    let seam_scope = match split_seam {
+        .Some(s) => s,
+        .None => transferred_scopes[0].clone(),
+    }
+    let capsules = collect_handoff_capsules(mesh, donor_name, transferred_scopes, seam_scope)
+    let handoff = FrontierHandoff {
+        donor: donor_name.clone(),
+        bidder: bidder_name.clone(),
+        transferred_items: move transferred_items,
+        transferred_weight,
+        transferred_scopes: move transferred_scopes,
+        seam_scope: seam_scope.clone(),
+        capsules: move capsules,
+        epoch,
+    }
+    let payload_json = std.json.encode(handoff)
+    let _ = send_direct(
+        mut mesh,
+        donor_name,
+        donor_name,
+        seam_scope,
+        MessageKind.FrontierHandoff,
+        "",
+        payload_json,
+    )
+    let _ = send_direct(
+        mut mesh,
+        donor_name,
+        bidder_name,
+        seam_scope,
+        MessageKind.FrontierHandoff,
+        "",
+        payload_json,
+    )
+    .Some(handoff)
+}
+
+/// Enqueues a `WorkItem` into `agent`'s splittable frontier.
+///
+/// Automatically verifies or claims an exclusive lease for `item.scope` (failing
+/// with `LoomError.LeaseConflict` and emitting `ConflictPulse` if another agent
+/// owns an intersecting region).
+pub fn enqueue_work(
+    mut mesh: LoomMesh,
+    agent: str,
+    move item: WorkItem,
+) fails { LoomError } {
+    if !is_valid_region(item.scope) {
+        fail LoomError.InvalidScope { detail: "work item scope is invalid" }
+    }
+    let .Some(idx) = find_frontier_index(mesh, agent) else {
+        fail LoomError.AgentNotFound { agent: agent.clone() }
+    }
+    if work_item_id_exists(mesh, item.id) {
+        fail LoomError.DuplicateWorkItem { item_id: item.id.clone() }
+    }
+    if !authorize_write(mesh, agent, item.scope) {
+        let _ = claim_lease(mut mesh, agent, item.scope)?
+    }
+    mesh.frontiers[idx].items.push(move item)
+}
+
+/// Completes and removes `item_id` from `agent`'s frontier, recording its weight
+/// in `mesh.completed_weight` and returning the completed item's weight.
+pub fn complete_work(
+    mut mesh: LoomMesh,
+    agent: str,
+    item_id: str,
+) -> u64 fails { LoomError } {
+    let .Some(f_idx) = find_frontier_index(mesh, agent) else {
+        fail LoomError.AgentNotFound { agent: agent.clone() }
+    }
+    let found = loop (i: u64 = 0) {
+        if i >= mesh.frontiers[f_idx].items.len() {
+            break Option<u64>.None
+        }
+        if mesh.frontiers[f_idx].items[i].id == item_id {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+    let .Some(item_idx) = found else {
+        fail LoomError.WorkItemNotFound { agent: agent.clone(), item_id: item_id.clone() }
+    }
+    let weight = mesh.frontiers[f_idx].items[item_idx].weight
+    let _ = mesh.frontiers[f_idx].items.try_remove(item_idx)
+    mesh.completed_weight += weight
+    mesh.epoch += 1
+    weight
+}
+
+/// Returns the sum of remaining work weights in `agent`'s frontier.
+pub fn agent_remaining_weight(mesh: LoomMesh, agent: str) -> u64 {
+    let .Some(idx) = find_frontier_index(mesh, agent) else {
+        return 0
+    }
+    frontier_weight_at(mesh, idx)
+}
+
+/// Returns the sum of all remaining unclaimed work weights across the entire mesh.
+pub fn total_remaining_weight(mesh: LoomMesh) -> u64 {
+    let total: u64 = 0
+    for i in 0..mesh.frontiers.len() {
+        total += frontier_weight_at(mesh, i)
+    }
+    total
+}
+
+/// Computes an agent's load pressure in basis points:
+/// `remaining_weight * 1000 / max(1, throughput_rate)`.
+pub fn agent_pressure_bp(mesh: LoomMesh, agent: str) -> u64 {
+    let .Some(idx) = find_membrane_index(mesh, agent) else {
+        return 0
+    }
+    let rem = frontier_weight_at(mesh, idx)
+    pressure_bp_for(rem, mesh.membranes[idx].throughput_rate)
+}
+
+/// Publishes a `PressurePulse` telemetry envelope for `agent` over its owned scope
+/// (or `ScopeRegion.Global` if it owns no regions yet).
+pub fn emit_pressure_pulse(mut mesh: LoomMesh, agent: str) -> Option<u64> {
+    let .Some(idx) = find_membrane_index(mesh, agent) else {
+        return .None
+    }
+    let rem = frontier_weight_at(mesh, idx)
+    let rate = mesh.membranes[idx].throughput_rate
+    let bp = pressure_bp_for(rem, rate)
+    let count = mesh.frontiers[idx].items.len()
+    let coord = if mesh.membranes[idx].own_set.is_empty() {
+        ScopeRegion.Global
+    } else {
+        mesh.membranes[idx].own_set[0].clone()
+    }
+    let payload = std.json.encode(PressurePulsePayload {
+        agent: agent.clone(),
+        remaining_weight: rem,
+        throughput_rate: rate,
+        pressure_bp: bp,
+        item_count: count,
+    })
+    let env_id = publish(mut mesh, agent, coord, MessageKind.PressurePulse, "", payload)
+    .Some(env_id)
+}
+
+/// Submits a work-stealing `SplitBid` on behalf of `bidder` up to `max_weight`.
+///
+/// Selects the highest-pressure donor (`donor != bidder`) with matching work,
+/// cleaves up to half of donor's work (transferring whole tail items or spatially
+/// splitting a `splittable` `SpatialBox` item along its longest axis), atomically
+/// updates leases + mutual `WatchSet` seams, and delivers a `FrontierHandoff`
+/// envelope to both donor and bidder.
+pub fn submit_split_bid(
+    mut mesh: LoomMesh,
+    bidder: str,
+    max_weight: u64,
+) -> Option<FrontierHandoff> {
+    cleave_for_bidder(mut mesh, bidder, max_weight, 0)
+}
+
+/// Iteratively rebalances work from overloaded agents (`pressure >= high_water_bp`)
+/// to under-loaded agents (`pressure <= low_water_bp`), returning every atomic
+/// `FrontierHandoff` performed.
+pub fn rebalance_all(
+    mut mesh: LoomMesh,
+    low_water_bp: u64,
+    high_water_bp: u64,
+) -> Vec<FrontierHandoff> {
+    let handoffs: Vec<FrontierHandoff> = []
+    let max_rounds = mesh.membranes.len() * 4 + 16
+    for _ in 0..max_rounds {
+        let best_bidder: Option<str> = .None
+        let lowest_bp: u64 = std.u64.MAX
+        let best_budget: u64 = 0
+
+        for b_idx in 0..mesh.membranes.len() {
+            let b_weight = frontier_weight_at(mesh, b_idx)
+            let b_bp = pressure_bp_for(b_weight, mesh.membranes[b_idx].throughput_rate)
+            if b_bp > low_water_bp {
+                continue
+            }
+            // Find if any donor >= high_water_bp can cleave to this bidder.
+            let max_donor_half: u64 = 0
+            for d_idx in 0..mesh.membranes.len() {
+                if d_idx == b_idx {
+                    continue
+                }
+                let d_weight = frontier_weight_at(mesh, d_idx)
+                let d_bp = pressure_bp_for(d_weight, mesh.membranes[d_idx].throughput_rate)
+                if d_bp < high_water_bp || d_bp <= b_bp || d_weight == 0 {
+                    continue
+                }
+                let candidate_budget = if d_weight / 2 == 0 { 1 } else { d_weight / 2 }
+                if donor_has_cleavable_work(mesh, d_idx, b_idx, d_weight) {
+                    if candidate_budget > max_donor_half {
+                        max_donor_half = candidate_budget
+                    }
+                }
+            }
+            if max_donor_half > 0 {
+                let pick = match best_bidder {
+                    .None => true,
+                    .Some(_) => b_bp < lowest_bp,
+                }
+                if pick {
+                    best_bidder = .Some(mesh.membranes[b_idx].agent.clone())
+                    lowest_bp = b_bp
+                    best_budget = max_donor_half
+                }
+            }
+        }
+
+        let .Some(bidder_name) = best_bidder else {
+            break
+        }
+        if cleave_for_bidder(mut mesh, bidder_name, best_budget, high_water_bp) is .Some(h) {
+            handoffs.push(move h)
+        } else {
+            break
+        }
+    }
+    handoffs
+}
+
+/// Produces a structured `LoomSnapshot` for engine inspection.
+pub fn snapshot(mesh: LoomMesh) -> LoomSnapshot {
+    let pressures: Vec<AgentPressureSummary> = []
+    for i in 0..mesh.membranes.len() {
+        let m = mesh.membranes[i]
+        let rem = frontier_weight_at(mesh, i)
+        let bp = pressure_bp_for(rem, m.throughput_rate)
+        let pending_items = mesh.frontiers[i].items.len()
+        let pending_messages = if find_inbox_index(mesh, m.agent) is .Some(i_idx) {
+            mesh.inboxes[i_idx].messages.len()
+        } else {
+            0
+        }
+        pressures.push(AgentPressureSummary {
+            agent: m.agent.clone(),
+            remaining_weight: rem,
+            throughput_rate: m.throughput_rate,
+            pressure_bp: bp,
+            pending_items,
+            pending_messages,
+            lease_count: m.own_set.len(),
+            watch_count: m.watch_set.len(),
+        })
+    }
+    LoomSnapshot {
+        protocol: "cabal-loom/0.1",
+        epoch: mesh.epoch,
+        completed_weight: mesh.completed_weight,
+        total_remaining_weight: total_remaining_weight(mesh),
+        membranes: mesh.membranes.clone(),
+        frontiers: mesh.frontiers.clone(),
+        capsules: mesh.capsules.clone(),
+        pressures: move pressures,
+    }
+}
+
+/// Encodes a full `LoomSnapshot` as JSON for engine inspection and RPC responses.
+pub fn snapshot_json(mesh: LoomMesh) -> str {
+    std.json.encode(snapshot(mesh))
+}
