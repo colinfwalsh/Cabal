@@ -13,7 +13,7 @@ pub struct TransactionSnapshot {
     pub sequencer_snapshot: cabal_media.Sequencer
 }
 
-/// Unified Agent-First Engine Runtime integrating all six Wave 1 Cabal subsystems.
+/// Unified Agent-First Engine Runtime integrating all Phase 1, 2, and 3 Cabal subsystems.
 pub struct Engine {
     pub world: cabal_core.World
     pub loom: cabal_loom.LoomMesh
@@ -22,9 +22,21 @@ pub struct Engine {
     pub sequencer: cabal_media.Sequencer
     pub fixed_dt: f64
     pub active_tx: Option<TransactionSnapshot>
+    pub post_fx: cabal_render.PostProcessConfig
+    pub navmesh: Option<cabal_ai.NavMesh>
+    pub crowd: Vec<cabal_ai.CrowdAgent>
+    pub trees: Vec<cabal_ai.BehaviorTree>
+    pub bt_runtime: cabal_ai.BtRuntime
+    pub blackboard: cabal_ai.Blackboard
+    pub event_graph: cabal_ai.EventGraph
+    pub vfx: cabal_vfx.VfxSystem
+    pub terrain: Option<cabal_vfx.Terrain>
+    pub rollback: Option<cabal_net.RollbackSession>
+    pub net_channel: Option<cabal_net.SimNetChannel>
+    pub replication_hashes: Map<str, str>
 }
 
-/// Creates a fresh deterministic `Engine` with 60 Hz fixed timestep and empty subsystems.
+/// Creates a fresh deterministic `Engine` with 60 Hz fixed timestep and initialized subsystems.
 pub fn Engine.new() -> Engine {
     Engine {
         world: cabal_core.World.new()
@@ -34,6 +46,18 @@ pub fn Engine.new() -> Engine {
         sequencer: cabal_media.Sequencer.new(60u32)
         fixed_dt: 1.0 / 60.0
         active_tx: .None
+        post_fx: cabal_render.PostProcessConfig.default_config()
+        navmesh: .None
+        crowd: []
+        trees: []
+        bt_runtime: cabal_ai.BtRuntime.new()
+        blackboard: cabal_ai.Blackboard.new()
+        event_graph: cabal_ai.EventGraph.new()
+        vfx: cabal_vfx.VfxSystem.new()
+        terrain: .None
+        rollback: .None
+        net_channel: .None
+        replication_hashes: Map.new()
     }
 }
 
@@ -596,7 +620,7 @@ priv fn apply_property_samples(mut engine: Engine, samples: Vec<cabal_media.Prop
 
 /// Deterministically advances the entire multi-system simulation by `ticks` fixed ticks:
 /// ECS tick -> Sequencer frame + springs -> PropertySample application -> ECS->Physics sync ->
-/// Physics step -> Physics->ECS writeback.
+/// Physics step -> Physics->ECS writeback -> VFX step -> Crowd steering step.
 pub fn step_simulation(mut engine: Engine, ticks: u64) -> SimStepSummary {
     let all_contacts: Vec<cabal_physics.Contact> = []
     let all_triggers: Vec<cabal_physics.Contact> = []
@@ -614,6 +638,15 @@ pub fn step_simulation(mut engine: Engine, ticks: u64) -> SimStepSummary {
         all_contacts.append_move(move rep.contacts)
         all_triggers.append_move(move rep.triggers)
         sync_physics_to_ecs(mut engine)
+
+        if !engine.vfx.emitters.is_empty() {
+            let _ = cabal_vfx.step_all(mut engine.vfx, engine.fixed_dt)
+        }
+        if !engine.crowd.is_empty() {
+            if engine.navmesh is .Some(nav) {
+                let _ = cabal_ai.step_crowd(nav, mut engine.crowd, engine.fixed_dt)
+            }
+        }
     }
 
     if ticks == 0u64 {
@@ -634,6 +667,278 @@ pub fn step_simulation(mut engine: Engine, ticks: u64) -> SimStepSummary {
         physics_hash: cabal_physics.state_hash(engine.physics)
         total_kinetic_energy: last_ke
     }
+}
+
+/// Auto-extracts static non-trigger ECS `ColliderComp` volumes (boxes, spheres, capsules)
+/// as `cabal_ai.ObstacleAabb` bounds for NavMesh baking. Infinite ground planes and dynamic
+/// rigid bodies are skipped so walkable terrain remains open.
+pub fn extract_nav_obstacles(engine: Engine) -> Vec<cabal_ai.ObstacleAabb> {
+    let obstacles: Vec<cabal_ai.ObstacleAabb> = []
+    let ids = cabal_core.list_entities(engine.world)
+    for id in ids {
+        let .Some(col) = cabal_core.get_collider(engine.world, id) else {
+            continue
+        }
+        if col.is_trigger {
+            continue
+        }
+        if cabal_core.get_rigid_body(engine.world, id) is .Some(rb) {
+            if rb.mass > 0.0 && !rb.is_kinematic {
+                continue
+            }
+        }
+        let wt = cabal_core.compute_world_transform(engine.world, id)
+        let sx = if wt.scale.x.abs() > 1.0e-6 { wt.scale.x.abs() } else { 1.0 }
+        let sy = if wt.scale.y.abs() > 1.0e-6 { wt.scale.y.abs() } else { 1.0 }
+        let sz = if wt.scale.z.abs() > 1.0e-6 { wt.scale.z.abs() } else { 1.0 }
+        match col.shape {
+            .Box { half_extents } => {
+                let hx = half_extents.x.abs() * sx
+                let hy = half_extents.y.abs() * sy
+                let hz = half_extents.z.abs() * sz
+                obstacles.push(cabal_ai.ObstacleAabb.new(
+                    cabal_ai.Vec3a.new(wt.position.x - hx, wt.position.y - hy, wt.position.z - hz),
+                    cabal_ai.Vec3a.new(wt.position.x + hx, wt.position.y + hy, wt.position.z + hz),
+                ))
+            },
+            .Sphere { radius } => {
+                let r = radius.abs() * std.num.max(sx, std.num.max(sy, sz))
+                obstacles.push(cabal_ai.ObstacleAabb.new(
+                    cabal_ai.Vec3a.new(wt.position.x - r, wt.position.y - r, wt.position.z - r),
+                    cabal_ai.Vec3a.new(wt.position.x + r, wt.position.y + r, wt.position.z + r),
+                ))
+            },
+            .Capsule { radius, half_height } => {
+                let r = radius.abs() * std.num.max(sx, sz)
+                let hh = half_height.abs() * sy + r
+                obstacles.push(cabal_ai.ObstacleAabb.new(
+                    cabal_ai.Vec3a.new(wt.position.x - r, wt.position.y - hh, wt.position.z - r),
+                    cabal_ai.Vec3a.new(wt.position.x + r, wt.position.y + hh, wt.position.z + r),
+                ))
+            },
+            .Plane { .. } => {},
+        }
+    }
+    obstacles
+}
+
+priv fn digest32_to_hex(digest: [u8; 32]) -> str {
+    let hex_chars: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_chars[(b >> 4u8).to_u64()])
+        out.push_byte(hex_chars[(b & 15u8).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Extracts all alive ECS entities into deterministic `cabal_net.ReplicatedEntity` records
+/// with world positions, priority weighting, canonical JSON payloads, and BLAKE3 state hashes.
+pub fn extract_replicated_entities(engine: Engine) -> Vec<cabal_net.ReplicatedEntity> {
+    let ids = cabal_core.list_entities(engine.world)
+    let out: Vec<cabal_net.ReplicatedEntity> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let wt = cabal_core.compute_world_transform(engine.world, id)
+        let snap = cabal_core.EntitySnapshot {
+            id
+            transform: cabal_core.get_transform(engine.world, id)
+            name: cabal_core.get_name(engine.world, id)
+            hierarchy: cabal_core.get_hierarchy(engine.world, id)
+            mesh_renderer: cabal_core.get_mesh_renderer(engine.world, id)
+            camera: cabal_core.get_camera(engine.world, id)
+            light: cabal_core.get_light(engine.world, id)
+            rigid_body: cabal_core.get_rigid_body(engine.world, id)
+            collider: cabal_core.get_collider(engine.world, id)
+            audio_source: cabal_core.get_audio_source(engine.world, id)
+            animator: cabal_core.get_animator(engine.world, id)
+            agent_note: cabal_core.get_agent_note(engine.world, id)
+        }
+        let payload_json = std.json.encode(snap)
+        let state_hash = digest32_to_hex(std.hash.blake3(payload_json))
+        let priority = if cabal_core.get_rigid_body(engine.world, id) is .Some(rb) && rb.mass > 0.0 {
+            3.0
+        } else if cabal_core.get_camera(engine.world, id) is .Some(_) {
+            2.5
+        } else if cabal_core.get_mesh_renderer(engine.world, id) is .Some(_) {
+            2.0
+        } else {
+            1.0
+        }
+        out.push(cabal_net.ReplicatedEntity {
+            entity_id: id.to_u64()
+            x: wt.position.x
+            y: wt.position.y
+            z: wt.position.z
+            priority
+            state_hash
+            payload_json
+        })
+    }
+    out
+}
+
+/// Builds the full lit Cabal demo scene (ground plane, marble pedestal, crimson ball,
+/// brass beacon, directional sun + warm point light, and active camera) and renders it
+/// with shadow occlusion, ACES filmic tonemapping, and bloom into a real PNG image.
+pub fn render_demo_scene_png(
+    width: u32,
+    height: u32,
+) -> cabal_render.PngCaptureReport fails { cabal_render.RenderExportError } {
+    let engine = Engine.new()
+
+    try {
+        // Ground plane
+        let ground = cabal_core.spawn(mut engine.world, "ground_plane")
+        cabal_core.set_transform(
+            mut engine.world,
+            ground,
+            cabal_core.TransformComp.from_position(cabal_core.Vec3Data.new(-0.5, -0.25, 0.0)),
+        )?
+        cabal_core.set_mesh_renderer(
+            mut engine.world,
+            ground,
+            cabal_core.MeshRendererComp {
+                mesh_asset: "mesh_ground"
+                material_slug: "concrete_cast"
+                shader_id: ""
+                cast_shadows: true
+                visible: true
+                bounds_half_extents: cabal_core.Vec3Data.new(12.0, 0.25, 12.0)
+            },
+        )?
+
+        // Marble pedestal
+        let pedestal = cabal_core.spawn(mut engine.world, "marble_pedestal")
+        cabal_core.set_transform(
+            mut engine.world,
+            pedestal,
+            cabal_core.TransformComp.from_position(cabal_core.Vec3Data.new(-2.0, 0.5, 0.0)),
+        )?
+        cabal_core.set_mesh_renderer(
+            mut engine.world,
+            pedestal,
+            cabal_core.MeshRendererComp {
+                mesh_asset: "mesh_pedestal"
+                material_slug: "marble_carrara"
+                shader_id: ""
+                cast_shadows: true
+                visible: true
+                bounds_half_extents: cabal_core.Vec3Data.new(1.2, 0.5, 1.2)
+            },
+        )?
+
+        // Crimson ball resting atop the marble pedestal
+        let ball = cabal_core.spawn(mut engine.world, "crimson_ball")
+        cabal_core.set_transform(
+            mut engine.world,
+            ball,
+            cabal_core.TransformComp.from_position(cabal_core.Vec3Data.new(-2.0, 1.5, 0.0)),
+        )?
+        cabal_core.set_mesh_renderer(
+            mut engine.world,
+            ball,
+            cabal_core.MeshRendererComp {
+                mesh_asset: "mesh_sphere"
+                material_slug: "lacquer_crimson"
+                shader_id: ""
+                cast_shadows: true
+                visible: true
+                bounds_half_extents: cabal_core.Vec3Data.new(0.5, 0.5, 0.5)
+            },
+        )?
+
+        // Brass beacon
+        let beacon = cabal_core.spawn(mut engine.world, "brass_beacon")
+        cabal_core.set_transform(
+            mut engine.world,
+            beacon,
+            cabal_core.TransformComp.from_position(cabal_core.Vec3Data.new(2.5, 1.0, 0.0)),
+        )?
+        cabal_core.set_mesh_renderer(
+            mut engine.world,
+            beacon,
+            cabal_core.MeshRendererComp {
+                mesh_asset: "mesh_beacon"
+                material_slug: "brass_brushed"
+                shader_id: ""
+                cast_shadows: true
+                visible: true
+                bounds_half_extents: cabal_core.Vec3Data.new(0.7, 1.0, 0.7)
+            },
+        )?
+
+        // Active camera
+        let cam = cabal_core.spawn(mut engine.world, "main_camera")
+        cabal_core.set_transform(
+            mut engine.world,
+            cam,
+            cabal_core.TransformComp.from_position(cabal_core.Vec3Data.new(0.0, 2.2, 9.5)),
+        )?
+        cabal_core.set_camera(
+            mut engine.world,
+            cam,
+            cabal_core.CameraComp {
+                fov_deg: 55.0
+                near: 0.1
+                far: 200.0
+                active: true
+            },
+        )?
+
+        // Directional sun light angled diagonally for crisp shadow occlusion
+        let sun = cabal_core.spawn(mut engine.world, "sun_light")
+        let sun_q = math.Quat.from_axis_angle(math.Vec3.new(0.3f32, 0.0f32, 0.95f32).normalize_or_zero(), 0.45f32)
+        cabal_core.set_transform(
+            mut engine.world,
+            sun,
+            cabal_core.TransformComp {
+                position: cabal_core.Vec3Data.new(4.0, 12.0, 6.0)
+                rotation: cabal_core.QuatData.from_math(sun_q)
+                scale: cabal_core.Vec3Data.one()
+            },
+        )?
+        cabal_core.set_light(
+            mut engine.world,
+            sun,
+            cabal_core.LightComp {
+                kind: cabal_core.LightKind.Directional
+                color: cabal_core.ColorRgba.new(1.0, 0.96, 0.88, 1.0)
+                intensity: 1.8
+                range: 100.0
+                spot_angle_deg: 45.0
+            },
+        )?
+
+        // Warm point light near brass beacon to trigger bloom highlights
+        let point = cabal_core.spawn(mut engine.world, "beacon_light")
+        cabal_core.set_transform(
+            mut engine.world,
+            point,
+            cabal_core.TransformComp.from_position(cabal_core.Vec3Data.new(2.5, 3.0, 2.0)),
+        )?
+        cabal_core.set_light(
+            mut engine.world,
+            point,
+            cabal_core.LightComp {
+                kind: cabal_core.LightKind.Point
+                color: cabal_core.ColorRgba.new(1.0, 0.78, 0.45, 1.0)
+                intensity: 3.5
+                range: 25.0
+                spot_angle_deg: 45.0
+            },
+        )?
+    } catch {
+        e => fail cabal_render.RenderExportError.EncodeFailed {
+            reason: "demo_scene_setup_failed: ${std.text.show(e)}"
+        },
+    }
+
+    let scene = extract_render_scene(engine, width, height)
+    cabal_render.capture_preview_png(scene, engine.post_fx)?
 }
 
 /// Returns a structured `EngineStatus` snapshot of all runtime subsystems.
