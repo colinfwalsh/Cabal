@@ -1,0 +1,555 @@
+namespace cabal_ai
+
+test "version and json roundtrip across all public types" {
+    assert version() == "0.1.0"
+
+    let cfg = NavMeshConfig {
+        origin_x: -2.0,
+        origin_z: -4.0,
+        cell_size: 1.0,
+        cols: 6,
+        rows: 6,
+        agent_radius: 0.25,
+        allow_diagonals: true,
+    }
+    let obs: Vec<ObstacleAabb> = [
+        ObstacleAabb.new(Vec3a.new(0.0, 0.0, -2.0), Vec3a.new(1.0, 2.0, -1.0)),
+    ]
+    let links: Vec<OffMeshLink> = [
+        OffMeshLink {
+            from_col: 0,
+            from_row: 0,
+            to_col: 5,
+            to_row: 5,
+            cost_scale: 0.5,
+            bidirectional: true,
+        },
+    ]
+    let nav = bake_navmesh(cfg, obs, links)
+    let nav_json = std.json.encode(nav)
+    let nav_dec = std.json.decode<NavMesh>(nav_json)?
+    assert nav_dec == nav
+
+    let path = find_path(nav, cell_to_world(cfg, 0, 0, 0.0), cell_to_world(cfg, 5, 5, 0.0))
+    let path_json = std.json.encode(path)
+    let path_dec = std.json.decode<PathResult>(path_json)?
+    assert path_dec == path
+
+    let agent = CrowdAgent {
+        entity_id: 7,
+        position: Vec3a.new(-1.5, 0.0, -3.5),
+        velocity: Vec3a.ZERO,
+        goal: Vec3a.new(3.5, 0.0, 1.5),
+        max_speed: 3.5,
+        radius: 0.3,
+        path: path.waypoints.clone(),
+        waypoint_idx: 0,
+    }
+    let agent_dec = std.json.decode<CrowdAgent>(std.json.encode(agent))?
+    assert agent_dec == agent
+
+    let bb = Blackboard.new()
+    bb.set_num("hp", 75.5)
+    bb.set_bool("alert", true)
+    bb.set_text("state", "patrol")
+    let bb_dec = std.json.decode<Blackboard>(std.json.encode(bb))?
+    assert bb_dec == bb
+
+    let bt = BehaviorTree {
+        name: "guard",
+        root: 1,
+        nodes: [
+            BtNode { id: 1, name: "root", kind: BtNodeKind.Action { name: "ping", arg_json: "{}" } },
+        ],
+    }
+    let bt_dec = std.json.decode<BehaviorTree>(std.json.encode(bt))?
+    assert bt_dec == bt
+
+    let rt = BtRuntime.new()
+    let tick_res = tick_tree(bt, mut rt, mut bb)
+    let tick_dec = std.json.decode<BtTickResult>(std.json.encode(tick_res))?
+    assert tick_dec == tick_res
+    let rt_dec = std.json.decode<BtRuntime>(std.json.encode(rt))?
+    assert rt_dec == rt
+
+    let eg = EventGraph {
+        rules: [
+            EventRule {
+                id: "r1",
+                trigger_topic: "door_used",
+                condition_bb_key: "hp",
+                condition_op: "gt",
+                condition_num: 10.0,
+                action_topic: "door_open",
+                set_bb_key: "opened",
+                set_bb_num: 1.0,
+            },
+        ],
+    }
+    let eg_dec = std.json.decode<EventGraph>(std.json.encode(eg))?
+    assert eg_dec == eg
+}
+
+test "navmesh obstacle rasterization respects agent radius" {
+    let obs: Vec<ObstacleAabb> = [
+        ObstacleAabb.new(Vec3a.new(3.0, 0.0, 3.0), Vec3a.new(4.0, 2.0, 4.0)),
+    ]
+
+    let tight_cfg = NavMeshConfig {
+        origin_x: 0.0,
+        origin_z: 0.0,
+        cell_size: 1.0,
+        cols: 8,
+        rows: 8,
+        agent_radius: 0.0,
+        allow_diagonals: true,
+    }
+    let nav_tight = bake_navmesh(tight_cfg, obs, [])
+    // Cell (3,3) is directly inside [3,4]x[3,4] -> blocked.
+    assert !is_walkable_world(nav_tight, Vec3a.new(3.5, 0.0, 3.5))
+    // Adjacent cells (2,3) and (4,3) stay walkable when agent_radius == 0.
+    assert is_walkable_world(nav_tight, Vec3a.new(2.5, 0.0, 3.5))
+    assert is_walkable_world(nav_tight, Vec3a.new(4.5, 0.0, 3.5))
+    // Out of grid bounds is never walkable.
+    assert !is_walkable_world(nav_tight, Vec3a.new(-0.1, 0.0, 3.5))
+    assert !is_walkable_world(nav_tight, Vec3a.new(8.5, 0.0, 3.5))
+
+    // Expanding agent_radius to 0.75 blocks the ring of cells around [3,4]x[3,4].
+    let wide_cfg = NavMeshConfig {
+        agent_radius: 0.75,
+        ..tight_cfg
+    }
+    let nav_wide = bake_navmesh(wide_cfg, obs, [])
+    assert !is_walkable_world(nav_wide, Vec3a.new(3.5, 0.0, 3.5))
+    assert !is_walkable_world(nav_wide, Vec3a.new(2.5, 0.0, 3.5))
+    assert !is_walkable_world(nav_wide, Vec3a.new(4.5, 0.0, 3.5))
+    assert !is_walkable_world(nav_wide, Vec3a.new(3.5, 0.0, 2.5))
+    assert !is_walkable_world(nav_wide, Vec3a.new(3.5, 0.0, 4.5))
+    // Cells two units away remain walkable.
+    assert is_walkable_world(nav_wide, Vec3a.new(1.5, 0.0, 3.5))
+    assert is_walkable_world(nav_wide, Vec3a.new(5.5, 0.0, 3.5))
+}
+
+test "navmesh astar pathfinding routes around wall and rejects blocked goal" {
+    let cfg = NavMeshConfig {
+        origin_x: 0.0,
+        origin_z: 0.0,
+        cell_size: 1.0,
+        cols: 10,
+        rows: 10,
+        agent_radius: 0.1,
+        allow_diagonals: true,
+    }
+    // Vertical wall at x in [4, 5], z in [0, 8] leaving rows 8..9 open at the top.
+    let wall = ObstacleAabb.new(Vec3a.new(4.0, 0.0, 0.0), Vec3a.new(5.0, 3.0, 8.0))
+    let nav = bake_navmesh(cfg, [wall], [])
+
+    let start = Vec3a.new(1.5, 0.0, 1.5)
+    let goal = Vec3a.new(8.5, 0.0, 1.5)
+    let res = find_path(nav, start, goal)
+    assert res.found
+    assert res.total_cost > 0
+    assert res.expanded_cells > 0
+    assert res.waypoints.len() >= 3
+    assert res.waypoints[0] == start
+    assert res.waypoints[res.waypoints.len() - 1] == goal
+
+    let went_above_wall: bool = false
+    for i in 0..res.waypoints.len() {
+        assert is_walkable_world(nav, res.waypoints[i])
+        if res.waypoints[i].z >= 8.0 {
+            went_above_wall = true
+        }
+    }
+    assert went_above_wall
+
+    // Querying into the wall returns found = false.
+    let blocked = find_path(nav, start, Vec3a.new(4.5, 0.0, 4.5))
+    assert !blocked.found
+    assert blocked.waypoints.is_empty()
+}
+
+test "navmesh off-mesh portal crosses sealed wall and acts as low-cost shortcut" {
+    let cfg = NavMeshConfig {
+        origin_x: 0.0,
+        origin_z: 0.0,
+        cell_size: 1.0,
+        cols: 12,
+        rows: 6,
+        agent_radius: 0.0,
+        allow_diagonals: true,
+    }
+    // Full-height sealed wall at col 5 (x in [5, 6], z in [0, 6]).
+    let wall = ObstacleAabb.new(Vec3a.new(5.0, 0.0, 0.0), Vec3a.new(6.0, 4.0, 6.0))
+
+    // Without portal, left side cannot reach right side.
+    let nav_sealed = bake_navmesh(cfg, [wall], [])
+    let start = Vec3a.new(1.5, 0.0, 2.5)
+    let goal = Vec3a.new(10.5, 0.0, 2.5)
+    assert !find_path(nav_sealed, start, goal).found
+
+    // One-way portal from (4, 2) -> (6, 2) bridges the wall in one direction only.
+    let one_way = OffMeshLink {
+        from_col: 4,
+        from_row: 2,
+        to_col: 6,
+        to_row: 2,
+        cost_scale: 0.5,
+        bidirectional: false,
+    }
+    let nav_portal = bake_navmesh(cfg, [wall], [one_way])
+    let fwd = find_path(nav_portal, start, goal)
+    assert fwd.found
+    assert fwd.waypoints.len() >= 4
+    for i in 0..fwd.waypoints.len() {
+        assert is_walkable_world(nav_portal, fwd.waypoints[i])
+    }
+    let rev = find_path(nav_portal, goal, start)
+    assert !rev.found
+
+    // Open grid with a fast teleport shortcut (1, 1) <-> (10, 1) at cost_scale 0.1.
+    let shortcut = OffMeshLink {
+        from_col: 1,
+        from_row: 1,
+        to_col: 10,
+        to_row: 1,
+        cost_scale: 0.1,
+        bidirectional: true,
+    }
+    let nav_open = bake_navmesh(cfg, [], [])
+    let nav_fast = bake_navmesh(cfg, [], [shortcut])
+    let p_walk = find_path(nav_open, Vec3a.new(1.5, 0.0, 1.5), Vec3a.new(10.5, 0.0, 1.5))
+    let p_fast = find_path(nav_fast, Vec3a.new(1.5, 0.0, 1.5), Vec3a.new(10.5, 0.0, 1.5))
+    assert p_walk.found && p_fast.found
+    assert p_fast.total_cost < p_walk.total_cost
+}
+
+test "navmesh path smoothing collapses collinear and open-space cells" {
+    let cfg = NavMeshConfig {
+        origin_x: 0.0,
+        origin_z: 0.0,
+        cell_size: 1.0,
+        cols: 12,
+        rows: 12,
+        agent_radius: 0.0,
+        allow_diagonals: false,
+    }
+    let nav = bake_navmesh(cfg, [], [])
+
+    // Straight horizontal corridor across 10 cells collapses to [start, goal].
+    let straight = find_path(nav, Vec3a.new(0.5, 0.0, 3.5), Vec3a.new(10.5, 0.0, 3.5))
+    assert straight.found
+    assert straight.waypoints.len() == 2
+    assert straight.total_cost == 10000
+
+    // Diagonal open-space path (even with cardinal-only A* edges) string-pulls to [start, goal].
+    let diag = find_path(nav, Vec3a.new(1.5, 0.0, 1.5), Vec3a.new(9.5, 0.0, 7.5))
+    assert diag.found
+    assert diag.waypoints.len() == 2
+
+    // L-shaped detour around a block collapses to far fewer waypoints than raw grid steps.
+    let block = ObstacleAabb.new(Vec3a.new(4.0, 0.0, 0.0), Vec3a.new(6.0, 2.0, 6.0))
+    let nav_obs = bake_navmesh(cfg, [block], [])
+    let around = find_path(nav_obs, Vec3a.new(1.5, 0.0, 1.5), Vec3a.new(9.5, 0.0, 1.5))
+    assert around.found
+    assert around.waypoints.len() <= 5
+    for i in 0..around.waypoints.len() {
+        assert is_walkable_world(nav_obs, around.waypoints[i])
+    }
+}
+
+test "crowd steering separates head-on agents and clamps to walkable navmesh" {
+    let cfg = NavMeshConfig {
+        origin_x: 0.0,
+        origin_z: 0.0,
+        cell_size: 1.0,
+        cols: 12,
+        rows: 12,
+        agent_radius: 0.1,
+        allow_diagonals: true,
+    }
+    let wall = ObstacleAabb.new(Vec3a.new(5.0, 0.0, 0.0), Vec3a.new(6.0, 2.0, 4.0))
+    let nav = bake_navmesh(cfg, [wall], [])
+
+    // Two agents moving head-on in open space (row 8) + one agent pushing against the wall.
+    let agents: Vec<CrowdAgent> = [
+        CrowdAgent {
+            entity_id: 1,
+            position: Vec3a.new(2.0, 0.0, 8.5),
+            velocity: Vec3a.ZERO,
+            goal: Vec3a.new(10.0, 0.0, 8.5),
+            max_speed: 3.0,
+            radius: 0.4,
+            path: [Vec3a.new(6.0, 0.0, 8.5), Vec3a.new(10.0, 0.0, 8.5)],
+            waypoint_idx: 0,
+        },
+        CrowdAgent {
+            entity_id: 2,
+            position: Vec3a.new(10.0, 0.0, 8.5),
+            velocity: Vec3a.ZERO,
+            goal: Vec3a.new(2.0, 0.0, 8.5),
+            max_speed: 3.0,
+            radius: 0.4,
+            path: [Vec3a.new(6.0, 0.0, 8.5), Vec3a.new(2.0, 0.0, 8.5)],
+            waypoint_idx: 0,
+        },
+        CrowdAgent {
+            entity_id: 3,
+            position: Vec3a.new(4.5, 0.0, 2.0),
+            velocity: Vec3a.ZERO,
+            goal: Vec3a.new(8.5, 0.0, 2.0),
+            max_speed: 4.0,
+            radius: 0.35,
+            path: [],
+            waypoint_idx: 0,
+        },
+    ]
+
+    let min_pair_dist: f64 = 999.0
+    for _step in 0..45 {
+        let out = step_crowd(nav, mut agents, 0.1)
+        assert out == agents
+        let d = agents[0].position.distance_xz(agents[1].position)
+        if d < min_pair_dist {
+            min_pair_dist = d
+        }
+        for i in 0..agents.len() {
+            assert agents[i].position.is_finite()
+            assert is_walkable_world(nav, agents[i].position)
+        }
+    }
+
+    // Agents 1 and 2 never penetrate each other's combined radius (0.8) and both crossed past x=6.
+    assert min_pair_dist >= 0.79
+    assert agents[0].position.x > 6.5
+    assert agents[1].position.x < 5.5
+    // Agent 3 remained clamped on the walkable side of the wall.
+    assert agents[2].position.x < 5.0
+}
+
+test "blackboard helpers and insertion-order independence" {
+    let a = Blackboard.new()
+    let b = Blackboard.new()
+    set_num(mut a, "z_score", 42.5)
+    set_bool(mut a, "active", true)
+    set_text(mut a, "mode", "hunt")
+
+    set_text(mut b, "mode", "hunt")
+    set_num(mut b, "z_score", 42.5)
+    set_bool(mut b, "active", true)
+
+    assert a == b
+    assert get_num(a, "z_score") == .Some(42.5)
+    assert get_bool(a, "active") == .Some(true)
+    assert get_text(a, "mode") == .Some("hunt")
+    assert get_num(a, "mode") is .None
+    assert a.remove_key("active")
+    assert !a.has_key("active")
+    assert !a.remove_key("missing")
+}
+
+test "behavior tree sequence and selector resume running children" {
+    // Sequence: [SetBb("step", 1), WaitTicks(2), Action("finish", "{}")]
+    let seq_tree = BehaviorTree {
+        name: "seq_test",
+        root: 1,
+        nodes: [
+            BtNode { id: 1, name: "seq", kind: BtNodeKind.Sequence { children: [2, 3, 4] } },
+            BtNode { id: 2, name: "init", kind: BtNodeKind.SetBb { key: "step", value: BbValue.Num { v: 1.0 } } },
+            BtNode { id: 3, name: "wait", kind: BtNodeKind.WaitTicks { ticks: 2 } },
+            BtNode { id: 4, name: "done", kind: BtNodeKind.Action { name: "finish", arg_json: "{}" } },
+        ],
+    }
+    let rt = BtRuntime.new()
+    let bb = Blackboard.new()
+
+    let t1 = tick_tree(seq_tree, mut rt, mut bb)
+    assert t1.status == BtStatus.Running
+    assert t1.tick == 1
+    assert t1.visited_nodes == [1, 2, 3]
+    assert t1.emitted_actions.is_empty()
+
+    // On tick 2, Sequence resumes directly at WaitTicks (node 3), skipping already-succeeded node 2.
+    let t2 = tick_tree(seq_tree, mut rt, mut bb)
+    assert t2.status == BtStatus.Success
+    assert t2.tick == 2
+    assert t2.visited_nodes == [1, 3, 4]
+    assert t2.emitted_actions == ["finish:{}"]
+
+    // Selector: [CheckBb("hp" < 10 -> fails), WaitTicks(2), Action("fallback")]
+    let sel_tree = BehaviorTree {
+        name: "sel_test",
+        root: 10,
+        nodes: [
+            BtNode { id: 10, name: "sel", kind: BtNodeKind.Selector { children: [11, 12, 13] } },
+            BtNode { id: 11, name: "low_hp", kind: BtNodeKind.CheckBb { key: "hp", op: "lt", num_val: 10.0, text_val: "" } },
+            BtNode { id: 12, name: "channel", kind: BtNodeKind.WaitTicks { ticks: 2 } },
+            BtNode { id: 13, name: "fallback", kind: BtNodeKind.Action { name: "idle", arg_json: "" } },
+        ],
+    }
+    let rt2 = BtRuntime.new()
+    let bb2 = Blackboard.new()
+    bb2.set_num("hp", 100.0)
+
+    let s1 = tick_tree(sel_tree, mut rt2, mut bb2)
+    assert s1.status == BtStatus.Running
+    assert s1.visited_nodes == [10, 11, 12]
+    let s2 = tick_tree(sel_tree, mut rt2, mut bb2)
+    assert s2.status == BtStatus.Success
+    assert s2.visited_nodes == [10, 12]
+    assert s2.emitted_actions.is_empty()
+}
+
+test "behavior tree parallel inverter repeater and cooldown" {
+    // Parallel with threshold 2: child 2 succeeds, child 3 waits 2 ticks, child 4 fails (inverted action).
+    let par_tree = BehaviorTree {
+        name: "par_test",
+        root: 1,
+        nodes: [
+            BtNode { id: 1, name: "par", kind: BtNodeKind.Parallel { children: [2, 3, 4], success_threshold: 2 } },
+            BtNode { id: 2, name: "ok", kind: BtNodeKind.Action { name: "a", arg_json: "" } },
+            BtNode { id: 3, name: "wait", kind: BtNodeKind.WaitTicks { ticks: 2 } },
+            BtNode { id: 4, name: "inv", kind: BtNodeKind.Inverter { child: 5 } },
+            BtNode { id: 5, name: "inner", kind: BtNodeKind.Action { name: "b", arg_json: "" } },
+        ],
+    }
+    let rt = BtRuntime.new()
+    let bb = Blackboard.new()
+    let p1 = tick_tree(par_tree, mut rt, mut bb)
+    assert p1.status == BtStatus.Running
+    let p2 = tick_tree(par_tree, mut rt, mut bb)
+    assert p2.status == BtStatus.Success
+
+    // Repeater (max_repeats = 3) around Action("pulse").
+    let rep_tree = BehaviorTree {
+        name: "rep_test",
+        root: 1,
+        nodes: [
+            BtNode { id: 1, name: "rep", kind: BtNodeKind.Repeater { child: 2, max_repeats: 3 } },
+            BtNode { id: 2, name: "pulse", kind: BtNodeKind.Action { name: "pulse", arg_json: "" } },
+        ],
+    }
+    let rt_rep = BtRuntime.new()
+    assert tick_tree(rep_tree, mut rt_rep, mut bb).status == BtStatus.Running
+    assert tick_tree(rep_tree, mut rt_rep, mut bb).status == BtStatus.Running
+    assert tick_tree(rep_tree, mut rt_rep, mut bb).status == BtStatus.Success
+
+    // Cooldown (cooldown_ticks = 3): tick 1 succeeds -> ticks 2, 3 fail without visiting child -> tick 4 succeeds!
+    let cd_tree = BehaviorTree {
+        name: "cd_test",
+        root: 1,
+        nodes: [
+            BtNode { id: 1, name: "cd", kind: BtNodeKind.Cooldown { child: 2, cooldown_ticks: 3 } },
+            BtNode { id: 2, name: "cast", kind: BtNodeKind.Action { name: "fireball", arg_json: "" } },
+        ],
+    }
+    let rt_cd = BtRuntime.new()
+    let c1 = tick_tree(cd_tree, mut rt_cd, mut bb)
+    assert c1.status == BtStatus.Success && c1.emitted_actions == ["fireball"]
+    let c2 = tick_tree(cd_tree, mut rt_cd, mut bb)
+    assert c2.status == BtStatus.Failure && c2.emitted_actions.is_empty() && c2.visited_nodes == [1]
+    let c3 = tick_tree(cd_tree, mut rt_cd, mut bb)
+    assert c3.status == BtStatus.Failure && c3.emitted_actions.is_empty()
+    let c4 = tick_tree(cd_tree, mut rt_cd, mut bb)
+    assert c4.status == BtStatus.Success && c4.emitted_actions == ["fireball"]
+}
+
+test "behavior tree check_bb operators emit_event and move_to" {
+    let bb = Blackboard.new()
+    bb.set_num("ammo", 5.0)
+    bb.set_bool("armed", true)
+    bb.set_text("role", "scout")
+
+    assert check_bb_condition(bb, "ammo", "exists", 0.0, "")
+    assert !check_bb_condition(bb, "missing", "exists", 0.0, "")
+    assert check_bb_condition(bb, "ammo", "eq", 5.0, "")
+    assert check_bb_condition(bb, "ammo", "ne", 4.0, "")
+    assert check_bb_condition(bb, "ammo", "gt", 4.0, "")
+    assert check_bb_condition(bb, "ammo", "ge", 5.0, "")
+    assert check_bb_condition(bb, "ammo", "lt", 6.0, "")
+    assert check_bb_condition(bb, "ammo", "le", 5.0, "")
+    assert check_bb_condition(bb, "armed", "eq", 1.0, "true")
+    assert check_bb_condition(bb, "role", "eq", 0.0, "scout")
+    assert check_bb_condition(bb, "role", "ne", 0.0, "medic")
+
+    // MoveTo + EmitEvent sequence
+    let tree = BehaviorTree {
+        name: "patrol_move",
+        root: 1,
+        nodes: [
+            BtNode { id: 1, name: "seq", kind: BtNodeKind.Sequence { children: [2, 3] } },
+            BtNode { id: 2, name: "goto", kind: BtNodeKind.MoveTo { target_key: "wp_a", arrival_dist: 0.5 } },
+            BtNode { id: 3, name: "arrive", kind: BtNodeKind.EmitEvent { topic: "arrived", payload: "wp_a" } },
+        ],
+    }
+    let rt = BtRuntime.new()
+    bb.set_num("self_x", 0.0)
+    bb.set_num("self_z", 0.0)
+    bb.set_num("wp_a_x", 3.0)
+    bb.set_num("wp_a_z", 4.0)
+
+    let r1 = tick_tree(tree, mut rt, mut bb)
+    assert r1.status == BtStatus.Running
+    assert r1.emitted_actions == ["move_to:wp_a"]
+    assert r1.emitted_events.is_empty()
+
+    // Move agent within arrival_dist (distance = 0.25 <= 0.5).
+    bb.set_num("self_x", 2.75)
+    bb.set_num("self_z", 4.0)
+    let r2 = tick_tree(tree, mut rt, mut bb)
+    assert r2.status == BtStatus.Success
+    assert r2.emitted_actions.is_empty()
+    assert r2.emitted_events == ["arrived:wp_a"]
+}
+
+test "event graph deterministic evaluation cascades and max-depth guard" {
+    let eg = EventGraph {
+        rules: [
+            EventRule {
+                id: "r_switch",
+                trigger_topic: "lever_pulled",
+                condition_bb_key: "power",
+                condition_op: "ge",
+                condition_num: 1.0,
+                action_topic: "door_opened",
+                set_bb_key: "door_state",
+                set_bb_num: 1.0,
+            },
+            EventRule {
+                id: "r_alarm",
+                trigger_topic: "door_opened",
+                condition_bb_key: "door_state",
+                condition_op: "eq",
+                condition_num: 1.0,
+                action_topic: "guard_alerted",
+                set_bb_key: "alert_level",
+                set_bb_num: 2.0,
+            },
+        ],
+    }
+
+    // Without power, nothing triggers.
+    let bb = Blackboard.new()
+    bb.set_num("power", 0.0)
+    let none = evaluate_event(eg, "lever_pulled", mut bb)
+    assert none.is_empty()
+
+    // With power = 1, lever_pulled cascades to door_opened -> guard_alerted and updates bb.
+    bb.set_num("power", 1.0)
+    let fired = evaluate_event(eg, "lever_pulled", mut bb)
+    assert fired == ["door_opened", "guard_alerted"]
+    assert bb.get_num("door_state") == .Some(1.0)
+    assert bb.get_num("alert_level") == .Some(2.0)
+
+    // Cyclic infinite cascade ping -> pong -> ping terminates cleanly at EVENT_GRAPH_MAX_DEPTH.
+    let cyclic = EventGraph {
+        rules: [
+            EventRule { id: "c1", trigger_topic: "ping", action_topic: "pong" },
+            EventRule { id: "c2", trigger_topic: "pong", action_topic: "ping" },
+        ],
+    }
+    let loop_out = evaluate_event(cyclic, "ping", mut bb)
+    assert loop_out.len() == EVENT_GRAPH_MAX_DEPTH
+    assert loop_out[0] == "pong"
+    assert loop_out[1] == "ping"
+}

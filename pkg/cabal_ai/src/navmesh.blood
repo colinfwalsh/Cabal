@@ -1,0 +1,875 @@
+namespace cabal_ai
+
+/// Grid cost for moving to a 4-connected cardinal neighbor cell.
+pub const NAV_CARDINAL_COST: u64 = 1000
+
+/// Grid cost for moving to an 8-connected diagonal neighbor cell (approx 1000 * sqrt(2)).
+pub const NAV_DIAGONAL_COST: u64 = 1414
+
+/// Configuration parameters for baking a 2.5D grid NavMesh.
+@derive(Copy, Eq, std.Json)
+pub struct NavMeshConfig {
+    pub origin_x: f64 = 0.0
+    pub origin_z: f64 = 0.0
+    pub cell_size: f64 = 1.0
+    pub cols: u32 = 16
+    pub rows: u32 = 16
+    pub agent_radius: f64 = 0.35
+    pub allow_diagonals: bool = true
+}
+
+/// Directed or bidirectional off-mesh traversal link (jump pad, bridge, ladder, portal).
+@derive(Copy, Eq, std.Json)
+pub struct OffMeshLink {
+    pub from_col: u32
+    pub from_row: u32
+    pub to_col: u32
+    pub to_row: u32
+    pub cost_scale: f64 = 1.0
+    pub bidirectional: bool = true
+}
+
+/// Directed weighted edge stored in the baked NavMesh graph.
+@derive(Copy, Eq, std.Json)
+pub struct NavEdge {
+    pub from: u32
+    pub to: u32
+    pub cost: u64
+    pub is_off_mesh: bool = false
+}
+
+/// Baked NavMesh grid with walkability bitmap, off-mesh links, and serialized graph edges.
+@derive(Eq, std.Json)
+pub struct NavMesh {
+    pub config: NavMeshConfig
+    pub walkable: Vec<bool>
+    pub off_mesh_links: Vec<OffMeshLink>
+    pub edges: Vec<NavEdge>
+    pub has_shortcut_link: bool = false
+}
+
+/// Result of a `find_path` shortest-path and string-pulling query.
+@derive(Eq, std.Json)
+pub struct PathResult {
+    pub found: bool
+    pub waypoints: Vec<Vec3a>
+    pub total_cost: u64
+    pub expanded_cells: u64
+}
+
+/// Autonomous crowd navigation agent stepped by `step_crowd`.
+@derive(Eq, std.Json)
+pub struct CrowdAgent {
+    pub entity_id: u64
+    pub position: Vec3a
+    pub velocity: Vec3a
+    pub goal: Vec3a
+    pub max_speed: f64 = 4.0
+    pub radius: f64 = 0.35
+    pub path: Vec<Vec3a>
+    pub waypoint_idx: u64 = 0
+}
+
+priv fn cell_index(cols: u32, col: u32, row: u32) -> u64 {
+    row.to_u64() * cols.to_u64() + col.to_u64()
+}
+
+priv fn index_to_col_row(cols: u32, idx: u32) -> (u32, u32) {
+    let c: u32 = idx % cols
+    let r: u32 = idx / cols
+    (c, r)
+}
+
+/// Converts a grid cell `(col, row)` into its world-space center at elevation `y`.
+pub fn cell_to_world(config: NavMeshConfig, col: u32, row: u32, y: f64) -> Vec3a {
+    let cs: f64 = if config.cell_size.is_finite() && config.cell_size > 0.0 {
+        config.cell_size
+    } else {
+        1.0
+    }
+    Vec3a {
+        x: config.origin_x + (col.to_f64() + 0.5) * cs,
+        y,
+        z: config.origin_z + (row.to_f64() + 0.5) * cs,
+    }
+}
+
+/// Converts a world position into `(col, row)` if inside the NavMesh grid bounds.
+pub fn world_to_cell(config: NavMeshConfig, pos: Vec3a) -> Option<(u32, u32)> {
+    if config.cols == 0 || config.rows == 0 || !pos.x.is_finite() || !pos.z.is_finite() {
+        return .None
+    }
+    let cs: f64 = if config.cell_size.is_finite() && config.cell_size > 0.0 {
+        config.cell_size
+    } else {
+        1.0
+    }
+    let fx: f64 = (pos.x - config.origin_x) / cs
+    let fz: f64 = (pos.z - config.origin_z) / cs
+    if !fx.is_finite() || !fz.is_finite() || fx < 0.0 || fz < 0.0 {
+        return .None
+    }
+    let col: u64 = std.f64.floor(fx).to_u64()
+    let row: u64 = std.f64.floor(fz).to_u64()
+    if col >= config.cols.to_u64() || row >= config.rows.to_u64() {
+        return .None
+    }
+    .Some((col.to_u32(), row.to_u32()))
+}
+
+/// Returns whether a grid cell `(col, row)` is in bounds and walkable.
+pub fn is_cell_walkable(nav: NavMesh, col: u32, row: u32) -> bool {
+    if col >= nav.config.cols || row >= nav.config.rows {
+        return false
+    }
+    let idx: u64 = cell_index(nav.config.cols, col, row)
+    if idx >= nav.walkable.len() {
+        return false
+    }
+    nav.walkable[idx]
+}
+
+/// Returns whether a world-space position lies on a walkable NavMesh cell.
+pub fn is_walkable_world(nav: NavMesh, pos: Vec3a) -> bool {
+    let .Some((col, row)) = world_to_cell(nav.config, pos) else {
+        return false
+    }
+    is_cell_walkable(nav, col, row)
+}
+
+priv fn octile_heuristic(
+    col: u32,
+    row: u32,
+    goal_col: u32,
+    goal_row: u32,
+    allow_diagonals: bool,
+) -> u64 {
+    let dc: u64 = abs_diff_u32(col, goal_col)
+    let dr: u64 = abs_diff_u32(row, goal_row)
+    if !allow_diagonals {
+        return (dc + dr) * NAV_CARDINAL_COST
+    }
+    let diag: u64 = if dc <= dr { dc } else { dr }
+    let straight: u64 = if dc >= dr { dc - dr } else { dr - dc }
+    diag * NAV_DIAGONAL_COST + straight * NAV_CARDINAL_COST
+}
+
+priv fn cell_blocked_by_obstacle(
+    cfg: NavMeshConfig,
+    col: u32,
+    row: u32,
+    obs: ObstacleAabb,
+) -> bool {
+    let min_x: f64 = min_f64(obs.min.x, obs.max.x)
+    let max_x: f64 = max_f64(obs.min.x, obs.max.x)
+    let min_z: f64 = min_f64(obs.min.z, obs.max.z)
+    let max_z: f64 = max_f64(obs.min.z, obs.max.z)
+    let r: f64 = if cfg.agent_radius.is_finite() && cfg.agent_radius > 0.0 {
+        cfg.agent_radius
+    } else {
+        0.0
+    }
+    let cs: f64 = cfg.cell_size
+    let cx0: f64 = cfg.origin_x + col.to_f64() * cs
+    let cx1: f64 = cx0 + cs
+    let cz0: f64 = cfg.origin_z + row.to_f64() * cs
+    let cz1: f64 = cz0 + cs
+    let cx: f64 = cx0 + 0.5 * cs
+    let cz: f64 = cz0 + 0.5 * cs
+
+    // Block any cell whose interior overlaps the obstacle AABB, or whose center lies within
+    // the obstacle expanded by `agent_radius` (Minkowski clearance).
+    let overlaps_raw: bool = cx1 > min_x && cx0 < max_x && cz1 > min_z && cz0 < max_z
+    let center_in_expanded: bool = cx >= min_x - r &&
+        cx <= max_x + r &&
+        cz >= min_z - r &&
+        cz <= max_z + r
+    overlaps_raw || center_in_expanded
+}
+
+/// Rasterizes obstacle AABBs (expanded by `agent_radius`) into a walkable grid and builds
+/// cardinal/diagonal adjacency plus off-mesh link edges backed by `pkg/graph`.
+pub fn bake_navmesh(
+    config: NavMeshConfig,
+    obstacles: Vec<ObstacleAabb>,
+    links: Vec<OffMeshLink>,
+) -> NavMesh {
+    let clean_cfg = NavMeshConfig {
+        origin_x: if config.origin_x.is_finite() { config.origin_x } else { 0.0 },
+        origin_z: if config.origin_z.is_finite() { config.origin_z } else { 0.0 },
+        cell_size: if config.cell_size.is_finite() && config.cell_size > 0.0 {
+            config.cell_size
+        } else {
+            1.0
+        },
+        cols: config.cols,
+        rows: config.rows,
+        agent_radius: if config.agent_radius.is_finite() && config.agent_radius >= 0.0 {
+            config.agent_radius
+        } else {
+            0.0
+        },
+        allow_diagonals: config.allow_diagonals,
+    }
+
+    let total: u64 = clean_cfg.cols.to_u64() * clean_cfg.rows.to_u64()
+    let walkable: Vec<bool> = Vec.with_capacity(total)
+    for _i in 0..total {
+        walkable.push(true)
+    }
+
+    for r in 0..clean_cfg.rows.to_u64() {
+        for c in 0..clean_cfg.cols.to_u64() {
+            let col: u32 = c.to_u32()
+            let row: u32 = r.to_u32()
+            let idx: u64 = cell_index(clean_cfg.cols, col, row)
+            for oi in 0..obstacles.len() {
+                if cell_blocked_by_obstacle(clean_cfg, col, row, obstacles[oi]) {
+                    walkable[idx] = false
+                    break
+                }
+            }
+        }
+    }
+
+    let edges: Vec<NavEdge> = []
+    let cols_u64: u64 = clean_cfg.cols.to_u64()
+    let rows_u64: u64 = clean_cfg.rows.to_u64()
+
+    for r in 0..rows_u64 {
+        for c in 0..cols_u64 {
+            let col: u32 = c.to_u32()
+            let row: u32 = r.to_u32()
+            let from_idx: u64 = cell_index(clean_cfg.cols, col, row)
+            if !walkable[from_idx] {
+                continue
+            }
+            let from_u32: u32 = from_idx.to_u32()
+
+            // Cardinal neighbors
+            if c + 1 < cols_u64 {
+                let to_idx: u64 = cell_index(clean_cfg.cols, col + 1, row)
+                if walkable[to_idx] {
+                    edges.push(NavEdge { from: from_u32, to: to_idx.to_u32(), cost: NAV_CARDINAL_COST })
+                }
+            }
+            if c > 0 {
+                let to_idx: u64 = cell_index(clean_cfg.cols, col - 1, row)
+                if walkable[to_idx] {
+                    edges.push(NavEdge { from: from_u32, to: to_idx.to_u32(), cost: NAV_CARDINAL_COST })
+                }
+            }
+            if r + 1 < rows_u64 {
+                let to_idx: u64 = cell_index(clean_cfg.cols, col, row + 1)
+                if walkable[to_idx] {
+                    edges.push(NavEdge { from: from_u32, to: to_idx.to_u32(), cost: NAV_CARDINAL_COST })
+                }
+            }
+            if r > 0 {
+                let to_idx: u64 = cell_index(clean_cfg.cols, col, row - 1)
+                if walkable[to_idx] {
+                    edges.push(NavEdge { from: from_u32, to: to_idx.to_u32(), cost: NAV_CARDINAL_COST })
+                }
+            }
+
+            // Diagonal neighbors (no corner-cutting: both orthogonal neighbors must be walkable)
+            if clean_cfg.allow_diagonals {
+                if c + 1 < cols_u64 && r + 1 < rows_u64 {
+                    let i_e: u64 = cell_index(clean_cfg.cols, col + 1, row)
+                    let i_n: u64 = cell_index(clean_cfg.cols, col, row + 1)
+                    let i_ne: u64 = cell_index(clean_cfg.cols, col + 1, row + 1)
+                    if walkable[i_e] && walkable[i_n] && walkable[i_ne] {
+                        edges.push(NavEdge { from: from_u32, to: i_ne.to_u32(), cost: NAV_DIAGONAL_COST })
+                    }
+                }
+                if c + 1 < cols_u64 && r > 0 {
+                    let i_e: u64 = cell_index(clean_cfg.cols, col + 1, row)
+                    let i_s: u64 = cell_index(clean_cfg.cols, col, row - 1)
+                    let i_se: u64 = cell_index(clean_cfg.cols, col + 1, row - 1)
+                    if walkable[i_e] && walkable[i_s] && walkable[i_se] {
+                        edges.push(NavEdge { from: from_u32, to: i_se.to_u32(), cost: NAV_DIAGONAL_COST })
+                    }
+                }
+                if c > 0 && r + 1 < rows_u64 {
+                    let i_w: u64 = cell_index(clean_cfg.cols, col - 1, row)
+                    let i_n: u64 = cell_index(clean_cfg.cols, col, row + 1)
+                    let i_nw: u64 = cell_index(clean_cfg.cols, col - 1, row + 1)
+                    if walkable[i_w] && walkable[i_n] && walkable[i_nw] {
+                        edges.push(NavEdge { from: from_u32, to: i_nw.to_u32(), cost: NAV_DIAGONAL_COST })
+                    }
+                }
+                if c > 0 && r > 0 {
+                    let i_w: u64 = cell_index(clean_cfg.cols, col - 1, row)
+                    let i_s: u64 = cell_index(clean_cfg.cols, col, row - 1)
+                    let i_sw: u64 = cell_index(clean_cfg.cols, col - 1, row - 1)
+                    if walkable[i_w] && walkable[i_s] && walkable[i_sw] {
+                        edges.push(NavEdge { from: from_u32, to: i_sw.to_u32(), cost: NAV_DIAGONAL_COST })
+                    }
+                }
+            }
+        }
+    }
+
+    let valid_links: Vec<OffMeshLink> = []
+    let has_shortcut: bool = false
+
+    for li in 0..links.len() {
+        let link = links[li]
+        if link.from_col >= clean_cfg.cols ||
+            link.from_row >= clean_cfg.rows ||
+            link.to_col >= clean_cfg.cols ||
+            link.to_row >= clean_cfg.rows {
+            continue
+        }
+        let from_idx: u64 = cell_index(clean_cfg.cols, link.from_col, link.from_row)
+        let to_idx: u64 = cell_index(clean_cfg.cols, link.to_col, link.to_row)
+        if from_idx == to_idx || !walkable[from_idx] || !walkable[to_idx] {
+            continue
+        }
+        let dc: f64 = abs_diff_u32(link.from_col, link.to_col).to_f64()
+        let dr: f64 = abs_diff_u32(link.from_row, link.to_row).to_f64()
+        let dist_cells: f64 = std.f64.sqrt(dc * dc + dr * dr)
+        let scale: f64 = if link.cost_scale.is_finite() && link.cost_scale > 0.0 {
+            link.cost_scale
+        } else {
+            0.001
+        }
+        let raw_cost: u64 = std.f64.round(dist_cells * NAV_CARDINAL_COST.to_f64() * scale).to_u64()
+        let cost: u64 = if raw_cost == 0 { 1 } else { raw_cost }
+        let heuristic_cost: u64 = octile_heuristic(
+            link.from_col,
+            link.from_row,
+            link.to_col,
+            link.to_row,
+            clean_cfg.allow_diagonals,
+        )
+        if cost < heuristic_cost {
+            has_shortcut = true
+        }
+        edges.push(NavEdge {
+            from: from_idx.to_u32(),
+            to: to_idx.to_u32(),
+            cost,
+            is_off_mesh: true,
+        })
+        if link.bidirectional {
+            edges.push(NavEdge {
+                from: to_idx.to_u32(),
+                to: from_idx.to_u32(),
+                cost,
+                is_off_mesh: true,
+            })
+        }
+        valid_links.push(link)
+    }
+
+    NavMesh {
+        config: clean_cfg,
+        walkable: move walkable,
+        off_mesh_links: move valid_links,
+        edges: move edges,
+        has_shortcut_link: has_shortcut,
+    }
+}
+
+/// Builds a `pkg/graph` `CsrDiGraph` from the baked NavMesh edges.
+pub fn NavMesh.to_csr_graph(nav: NavMesh) -> graph.CsrDiGraph<(), u64> fails { graph.Error } {
+    let node_count: u64 = nav.config.cols.to_u64() * nav.config.rows.to_u64()
+    let weighted: Vec<(graph.NodeId, graph.NodeId, u64)> = Vec.with_capacity(nav.edges.len())
+    for i in 0..nav.edges.len() {
+        let e = nav.edges[i]
+        weighted.push((graph.NodeId.from_u32(e.from), graph.NodeId.from_u32(e.to), e.cost))
+    }
+    graph.CsrDiGraph.from_weighted_edges(node_count, weighted)?
+}
+
+/// Exact integer supercover grid line-of-sight check between two cell centers.
+/// Ensures no blocked cell is traversed and no diagonal wall corner is grazed.
+pub fn has_grid_line_of_sight(nav: NavMesh, c0: u32, r0: u32, c1: u32, r1: u32) -> bool {
+    if !is_cell_walkable(nav, c0, r0) || !is_cell_walkable(nav, c1, r1) {
+        return false
+    }
+    if c0 == c1 && r0 == r1 {
+        return true
+    }
+
+    let x0: i64 = c0.to_i64()
+    let z0: i64 = r0.to_i64()
+    let x1: i64 = c1.to_i64()
+    let z1: i64 = r1.to_i64()
+    let dx: i64 = x1 - x0
+    let dz: i64 = z1 - z0
+    let adx: i64 = if dx >= 0 { dx } else { -dx }
+    let adz: i64 = if dz >= 0 { dz } else { -dz }
+    let sx: i64 = if dx > 0 { 1 } else if dx < 0 { -1 } else { 0 }
+    let sz: i64 = if dz > 0 { 1 } else if dz < 0 { -1 } else { 0 }
+
+    if adx == 0 {
+        let cz: i64 = z0
+        while cz != z1 {
+            cz += sz
+            if !is_cell_walkable(nav, c0, cz.to_u32()) {
+                return false
+            }
+        }
+        return true
+    }
+    if adz == 0 {
+        let cx: i64 = x0
+        while cx != x1 {
+            cx += sx
+            if !is_cell_walkable(nav, cx.to_u32(), r0) {
+                return false
+            }
+        }
+        return true
+    }
+
+    let cx: i64 = x0
+    let cz: i64 = z0
+    let t_x: i64 = adz
+    let t_z: i64 = adx
+    let dt_x: i64 = 2 * adz
+    let dt_z: i64 = 2 * adx
+
+    while cx != x1 || cz != z1 {
+        if t_x < t_z {
+            cx += sx
+            t_x += dt_x
+            if !is_cell_walkable(nav, cx.to_u32(), cz.to_u32()) {
+                return false
+            }
+        } else if t_z < t_x {
+            cz += sz
+            t_z += dt_z
+            if !is_cell_walkable(nav, cx.to_u32(), cz.to_u32()) {
+                return false
+            }
+        } else {
+            // Exact corner crossing: require both orthogonal neighbors and diagonal target walkable.
+            let nx: i64 = cx + sx
+            let nz: i64 = cz + sz
+            if !is_cell_walkable(nav, nx.to_u32(), cz.to_u32()) ||
+                !is_cell_walkable(nav, cx.to_u32(), nz.to_u32()) ||
+                !is_cell_walkable(nav, nx.to_u32(), nz.to_u32()) {
+                return false
+            }
+            cx = nx
+            cz = nz
+            t_x += dt_x
+            t_z += dt_z
+        }
+    }
+    true
+}
+
+priv fn is_off_mesh_transition(nav: NavMesh, from_idx: u32, to_idx: u32) -> bool {
+    let (fc, fr) = index_to_col_row(nav.config.cols, from_idx)
+    let (tc, tr) = index_to_col_row(nav.config.cols, to_idx)
+    if abs_diff_u32(fc, tc) > 1 || abs_diff_u32(fr, tr) > 1 {
+        return true
+    }
+    for i in 0..nav.off_mesh_links.len() {
+        let link = nav.off_mesh_links[i]
+        if link.from_col == fc && link.from_row == fr && link.to_col == tc && link.to_row == tr {
+            return true
+        }
+        if link.bidirectional &&
+            link.to_col == fc &&
+            link.to_row == fr &&
+            link.from_col == tc &&
+            link.from_row == tr {
+            return true
+        }
+    }
+    false
+}
+
+priv fn smooth_grid_segment(nav: NavMesh, move seg: Vec<u32>) -> Vec<u32> {
+    if seg.len() <= 2 {
+        return seg
+    }
+    let out: Vec<u32> = []
+    out.push(seg[0])
+    let anchor: u64 = 0
+    let last: u64 = seg.len() - 1
+
+    while anchor < last {
+        let (ac, ar) = index_to_col_row(nav.config.cols, seg[anchor])
+        let next_idx: u64 = anchor + 1
+        let probe: u64 = last
+        while probe > anchor + 1 {
+            let (pc, pr) = index_to_col_row(nav.config.cols, seg[probe])
+            if has_grid_line_of_sight(nav, ac, ar, pc, pr) {
+                next_idx = probe
+                break
+            }
+            probe -= 1
+        }
+        out.push(seg[next_idx])
+        anchor = next_idx
+    }
+    out
+}
+
+/// Runs shortest-path search over `pkg/graph` (`CsrDiGraph.astar_u64` or `dijkstra_u64` when
+/// shortcutting off-mesh portals exist) and smooths collinear/open-space waypoints with
+/// grid line-of-sight string-pulling while preserving off-mesh portal endpoints.
+pub fn find_path(nav: NavMesh, start: Vec3a, goal: Vec3a) -> PathResult {
+    let empty = PathResult {
+        found: false,
+        waypoints: [],
+        total_cost: 0,
+        expanded_cells: 0,
+    }
+    if !start.is_finite() || !goal.is_finite() {
+        return empty
+    }
+    let .Some((sc, sr)) = world_to_cell(nav.config, start) else { return empty }
+    let .Some((gc, gr)) = world_to_cell(nav.config, goal) else { return empty }
+    if !is_cell_walkable(nav, sc, sr) || !is_cell_walkable(nav, gc, gr) {
+        return empty
+    }
+
+    let start_idx: u32 = cell_index(nav.config.cols, sc, sr).to_u32()
+    let goal_idx: u32 = cell_index(nav.config.cols, gc, gr).to_u32()
+    if start_idx == goal_idx {
+        let wps: Vec<Vec3a> = []
+        wps.push(start)
+        if start.distance_sq(goal) > 1e-12 {
+            wps.push(goal)
+        }
+        return PathResult {
+            found: true,
+            waypoints: move wps,
+            total_cost: 0,
+            expanded_cells: 1,
+        }
+    }
+
+    let .Ok(csr) = (try nav.to_csr_graph()) else {
+        return empty
+    }
+    let start_node = graph.NodeId.from_u32(start_idx)
+    let goal_node = graph.NodeId.from_u32(goal_idx)
+    let cols: u32 = nav.config.cols
+    let allow_diag: bool = nav.config.allow_diagonals
+
+    let raw_nodes: Vec<graph.NodeId> = []
+    let total_cost: u64 = 0
+    let expanded: u64 = 0
+
+    if nav.has_shortcut_link {
+        let .Ok(sp) = (try csr.dijkstra_u64(start_node)) else {
+            return empty
+        }
+        expanded = sp.reached_count()
+        let .Some(cost_val) = sp.distance(goal_node) else {
+            return empty
+        }
+        let .Some(nodes_vec) = sp.path_to(goal_node) else {
+            return empty
+        }
+        total_cost = cost_val
+        raw_nodes = move nodes_vec
+    } else {
+        let h_calls: u64 = 0
+        let .Ok(path_opt) = (try csr.astar_u64(start_node, goal_node) { node =>
+            h_calls += 1
+            let (nc, nr) = index_to_col_row(cols, node.raw)
+            octile_heuristic(nc, nr, gc, gr, allow_diag)
+        }) else {
+            return empty
+        }
+        let .Some(p) = path_opt else {
+            return empty
+        }
+        total_cost = p.cost
+        raw_nodes = move p.nodes
+        expanded = if h_calls > 0 { h_calls } else { raw_nodes.len() }
+    }
+
+    if raw_nodes.is_empty() {
+        return empty
+    }
+
+    // Split along off-mesh link boundaries and smooth each walkable grid segment independently.
+    let smoothed_cells: Vec<u32> = []
+    let seg: Vec<u32> = []
+    seg.push(raw_nodes[0].raw)
+
+    for i in 1..raw_nodes.len() {
+        let prev_u32: u32 = raw_nodes[i - 1].raw
+        let cur_u32: u32 = raw_nodes[i].raw
+        if is_off_mesh_transition(nav, prev_u32, cur_u32) {
+            let s_seg = smooth_grid_segment(nav, move seg)
+            for j in 0..s_seg.len() {
+                if smoothed_cells.is_empty() || smoothed_cells[smoothed_cells.len() - 1] != s_seg[j] {
+                    smoothed_cells.push(s_seg[j])
+                }
+            }
+            seg = []
+            seg.push(cur_u32)
+        } else {
+            seg.push(cur_u32)
+        }
+    }
+    if !seg.is_empty() {
+        let s_seg = smooth_grid_segment(nav, move seg)
+        for j in 0..s_seg.len() {
+            if smoothed_cells.is_empty() || smoothed_cells[smoothed_cells.len() - 1] != s_seg[j] {
+                smoothed_cells.push(s_seg[j])
+            }
+        }
+    }
+
+    // Convert smoothed cell indices to world waypoints, keeping exact walkable start & goal.
+    let waypoints: Vec<Vec3a> = Vec.with_capacity(smoothed_cells.len())
+    let count: u64 = smoothed_cells.len()
+    for i in 0..count {
+        if i == 0 {
+            waypoints.push(start)
+        } else if i + 1 == count {
+            waypoints.push(goal)
+        } else {
+            let (c, r) = index_to_col_row(nav.config.cols, smoothed_cells[i])
+            let t: f64 = i.to_f64() / (count - 1).to_f64()
+            let wy: f64 = start.y + (goal.y - start.y) * t
+            waypoints.push(cell_to_world(nav.config, c, r, wy))
+        }
+    }
+
+    PathResult {
+        found: true,
+        waypoints: move waypoints,
+        total_cost,
+        expanded_cells: expanded,
+    }
+}
+
+priv fn clamp_speed_xz(vx: f64, vz: f64, max_speed: f64) -> (f64, f64) {
+    let sp_sq: f64 = vx * vx + vz * vz
+    if sp_sq <= max_speed * max_speed || sp_sq <= 1e-24 {
+        return (vx, vz)
+    }
+    let scale: f64 = max_speed / std.f64.sqrt(sp_sq)
+    (vx * scale, vz * scale)
+}
+
+/// Advances crowd agents along their paths using pairwise RVO/separation steering and
+/// NavMesh walkability clamping so agents avoid obstacles and colliding with one another.
+pub fn step_crowd(nav: NavMesh, mut agents: Vec<CrowdAgent>, dt: f64) -> Vec<CrowdAgent> {
+    if !dt.is_finite() || dt <= 0.0 || agents.is_empty() {
+        return agents.clone()
+    }
+
+    let n: u64 = agents.len()
+    let prev_pos: Vec<Vec3a> = Vec.with_capacity(n)
+    let prev_vel: Vec<Vec3a> = Vec.with_capacity(n)
+    let radii: Vec<f64> = Vec.with_capacity(n)
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        prev_pos.push(agents[i].position)
+        prev_vel.push(agents[i].velocity)
+        let r: f64 = if agents[i].radius.is_finite() && agents[i].radius > 0.05 {
+            agents[i].radius
+        } else {
+            0.05
+        }
+        radii.push(r)
+        ids.push(agents[i].entity_id)
+    }
+
+    let new_pos: Vec<Vec3a> = Vec.with_capacity(n)
+    let new_vel: Vec<Vec3a> = Vec.with_capacity(n)
+
+    for i in 0..n {
+        let pos = prev_pos[i]
+        let r_i: f64 = radii[i]
+        let max_sp: f64 = if agents[i].max_speed.is_finite() && agents[i].max_speed > 0.0 {
+            agents[i].max_speed
+        } else {
+            0.0
+        }
+
+        // Advance waypoint index if within arrival radius of an intermediate waypoint.
+        let reach_r: f64 = max_f64(nav.config.cell_size * 0.6, r_i * 2.0)
+        while agents[i].waypoint_idx < agents[i].path.len() {
+            let wp = agents[i].path[agents[i].waypoint_idx]
+            if pos.distance_xz(wp) <= reach_r && agents[i].waypoint_idx + 1 < agents[i].path.len() {
+                agents[i].waypoint_idx += 1
+            } else {
+                break
+            }
+        }
+
+        let target: Vec3a = if agents[i].waypoint_idx < agents[i].path.len() {
+            agents[i].path[agents[i].waypoint_idx]
+        } else {
+            agents[i].goal
+        }
+
+        // Preferred velocity toward target waypoint.
+        let tx: f64 = target.x - pos.x
+        let tz: f64 = target.z - pos.z
+        let t_dist: f64 = std.f64.sqrt(tx * tx + tz * tz)
+        let pref_vx: f64 = 0.0
+        let pref_vz: f64 = 0.0
+        if t_dist > 1e-6 && max_sp > 0.0 {
+            let desired_sp: f64 = min_f64(max_sp, t_dist / dt)
+            pref_vx = (tx / t_dist) * desired_sp
+            pref_vz = (tz / t_dist) * desired_sp
+        }
+
+        // Pairwise RVO / separation steering against all other agents.
+        let steer_vx: f64 = pref_vx
+        let steer_vz: f64 = pref_vz
+
+        for j in 0..n {
+            if i == j {
+                continue
+            }
+            let diff_x: f64 = pos.x - prev_pos[j].x
+            let diff_z: f64 = pos.z - prev_pos[j].z
+            let dist_sq: f64 = diff_x * diff_x + diff_z * diff_z
+            let combined_r: f64 = r_i + radii[j]
+            let avoid_horizon: f64 = combined_r * 2.5
+            if dist_sq >= avoid_horizon * avoid_horizon {
+                continue
+            }
+
+            let dist: f64 = std.f64.sqrt(dist_sq)
+            let dir_x: f64 = if dist > 1e-6 {
+                diff_x / dist
+            } else if ids[i] >= ids[j] {
+                1.0
+            } else {
+                -1.0
+            }
+            let dir_z: f64 = if dist > 1e-6 { diff_z / dist } else { 0.0 }
+
+            if dist < combined_r {
+                // Direct separation push when within combined radius.
+                let overlap: f64 = combined_r - dist
+                let push: f64 = overlap / dt + max_sp * 0.75
+                steer_vx += dir_x * push
+                steer_vz += dir_z * push
+            } else {
+                // Smooth inverse-distance avoidance + RVO closing-speed lateral deflection.
+                let t_prox: f64 = (avoid_horizon - dist) / (avoid_horizon - combined_r)
+                let repulse: f64 = max_sp * t_prox * 1.25
+                steer_vx += dir_x * repulse
+                steer_vz += dir_z * repulse
+
+                // Relative velocity toward neighbor (from i to j is -dir).
+                let rvx: f64 = pref_vx - prev_vel[j].x
+                let rvz: f64 = pref_vz - prev_vel[j].z
+                let closing: f64 = rvx * (-dir_x) + rvz * (-dir_z)
+                if closing > 0.0 {
+                    // Right-hand passing tangent (-dir_z, dir_x) breaks head-on deadlocks cleanly.
+                    let tan_x: f64 = -dir_z
+                    let tan_z: f64 = dir_x
+                    let deflect: f64 = closing * t_prox * 0.85
+                    steer_vx += tan_x * deflect
+                    steer_vz += tan_z * deflect
+                }
+            }
+        }
+
+        let (clamped_vx, clamped_vz) = clamp_speed_xz(steer_vx, steer_vz, max_sp)
+        let cand = Vec3a {
+            x: pos.x + clamped_vx * dt,
+            y: pos.y,
+            z: pos.z + clamped_vz * dt,
+        }
+
+        // Obstacle clamping against NavMesh walkability with axis-sliding fallback.
+        let final_pos: Vec3a = pos
+        let final_vx: f64 = clamped_vx
+        let final_vz: f64 = clamped_vz
+        if is_walkable_world(nav, cand) {
+            final_pos = cand
+        } else {
+            let cand_x = Vec3a { x: cand.x, y: pos.y, z: pos.z }
+            let cand_z = Vec3a { x: pos.x, y: pos.y, z: cand.z }
+            if is_walkable_world(nav, cand_x) {
+                final_pos = cand_x
+                final_vz = 0.0
+            } else if is_walkable_world(nav, cand_z) {
+                final_pos = cand_z
+                final_vx = 0.0
+            } else {
+                final_vx = 0.0
+                final_vz = 0.0
+            }
+        }
+
+        new_pos.push(final_pos)
+        new_vel.push(Vec3a { x: final_vx, y: 0.0, z: final_vz })
+    }
+
+    // Two Jacobi separation projection passes to resolve residual pairwise overlap while
+    // respecting NavMesh obstacle boundaries.
+    for _pass in 0..2 {
+        let corr_x: Vec<f64> = Vec.with_capacity(n)
+        let corr_z: Vec<f64> = Vec.with_capacity(n)
+        for _i in 0..n {
+            corr_x.push(0.0)
+            corr_z.push(0.0)
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dx: f64 = new_pos[i].x - new_pos[j].x
+                let dz: f64 = new_pos[i].z - new_pos[j].z
+                let dist_sq: f64 = dx * dx + dz * dz
+                let min_dist: f64 = radii[i] + radii[j]
+                if dist_sq < min_dist * min_dist {
+                    let dist: f64 = std.f64.sqrt(dist_sq)
+                    let nx: f64 = if dist > 1e-6 {
+                        dx / dist
+                    } else if ids[i] >= ids[j] {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                    let nz: f64 = if dist > 1e-6 { dz / dist } else { 0.0 }
+                    let half_push: f64 = 0.5 * (min_dist - dist) + 1e-4
+                    corr_x[i] += nx * half_push
+                    corr_z[i] += nz * half_push
+                    corr_x[j] -= nx * half_push
+                    corr_z[j] -= nz * half_push
+                }
+            }
+        }
+        for i in 0..n {
+            if corr_x[i] != 0.0 || corr_z[i] != 0.0 {
+                let pushed = Vec3a {
+                    x: new_pos[i].x + corr_x[i],
+                    y: new_pos[i].y,
+                    z: new_pos[i].z + corr_z[i],
+                }
+                if is_walkable_world(nav, pushed) {
+                    new_pos[i] = pushed
+                }
+            }
+        }
+    }
+
+    // Write back updated positions, velocities, and waypoint progress.
+    for i in 0..n {
+        agents[i].position = new_pos[i]
+        agents[i].velocity = new_vel[i]
+        let reach_r: f64 = max_f64(nav.config.cell_size * 0.6, radii[i] * 2.0)
+        while agents[i].waypoint_idx < agents[i].path.len() {
+            let wp = agents[i].path[agents[i].waypoint_idx]
+            if agents[i].position.distance_xz(wp) <= reach_r &&
+                agents[i].waypoint_idx + 1 < agents[i].path.len() {
+                agents[i].waypoint_idx += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    agents.clone()
+}
