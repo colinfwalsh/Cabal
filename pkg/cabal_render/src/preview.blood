@@ -1,0 +1,390 @@
+namespace cabal_render
+
+/// Deterministic headless CPU RGBA capture + compact ASCII vision preview for LLM agents.
+@derive(Eq, Show, std.Json)
+pub struct FrameCapture {
+    pub width: u32
+    pub height: u32
+    pub pixel_hash: str
+    pub avg_luma: f64
+    pub visible_entity_ids: Vec<u64>
+    pub ascii_preview: str
+    pub rgba_bytes: Vec<u8>
+}
+
+priv struct PreparedInstance {
+    entity_id: u64
+    center: Vec3r
+    half_extents: Vec3r
+    aabb: math.Aabb
+    albedo: RgbColor
+    roughness: f64
+    metallic: f64
+    recipe: materials.RecipeId
+    has_material: bool
+    shader_tex_idx: Option<u64>
+}
+
+priv struct CachedShaderTex {
+    shader_id: str
+    size: u64
+    rgba: Vec<u8>
+}
+
+priv const SHADER_TEX_SIDE: u64 = 16
+
+priv fn load_shader_texture(
+    mut cache: Vec<CachedShaderTex>,
+    shader_id: str,
+    time_sec: f64,
+) -> Option<u64> {
+    if shader_id.is_empty() { return .None }
+    for i in 0..cache.len() {
+        if cache[i].shader_id == shader_id {
+            return .Some(i)
+        }
+    }
+    let sh = try { shader.load(shader_id)? } catch { shader.Error { .. } => return .None }
+    let vals = shader.default_values(sh.schema)
+    let rgba: Vec<u8> = []
+    let ok = try {
+        sh.render_cpu(vals, SHADER_TEX_SIDE, SHADER_TEX_SIDE, time_sec.to_f32(), mut rgba)?
+        true
+    } catch {
+        shader.Error { .. } => false
+    }
+    if !ok || rgba.len() < SHADER_TEX_SIDE * SHADER_TEX_SIDE * 4 {
+        return .None
+    }
+    let idx = cache.len()
+    cache.push(CachedShaderTex {
+        shader_id: shader_id.clone()
+        size: SHADER_TEX_SIDE
+        rgba
+    })
+    .Some(idx)
+}
+
+priv fn sample_cached_shader(tex: CachedShaderTex, u_raw: f64, v_raw: f64) -> RgbColor {
+    let u = std.f64.clamp(u_raw - std.f64.floor(u_raw), 0.0, 0.9999)
+    let v = std.f64.clamp(v_raw - std.f64.floor(v_raw), 0.0, 0.9999)
+    let sx = (u * tex.size.to_f64()).to_u64()
+    let sy = (v * tex.size.to_f64()).to_u64()
+    let x = if sx < tex.size { sx } else { tex.size - 1 }
+    let y = if sy < tex.size { sy } else { tex.size - 1 }
+    let off = (y * tex.size + x) * 4
+    RgbColor {
+        r: tex.rgba[off].to_f64() / 255.0
+        g: tex.rgba[off + 1].to_f64() / 255.0
+        b: tex.rgba[off + 2].to_f64() / 255.0
+    }
+}
+
+/// Computes outward AABB face normal and local face UV coordinates `(u, v)` in `[0, 1]` at hit point `p`.
+priv fn aabb_normal_and_uv(p: Vec3r, center: Vec3r, half: Vec3r) -> (Vec3r, f64, f64) {
+    let hx = if half.x.abs() > 1.0e-5 { half.x.abs() } else { 1.0e-5 }
+    let hy = if half.y.abs() > 1.0e-5 { half.y.abs() } else { 1.0e-5 }
+    let hz = if half.z.abs() > 1.0e-5 { half.z.abs() } else { 1.0e-5 }
+    let rel = p.sub(center)
+    let nx = rel.x / hx
+    let ny = rel.y / hy
+    let nz = rel.z / hz
+    let ax = nx.abs()
+    let ay = ny.abs()
+    let az = nz.abs()
+    if ax >= ay && ax >= az {
+        let sx = if nx >= 0.0 { 1.0 } else { -1.0 }
+        (Vec3r.new(sx, 0.0, 0.0), 0.5 * (nz + 1.0), 0.5 * (ny + 1.0))
+    } else if ay >= ax && ay >= az {
+        let sy = if ny >= 0.0 { 1.0 } else { -1.0 }
+        (Vec3r.new(0.0, sy, 0.0), 0.5 * (nx + 1.0), 0.5 * (nz + 1.0))
+    } else {
+        let sz = if nz >= 0.0 { 1.0 } else { -1.0 }
+        (Vec3r.new(0.0, 0.0, sz), 0.5 * (nx + 1.0), 0.5 * (ny + 1.0))
+    }
+}
+
+priv fn shade_hit(
+    scene: RenderScene,
+    hit_pos: Vec3r,
+    normal: Vec3r,
+    view_dir: Vec3r,
+    base_color: RgbColor,
+    roughness: f64,
+    metallic: f64,
+    ao: f64,
+) -> RgbColor {
+    let r = scene.ambient.r * base_color.r * ao
+    let g = scene.ambient.g * base_color.g * ao
+    let b = scene.ambient.b * base_color.b * ao
+
+    let rough_c = std.f64.clamp(roughness, 0.05, 1.0)
+    let shininess = 4.0 + (1.0 - rough_c) * (1.0 - rough_c) * 96.0
+    let spec_strength = (1.0 - rough_c) * (0.25 + 0.75 * std.f64.clamp(metallic, 0.0, 1.0))
+
+    for light in scene.lights {
+        if !(light.intensity > 0.0) { continue }
+        let (l_dir, atten) = if light.kind == "directional" {
+            let d = light.direction.scale(-1.0).normalize()
+            (d, 1.0f64)
+        } else {
+            let to_light = light.position.sub(hit_pos)
+            let dist = to_light.length()
+            if light.range > 0.0 && dist > light.range {
+                (Vec3r.new(0.0, 1.0, 0.0), 0.0f64)
+            } else {
+                let d = if dist > 1.0e-6 { to_light.scale(1.0 / dist) } else { Vec3r.new(0.0, 1.0, 0.0) }
+                let fall = 1.0 / (1.0 + 0.15 * dist * dist)
+                let edge = if light.range > 0.0 { std.f64.clamp(1.0 - dist / light.range, 0.0, 1.0) } else { 1.0 }
+                let spot_mul = if light.kind == "spot" {
+                    let spot_axis = light.direction.normalize()
+                    let align = d.scale(-1.0).dot(spot_axis)
+                    std.f64.clamp((align - 0.5) * 2.0, 0.0, 1.0)
+                } else {
+                    1.0
+                }
+                (d, fall * edge * spot_mul)
+            }
+        }
+        if !(atten > 0.0) { continue }
+        let ndotl = std.f64.max(0.0, normal.dot(l_dir))
+        if ndotl <= 0.0 { continue }
+
+        let diff_scale = ndotl * light.intensity * atten * (1.0 - 0.5 * std.f64.clamp(metallic, 0.0, 1.0))
+        let half_v = l_dir.add(view_dir).normalize()
+        let ndoth = std.f64.max(0.0, normal.dot(half_v))
+        let spec = std.f64.pow(ndoth, shininess) * spec_strength * light.intensity * atten
+
+        let spec_r = 1.0 - metallic + metallic * base_color.r
+        let spec_g = 1.0 - metallic + metallic * base_color.g
+        let spec_b = 1.0 - metallic + metallic * base_color.b
+
+        r += (base_color.r * diff_scale + spec_r * spec) * light.color.r
+        g += (base_color.g * diff_scale + spec_g * spec) * light.color.g
+        b += (base_color.b * diff_scale + spec_b * spec) * light.color.b
+    }
+
+    // Simple Reinhard tone mapping into `[0, 1]` linear-to-display approximation.
+    let tr = r / (1.0 + std.f64.max(0.0, r))
+    let tg = g / (1.0 + std.f64.max(0.0, g))
+    let tb = b / (1.0 + std.f64.max(0.0, b))
+    RgbColor {
+        r: std.f64.pow(std.f64.clamp(tr, 0.0, 1.0), 1.0 / 2.2)
+        g: std.f64.pow(std.f64.clamp(tg, 0.0, 1.0), 1.0 / 2.2)
+        b: std.f64.pow(std.f64.clamp(tb, 0.0, 1.0), 1.0 / 2.2)
+    }
+}
+
+priv fn sky_background(ray_dir: Vec3r, ambient: RgbColor) -> RgbColor {
+    let t = std.f64.clamp(0.5 * (ray_dir.y + 1.0), 0.0, 1.0)
+    let low_r = 0.08 + ambient.r * 0.6
+    let low_g = 0.10 + ambient.g * 0.6
+    let low_b = 0.14 + ambient.b * 0.6
+    let hi_r = 0.24 + ambient.r * 0.8
+    let hi_g = 0.36 + ambient.g * 0.8
+    let hi_b = 0.58 + ambient.b * 0.8
+    RgbColor {
+        r: std.f64.clamp(low_r + (hi_r - low_r) * t, 0.0, 1.0)
+        g: std.f64.clamp(low_g + (hi_g - low_g) * t, 0.0, 1.0)
+        b: std.f64.clamp(low_b + (hi_b - low_b) * t, 0.0, 1.0)
+    }
+}
+
+priv fn quantize_u8(x: f64) -> u8 {
+    let c = std.f64.clamp(x, 0.0, 1.0)
+    (c * 255.0 + 0.5).to_u8()
+}
+
+priv fn bytes_to_hex(bytes: [u8]) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        out.push_byte(hex_digits.byte(hi))
+        out.push_byte(hex_digits.byte(lo))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn build_ascii_preview(rgba: [u8], width: u32, height: u32) -> str {
+    let cols: u64 = 32
+    let rows: u64 = 16
+    let ramp = " .:-=+*#%@"
+    let ramp_max = (ramp.len() - 1).to_f64()
+    let out = std.bytes.Bytes.with_capacity(rows * (cols + 1))
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    for ry in 0..rows {
+        if ry > 0 { out.push_byte('\n') }
+        let sy = (ry * h64) / rows
+        let py = if sy < h64 { sy } else { h64 - 1 }
+        for rx in 0..cols {
+            let sx = (rx * w64) / cols
+            let px = if sx < w64 { sx } else { w64 - 1 }
+            let off = (py * w64 + px) * 4
+            let r = rgba[off].to_f64() / 255.0
+            let g = rgba[off + 1].to_f64() / 255.0
+            let b = rgba[off + 2].to_f64() / 255.0
+            let luma = std.f64.clamp(0.2126 * r + 0.7152 * g + 0.0722 * b, 0.0, 1.0)
+            let idx = (luma * ramp_max + 0.5).to_u64()
+            let ci = if idx < ramp.len() { idx } else { ramp.len() - 1 }
+            out.push_byte(ramp.byte(ci))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Renders a deterministic headless CPU ray-cast RGBA preview of `scene`, computing `pixel_hash`,
+/// `avg_luma`, hit `visible_entity_ids`, and a 32x16 `ascii_preview` for agent inspection.
+pub fn capture_preview(scene: RenderScene) -> FrameCapture {
+    let width = clamp_render_dim(scene.camera.width, 64u32, 128u32)
+    let height = clamp_render_dim(scene.camera.height, 32u32, 128u32)
+    let basis = camera_basis(scene.camera, width, height)
+
+    let shader_cache: Vec<CachedShaderTex> = []
+    let prepared: Vec<PreparedInstance> = []
+    for inst in scene.instances {
+        if !inst.visible { continue }
+        let hx = if inst.half_extents.x.abs() > 1.0e-4 { inst.half_extents.x.abs() } else { 1.0e-4 }
+        let hy = if inst.half_extents.y.abs() > 1.0e-4 { inst.half_extents.y.abs() } else { 1.0e-4 }
+        let hz = if inst.half_extents.z.abs() > 1.0e-4 { inst.half_extents.z.abs() } else { 1.0e-4 }
+        let min_v = Vec3r.new(inst.position.x - hx, inst.position.y - hy, inst.position.z - hz).to_math_vec3()
+        let max_v = Vec3r.new(inst.position.x + hx, inst.position.y + hy, inst.position.z + hz).to_math_vec3()
+        let aabb = math.Aabb.new(min_v, max_v)
+
+        let (albedo, roughness, metallic, recipe, has_material) = match materials.find(inst.material_slug) {
+            .Some(spec) => (
+                RgbColor { r: spec.albedo.r.to_f64(), g: spec.albedo.g.to_f64(), b: spec.albedo.b.to_f64() },
+                spec.roughness.to_f64(),
+                spec.metallic.to_f64(),
+                spec.recipe,
+                true,
+            )
+            .None => (
+                RgbColor { r: 0.65, g: 0.65, b: 0.68 },
+                0.55f64,
+                0.0f64,
+                materials.RecipeId.Flat,
+                false,
+            )
+        }
+        let shader_tex_idx = load_shader_texture(mut shader_cache, inst.shader_id, scene.time_sec)
+        prepared.push(PreparedInstance {
+            entity_id: inst.entity_id
+            center: inst.position
+            half_extents: Vec3r.new(hx, hy, hz)
+            aabb
+            albedo
+            roughness
+            metallic
+            recipe
+            has_material
+            shader_tex_idx
+        })
+    }
+
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let pixel_count = w64 * h64
+    let rgba: Vec<u8> = Vec.with_capacity(pixel_count * 4)
+    let hit_set: Set<u64> = Set.new<u64>()
+    let luma_sum: f64 = 0.0
+    let origin_f32 = basis.origin.to_math_vec3()
+
+    for py in 0..h64 {
+        let ndc_y = 1.0 - 2.0 * ((py.to_f64() + 0.5) / h64.to_f64())
+        for px in 0..w64 {
+            let ndc_x = 2.0 * ((px.to_f64() + 0.5) / w64.to_f64()) - 1.0
+            let ray_dir = basis.forward
+                .add(basis.right.scale(ndc_x * basis.tan_half_fov_x))
+                .add(basis.up.scale(ndc_y * basis.tan_half_fov_y))
+                .normalize()
+            let ray = math.Ray.new(origin_f32, ray_dir.to_math_vec3())
+
+            let best_t = basis.far + 1.0
+            let best_idx: Option<u64> = .None
+            for ii in 0..prepared.len() {
+                if ray.intersect_aabb(prepared[ii].aabb) is .Some(t_f32) {
+                    let t = t_f32.to_f64()
+                    if t >= basis.near && t <= basis.far && t < best_t {
+                        best_t = t
+                        best_idx = .Some(ii)
+                    }
+                }
+            }
+
+            let col = match best_idx {
+                .Some(idx) => {
+                    let item: view PreparedInstance = prepared[idx]
+                    let _ = hit_set.insert(item.entity_id)
+                    let hit_p = basis.origin.add(ray_dir.scale(best_t))
+                    let (nrm, u, v) = aabb_normal_and_uv(hit_p, item.center, item.half_extents)
+                    let (surf_col, surf_rough, surf_metal, surf_ao) = if item.has_material {
+                        let s = materials.eval_recipe(item.recipe, (u * 0.5).to_f32(), (v * 0.5).to_f32(), 0u32)
+                        (
+                            RgbColor { r: s.color.r.to_f64(), g: s.color.g.to_f64(), b: s.color.b.to_f64() },
+                            s.roughness.to_f64(),
+                            s.metallic.to_f64(),
+                            s.ao.to_f64(),
+                        )
+                    } else {
+                        (item.albedo, item.roughness, item.metallic, 1.0f64)
+                    }
+                    let final_base = match item.shader_tex_idx {
+                        .Some(ti) => {
+                            let sc = sample_cached_shader(shader_cache[ti], u, v)
+                            RgbColor {
+                                r: 0.5 * surf_col.r + 0.5 * sc.r
+                                g: 0.5 * surf_col.g + 0.5 * sc.g
+                                b: 0.5 * surf_col.b + 0.5 * sc.b
+                            }
+                        }
+                        .None => surf_col
+                    }
+                    shade_hit(
+                        scene,
+                        hit_p,
+                        nrm,
+                        ray_dir.scale(-1.0),
+                        final_base,
+                        surf_rough,
+                        surf_metal,
+                        surf_ao,
+                    )
+                }
+                .None => sky_background(ray_dir, scene.ambient)
+            }
+
+            let r8 = quantize_u8(col.r)
+            let g8 = quantize_u8(col.g)
+            let b8 = quantize_u8(col.b)
+            rgba.push(r8)
+            rgba.push(g8)
+            rgba.push(b8)
+            rgba.push(255u8)
+            luma_sum += (0.2126 * r8.to_f64() + 0.7152 * g8.to_f64() + 0.0722 * b8.to_f64()) / 255.0
+        }
+    }
+
+    let avg_luma = if pixel_count > 0 { luma_sum / pixel_count.to_f64() } else { 0.0 }
+    let digest = std.hash.blake3(rgba.view_of())
+    let pixel_hash = bytes_to_hex(digest)
+    let ascii_preview = build_ascii_preview(rgba.view_of(), width, height)
+
+    let visible_ids: Vec<u64> = []
+    for id in hit_set.items_view() {
+        visible_ids.push(id)
+    }
+    visible_ids.sort_by { a, b => a.cmp(b) }
+
+    FrameCapture {
+        width
+        height
+        pixel_hash
+        avg_luma
+        visible_entity_ids: visible_ids
+        ascii_preview
+        rgba_bytes: rgba
+    }
+}

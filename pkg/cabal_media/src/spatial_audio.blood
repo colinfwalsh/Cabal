@@ -1,0 +1,255 @@
+namespace cabal_media
+
+/// 3D spatial audio listener pose (world position + forward/right basis vectors).
+@derive(Eq, Show, std.Json)
+pub struct AudioListener {
+    pub position: Vec3m = Vec3m { x: 0.0, y: 0.0, z: 0.0 }
+    pub forward: Vec3m = Vec3m { x: 0.0, y: 0.0, z: -1.0 }
+    pub right: Vec3m = Vec3m { x: 1.0, y: 0.0, z: 0.0 }
+}
+
+/// Positional audio emitter with procedural sound kind (`"tone"`, `"pluck"`, `"chip"`, `"drum"`, `"pad"`).
+@derive(Eq, Show, std.Json)
+pub struct SpatialSource {
+    pub entity_id: u64
+    pub sound_kind: str = "tone"
+    pub position: Vec3m = Vec3m { x: 0.0, y: 0.0, z: -1.0 }
+    pub volume: f64 = 0.8
+    pub pitch_hz: f64 = 440.0
+    pub max_distance: f64 = 30.0
+    pub playing: bool = true
+}
+
+/// Computed 3D attenuation and stereo pan for one `SpatialSource`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SpatialMixMetrics {
+    pub entity_id: u64
+    pub distance: f64
+    pub gain: f64
+    pub pan: f64
+}
+
+/// Objective DSP & QA report produced by `render_spatial_probe` so agents can verify audio output.
+@derive(Eq, Show, std.Json)
+pub struct AudioProbeReport {
+    pub sample_rate: u32
+    pub duration_ms: u64
+    pub sample_count: u64
+    pub active_source_count: u64
+    pub peak_amplitude: f64
+    pub rms_db: f64
+    pub integrated_lufs: f64
+    pub true_peak_dbtp: f64
+    pub stereo_balance: f64
+    pub stereo_correlation: f64
+    pub clipped_samples: u64
+    pub clipping: bool
+    pub silent: bool
+    pub mix_metrics: Vec<SpatialMixMetrics>
+}
+
+/// Computes inverse-distance attenuation clamped to `[0, 1]` and stereo pan in `[-1, +1]`
+/// via dot product with `listener.right`.
+pub fn compute_spatial_mix(listener: AudioListener, sources: Vec<SpatialSource>) -> Vec<SpatialMixMetrics> {
+    let right_n = listener.right.normalize()
+    let out: Vec<SpatialMixMetrics> = Vec.with_capacity(sources.len())
+    for src in sources {
+        let delta = src.position.sub(listener.position)
+        let dist = delta.length()
+        let pan = if dist > 1.0e-6 {
+            let dir = Vec3m.new(delta.x / dist, delta.y / dist, delta.z / dist)
+            std.f64.clamp(dir.dot(right_n), -1.0, 1.0)
+        } else {
+            0.0
+        }
+        let gain = if !src.playing || !(src.volume > 0.0) || !(src.max_distance > 0.0) || dist >= src.max_distance {
+            0.0
+        } else {
+            let inv_rolloff = 1.0 / (1.0 + dist)
+            let edge_fade = std.f64.clamp(1.0 - dist / src.max_distance, 0.0, 1.0)
+            std.f64.clamp(src.volume * inv_rolloff * edge_fade, 0.0, 1.0)
+        }
+        out.push(SpatialMixMetrics {
+            entity_id: src.entity_id
+            distance: dist
+            gain
+            pan
+        })
+    }
+    out
+}
+
+priv fn smooth_edge_env(fi: u64, frames: u64, fade_frames: u64) -> f32 {
+    if fade_frames == 0 || frames == 0 { return 1.0f32 }
+    let fade = if fade_frames * 2 > frames { frames / 2 } else { fade_frames }
+    if fade == 0 { return 1.0f32 }
+    if fi < fade {
+        let u = fi.to_f32() / fade.to_f32()
+        u * u * (3.0f32 - 2.0f32 * u)
+    } else if fi + fade > frames {
+        let rem = (frames - fi).to_f32() / fade.to_f32()
+        rem * rem * (3.0f32 - 2.0f32 * rem)
+    } else {
+        1.0f32
+    }
+}
+
+priv fn mix_source_into_buffer(
+    mut buf: audio.Buffer,
+    frames: u64,
+    src: SpatialSource,
+    gain: f64,
+    pan: f64,
+    headroom_scale: f32,
+) {
+    let freq = std.f64.clamp(src.pitch_hz, 24.0, 8000.0).to_f32()
+    let (pan_l, pan_r) = audio.equal_power_pan(pan.to_f32())
+    // Normalize equal-power peak (`sqrt(2)`) so a single unit-gain hard-panned voice stays <= 0.50.
+    let base_gain = gain.to_f32() * headroom_scale * 0.35f32
+    let gl = pan_l * base_gain
+    let gr = pan_r * base_gain
+    let seed = (src.entity_id ^ 0x9E37_79B9_7F4A_7C15u64) + 17u64
+
+    if src.sound_kind == "pluck" {
+        let pluck = audio.PluckVoice.new()
+        pluck.trigger(freq, 0.9f32, 0.0f32, 0.25f32, 0.22f32, 0.65f32, 0.1f32, seed)
+        for fi in 0..frames {
+            let (sl, sr) = pluck.step()
+            let mono = 0.5f32 * (sl + sr) * smooth_edge_env(fi, frames, 240u64)
+            buf.samples[fi * 2] += mono * gl
+            buf.samples[fi * 2 + 1] += mono * gr
+        }
+    } else if src.sound_kind == "chip" {
+        let chip = audio.ChipVoice.new()
+        chip.trigger(
+            audio.ChipWave.Pulse,
+            audio.ChipDuty.Duty25,
+            freq,
+            frames,
+            0.85f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            5.0f32,
+            60.0f32,
+            0.75f32,
+            25.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            seed,
+        )
+        for fi in 0..frames {
+            let (sl, sr) = chip.step()
+            let mono = 0.5f32 * (sl + sr) * smooth_edge_env(fi, frames, 240u64)
+            buf.samples[fi * 2] += mono * gl
+            buf.samples[fi * 2 + 1] += mono * gr
+        }
+    } else if src.sound_kind == "drum" {
+        let drum = audio.CinemaDrum.new()
+        let drum_hz = std.f64.clamp(src.pitch_hz, 32.0, 220.0).to_f32()
+        drum.trigger(drum_hz, 0.9f32, 220.0f32, 0.6f32, 0.15f32, 0.1f32, seed, audio.SubPhaseLock {})
+        for fi in 0..frames {
+            let (sl, sr, _, _) = drum.step(false)
+            let mono = 0.5f32 * (sl + sr) * smooth_edge_env(fi, frames, 160u64)
+            buf.samples[fi * 2] += mono * gl
+            buf.samples[fi * 2 + 1] += mono * gr
+        }
+    } else if src.sound_kind == "pad" {
+        let patch = audio.AnalogPatch.cs80_brass_pad()
+        let synth = audio.AnalogPolySynth.new(patch, seed)
+        synth.note_on(freq, 0.8f32)
+        let release_at = if frames > 960u64 { frames - 960u64 } else { frames / 2 }
+        for fi in 0..frames {
+            if fi == release_at { synth.note_off(freq) }
+            let (sl, sr) = synth.step_stereo()
+            let mono = 0.5f32 * (sl + sr) * smooth_edge_env(fi, frames, 240u64)
+            buf.samples[fi * 2] += mono * gl
+            buf.samples[fi * 2 + 1] += mono * gr
+        }
+    } else {
+        // Default `"tone"` voice: band-limited `PolyBlepOsc` sine with click-free attack/release envelope.
+        let osc = audio.PolyBlepOsc.new(0.0f32)
+        for fi in 0..frames {
+            let s = osc.step(audio.OscShape.Sine, freq, 0.5f32) * smooth_edge_env(fi, frames, 320u64)
+            buf.samples[fi * 2] += s * gl
+            buf.samples[fi * 2 + 1] += s * gr
+        }
+    }
+}
+
+/// Synthesizes a deterministic 48 kHz stereo buffer from active spatial audio sources using `pkg/audio`
+/// DSP voices, applies 3D attenuation & equal-power panning, and evaluates objective QA metrics
+/// (peak amplitude, RMS dB, integrated LUFS, true peak dBTP, clipping check, and stereo balance).
+pub fn render_spatial_probe(
+    listener: AudioListener,
+    sources: Vec<SpatialSource>,
+    duration_ms: u64,
+) -> AudioProbeReport {
+    let clamped_ms = if duration_ms == 0u64 { 100u64 } else if duration_ms > 5000u64 { 5000u64 } else { duration_ms }
+    let frames = std.num.max(1u64, audio.ns_to_frame(audio.ms_to_ns(clamped_ms.to_f64()), audio.SR))
+    let mix = compute_spatial_mix(listener, sources)
+
+    let active_count: u64 = 0
+    let gain_sum: f64 = 0.0
+    for m in mix {
+        if m.gain > 0.0 {
+            active_count += 1
+            gain_sum += m.gain
+        }
+    }
+    let headroom_scale = if gain_sum > 1.0 { (1.0 / gain_sum).to_f32() } else { 1.0f32 }
+
+    let buf = audio.Buffer.silent(audio.SR, frames)
+    for i in 0..sources.len() {
+        let m = mix[i]
+        if m.gain > 0.0 {
+            mix_source_into_buffer(mut buf, frames, sources[i], m.gain, m.pan, headroom_scale)
+        }
+    }
+
+    let peak_amp: f64 = 0.0
+    let sum_l_sq: f64 = 0.0
+    let sum_r_sq: f64 = 0.0
+    let clipped: u64 = 0
+    for fi in 0..frames {
+        let l = buf.samples[fi * 2].to_f64()
+        let r = buf.samples[fi * 2 + 1].to_f64()
+        let al = l.abs()
+        let ar = r.abs()
+        if al > peak_amp { peak_amp = al }
+        if ar > peak_amp { peak_amp = ar }
+        if al > 1.0 || ar > 1.0 { clipped += 1 }
+        sum_l_sq += l * l
+        sum_r_sq += r * r
+    }
+    let rms_l = std.f64.sqrt(sum_l_sq / frames.to_f64())
+    let rms_r = std.f64.sqrt(sum_r_sq / frames.to_f64())
+    let rms_sum = rms_l + rms_r
+    let stereo_balance = if rms_sum > 1.0e-9 {
+        std.f64.clamp((rms_r - rms_l) / rms_sum, -1.0, 1.0)
+    } else {
+        0.0
+    }
+
+    let qa = audio.analyze_qa(buf, -18.0f32, 12.0f32, -1.0f32)
+    let total_clipped = if qa.clipped_samples > clipped { qa.clipped_samples } else { clipped }
+
+    AudioProbeReport {
+        sample_rate: audio.SR
+        duration_ms: clamped_ms
+        sample_count: frames * 2
+        active_source_count: active_count
+        peak_amplitude: peak_amp
+        rms_db: qa.rms_dbfs.to_f64()
+        integrated_lufs: qa.integrated_lufs.to_f64()
+        true_peak_dbtp: qa.true_peak_dbtp.to_f64()
+        stereo_balance
+        stereo_correlation: qa.stereo_correlation.to_f64()
+        clipped_samples: total_clipped
+        clipping: total_clipped > 0 || peak_amp > 1.0
+        silent: peak_amp < 1.0e-5
+        mix_metrics: mix
+    }
+}
