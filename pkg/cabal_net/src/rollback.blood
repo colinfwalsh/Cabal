@@ -1,0 +1,378 @@
+namespace cabal_net
+
+/// Input record for one peer at a specific simulation tick.
+@derive(Eq, std.Json)
+pub struct InputFrame {
+    pub tick: u64 = 0
+    pub peer_id: u32 = 0
+    pub input_json: str = "{}"
+    pub predicted: bool = false
+}
+
+/// Result of incorporating a remote authoritative input into a `RollbackSession`.
+@derive(Eq, std.Json)
+pub struct RollbackPlan {
+    pub needed: bool = false
+    pub rollback_to_tick: u64 = 0
+    pub resimulate_ticks: u64 = 0
+    pub reason: str = ""
+}
+
+/// Deterministic rollback netcode session managing per-peer inputs, predictions,
+/// confirmed-tick advancement, and an LZ4-compressed checkpoint ring buffer.
+@derive(Eq, std.Json)
+pub struct RollbackSession {
+    pub local_peer_id: u32 = 0
+    pub peer_ids: Vec<u32> = []
+    pub current_tick: u64 = 0
+    pub confirmed_tick: u64 = 0
+    pub has_confirmed_tick: bool = false
+    pub max_rollback_window: u64 = 16
+    pub input_history: Vec<InputFrame> = []
+    pub checkpoints: Vec<CompressedSnapshot> = []
+    pub rollback_count: u64 = 0
+    pub misprediction_count: u64 = 0
+}
+
+priv fn normalize_peers(local_peer_id: u32, peer_ids: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    out.push(local_peer_id)
+    for i in 0..peer_ids.len() {
+        let pid = peer_ids[i]
+        if !out.contains(pid) {
+            out.push(pid)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn ensure_peer_registered(mut sess: RollbackSession, peer_id: u32) {
+    if !sess.peer_ids.contains(peer_id) {
+        sess.peer_ids.push(peer_id)
+        sess.peer_ids.sort()
+    }
+}
+
+/// Creates a new deterministic rollback session with deduplicated, sorted peer IDs.
+pub fn RollbackSession.new(
+    local_peer_id: u32,
+    peer_ids: Vec<u32>,
+    max_rollback_window: u64,
+) -> RollbackSession {
+    let window = if max_rollback_window == 0 { 1 } else { max_rollback_window }
+    RollbackSession {
+        local_peer_id,
+        peer_ids: normalize_peers(local_peer_id, peer_ids),
+        current_tick: 0,
+        confirmed_tick: 0,
+        has_confirmed_tick: false,
+        max_rollback_window: window,
+        input_history: [],
+        checkpoints: [],
+        rollback_count: 0,
+        misprediction_count: 0,
+    }
+}
+
+priv fn find_input_index(sess: RollbackSession, peer_id: u32, tick: u64) -> Option<u64> {
+    for i in 0..sess.input_history.len() {
+        let f = sess.input_history[i]
+        if f.peer_id == peer_id && f.tick == tick {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_input_frame(mut sess: RollbackSession, move frame: InputFrame) {
+    if find_input_index(sess, frame.peer_id, frame.tick) is .Some(idx) {
+        let _ = std.mem.replace(mut sess.input_history[idx], move frame)
+    } else {
+        sess.input_history.push(move frame)
+    }
+}
+
+priv fn has_authoritative_input(sess: RollbackSession, peer_id: u32, tick: u64) -> bool {
+    if find_input_index(sess, peer_id, tick) is .Some(idx) {
+        !sess.input_history[idx].predicted
+    } else {
+        false
+    }
+}
+
+priv fn all_peers_confirmed_at(sess: RollbackSession, tick: u64) -> bool {
+    if sess.peer_ids.is_empty() {
+        return false
+    }
+    for i in 0..sess.peer_ids.len() {
+        if !has_authoritative_input(sess, sess.peer_ids[i], tick) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn min_history_tick(sess: RollbackSession) -> Option<u64> {
+    if sess.input_history.is_empty() {
+        return .None
+    }
+    let best: u64 = sess.input_history[0].tick
+    for i in 1..sess.input_history.len() {
+        let t = sess.input_history[i].tick
+        if t < best {
+            best = t
+        }
+    }
+    .Some(best)
+}
+
+priv fn advance_confirmed_tick(mut sess: RollbackSession) {
+    if sess.peer_ids.is_empty() || sess.input_history.is_empty() {
+        return
+    }
+    let start_tick: u64 = if sess.has_confirmed_tick {
+        saturating_add_u64(sess.confirmed_tick, 1)
+    } else {
+        match min_history_tick(sess) {
+            .Some(t) => t,
+            .None => return,
+        }
+    }
+    loop (t: u64 = start_tick) {
+        if !all_peers_confirmed_at(sess, t) {
+            break
+        }
+        sess.confirmed_tick = t
+        sess.has_confirmed_tick = true
+        if t == std.u64.MAX {
+            break
+        }
+        continue(t + 1)
+    }
+}
+
+/// Predicts the input for `peer_id` at `tick` by repeating the latest authoritative
+/// input before `tick`, or returning `"{}"` if none exists yet.
+/// If an authoritative input already exists at `(peer_id, tick)`, returns it with `predicted = false`.
+pub fn predict_input(sess: RollbackSession, peer_id: u32, tick: u64) -> InputFrame {
+    if find_input_index(sess, peer_id, tick) is .Some(idx) {
+        let existing = sess.input_history[idx]
+        if !existing.predicted {
+            return existing.clone()
+        }
+    }
+
+    let found_prev: bool = false
+    let best_tick: u64 = 0
+    let best_idx: u64 = 0
+    for i in 0..sess.input_history.len() {
+        let f = sess.input_history[i]
+        if f.peer_id == peer_id && !f.predicted && f.tick < tick {
+            if !found_prev || f.tick >= best_tick {
+                found_prev = true
+                best_tick = f.tick
+                best_idx = i
+            }
+        }
+    }
+
+    let predicted_json: str = if found_prev {
+        sess.input_history[best_idx].input_json.clone()
+    } else {
+        "{}"
+    }
+    InputFrame {
+        tick,
+        peer_id,
+        input_json: predicted_json,
+        predicted: true,
+    }
+}
+
+/// Explicitly records a predicted input frame for `(peer_id, tick)` if no authoritative frame exists.
+pub fn record_predicted_input(mut sess: RollbackSession, peer_id: u32, tick: u64) -> InputFrame {
+    ensure_peer_registered(mut sess, peer_id)
+    let frame = predict_input(sess, peer_id, tick)
+    if frame.predicted {
+        upsert_input_frame(mut sess, frame.clone())
+    }
+    if tick > sess.current_tick {
+        sess.current_tick = tick
+    }
+    frame
+}
+
+/// Records the local peer's authoritative input at `tick`, materializes predictions
+/// for any remote peers missing at `tick`, advances `current_tick`, and advances `confirmed_tick`.
+pub fn record_local_input(mut sess: RollbackSession, tick: u64, input_json: str) {
+    ensure_peer_registered(mut sess, sess.local_peer_id)
+    let local_frame = InputFrame {
+        tick,
+        peer_id: sess.local_peer_id,
+        input_json: input_json.clone(),
+        predicted: false,
+    }
+    upsert_input_frame(mut sess, move local_frame)
+
+    // Any remote peer that has not yet delivered an authoritative frame for `tick`
+    // is simulated locally using its predicted input for `tick`.
+    for i in 0..sess.peer_ids.len() {
+        let pid = sess.peer_ids[i]
+        if pid != sess.local_peer_id {
+            if find_input_index(sess, pid, tick) is .None {
+                let pred = predict_input(sess, pid, tick)
+                upsert_input_frame(mut sess, move pred)
+            }
+        }
+    }
+
+    if tick > sess.current_tick {
+        sess.current_tick = tick
+    }
+    advance_confirmed_tick(mut sess)
+}
+
+priv fn refresh_future_predictions(mut sess: RollbackSession, peer_id: u32, after_tick: u64) {
+    // Collect ticks of existing predicted frames for `peer_id` strictly after `after_tick`,
+    // sorted ascending, stopping at the first authoritative frame.
+    let pred_ticks: Vec<u64> = []
+    let has_next_auth: bool = false
+    let next_auth_tick: u64 = 0
+    for i in 0..sess.input_history.len() {
+        let f = sess.input_history[i]
+        if f.peer_id == peer_id && f.tick > after_tick {
+            if !f.predicted {
+                if !has_next_auth || f.tick < next_auth_tick {
+                    has_next_auth = true
+                    next_auth_tick = f.tick
+                }
+            }
+        }
+    }
+    for i in 0..sess.input_history.len() {
+        let f = sess.input_history[i]
+        if f.peer_id == peer_id && f.predicted && f.tick > after_tick {
+            if !has_next_auth || f.tick < next_auth_tick {
+                pred_ticks.push(f.tick)
+            }
+        }
+    }
+    pred_ticks.sort()
+    for i in 0..pred_ticks.len() {
+        let t = pred_ticks[i]
+        let updated = predict_input(sess, peer_id, t)
+        upsert_input_frame(mut sess, move updated)
+    }
+}
+
+/// Incorporates an authoritative remote input for `(peer_id, tick)`.
+/// Compares against any previously used predicted input for `(peer_id, tick)`:
+/// if they differ, emits a rollback plan and increments misprediction and rollback counters.
+pub fn receive_remote_input(
+    mut sess: RollbackSession,
+    peer_id: u32,
+    tick: u64,
+    input_json: str,
+) -> RollbackPlan {
+    ensure_peer_registered(mut sess, peer_id)
+
+    let mispredicted: bool = match find_input_index(sess, peer_id, tick) {
+        .Some(idx) => sess.input_history[idx].input_json != input_json,
+        .None => false,
+    }
+
+    let auth_frame = InputFrame {
+        tick,
+        peer_id,
+        input_json: input_json.clone(),
+        predicted: false,
+    }
+    upsert_input_frame(mut sess, move auth_frame)
+    refresh_future_predictions(mut sess, peer_id, tick)
+    advance_confirmed_tick(mut sess)
+
+    if mispredicted {
+        sess.misprediction_count += 1
+        sess.rollback_count += 1
+        let resim_ticks: u64 = if sess.current_tick >= tick {
+            sess.current_tick - tick + 1
+        } else {
+            1
+        }
+        RollbackPlan {
+            needed: true,
+            rollback_to_tick: tick,
+            resimulate_ticks: resim_ticks,
+            reason: "input_misprediction",
+        }
+    } else {
+        RollbackPlan {
+            needed: false,
+            rollback_to_tick: 0,
+            resimulate_ticks: 0,
+            reason: "",
+        }
+    }
+}
+
+/// Saves an LZ4-compressed checkpoint into the session's bounded ring buffer,
+/// evicting the oldest checkpoint when `max_rollback_window` is exceeded.
+pub fn save_checkpoint(
+    mut sess: RollbackSession,
+    tick: u64,
+    state_hash: str,
+    raw_json: str,
+) fails { NetError } {
+    let snap = compress_snapshot(tick, state_hash, raw_json)?
+    let existing_idx: Option<u64> = .None
+    for i in 0..sess.checkpoints.len() {
+        if sess.checkpoints[i].tick == tick {
+            existing_idx = .Some(i)
+            break
+        }
+    }
+    if existing_idx is .Some(idx) {
+        let _ = std.mem.replace(mut sess.checkpoints[idx], move snap)
+    } else {
+        sess.checkpoints.push(move snap)
+    }
+
+    sess.checkpoints.sort_by { a, b => a.tick.cmp(b.tick) }
+
+    let cap: u64 = if sess.max_rollback_window == 0 { 1 } else { sess.max_rollback_window }
+    if sess.checkpoints.len() > cap {
+        let drop_count: u64 = sess.checkpoints.len() - cap
+        let old = std.mem.replace(mut sess.checkpoints, [])
+        let kept: Vec<CompressedSnapshot> = []
+        let idx: u64 = 0
+        for cp in move old {
+            if idx >= drop_count {
+                kept.push(move cp)
+            }
+            idx += 1
+        }
+        sess.checkpoints = kept
+    }
+}
+
+/// Loads and decompresses the checkpoint for `tick`, or returns `.None` if absent.
+pub fn load_checkpoint(sess: RollbackSession, tick: u64) -> Option<str> fails { NetError } {
+    for i in 0..sess.checkpoints.len() {
+        if sess.checkpoints[i].tick == tick {
+            let raw = decompress_snapshot(sess.checkpoints[i])?
+            return .Some(raw)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when two peers disagree on the state hash for the same tick.
+pub fn check_desync(
+    local_tick: u64,
+    local_hash: str,
+    remote_tick: u64,
+    remote_hash: str,
+) -> bool {
+    local_tick == remote_tick && local_hash != remote_hash
+}
