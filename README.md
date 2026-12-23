@@ -2,9 +2,9 @@
 
 **An agent-first 3D game engine written in [Blood](https://github.com/anomalyco/blood).**
 
-Cabal is designed from the ground up with **AI agents as the primary control surface**, implementing full Unity & Unreal subsystem pillars across **15 Blood workspace packages**, **89 self-describing JSON-RPC 2.0 methods**, **168 verified unit & formal property tests**, a headless CLI/RPC server (`cabal`), a native macOS Metal GPU editor (`cabal_studio`), and a playable 3D game demo shipped as both a native macOS `.app` (`CabalDemo.app`) and a pure-Blood HTTP Web App (`cabal-web`).
+Cabal is designed from the ground up with **AI agents as the primary control surface**, implementing full Unity & Unreal subsystem pillars across **18 Blood workspace packages**, **89 self-describing JSON-RPC 2.0 methods**, **198 verified unit & formal property tests**, a pure-Blood binary glTF 2.0 (`.glb`) 3D mesh pipeline, a headless CLI/RPC server (`cabal`), a native macOS Metal GPU editor (`cabal_studio`), and our flagship **60–120 FPS AAA Cowboy Bottle-Shooting Game ("High Noon Cabal")** with sculpted **Baku (Blender 5.3)** 3D assets for both macOS (`HighNoonCabal.app`) and WebGL2 PBR (`cabal-cowboy-web`).
 
-![Cabal Pure-Blood Shadowed OpenPBR + ACES + Bloom Demo Render](docs/assets/demo_render.png)
+![High Noon Cabal — Baku Cycles Metal GPU Hero Render](assets/cowboy/hero_cycles.png)
 
 ## Highlights
 
@@ -39,7 +39,29 @@ Cabal is designed from the ground up with **AI agents as the primary control sur
 | `apps/cabal_demo_mac` | Playable Native macOS Metal `.app` Demo (`dist/CabalDemo.app` via `scripts/build-mac-app.sh`) | 6 (headless UI) |
 | `apps/cabal_demo_web` | Playable Pure-Blood `pkg/http` Web App (`dist/cabal-web`, live PNG viewport + Loom radar + 89-method RPC console) | 7 (loopback HTTP) |
 
-## Playable Demo: Cabal Arena — Loom Siege (macOS App & Web App)
+| `pkg/cabal_cowboy` | Flagship 60 FPS **High Noon Cabal** cowboy bottle-shooting gallery (ballistics, 3D glass shards, 6-shot Peacemaker, 3-agent Loom lanes) | 9 |
+| `apps/cabal_cowboy_mac` | 60 FPS Native Metal macOS App (`dist/HighNoonCabal.app` — real Baku `.glb` meshes + mouse aim + `scripts/build-cowboy-mac-app.sh`) | 5 (headless UI) |
+| `apps/cabal_cowboy_web` | 60–120 FPS WebGL2 PBR + 2048×2048 PCF Shadow-Mapped + WebAudio Web App (`dist/cabal-cowboy-web` serving real Baku `.glb` meshes) | 8 (loopback HTTP) |
+
+## Flagship 60–120 FPS Demo: High Noon Cabal (Mac App & WebGL2 PBR Web App)
+
+Sculpted in headless **Blender 5.3 via Baku** ([assets/cowboy/build_cowboy_assets.mjs](assets/cowboy/build_cowboy_assets.mjs) — 8 clean Y-up `.glb` assets: Colt Peacemaker `.45`, Amber Whiskey, Emerald Gin, Ruby Decanter, Oak Barrel, Weathered Timber Fence, Saguaro Cactus, and Monument Valley Mesas).
+
+**Controls (both Mac & Web):** Move mouse to aim (`WASD`/Arrows also supported), **Left-Click / `Space`** to fire your 6-shot Peacemaker and shatter bottles into 3D physics glass shards, **Right-Click / `R`** to spin-reload, **`C`** to trigger **Cabal Loom 50/50 Range Lane Cleaving**, **`N`** for Next Wave.
+
+```sh
+# 1) Native 60 FPS Metal macOS App (.app bundle with all 8 Baku GLBs embedded)
+bash scripts/build-cowboy-mac-app.sh
+open dist/HighNoonCabal.app
+
+# 2) 60-120 FPS WebGL2 PBR + Shadow-Mapped + WebAudio Web App
+export PATH="$HOME/.blood/bin:$PATH"
+blood build cabal_cowboy_web.main --release -o dist/cabal-cowboy-web
+./dist/cabal-cowboy-web 8080
+# Open http://127.0.0.1:8080 in your browser
+```
+
+## Arena Demo: Cabal Arena — Loom Siege (macOS App & Web App)
 
 ![Cabal Arena Live Pure-Blood Render](docs/assets/arena_render.png)
 
