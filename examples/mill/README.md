@@ -11,11 +11,11 @@ python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json 
 
 The mill holds 980,808 voxels of 10 cm and weighs 1,497 t. It carries itself with a reserve of 140 %: the joint with the most load, a timber beam, carries 41.5 % of what it could.
 
-What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 36 tries it lay still after 17 to 36 seconds, half of them within 23, and in one of them a piece still crept after a minute, too slowly to see. The same tick always gives the same collapse.
+What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 32 tries it lay still after 17 to 27 seconds, half of them within 22, and in one of them a piece still moved after a minute. The same tick always gives the same collapse.
 
-- Both sides go the same way. The last charge goes off after 2.5 seconds. Two seconds later the building has come apart inside, though it still looks nearly whole from outside: the walls stand as large pieces on one another, like blocks without mortar. Then the tower sinks into the building and tears walls down as it goes.
-- What is left differs as much from tick to tick as from side to side. Often one or two walls stay up for three or four storeys. In 7 of 36 tries most of the mill stayed up for good: cracked through everywhere, but with its walls, roof and tower still stacked on one another.
-- A loose piece breaks from a blow, not from what it carries. So a strip of roof can stick out over the gap, and thin plates of timber stand on edge.
+- Both sides go the same way. The last charge goes off after 2.5 seconds. Two seconds later the building has come apart inside, though it still looks nearly whole from outside: the walls stand as large pieces on one another, like blocks without mortar. Those that carry too much crack, and the tower sinks into the building and tears walls down as it goes.
+- What is left differs as much from tick to tick as from side to side. Often a stretch of wall stays up for two or three storeys. In 32 tries, 16 for each side, the rubble was 2.2 to 4.8 m high on average; the mill was 14.9 m.
+- A loose piece breaks from a blow and under what it carries. One that leans or lies on its side breaks only from a blow, so thin plates of timber stand on edge.
 - Dust hangs where something broke, and chips lie about for a while. What you hear are the charges, what breaks, and what lands.
 
 At most 256 pieces move at once. When more come off, the smallest turn to dust, as does a piece that is far too light for what lies on it.
