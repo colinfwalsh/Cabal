@@ -19,6 +19,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
 - **The MIT license.**
+- **A physics benchmark,** `cabal_bench`: speed scenes, correctness scenes with limits, and the effect of a late input. The results are in [the status](docs/STATUS.md#physics-in-detail).
 - **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
 
 ### Changed

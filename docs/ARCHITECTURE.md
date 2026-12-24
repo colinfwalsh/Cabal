@@ -17,6 +17,7 @@ Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  aud
 ```
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
+- **The physics benchmark stands beside the engine.** `cabal_bench` uses only `cabal_physics` and `cabal_physics_scenes`. The scenes are also test dependencies of `cabal_physics`, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
