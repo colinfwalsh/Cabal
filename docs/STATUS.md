@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1191 unit and property tests | every package |
+| 1213 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 395 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -139,11 +139,23 @@ One thread, best of 5 runs, on a Mac that other programs were using (load 28 bef
 | The same after 15 s, sleeping on | 30 | under 0.01 ms | under 0.01 ms | |
 
 - **Only what is awake takes time.** The heap of 2,000 is completely asleep after 10 s.
-- **Many new bodies at once are slow.** The first tick with 5,000 pieces finds 27,000 pairs that touch and takes more than four frames. The three ticks after it take 40 to 44 ms each.
-- **The wall misses its limit,** which is meant for 8 threads. The solver still has one.
+- **Many new bodies at once are slow.** The first tick with 5,000 pieces finds 27,000 pairs that touch, and takes more than one frame even with 8 threads.
+- **The wall misses its average limit** with 8 threads, by 1.6 ms. Its worst tick is within its limit.
 - A step makes 9 memory allocations with 1,000 boxes awake, 13 with 10,000, and none when all sleep.
 - The four largest scenes run for fewer ticks than the plan says. With all of its ticks (`--full`, 100 to 200, load 25 to 18) the averages were 7.9, 16.2, 10.2 and 15.3 ms.
 - Convex hulls and triangle meshes are left out, because the solver doesn't have them.
+
+**With several threads** (`--threads N`) a step gives the same result to the last bit. Best of 5 runs, load 6 to 8, average and worst tick:
+
+| Scene | 1 thread | 2 | 4 | 8 |
+| --- | --- | --- | --- | --- |
+| Pyramid of 5,050 boxes | 6.7, 11.5 ms | 4.3, 7.9 ms | 2.8, 5.5 ms | 2.5, 5.1 ms |
+| 196 pyramids | 13.2, 23.2 ms | 8.5, 16.3 ms | 5.4, 11.4 ms | 4.1, 9.4 ms |
+| Net of 10,000 balls | 8.1, 11.5 ms | 5.4, 8.7 ms | 3.4, 6.3 ms | 2.7, 5.8 ms |
+| 1,000 boxes, kept awake | 0.47, 0.49 ms | 0.38, 0.49 ms | 0.33, 0.46 ms | 0.37, 0.47 ms |
+| Wall of 10,000 bricks | 12.9, 15.5 ms | 8.6, 10.4 ms | 6.2, 7.9 ms | 5.6, 7.5 ms |
+| The first tick with 5,000 pieces | 44 ms | 30 ms | 21 ms | 19 ms |
+| The mill falls to the west, whole ticks | 2.2, 11.1 ms | 1.7, 6.9 ms | 1.5, 4.8 ms | 1.4, 3.8 ms |
 
 ### Correctness
 
