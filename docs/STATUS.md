@@ -170,13 +170,12 @@ All 32 numbers with a limit are within it. The closest ones:
 | Chain with a weight of 100 links, 16 substeps, stretches | 0.16% | under 2% |
 | Bodies at 100 m/s go through a 10 cm wall without `ccd` | 0 of 108 | 0 |
 
-No stack fell, friction and rolling follow the formulas, a pile of 200 bodies gained no energy, and nothing went through the wall at 100 or 400 m/s with `ccd`.
+No stack fell, friction and rolling follow the formulas, a pile of 200 bodies gained no energy, a box tumbling freely keeps its spin energy and its angular momentum, and nothing went through the wall at 100 or 400 m/s with `ccd`.
 
-Four numbers are recorded without a limit:
+Three numbers are recorded without a limit:
 
 - A chain of 100 links that swings from level stretches 3.1%.
 - A chain with a weight of 100 links stretches 2.5% with the usual 4 substeps.
-- A box tumbling freely keeps its spin energy, but its angular momentum is 38% off after 60 s.
 - A rolling ball loses 13% of its speed in 10 s with the default angular damping.
 
 What the limits don't show:

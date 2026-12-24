@@ -87,6 +87,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - Tall stacks of boxes leaned to one side.
 - A body that fell asleep on another one went on pushing it, for `pushes_on`, after it had been woken or removed.
 - Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest.
+- A box or piece that tumbled through the air turned over up to eight times as often as it should, and its angular momentum was 38% off after 60 s. Both are right now. Every game in which something tumbles has another `physics_hash`.
 - A game that was saved after an entity had been removed forgot, when loaded, to report that its touches had ended.
 - A moving building kept its old weight when the density of its material changed.
 - If a moving building was cut, or its material became denser or lighter, before its first tick, the result depended on whether somebody had called `engine.status` in between. A replay of such a session could differ from the original.
