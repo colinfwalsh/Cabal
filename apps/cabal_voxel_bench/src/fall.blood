@@ -1,0 +1,531 @@
+namespace cabal_voxel_bench
+
+// A stand-in for the physics engine, for this benchmark and its tests only. Volumes that nothing holds fall
+// straight down in ticks of 1/60 s, voxel by voxel, land on the ground or on what lies there, and pass on
+// the impulse. Nothing turns, nothing bounces, and nothing slides off what it lies on. All of it is whole
+// numbers except for the impulse, which is rounded as `strike` wants it.
+
+/// Speed that a tick adds, in micrometres per second.
+priv const PULL: i64 = 163_500
+/// Pieces with fewer voxels are only drawn. At 10 cm this is 1/16 of a cubic metre.
+priv const RUBBLE: u64 = 64
+
+/// Voxels on top of each other, in the volume: from `low` up to but not including `high`.
+@derive(Copy)
+priv struct Stack {
+    x: i32
+    z: i32
+    low: i32
+    high: i32
+}
+
+/// A volume and where its first voxel is.
+struct Faller {
+    volume: u32
+    at: [i64; 3]
+    stacks: Vec<Stack>
+    kg: f64
+    /// Micrometres per second downwards, and micrometres since the last whole voxel.
+    speed: i64 = 0
+    gone: i64 = 0
+    /// Stands on the ground and doesn't fall.
+    held: bool = false
+    /// Isn't there any more.
+    lost: bool = false
+    /// The stack that had something under it the last time.
+    hint: u64 = 0
+}
+
+/// Volumes in a box, with volume 0 in its corner, which holds.
+struct Fall {
+    sides: [u64; 3]
+    voxel_um: i64
+    /// Who is in each voxel: 0 for air, or the number of the body plus one.
+    grid: Vec<u16>
+    bodies: Vec<Faller>
+    ticks: u64 = 0
+    /// Without blows everything lands in one piece.
+    breaks: bool = true
+    /// Voxels that turned to dust or are only drawn.
+    dust: u64 = 0
+    drawn: u64 = 0
+    /// Both of them, by material.
+    gone: [u64; 256] = [0u64; 256]
+    /// Of the last tick: time in `cabal_voxel`, volumes that were struck, blows, and whether something moves.
+    ns: u64 = 0
+    struck: u64 = 0
+    blows: u64 = 0
+    moves: bool = true
+}
+
+fn Fall.new(w: cabal_voxel.VoxelWorld, breaks: bool) -> Fall fails { cabal_voxel.VoxelError } {
+    let spec = cabal_voxel.volume_spec(w, 0)?
+    let sides: [u64; 3] = [spec.chunks_x.to_u64() * 32, spec.chunks_y.to_u64() * 32, spec.chunks_z.to_u64() * 32]
+    let f = Fall { sides, voxel_um: spec.voxel_mm.to_i64() * 1000, grid: std.Vec.filled(sides[0] * sides[1] * sides[2], 0u16), bodies: [], breaks }
+    f.bodies.push(Faller { volume: 0, at: [0i64; 3], stacks: [], kg: 0.0, held: true })
+    f.read_again(w, 0)?
+    f
+}
+
+@inline
+priv fn Fall.index(f: Fall, x: i64, y: i64, z: i64) -> u64 {
+    x.to_u64() + f.sides[0] * (z.to_u64() + f.sides[2] * y.to_u64())
+}
+
+/// Reads the voxels of a body again after it has changed.
+priv fn Fall.read_again(mut f: Fall, w: cabal_voxel.VoxelWorld, k: u64) fails { cabal_voxel.VoxelError } {
+    f.write(k, false)
+    let spec = cabal_voxel.volume_spec(w, f.bodies[k].volume)?
+    let stacks: Vec<Stack> = []
+    for z in 0i32..spec.chunks_z.to_i32() {
+        let lo = cabal_voxel.VoxelOffset { x: 0, y: 0, z: z * 32 }
+        let hi = cabal_voxel.VoxelOffset { x: spec.chunks_x.to_i32() * 32, y: spec.chunks_y.to_i32() * 32, z: z * 32 + 32 }
+        for b in cabal_voxel.filled_in_box(w, f.bodies[k].volume, lo, hi)? {
+            for i in 0u64..64 {
+                let (x, layer) = (i & 7, i >> 3)
+                let y: u64 = 0
+                while y < 8 {
+                    if (b.mask[layer] >> (y * 8 + x)) & 1 == 0 {
+                        y += 1
+                        continue
+                    }
+                    let low = y
+                    while y < 8 && (b.mask[layer] >> (y * 8 + x)) & 1 == 1 { y += 1 }
+                    let base = b.brick.y.to_i32() * 8
+                    stacks.push(Stack { x: b.brick.x.to_i32() * 8 + x.to_i32(), z: b.brick.z.to_i32() * 8 + layer.to_i32(), low: base + low.to_i32(), high: base + y.to_i32() })
+                }
+            }
+        }
+    }
+    f.bodies[k].stacks = stacks
+    f.bodies[k].hint = 0
+    f.write(k, true)
+}
+
+/// Writes a body into the grid, or takes it out.
+priv fn Fall.write(mut f: Fall, k: u64, there: bool) {
+    let at = f.bodies[k].at
+    let sign = if there { (k + 1).to_u16() } else { 0u16 }
+    for n in 0u64..f.bodies[k].stacks.len() {
+        let s = f.bodies[k].stacks[n]
+        for y in s.low..s.high {
+            let i = f.index(at[0] + s.x.to_i64(), at[1] + y.to_i64(), at[2] + s.z.to_i64())
+            f.grid[i] = sign
+        }
+    }
+}
+
+/// What is under a stack: nothing or the body itself, the ground, or the number of another body.
+@inline
+priv fn Fall.under(f: Fall, k: u64, s: Stack) -> Option<u64> {
+    let at = f.bodies[k].at
+    let y = at[1] + s.low.to_i64() - 1
+    if y < 0 {
+        return .Some(0)
+    }
+    let there = f.grid[f.index(at[0] + s.x.to_i64(), y, at[2] + s.z.to_i64())].to_u64()
+    if there == 0 || there == k + 1 { .None } else { .Some(there - 1) }
+}
+
+/// Everything that a body lies on, by rising number: 0 for the ground, and for the volume that stands on it.
+priv fn Fall.supports(f: Fall, k: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in f.bodies[k].stacks {
+        if f.under(k, s) is .Some(other) {
+            if !out.contains(other) { out.push(other) }
+        }
+    }
+    out.sort_unstable()
+    out
+}
+
+/// The body with everything that has to sink with it, or nothing if something of it can't.
+priv fn Fall.sinking(mut f: Fall, k: u64) -> Vec<u64> {
+    let group: Vec<u64> = [k]
+    let n: u64 = 0
+    while n < group.len() {
+        let b = group[n]
+        // Mostly it is still the same thing that is in the way.
+        let hint = f.bodies[b].hint
+        if hint < f.bodies[b].stacks.len() {
+            if f.under(b, f.bodies[b].stacks[hint]) is .Some(other) {
+                if f.bodies[other].gone < f.voxel_um { return [] }
+            }
+        }
+        for i in 0u64..f.bodies[b].stacks.len() {
+            if f.under(b, f.bodies[b].stacks[i]) is .Some(other) {
+                if f.bodies[other].gone < f.voxel_um {
+                    f.bodies[b].hint = i
+                    return []
+                }
+                if !group.contains(other) { group.push(other) }
+            }
+        }
+        n += 1
+    }
+    group
+}
+
+/// Moves bodies down by a voxel.
+priv fn Fall.sink(mut f: Fall, group: Vec<u64>) {
+    for k in group {
+        let at = f.bodies[k].at
+        for n in 0u64..f.bodies[k].stacks.len() {
+            let s = f.bodies[k].stacks[n]
+            let i = f.index(at[0] + s.x.to_i64(), at[1] + s.high.to_i64() - 1, at[2] + s.z.to_i64())
+            f.grid[i] = 0
+        }
+    }
+    for k in group {
+        let at = f.bodies[k].at
+        for n in 0u64..f.bodies[k].stacks.len() {
+            let s = f.bodies[k].stacks[n]
+            let i = f.index(at[0] + s.x.to_i64(), at[1] + s.low.to_i64() - 1, at[2] + s.z.to_i64())
+            f.grid[i] = (k + 1).to_u16()
+        }
+        f.bodies[k].at[1] -= 1
+        f.bodies[k].gone -= f.voxel_um
+    }
+}
+
+/// A place where one body lies on another one.
+@derive(Copy)
+priv struct Touch {
+    other: u64
+    cell: u64
+    x: i64
+    y: i64
+    z: i64
+    /// Stacks that this one speaks for.
+    count: u64
+}
+
+/// Up to 16 places for each body under this one, as in the physics engine, spread over the area where they
+/// touch.
+priv fn Fall.touches(f: Fall, k: u64) -> Vec<Touch> {
+    let all: Vec<Touch> = []
+    let at = f.bodies[k].at
+    let lo: [i64; 2] = [std.i64.MAX; 2]
+    let hi: [i64; 2] = [std.i64.MIN; 2]
+    for s in f.bodies[k].stacks {
+        if f.under(k, s) is .Some(other) {
+            let t = Touch { other, cell: 0, x: at[0] + s.x.to_i64(), y: at[1] + s.low.to_i64(), z: at[2] + s.z.to_i64(), count: 1 }
+            lo = [std.num.min(lo[0], t.x), std.num.min(lo[1], t.z)]
+            hi = [std.num.max(hi[0], t.x + 1), std.num.max(hi[1], t.z + 1)]
+            all.push(t)
+        }
+    }
+    for n in 0u64..all.len() {
+        all[n].cell = ((all[n].x - lo[0]) * 4 / (hi[0] - lo[0]) + 4 * ((all[n].z - lo[1]) * 4 / (hi[1] - lo[1]))).to_u64()
+    }
+    all.sort_unstable_by { a, b =>
+        if a.other != b.other { a.other.cmp(b.other) } else if a.cell != b.cell { a.cell.cmp(b.cell) } else if a.z != b.z { a.z.cmp(b.z) } else if a.x != b.x { a.x.cmp(b.x) } else { a.y.cmp(b.y) }
+    }
+    let out: Vec<Touch> = []
+    let n: u64 = 0
+    while n < all.len() {
+        let end = n
+        while end < all.len() && all[end].other == all[n].other && all[end].cell == all[n].cell { end += 1 }
+        let t = all[(n + end) / 2]
+        t.count = end - n
+        out.push(t)
+        n = end
+    }
+    out
+}
+
+/// A blow on a body, and what the body did before it.
+priv struct Blows {
+    body: u64
+    before: i64
+    list: Vec<cabal_voxel.VoxelBlow> = []
+}
+
+priv fn add_blow(mut all: Vec<Blows>, body: u64, before: i64, blow: cabal_voxel.VoxelBlow) {
+    for n in 0u64..all.len() {
+        if all[n].body == body {
+            all[n].list.push(blow)
+            return
+        }
+    }
+    all.push(Blows { body, before, list: [blow] })
+}
+
+/// Lets a body land on what is under it. If the ground is somewhere below it stops, and otherwise it goes on
+/// together with what it lies on. All speeds count as they were before any body landed in this tick.
+priv fn Fall.land(mut f: Fall, k: u64, stops: bool, before: Vec<i64>, mut blows: Vec<Blows>) {
+    let list = f.touches(k)
+    let count: u64 = 0
+    let (kg, sum) = (f.bodies[k].kg, f.bodies[k].kg * before[k].to_f64())
+    let last = std.u64.MAX
+    for t in list {
+        count += t.count
+        if t.other != last {
+            kg += f.bodies[t.other].kg
+            sum += f.bodies[t.other].kg * before[t.other].to_f64()
+            last = t.other
+        }
+    }
+    let after = if stops { 0i64 } else { (sum / kg).floor().to_i64() }
+    if after >= before[k] {
+        return
+    }
+    // Newton seconds for each stack that touches something.
+    let share = f.bodies[k].kg * (before[k] - after).to_f64() / 1_000_000.0 / count.to_f64()
+    for t in list {
+        let o = f.bodies[t.other].at
+        let closing = (std.num.max(before[k] - before[t.other], 0) / 1000).to_u32()
+        if closing >= cabal_voxel.VOXEL_BLOW_SPEED {
+            let push = std.num.min((share * t.count.to_f64() * 16.0).round(), 2_147_483_647.0).to_i32()
+            let at = f.bodies[k].at
+            add_blow(mut blows, k, before[k], cabal_voxel.VoxelBlow { at: offset(t.x - at[0], t.y - at[1], t.z - at[2]), push_x: 0, push_y: push, push_z: 0, speed: closing })
+            if t.y > 0 {
+                add_blow(mut blows, t.other, before[t.other], cabal_voxel.VoxelBlow { at: offset(t.x - o[0], t.y - 1 - o[1], t.z - o[2]), push_x: 0, push_y: 0 - push, push_z: 0, speed: closing })
+            }
+        }
+        if !stops { f.bodies[t.other].speed = std.num.max(f.bodies[t.other].speed, after) }
+    }
+    f.bodies[k].speed = after
+    f.bodies[k].gone = 0
+}
+
+priv fn offset(x: i64, y: i64, z: i64) -> cabal_voxel.VoxelOffset {
+    cabal_voxel.VoxelOffset { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() }
+}
+
+/// Takes over what `strike` or `load_step` made of a body.
+priv fn Fall.take(mut f: Fall, mut w: cabal_voxel.VoxelWorld, k: u64, split: cabal_voxel.SplitReport, struck: Vec<u32>, before: i64, changed: bool, empty: bool) fails { cabal_voxel.VoxelError } {
+    for c in split.fragments {
+        f.drawn += c.voxels
+        f.gone[c.material] += c.voxels
+    }
+    let after = f.bodies[k].speed
+    if empty {
+        f.write(k, false)
+        f.bodies[k].lost = true
+        f.bodies[k].stacks.clear()
+        cabal_voxel.remove_volume(mut w, f.bodies[k].volume)?
+    } else if changed {
+        f.read_again(w, k)?
+        if split.stays is .Some(p) { f.bodies[k].kg = weight(w, p)? }
+        if !struck.contains(f.bodies[k].volume) && !f.bodies[k].held { f.bodies[k].speed = before }
+    }
+    let at = f.bodies[k].at
+    for p in split.pieces {
+        let speed = if struck.contains(p.volume) { after } else { before }
+        f.bodies.push(Faller { volume: p.volume, at: [at[0] + p.offset.x.to_i64(), at[1] + p.offset.y.to_i64(), at[2] + p.offset.z.to_i64()], stacks: [], kg: weight(w, p)?, speed })
+        f.read_again(w, f.bodies.len() - 1)?
+    }
+}
+
+priv fn weight(w: cabal_voxel.VoxelWorld, p: cabal_voxel.VoxelPiece) -> f64 fails { cabal_voxel.VoxelError } {
+    if p.sums is .Some(sums) { cabal_voxel.mass_of(sums, cabal_voxel.volume_spec(w, p.volume)?.voxel_mm).kg } else { 0.0 }
+}
+
+fn Fall.tick(mut f: Fall, mut w: cabal_voxel.VoxelWorld) fails { cabal_voxel.VoxelError } {
+    f.ticks += 1
+    f.ns = 0
+    f.struck = 0
+    f.blows = 0
+    f.moves = false
+    let count = f.bodies.len()
+    for k in 0u64..count {
+        if !f.bodies[k].held && !f.bodies[k].lost {
+            f.bodies[k].speed += PULL
+            f.bodies[k].gone += f.bodies[k].speed / 60
+        }
+    }
+    let again = true
+    while again {
+        again = false
+        for k in 0u64..count {
+            if f.bodies[k].gone >= f.voxel_um {
+                let group = f.sinking(k)
+                if group.len() > 0 {
+                    f.sink(group)
+                    again = true
+                    f.moves = true
+                }
+            }
+        }
+    }
+    let before: Vec<i64> = []
+    let under: Vec<Vec<u64>> = []
+    for k in 0u64..count {
+        before.push(f.bodies[k].speed)
+        under.push(if f.bodies[k].held || f.bodies[k].lost { [] } else { f.supports(k) })
+    }
+    // What the ground stops, over however many bodies.
+    let stops: Vec<bool> = std.Vec.filled(count, false)
+    stops[0] = true
+    again = true
+    while again {
+        again = false
+        for k in 1u64..count {
+            if stops[k] { continue }
+            for o in under[k] { stops[k] = stops[k] || stops[o] }
+            again = again || stops[k]
+        }
+    }
+    let blows: Vec<Blows> = []
+    for k in 1u64..count {
+        if under[k].len() > 0 { f.land(k, stops[k], before, mut blows) }
+    }
+    let options = cabal_voxel.SplitOptions { min_voxels: RUBBLE }
+    if f.breaks {
+        for b in blows {
+            f.struck += 1
+            f.blows += b.list.len()
+            let list = b.list.clone()
+            let seed = f.ticks * 4096 + b.body
+            let t = std.perf.now_ns()
+            let r = cabal_voxel.strike(mut w, f.bodies[b.body].volume, list, seed, options)?
+            f.ns += ns_since(t)
+            let dust: u64 = 0
+            for d in r.dust {
+                dust += d.voxels
+                f.gone[d.material] += d.voxels
+            }
+            f.dust += dust
+            f.take(mut w, b.body, r.split, r.struck, b.before, dust > 0 || r.split.pieces.len() + r.split.fragments.len() > 0, r.empty)?
+        }
+    }
+    let t = std.perf.now_ns()
+    let step = cabal_voxel.load_step(mut w, 0, options)?
+    f.ns += ns_since(t)
+    f.take(mut w, 0, step.split, [], 0, step.split.pieces.len() + step.split.fragments.len() > 0, false)?
+    f.moves = f.moves || !step.settled || blows.len() > 0 || f.bodies.len() > count
+    for b in f.bodies { f.moves = f.moves || (b.speed > 0 && !b.lost) }
+}
+
+/// Volumes that fell or lie there.
+fn Fall.pieces(f: Fall) -> u64 {
+    let n: u64 = 0
+    for b in f.bodies {
+        if !b.held && !b.lost { n += 1 }
+    }
+    n
+}
+
+/// Voxels of each material in all volumes, together with those that are gone.
+fn Fall.voxels(f: Fall, w: cabal_voxel.VoxelWorld) -> [u64; 256] fails { cabal_voxel.VoxelError } {
+    let sums = f.gone
+    for id in cabal_voxel.volume_ids(w) {
+        for m in cabal_voxel.count_materials(w, id)? { sums[m.material] += m.voxels }
+    }
+    sums
+}
+
+/// Lets a building fall and come to rest, `RUNS` times after one that isn't counted.
+priv fn measure_fall(whole: cabal_voxel.VoxelWorld, title: str, columns: bool, breaks: bool) needs { std.sys.Stdio } fails { cabal_voxel.VoxelError } {
+    let ticks: Vec<Row> = []
+    let hash = ""
+    let facts = ""
+    // For the worst ticks: what happened in them.
+    let notes: Vec<str> = []
+    for run in 0u64..=RUNS {
+        let w = whole.clone()
+        if columns { lose_columns(mut w)? } else { lose_wall(mut w)? }
+        let f = Fall.new(w, breaks)?
+        let before = f.voxels(w)?
+        let most: u64 = 0
+        while f.moves && f.ticks < MOST_FALL_TICKS {
+            f.tick(mut w)?
+            if run == 0 {
+                ticks.push(Row { name: "" })
+                notes.push("${f.struck} volumes with ${f.blows} blows, ${f.pieces()} pieces")
+            } else {
+                ticks[f.ticks - 1].ns.push(f.ns)
+            }
+            most = std.num.max(most, f.pieces())
+        }
+        let after = cabal_voxel.world_hash(w)
+        if run == 0 {
+            hash = after.clone()
+            facts = "${f.ticks} ticks, ${f.pieces()} pieces at rest, ${most} at most, ${f.dust} voxels to dust, ${f.drawn} in fragments, $after"
+            if f.voxels(w)? != before { print_line("  WRONG: voxels were lost or added") }
+        } else if after != hash {
+            print_line("  WRONG: the same collapse had another result")
+        }
+    }
+    print_line("\n$title: $facts")
+    let best: Vec<u64> = []
+    let median: Vec<u64> = []
+    for row in mut ticks {
+        row.ns.sort_unstable()
+        best.push(row.ns[0])
+        median.push(row.ns[row.ns.len() / 2])
+    }
+    let order: Vec<u64> = []
+    for k in 0u64..best.len() { order.push(k) }
+    order.sort_unstable_by { a, b => if best[a] == best[b] { a.cmp(b) } else { best[b].cmp(best[a]) } }
+    let sum: u64 = 0
+    for ns in best { sum += ns }
+    let worst_median: u64 = 0
+    for ns in median { worst_median = std.num.max(worst_median, ns) }
+    print_line("  a tick: average ${ms_text(sum / best.len())}, worst ${ms_text(best[order[0]])} (median ${ms_text(worst_median)}); the worst ones:")
+    for k in 0u64..std.num.min(order.len(), 8) {
+        print_line("    tick ${order[k] + 1}: ${ms_text(best[order[k]])}, ${notes[order[k]]}")
+    }
+}
+
+priv const MOST_FALL_TICKS: u64 = 3000
+
+fn measure_falls() needs { std.sys.Stdio } fails { cabal_voxel.VoxelError } {
+    let w = mill()?
+    measure_fall(w, "the mill without the columns of its ground floor falls and lands", true, true)?
+    measure_fall(w, "the mill without half of a wall of its ground floor falls and lands", false, true)?
+}
+
+/// What most of these six voxels in a column belong to. Air counts only if five of them are air, so that no floor
+/// of four voxels gets lost between two rows of a picture.
+priv fn Fall.most_of(f: Fall, x: i64, top: i64, z: i64) -> u64 {
+    let best: u64 = 0
+    let most: u64 = 1
+    for a in 0i64..6 {
+        let there = if top >= a { f.grid[f.index(x, top - a, z)].to_u64() } else { 0 }
+        let count: u64 = 0
+        for b in a..6 {
+            if top >= b && f.grid[f.index(x, top - b, z)].to_u64() == there { count += 1 }
+        }
+        if there != 0 && count > most {
+            best = there
+            most = count
+        }
+    }
+    best
+}
+
+/// Every third voxel of a layer, six rows in one: `#` stands, every piece has a letter.
+priv fn print_fall(f: Fall, z: i64) needs { std.sys.Stdio } {
+    let y = f.sides[1].to_i64() - 13
+    while y >= 0 {
+        let signs: Vec<str> = []
+        let x: i64 = 0
+        while x < 210 {
+            let there = f.most_of(x, y, z)
+            signs.push(if there == 0 { "." } else if there == 1 { "#" } else { LETTERS[(there - 2) % LETTERS.len()..(there - 2) % LETTERS.len() + 1].clone() })
+            x += 3
+        }
+        print_line("  ${std.text.join(signs, "")}")
+        y -= 6
+    }
+}
+
+fn print_falls() needs { std.sys.Stdio } fails { cabal_voxel.VoxelError } {
+    for breaks in [false, true] {
+        let w = mill()?
+        lose_columns(mut w)?
+        let f = Fall.new(w, breaks)?
+        print_line(if breaks { "\nWhat falls breaks." } else { "\nWithout blows:" })
+        while f.moves && f.ticks < MOST_FALL_TICKS {
+            f.tick(mut w)?
+            if f.ticks == 120 || f.ticks == 150 || f.ticks == 180 {
+                print_line("\nafter ${f.ticks} ticks, ${f.pieces()} pieces:")
+                print_fall(f, 104)
+            }
+        }
+        print_line("\nat rest after ${f.ticks} ticks, ${f.pieces()} pieces, ${f.dust} voxels dust and ${f.drawn} in fragments:")
+        print_fall(f, 104)
+    }
+}
