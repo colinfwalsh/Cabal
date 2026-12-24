@@ -38,7 +38,17 @@ priv const RESTLESS: u8 = 2
 /// The report covers the whole step: a contact that came and went within it is still listed.
 /// A `dt` that is not finite and positive changes nothing and is reported as zero.
 /// The result depends only on the state of the world and on `dt`, bit for bit.
+/// Bodies made of voxels touch nothing here, because their voxels are missing. See `step_with`.
 pub fn PhysicsWorld.step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
+    pw.step_with(cabal_voxel.VoxelWorld.none(), dt)
+}
+
+/// `step` with the volumes that bodies are made of. Give it the same volumes in every step.
+///
+/// Voxels may change between two steps. The step sees that by itself: it measures bodies again, and wakes what
+/// lay on voxels that are gone. A body without a volume is no error. It stands still, touches nothing, and is
+/// named in `lost`.
+pub fn PhysicsWorld.step_with(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, dt: f64) -> StepReport {
     let parts = clamp_u32(pw.config.substeps, 1, MAX_SUBSTEPS)
     if !dt.is_finite() || dt / parts.to_f64() <= 0.0 {
         let (active, ke) = compute_energy_and_active(pw)
@@ -51,18 +61,19 @@ pub fn PhysicsWorld.step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
             dt: 0.0,
         }
     }
+    enter_voxels(mut pw, voxels)
     let s = std.mem.replace(mut pw.scratch, Scratch {})
-    find_active(mut pw, mut s, dt)
-    update_contacts(mut pw, mut s, dt)
+    find_active(mut pw, voxels, mut s, dt)
+    update_contacts(mut pw, voxels, mut s, dt)
     solve_step(mut pw, mut s, dt, parts)
-    cut_paths(mut pw, mut s)
+    cut_paths(mut pw, voxels, mut s, dt)
 
     let contacts: Vec<Contact> = []
     let triggers: Vec<Contact> = []
     let began: Vec<TouchPair> = []
     let ended: Vec<TouchPair> = []
     report_contacts(mut pw, s, mut contacts, mut began, mut ended)
-    report_triggers(pw, mut s, mut triggers, mut began)
+    report_triggers(pw, voxels, mut s, mut triggers, mut began)
     settle_doubts(pw, mut s, mut ended)
     began.sort()
     ended.sort()
@@ -70,6 +81,13 @@ pub fn PhysicsWorld.step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
     update_touching(mut pw, began, ended)
     rest(mut pw, mut s, dt)
     let (active_count, ke) = energy_of_active(pw, s)
+    leave_voxels(mut pw, mut s)
+    let lost: Vec<u64> = []
+    for i in 0..s.grids.len() {
+        if s.grids[i].gone {
+            lost.push(s.grids[i].entity_id)
+        }
+    }
     pw.step_count += 1
     pw.scratch = move s
     StepReport {
@@ -81,6 +99,7 @@ pub fn PhysicsWorld.step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
         dt,
         began,
         ended,
+        lost,
     }
 }
 
@@ -88,9 +107,10 @@ pub fn PhysicsWorld.step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
 ///
 /// A pile or chain of sleeping bodies stays asleep as a whole, and wakes as a whole when any part of it
 /// is disturbed. What wakes can disturb others, so this goes on until nothing more wakes.
-priv fn find_active(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
+priv fn find_active(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mut s: Scratch, dt: f64) {
     s.roused = false
     sync_bodies(mut pw, mut s, dt)
+    let edited = !s.grids.is_empty()
     let known: u64 = 0
     let woke = false
     loop {
@@ -98,7 +118,11 @@ priv fn find_active(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
         update_pairs(pw, mut s)
         known = s.active.len()
         wake_joined(mut pw, mut s)
-        wake_disturbed(mut pw, mut s, dt)
+        wake_disturbed(mut pw, voxels, mut s, dt)
+        if edited {
+            wake_over_edits(mut pw, voxels, mut s)
+            edited = false
+        }
         if s.changed.is_empty() {
             break
         }
@@ -159,22 +183,25 @@ priv fn wake_joined(mut pw: PhysicsWorld, mut s: Scratch) {
 }
 
 /// Wakes sleeping bodies that an active one touches or is about to touch.
-priv fn wake_disturbed(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
+priv fn wake_disturbed(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mut s: Scratch, dt: f64) {
     for i in 0..s.pairs.len() {
         let (ia, ib) = (first_of(s.pairs[i]), second_of(s.pairs[i]))
         let (fa, fb) = (s.proxies[ia].flags, s.proxies[ib].flags)
         if !(is_idle(fa) && (fb & IS_ACTIVE) != 0) && !(is_idle(fb) && (fa & IS_ACTIVE) != 0) {
             continue
         }
-        if boxes_meet(pw, s, ia, ib) && disturbs(pw, mut s, ia, ib, dt) {
+        if boxes_meet(pw, s, ia, ib) && disturbs(pw, voxels, mut s, ia, ib, dt) {
             rouse(mut pw, mut s, if is_idle(fa) { ia } else { ib })
         }
     }
 }
 
-priv fn disturbs(pw: PhysicsWorld, mut s: Scratch, ia: u64, ib: u64, dt: f64) -> bool {
+priv fn disturbs(pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mut s: Scratch, ia: u64, ib: u64, dt: f64) -> bool {
     let a = mover_at(pw, s, ia)
     let b = mover_at(pw, s, ib)
+    if a.grid != NONE || b.grid != NONE {
+        return volume_disturbs(voxels, mut s, a, b, dt)
+    }
     let .Some(m) = meet(a, b, dt, mut s.buffers, mut s.patch) else {
         return false
     }
@@ -192,7 +219,7 @@ priv fn disturbs(pw: PhysicsWorld, mut s: Scratch, ia: u64, ib: u64, dt: f64) ->
 }
 
 /// Brings the list of contacts up to date. Impulses stay with the points that are still there.
-priv fn update_contacts(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
+priv fn update_contacts(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mut s: Scratch, dt: f64) {
     if !s.woken.is_empty() {
         s.woken.sort_by { x, y => compare_records(x, y) }
         merge_records(mut pw.contacts, s.woken, mut s.spare_records)
@@ -212,6 +239,28 @@ priv fn update_contacts(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
             at += 1
         }
         let known = at < old && pw.contacts[at].entity_a == id_a && pw.contacts[at].entity_b == id_b
+        if pw.bodies[ia].shape is .Voxels { .. } || pw.bodies[ib].shape is .Voxels { .. } {
+            // The only pairs that can have several contacts.
+            let from = at
+            while at < old && pw.contacts[at].entity_a == id_a && pw.contacts[at].entity_b == id_b {
+                at += 1
+            }
+            let count = if boxes_meet(pw, s, ia, ib) {
+                update_volume_pair(mut pw, voxels, mut s, key, from, at, dt)
+            } else {
+                0
+            }
+            for _k in 0..count {
+                s.keys.push(key)
+            }
+            for k in from..at {
+                if count == 0 {
+                    lose_contact(mut pw.contacts[k], mut s.doubtful)
+                }
+            }
+            lost = lost || count != at - from
+            continue
+        }
         let found = false
         if boxes_meet(pw, s, ia, ib) {
             let a = mover_at(pw, s, ia)
@@ -253,7 +302,7 @@ priv fn update_contacts(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
     if lost || !s.added.is_empty() {
         merge_records(mut pw.contacts, s.added, mut s.spare_records)
     }
-    // Every pair has one contact for now, so the pairs that have one are the ends of the contacts.
+    // One key for each contact, in the same order.
     std.mem.swap(mut s.ends, mut s.keys)
 }
 
@@ -277,6 +326,9 @@ priv fn merge_records(mut list: Vec<ContactRecord>, more: Vec<ContactRecord>, mu
             next += 1
         }
         if next < more.len() && (compare_records(more[next], list[i]) is .Equal) {
+            if list[i].count == 0 && more[next].count > 0 {
+                out.push(more[next])
+            }
             next += 1
         }
         if list[i].count > 0 {
@@ -296,7 +348,7 @@ priv fn merge_records(mut list: Vec<ContactRecord>, more: Vec<ContactRecord>, mu
 ///
 /// Contacts are found ahead of time, so this only matters for bodies whose path was bent by others.
 /// Only a body that moves or turns further than its own core can skip a surface.
-priv fn cut_paths(mut pw: PhysicsWorld, mut s: Scratch) {
+priv fn cut_paths(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mut s: Scratch, dt: f64) {
     s.cuts.clear()
     for i in 0..s.active.len() {
         let slot = s.active[i].to_u64()
@@ -305,15 +357,16 @@ priv fn cut_paths(mut pw: PhysicsWorld, mut s: Scratch) {
         }
         let m = s.movers[i]
         let path = pw.bodies[slot].position.sub(m.x)
-        let core = core_radius(m.shape)
+        let core = if m.grid == NONE { core_radius(m.shape) } else { volume_core(voxels, s.grids[m.grid.to_u64()]) }
+        let bent = s.grids.is_empty() || is_bent(m, pw.bodies[slot], dt)
         let far = path.length_sq() > core * core
         let turns = !(m.shape is .Sphere { .. }) &&
             path.length() + angle_between(m.q, pw.bodies[slot].rotation) * m.reach > core
         let moving = pw.bodies[slot].ccd
-        if !far && !turns && !moving {
+        if (!far && !turns && !moving) || (m.grid != NONE && !bent && !moving) {
             continue
         }
-        let before = if turns { compute_rotated_bounds(m.x, m.q, m.shape) } else { sphere_bounds(m.x, core) }
+        let before = if turns { pose_bounds(s.grids, m.grid, m.x, m.q, m.shape) } else { sphere_bounds(m.x, core) }
         let after = if turns { pw.bodies[slot].bounds } else { sphere_bounds(pw.bodies[slot].position, core) }
         let box = tight_box(Aabb3f { min: before.min.min(after.min), max: before.max.max(after.max) })
         s.hits.clear()
@@ -330,8 +383,24 @@ priv fn cut_paths(mut pw: PhysicsWorld, mut s: Scratch) {
             if !can_stop(pw, s, slot, other, box) {
                 continue
             }
+            let grid = grid_index(s.grids, pw.bodies[other])
+            if grid != NONE || m.grid != NONE {
+                // The search for contacts has seen everything on a path that was not bent.
+                if !bent && k < fixed {
+                    continue
+                }
+                if (far || moving) && core > 0.0 {
+                    cut_path_at(pw, voxels, mut s, slot, other, m.x, path, core)
+                }
+                if turns && k < fixed {
+                    let wall = still(s.grids, pw.bodies[other])
+                    let allowed = if m.grid == NONE { 0.5 * core } else { 0.2 * s.grids[m.grid.to_u64()].size }
+                    cut_volume_turn(voxels, s.grids, m, pw.bodies[slot], wall, allowed, slot, mut s.room, mut s.cuts)
+                }
+                continue
+            }
             if far || moving {
-                cut_path_at(pw, s, slot, other, m.x, path, core, mut s.cuts)
+                cut_path_at(pw, voxels, mut s, slot, other, m.x, path, core)
             }
             if turns && k < fixed {
                 cut_turn_at(pw.bodies[slot], pw.bodies[other], m, 0.5 * core, slot, mut s.buffers, mut s.patch, mut s.cuts)
@@ -354,7 +423,7 @@ priv fn cut_paths(mut pw: PhysicsWorld, mut s: Scratch) {
         let q = blend(m.q, pw.bodies[slot].rotation, share)
         pw.bodies[slot].position = x
         pw.bodies[slot].rotation = q
-        pw.bodies[slot].bounds = compute_rotated_bounds(x, q, pw.bodies[slot].shape)
+        pw.bodies[slot].bounds = pose_bounds(s.grids, m.grid, x, q, m.shape)
     }
 }
 
@@ -457,15 +526,37 @@ priv fn depth_in(
     if hit is .Some(_) { max_f64(-least_separation(patch), 0.0) } else { 0.0 }
 }
 
+/// How often the ball inside of a body is halved when it touches at the start of its path. At last it is a point.
+priv const CORE_HALVINGS: u32 = 4
+
+/// How far in front of a surface that point stops. On the surface it would touch at the start of the next path.
+priv const CORE_GAP: f64 = 0.001
+
+priv fn cast_core(
+    voxels: cabal_voxel.VoxelWorld,
+    mut s: Scratch,
+    target: BodyState,
+    grid: u32,
+    start: Vec3f,
+    dir: Vec3f,
+    radius: f64,
+    length: f64,
+) -> Option<RaycastHit> {
+    if grid == NONE {
+        return spherecast_vs_body(target, start, dir, radius, length)
+    }
+    cast_at_volume(voxels, s.grids[grid.to_u64()], target.position, target.rotation, start, dir, radius, length, mut s.room)
+}
+
 priv fn cut_path_at(
     pw: PhysicsWorld,
-    s: Scratch,
+    voxels: cabal_voxel.VoxelWorld,
+    mut s: Scratch,
     slot: u64,
     other: u64,
     start: Vec3f,
     path: Vec3f,
     core: f64,
-    mut cuts: Vec<PathCut>,
 ) {
     let p = s.proxies[other]
     let target = pw.bodies[other]
@@ -475,20 +566,33 @@ priv fn cut_path_at(
         relative = path.sub(target.position.sub(m.x))
         target.position = m.x
         target.rotation = m.q
-        target.bounds = compute_rotated_bounds(m.x, m.q, target.shape)
+        target.bounds = pose_bounds(s.grids, m.grid, m.x, m.q, target.shape)
     }
     let length = relative.length()
     if !(length > core) {
         return
     }
     let dir = relative.scale(1.0 / length)
-    if spherecast_vs_body(target, start, dir, core, length) is .Some(hit) {
+    let grid = grid_index(s.grids, target)
+    let radius = core
+    let found = cast_core(voxels, mut s, target, grid, start, dir, radius, length)
+    if grid != NONE || is_voxels(pw.bodies[slot].shape) {
+        // A ball that touches already would stop nothing. A smaller one does, so that the middle never gets through.
+        for i in 0..CORE_HALVINGS {
+            if found is .Some(h) && h.distance <= 0.0 {
+                radius = if i + 1 < CORE_HALVINGS { 0.5 * radius } else { 0.0 }
+                found = cast_core(voxels, mut s, target, grid, start, dir, radius, length)
+            }
+        }
+    }
+    if found is .Some(hit) {
         // Bodies that already overlap are left to the contact solver.
         if hit.distance > 0.0 && hit.normal.dot(dir) < 0.0 {
-            let share = hit.distance / length
-            cuts.push(PathCut { slot, share })
+            let free = if radius > 0.0 { hit.distance } else { max_f64(hit.distance - CORE_GAP, 0.0) }
+            let share = free / length
+            s.cuts.push(PathCut { slot, share })
             if (p.flags & (IS_MOVABLE | IS_ACTIVE)) == (IS_MOVABLE | IS_ACTIVE) {
-                cuts.push(PathCut { slot: other, share })
+                s.cuts.push(PathCut { slot: other, share })
             }
         }
     }
@@ -571,14 +675,26 @@ priv fn report_contacts(
 }
 
 /// Lists what is inside trigger volumes now.
-priv fn report_triggers(pw: PhysicsWorld, mut s: Scratch, mut triggers: Vec<Contact>, mut began: Vec<TouchPair>) {
+priv fn report_triggers(
+    pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    mut s: Scratch,
+    mut triggers: Vec<Contact>,
+    mut began: Vec<TouchPair>,
+) {
     s.inside.clear()
     for i in 0..s.trigger_pairs.len() {
         let (ia, ib) = (first_of(s.trigger_pairs[i]), second_of(s.trigger_pairs[i]))
         let pair = TouchPair { entity_a: s.ids[ia], entity_b: s.ids[ib], is_trigger: true }
         let listed = contains_touch(pw.touching, pair)
-        if boxes_meet(pw, s, ia, ib) &&
-            (detect_with(pw.bodies[ia], pw.bodies[ib], mut s.buffers, mut s.patch) is .Some(c)) {
+        let found = if !boxes_meet(pw, s, ia, ib) {
+            Option<Contact>.None
+        } else if pw.bodies[ia].shape is .Voxels { .. } || pw.bodies[ib].shape is .Voxels { .. } {
+            detect_volume(voxels, s.grids, pw.bodies[ia], pw.bodies[ib], mut s.room)
+        } else {
+            detect_with(pw.bodies[ia], pw.bodies[ib], mut s.buffers, mut s.patch)
+        }
+        if found is .Some(c) {
             triggers.push(move c)
             s.inside.push(pair)
             if !listed {
@@ -686,7 +802,8 @@ priv fn rest(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
             continue
         }
         let limit = if (s.marks[i] & HELD) != 0 { SLEEP_SPEED_SQ } else { DRIFT_SPEED_SQ }
-        let slow = pw.bodies[slot].velocity.length_sq() < limit && pw.bodies[slot].angular_velocity.length_sq() < limit
+        let slow = pw.bodies[slot].velocity.length_sq() < limit && pw.bodies[slot].angular_velocity.length_sq() < limit &&
+            (s.grids.is_empty() || !is_pushed_out(s.movers[i], pw.bodies[slot], limit, dt))
         pw.bodies[slot].rest_time = if slow { min_f64(pw.bodies[slot].rest_time + dt, SLEEP_DELAY) } else { 0.0 }
         if pw.bodies[slot].rest_time < SLEEP_DELAY {
             s.marks[i] |= RESTLESS
@@ -701,6 +818,12 @@ priv fn rest(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
         compact_islands(mut pw, mut s)
     }
     leave_step(pw, mut s)
+}
+
+/// Whether a body moves although it has no speed, because it is on its way out of another one. That is rare
+/// between ordinary shapes, but an edit can bury a body in voxels, and it must not fall asleep halfway out.
+priv fn is_pushed_out(from: Mover, b: BodyState, limit: f64, dt: f64) -> bool {
+    0.25 * b.position.distance_sq(from.x) > limit * dt * dt
 }
 
 /// Marks the bodies that something holds, and those that something drives.
@@ -860,13 +983,14 @@ priv fn energy_of_active(pw: PhysicsWorld, s: Scratch) -> (u64, f64) {
         let slot = s.active[i].to_u64()
         if (s.proxies[slot].flags & IS_MOVABLE) != 0 {
             active += 1
-            energy += energy_of(pw.bodies[slot])
+            energy += energy_of(pw.bodies[slot], pw.bodies[slot].rotation)
         }
     }
     (active, energy)
 }
 
-priv fn energy_of(b: BodyState) -> f64 {
-    let spin = b.rotation.inv_rotate(b.angular_velocity)
+/// Energy of motion of a body whose principal axes of inertia are turned by `axes`.
+priv fn energy_of(b: BodyState, axes: Quatf) -> f64 {
+    let spin = axes.inv_rotate(b.angular_velocity)
     0.5 * b.mass * b.velocity.length_sq() + 0.5 * spin_product(b.inv_inertia, spin, spin)
 }

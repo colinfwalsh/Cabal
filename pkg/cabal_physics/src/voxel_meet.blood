@@ -1,0 +1,832 @@
+namespace cabal_physics
+
+// The contact between a volume and another body: where the two meet in a step, and which few of all the
+// points where they touch become contacts.
+
+/// Contacts that two bodies can have if one of them is made of voxels, each with up to four points.
+priv const MAX_VOXEL_CONTACTS: u64 = 4
+
+/// Touches whose normals differ by less than about ten degrees belong to one contact.
+priv const SAME_NORMAL: f64 = 0.985
+
+/// Directions told apart before the best are chosen.
+priv const MAX_DIRECTIONS: u64 = 32
+
+/// Whoever goes further than this in a step (15 m/s) is fast. Then all of the side that hits counts as touching.
+priv const LONG_TRAVEL: f64 = 0.25
+
+/// Surfaces that a body can hit one after the other on its path in a single step.
+priv const MAX_HITS: u32 = 3
+
+/// Voxels looked at in each direction to find the way out of solid ground.
+priv const MAX_WAY_OUT: i64 = 512
+
+/// A body made of voxels, as a step or a query sees it.
+@derive(Copy)
+struct Grid {
+    entity_id: u64
+    shape: Shape
+    /// The volume does not exist, so the body touches nothing.
+    gone: bool
+    /// The voxels are not the same as in the last step.
+    changed: bool
+    view: cabal_voxel.VolumeView
+    /// Edge of a voxel in metres.
+    size: f64
+    /// Centre of mass, seen from the origin of the volume.
+    center: Vec3f
+    /// Turns the principal axes of inertia into those of the volume.
+    axes: Quatf
+    /// What of the volume can be filled.
+    lo: Vec3f
+    hi: Vec3f
+    /// The low corner of the volume in the world and the rotation of the volume, as the caller knows them.
+    origin: Vec3f
+    turn: Quatf
+    /// The centre of mass and the principal axes in the world, before the step.
+    x: Vec3f
+    q: Quatf
+}
+
+/// Contacts with one normal, in the frame of the volume.
+@derive(Copy)
+struct TouchGroup {
+    normal: Vec3f
+    separation: f64
+    count: u32
+    points: [VoxelTouch; 4]
+    /// Where the centre of the other body is when they touch like this.
+    at: Vec3f
+}
+
+/// Memory for the search, reused from pair to pair.
+struct VoxelRoom {
+    mine: BlockList = BlockList {}
+    theirs: BlockList = BlockList {}
+    near: Vec<u32> = []
+    touches: Vec<VoxelTouch> = []
+    groups: Vec<TouchGroup> = []
+    buffers: ClipBuffers = ClipBuffers {}
+    /// The contacts of the pair, sorted by the parts of the bodies.
+    records: Vec<ContactRecord> = []
+}
+
+/// Two bodies, the second seen from the first, which is a volume.
+@derive(Copy)
+struct Encounter {
+    f: Facing
+    /// The volume is body A.
+    leads: bool
+    /// Centre of mass of the volume in its own frame.
+    center: Vec3f
+    /// Turns the frame of the volume into the world.
+    out: Quatf
+    /// The other body, with its plane or its segment in the frame of the volume.
+    shape: Shape
+    way: Vec3f
+    /// Centre of mass of the other body in its own frame, if it is a volume.
+    own: Vec3f
+    /// What the other body fills, as a box around `middle`, seen from its centre of mass.
+    middle: Vec3f
+    extent: Vec3f
+    lo: Vec3f
+    hi: Vec3f
+    other_lo: Vec3f
+    other_hi: Vec3f
+}
+
+fn is_voxels(shape: Shape) -> bool {
+    shape is .Voxels { .. }
+}
+
+/// Which of two bodies is taken as the volume: the only one, or the one that takes more room.
+priv fn volume_leads(grids: Vec<Grid>, a: Mover, b: Mover) -> bool {
+    if a.grid == NONE || b.grid == NONE {
+        return a.grid != NONE
+    }
+    let da = grids[a.grid.to_u64()].hi.sub(grids[a.grid.to_u64()].lo)
+    let db = grids[b.grid.to_u64()].hi.sub(grids[b.grid.to_u64()].lo)
+    da.x * da.y * da.z > db.x * db.y * db.z
+}
+
+/// Sets up how `b` is seen from `a`, or the other way round, with the place of the other's centre.
+/// `offset` leads from A to B. None if a volume is gone.
+priv fn face_volume(grids: Vec<Grid>, a: Mover, b: Mover, offset: Vec3f, margin: f64) -> Option<(Encounter, Vec3f)> {
+    let leads = volume_leads(grids, a, b)
+    let (v, s) = if leads { (a, b) } else { (b, a) }
+    let g = grids[v.grid.to_u64()]
+    if g.gone || (s.grid != NONE && grids[s.grid.to_u64()].gone) {
+        return .None
+    }
+    let out = v.q.mul(g.axes.conjugate())
+    let back = out.conjugate()
+    let at = g.center.add(back.rotate(if leads { offset } else { offset.neg() }))
+    let turn = back.mul(s.q)
+    let other: Option<cabal_voxel.VolumeView> = .None
+    let other_size: f64 = 1.0
+    let (own, other_lo, other_hi) = (Vec3f.ZERO, Vec3f.ZERO, Vec3f.ZERO)
+    let shape = s.shape
+    let way = Vec3f.ZERO
+    if s.grid != NONE {
+        let h = grids[s.grid.to_u64()]
+        turn = turn.mul(h.axes.conjugate())
+        other = .Some(h.view)
+        other_size = h.size
+        own = h.center
+        other_lo = h.lo
+        other_hi = h.hi
+    }
+    let m = turn.to_mat()
+    let middle = Vec3f.ZERO
+    let extent = match s.shape {
+        .Sphere { radius } => Vec3f.splat(radius)
+        .Capsule { radius, half_height } => {
+            way = m.c1.scale(half_height)
+            way.abs().add(Vec3f.splat(radius))
+        }
+        .Box { half_extents } => turned_extent(m, half_extents)
+        .Voxels { .. } => {
+            middle = m.mul_vec(other_lo.add(other_hi).scale(0.5).sub(own))
+            turned_extent(m, other_hi.sub(other_lo).scale(0.5))
+        }
+        .Plane { normal, offset: level } => {
+            // The plane as the volume sees it. The world's origin is where the offset is measured from.
+            let n = back.rotate(normal)
+            shape = Shape.Plane { normal: n, offset: level - normal.dot(v.x) + n.dot(g.center) }
+            Vec3f.splat(PLANE_SENTINEL_EXTENT)
+        }
+    }
+    let f = Facing { view: g.view, size: g.size, other, other_size, turn: m, margin }
+    .Some((Encounter { f, leads, center: g.center, out, shape, way, own, middle, extent, lo: g.lo, hi: g.hi, other_lo, other_hi }, at))
+}
+
+priv fn turned_extent(m: Mat3f, half: Vec3f) -> Vec3f {
+    m.c0.abs().scale(half.x).add(m.c1.abs().scale(half.y)).add(m.c2.abs().scale(half.z))
+}
+
+/// Collects the blocks of both bodies that can meet while the other body moves from `at` along `travel`.
+fn Encounter.collect(e: Encounter, voxels: cabal_voxel.VoxelWorld, at: Vec3f, travel: Vec3f, mut room: VoxelRoom) -> bool {
+    let reach = e.extent.add(Vec3f.splat(e.f.margin))
+    let from = at.add(e.middle)
+    let to = from.add(travel)
+    let lo = from.min(to).sub(reach).max(e.lo)
+    let hi = from.max(to).add(reach).min(e.hi)
+    if e.shape is .Plane { normal, offset } {
+        // Only what lies below the level that the margin reaches.
+        let level = offset + e.f.margin
+        for axis in 0u32..3 {
+            let along = normal.at(axis)
+            if std.f64.abs(along) < 0.05 {
+                continue
+            }
+            let least: f64 = 0.0
+            for k in 0u32..3 {
+                if k != axis {
+                    least += min_f64(normal.at(k) * lo.at(k), normal.at(k) * hi.at(k))
+                }
+            }
+            let end = (level - least) / along
+            if along > 0.0 {
+                hi = hi.with_at(axis, min_f64(hi.at(axis), end))
+            } else {
+                lo = lo.with_at(axis, max_f64(lo.at(axis), end))
+            }
+        }
+    }
+    if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+        return false
+    }
+    let range = bricks_within(e.f.view, lo, hi)
+    if range.is_empty() {
+        return false
+    }
+    room.mine.gather(voxels, e.f.view, range)
+    if room.mine.blocks.is_empty() {
+        return is_buried(e, voxels, at)
+    }
+    if e.f.other is .Some(other) {
+        let half = hi.sub(lo).scale(0.5).add(Vec3f.splat(e.f.margin))
+        let seen = Vec3f {
+            x: e.f.turn.c0.abs().dot(half)
+            y: e.f.turn.c1.abs().dot(half)
+            z: e.f.turn.c2.abs().dot(half)
+        }
+        let first = e.f.turn.tmul_vec(lo.add(hi).scale(0.5).sub(at)).add(e.own)
+        let last = first.sub(e.f.turn.tmul_vec(travel))
+        let part = bricks_within(
+            other, first.min(last).sub(seen).max(e.other_lo), first.max(last).add(seen).min(e.other_hi)
+        )
+        if part.is_empty() {
+            return false
+        }
+        room.theirs.gather(voxels, other, part)
+        return !room.theirs.blocks.is_empty() || is_buried(e, voxels, at)
+    }
+    true
+}
+
+/// Whether the centre of the other body is in solid ground, so that no surface may be near it.
+priv fn is_buried(e: Encounter, voxels: cabal_voxel.VoxelWorld, at: Vec3f) -> bool {
+    !(e.shape is .Plane { .. }) && filled_at(voxels, e.f.view, at.x, at.y, at.z)
+}
+
+/// Lists the blocks that a box reaches.
+priv fn find_near(list: BlockList, size: f64, lo: Vec3f, hi: Vec3f, mut near: Vec<u32>) {
+    near.clear()
+    let r = list.reached(8.0 * size, lo, hi)
+    for z in r.z0..r.z1 {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let i = (x + list.nx * (y + list.ny * z)).to_u64()
+                for k in list.starts[i]..list.starts[i + 1] {
+                    let b = list.blocks[k.to_u64()]
+                    if b.lo.x < hi.x && b.hi.x > lo.x && b.lo.y < hi.y && b.hi.y > lo.y && b.lo.z < hi.z && b.hi.z > lo.z {
+                        near.push(k)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A block of the other volume, as a box in the frame of the first.
+fn Encounter.facing_box(e: Encounter, at: Vec3f, b: VoxelBlock) -> FacingBox {
+    let own = b.lo.add(b.hi).scale(0.5)
+    FacingBox {
+        center: at.add(e.f.turn.mul_vec(own.sub(e.own)))
+        half: b.hi.sub(b.lo).scale(0.5)
+        own
+        sides: b.sides
+        brick: b.brick
+    }
+}
+
+/// Finds all touches while the centre of the other body is at `at`.
+fn Encounter.touch_at(e: Encounter, voxels: cabal_voxel.VoxelWorld, at: Vec3f, mut room: VoxelRoom) {
+    room.touches.clear()
+    let given_up = e.touch_blocks(voxels, at, false, mut room)
+    if given_up < -GRAZE_DEPTH {
+        let deepest: f64 = 0.0
+        for t in room.touches {
+            deepest = min_f64(deepest, t.separation)
+        }
+        if deepest > 0.5 * given_up {
+            // A plate that sticks through a wall can overlap each block of it a little along the wall. Then every
+            // block leaves the contact to the next one, and nobody has it.
+            let known = room.touches.len()
+            let _again = e.touch_blocks(voxels, at, true, mut room)
+            keep_shortest_way(mut room.touches, known)
+        }
+    }
+    if room.touches.is_empty() && !(e.shape is .Plane { .. }) {
+        find_way_out(voxels, e.f, at, mut room.touches)
+    }
+}
+
+/// Of the touches from `first` on, keeps those of the direction in which the bodies are the least deep.
+priv fn keep_shortest_way(mut touches: Vec<VoxelTouch>, first: u64) {
+    let best: f64 = -1.0e30
+    let normal = Vec3f.ZERO
+    for i in first..touches.len() {
+        let n = touches[i].normal
+        let deepest: f64 = 0.0
+        for k in first..touches.len() {
+            if touches[k].normal.dot(n) > SAME_NORMAL {
+                deepest = min_f64(deepest, touches[k].separation)
+            }
+        }
+        // A direction without overlap leads nowhere.
+        if deepest < 0.0 && deepest > best {
+            best = deepest
+            normal = n
+        }
+    }
+    let kept = first
+    for i in first..touches.len() {
+        if touches[i].normal.dot(normal) > SAME_NORMAL {
+            touches[kept] = touches[i]
+            kept += 1
+        }
+    }
+    touches.truncate(kept)
+}
+
+/// Adds the touches with each block near the other body, and says how deep that body is in blocks that left the
+/// contact to others.
+priv fn Encounter.touch_blocks(e: Encounter, voxels: cabal_voxel.VoxelWorld, at: Vec3f, any_depth: bool, mut room: VoxelRoom) -> f64 {
+    let given_up: f64 = 0.0
+    let reach = e.extent.add(Vec3f.splat(e.f.margin))
+    match e.shape {
+        .Plane { normal, offset } => {
+            for i in 0..room.mine.blocks.len() {
+                touch_plane(e.f, normal, offset, room.mine.blocks[i], mut room.touches)
+            }
+        }
+        .Voxels { .. } => {
+            for i in 0..room.theirs.blocks.len() {
+                let s = e.facing_box(at, room.theirs.blocks[i])
+                let around = turned_extent(e.f.turn, s.half).add(Vec3f.splat(e.f.margin))
+                find_near(room.mine, e.f.size, s.center.sub(around), s.center.add(around), mut room.near)
+                for k in 0..room.near.len() {
+                    let b = room.mine.blocks[room.near[k].to_u64()]
+                    given_up = min_f64(given_up, touch_box(voxels, e.f, s, b, any_depth, mut room.buffers, mut room.touches))
+                }
+            }
+        }
+        .Sphere { radius } => {
+            find_near(room.mine, e.f.size, at.sub(reach), at.add(reach), mut room.near)
+            for k in 0..room.near.len() {
+                touch_ball(voxels, e.f, at, radius, room.mine.blocks[room.near[k].to_u64()], mut room.touches)
+            }
+        }
+        .Capsule { radius, half_height: _ } => {
+            find_near(room.mine, e.f.size, at.sub(reach), at.add(reach), mut room.near)
+            for k in 0..room.near.len() {
+                let b = room.mine.blocks[room.near[k].to_u64()]
+                touch_capsule(voxels, e.f, at.sub(e.way), e.way.scale(2.0), radius, b, mut room.touches)
+            }
+        }
+        .Box { half_extents } => {
+            let s = FacingBox { center: at, half: half_extents, own: Vec3f.ZERO, sides: ALL_SIDES_OPEN, brick: ONLY_CHILD }
+            find_near(room.mine, e.f.size, at.sub(reach), at.add(reach), mut room.near)
+            for k in 0..room.near.len() {
+                let b = room.mine.blocks[room.near[k].to_u64()]
+                given_up = min_f64(given_up, touch_box(voxels, e.f, s, b, any_depth, mut room.buffers, mut room.touches))
+            }
+        }
+    }
+    given_up
+}
+
+/// A body whose centre is in solid ground, without a surface near it, is pushed to the nearest surface.
+priv fn find_way_out(voxels: cabal_voxel.VoxelWorld, f: Facing, at: Vec3f, mut out: Vec<VoxelTouch>) {
+    if !filled_at(voxels, f.view, at.x, at.y, at.z) {
+        return
+    }
+    let place: [i64; 3] = [voxel_index(at.x / f.size), voxel_index(at.y / f.size), voxel_index(at.z / f.size)]
+    for far in 1..MAX_WAY_OUT {
+        // Up first, because that is where the way out usually is.
+        for side in [3u32, 1, 0, 5, 4, 2] {
+            let axis = side >> 1
+            let up = side & 1 != 0
+            let p = place
+            p[axis.to_u64()] += if up { far } else { -far }
+            if f.view.is_filled(voxels, p[0], p[1], p[2]) {
+                continue
+            }
+            let border = (p[axis.to_u64()] + if up { 0 } else { 1 }).to_f64() * f.size
+            let surface = at.with_at(axis, border)
+            out.push(VoxelTouch {
+                at: surface
+                normal: unit_axis(axis, if up { 1.0 } else { -1.0 })
+                separation: -std.f64.abs(border - at.at(axis))
+                feature: side
+                brick: 0
+                other: 0
+                group: 0
+            })
+            return
+        }
+    }
+}
+
+/// Moves the best of the touches into contacts, one for each direction. A direction that already has a
+/// contact is left out, and so is one in which `travel` does not lead if only what is in the way counts.
+priv fn keep_groups(mut room: VoxelRoom, shape: Shape, at: Vec3f, travel: Vec3f, only_ahead: bool) {
+    let is_ball = shape is .Sphere { .. }
+    let normals: [Vec3f; 32] = [Vec3f.ZERO; 32]
+    let deepest: [u64; 32] = [0; 32]
+    let count: u64 = 0
+    for i in 0..room.touches.len() {
+        let t = room.touches[i]
+        let group = count
+        let nearest: u64 = 0
+        let best: f64 = -2.0
+        for g in 0..count {
+            let along = normals[g].dot(t.normal)
+            if along > best {
+                best = along
+                nearest = g
+            }
+        }
+        if best > SAME_NORMAL || count == MAX_DIRECTIONS {
+            group = nearest
+            if t.separation < room.touches[deepest[group]].separation {
+                deepest[group] = i
+            }
+        } else {
+            normals[count] = t.normal
+            deepest[count] = i
+            count += 1
+        }
+        room.touches[i].group = group.to_u32()
+    }
+    let taken: u32 = 0
+    while room.groups.len() < MAX_VOXEL_CONTACTS {
+        let best = count
+        for g in 0..count {
+            if (taken >> g.to_u32()) & 1 == 0
+                && (best == count || room.touches[deepest[g]].separation < room.touches[deepest[best]].separation)
+            {
+                best = g
+            }
+        }
+        if best == count {
+            return
+        }
+        taken |= 1u32 << best.to_u32()
+        let t = room.touches[deepest[best]]
+        if only_ahead && !(-travel.dot(t.normal) > SHORT_TRAVEL) {
+            continue
+        }
+        let known = false
+        for k in 0..room.groups.len() {
+            known = known || room.groups[k].normal.dot(t.normal) > SAME_NORMAL
+        }
+        if !known {
+            room.groups.push(if is_ball {
+                // A ball has one point in a direction. Others with nearly the same normal don't fit this one.
+                TouchGroup { normal: t.normal, separation: t.separation, count: 1, points: [t; 4], at }
+            } else {
+                keep_touches(room.touches, best.to_u32(), t.normal, at)
+            })
+        }
+    }
+}
+
+/// How much a point counts by its distance from the surface. A far one hardly holds anything.
+@inline
+priv fn touch_weight(separation: f64) -> f64 {
+    clamp_f64(1.0 - (separation - 0.002) * 60.0, 0.05, 1.0)
+}
+
+/// Chooses up to four touches of a group that hold the body best: a deep one, and others as far around as possible.
+priv fn keep_touches(touches: Vec<VoxelTouch>, group: u32, normal: Vec3f, at: Vec3f) -> TouchGroup {
+    let sum = Vec3f.ZERO
+    let n: f64 = 0.0
+    let some = touches[0]
+    for t in touches {
+        if t.group == group {
+            sum = sum.add(t.at)
+            n += 1.0
+            some = t
+        }
+    }
+    let middle = sum.scale(1.0 / max_f64(n, 1.0))
+    let kept: [VoxelTouch; 4] = [some; 4]
+    let least = std.f64.INFINITY
+    let first = std.f64.INFINITY
+    for t in touches {
+        if t.group == group {
+            least = min_f64(least, t.separation)
+            let score = t.separation - 0.001 * t.at.distance(middle)
+            if score < first {
+                first = score
+                kept[0] = t
+            }
+        }
+    }
+    let count: u32 = 1
+    let most: f64 = 1.0e-6
+    for t in touches {
+        if t.group == group {
+            let score = across(t.at.sub(kept[0].at), normal).length_sq() * touch_weight(t.separation)
+            if score > most {
+                most = score
+                kept[1] = t
+                count = 2
+            }
+        }
+    }
+    if count == 2 {
+        // The points that open the largest triangles on both sides of the line between the first two.
+        let line = kept[1].at.sub(kept[0].at)
+        let (left, right): (f64, f64) = (1.0e-6, 1.0e-6)
+        let (on_left, on_right) = (some, some)
+        for t in touches {
+            if t.group == group {
+                let area = line.cross(t.at.sub(kept[0].at)).dot(normal) * touch_weight(t.separation)
+                if area > left {
+                    left = area
+                    on_left = t
+                } else if -area > right {
+                    right = -area
+                    on_right = t
+                }
+            }
+        }
+        if left > 1.0e-6 {
+            kept[2] = on_left
+            count = 3
+        }
+        if right > 1.0e-6 {
+            kept[count.to_u64()] = on_right
+            count += 1
+        }
+    }
+    TouchGroup { normal, separation: least, count, points: kept, at }
+}
+
+/// The part of a vector along a surface.
+@inline
+priv fn across(v: Vec3f, normal: Vec3f) -> Vec3f {
+    v.sub(normal.scale(v.dot(normal)))
+}
+
+/// Where a moving body first hits a surface: the share of the way, and the normal of the surface.
+@derive(Copy)
+struct PathHit {
+    share: f64
+    normal: Vec3f
+    /// The body is in something already at the start.
+    stuck: bool
+}
+
+/// The part of a path that leads into a surface must be longer than this to count as a hit.
+priv fn leads_into(travel: Vec3f, normal: Vec3f) -> bool {
+    -travel.dot(normal) > SHORT_TRAVEL
+}
+
+/// When a box moving along `travel` first hits a block.
+priv fn sweep_box(f: Facing, s: FacingBox, travel: Vec3f, b: VoxelBlock, mut hit: PathHit) {
+    let half = b.hi.sub(b.lo).scale(0.5)
+    let d = s.center.sub(b.lo.add(half))
+    let inner = Vec3f { x: graze(s.half.x), y: graze(s.half.y), z: graze(s.half.z) }
+    let enter: f64 = -1.0
+    let leave: f64 = 2.0
+    let normal = Vec3f.ZERO
+    for k in 0u32..15 {
+        let axis = if k < 3 {
+            unit_axis(k, 1.0)
+        } else if k < 6 {
+            f.turn.col(k - 3)
+        } else {
+            unit_axis((k - 6) / 3, 1.0).cross(f.turn.col((k - 6) % 3))
+        }
+        if k >= 6 {
+            let square = axis.length_sq()
+            if square < 1.0e-4 {
+                continue
+            }
+            axis = axis.scale(1.0 / std.f64.sqrt(square))
+        }
+        let reach = axis.abs().dot(half) + f.turn.tmul_vec(axis).abs().dot(inner)
+        let start = d.dot(axis)
+        let speed = travel.dot(axis)
+        if std.f64.abs(speed) < 1.0e-12 {
+            if std.f64.abs(start) >= reach {
+                return
+            }
+            continue
+        }
+        let t0 = (-reach - start) / speed
+        let t1 = (reach - start) / speed
+        let first = min_f64(t0, t1)
+        leave = min_f64(leave, max_f64(t0, t1))
+        if first > enter {
+            enter = first
+            normal = if speed > 0.0 { axis.neg() } else { axis }
+        }
+        if enter >= leave || enter >= hit.share {
+            return
+        }
+    }
+    if enter < 0.0 {
+        hit.stuck = hit.stuck || leave > 0.0
+        return
+    }
+    if !leads_into(travel, normal) {
+        return
+    }
+    // The border to a filled voxel is no surface. What is behind it presents its own.
+    for i in 0u32..3 {
+        if std.f64.abs(normal.at(i)) > 0.9999 && side_state(b.sides, i, normal.at(i) > 0.0) == SIDE_CLOSED {
+            return
+        }
+        let seen = f.turn.col(i).dot(normal)
+        if std.f64.abs(seen) > 0.9999 && side_state(s.sides, i, seen < 0.0) == SIDE_CLOSED {
+            return
+        }
+    }
+    hit.share = enter
+    hit.normal = normal
+}
+
+/// A little less than half the size of a box, so that it slides past what it only grazes.
+@inline
+priv fn graze(half: f64) -> f64 {
+    max_f64(half - GRAZE_DEPTH, 0.5 * half)
+}
+
+/// When a rounded segment first hits a block. It goes ahead step by step as far as nothing can be in the way.
+priv fn sweep_segment(voxels: cabal_voxel.VoxelWorld, f: Facing, p0: Vec3f, d: Vec3f, radius: f64, travel: Vec3f, b: VoxelBlock, mut hit: PathHit) {
+    let half = b.hi.sub(b.lo).scale(0.5)
+    let middle = b.lo.add(half)
+    let r = graze(radius)
+    let share: f64 = 0.0
+    for round in 0u32..32 {
+        let start = p0.add(travel.scale(share))
+        let (t0, t1) = nearest_span_to_box(start.sub(middle), d, half)
+        let near = start.add(d.scale(0.5 * (t0 + t1)))
+        let p = near.clamp(b.lo, b.hi)
+        let gap = near.sub(p)
+        let distance = gap.length()
+        if distance - r < 1.0e-4 {
+            if round == 0 {
+                hit.stuck = true
+                return
+            }
+            let normal = gap.scale(1.0 / max_f64(distance, 1.0e-12))
+            if leads_into(travel, normal) && is_surface(voxels, f, b, p, gap) {
+                hit.share = share
+                hit.normal = normal
+            }
+            return
+        }
+        let closing = -travel.dot(gap) / distance
+        if closing <= 0.0 {
+            return
+        }
+        share += (distance - r) / closing
+        if share >= hit.share {
+            return
+        }
+    }
+}
+
+/// The first surface in the way of the other body.
+fn Encounter.sweep(e: Encounter, voxels: cabal_voxel.VoxelWorld, at: Vec3f, travel: Vec3f, mut room: VoxelRoom) -> PathHit {
+    let hit = PathHit { share: 1.0, normal: Vec3f.ZERO, stuck: false }
+    if e.shape is .Voxels { .. } {
+        for i in 0..room.theirs.blocks.len() {
+            let s = e.facing_box(at, room.theirs.blocks[i])
+            let around = turned_extent(e.f.turn, s.half)
+            let to = s.center.add(travel)
+            find_near(room.mine, e.f.size, s.center.min(to).sub(around), s.center.max(to).add(around), mut room.near)
+            for k in 0..room.near.len() {
+                sweep_box(e.f, s, travel, room.mine.blocks[room.near[k].to_u64()], mut hit)
+            }
+        }
+        return hit
+    }
+    let to = at.add(travel)
+    find_near(room.mine, e.f.size, at.min(to).sub(e.extent), at.max(to).add(e.extent), mut room.near)
+    for k in 0..room.near.len() {
+        let b = room.mine.blocks[room.near[k].to_u64()]
+        match e.shape {
+            .Sphere { radius } => sweep_segment(voxels, e.f, at, Vec3f.ZERO, radius, travel, b, mut hit)
+            .Capsule { radius, half_height: _ } => {
+                sweep_segment(voxels, e.f, at.sub(e.way), e.way.scale(2.0), radius, travel, b, mut hit)
+            }
+            .Box { half_extents } => {
+                let s = FacingBox { center: at, half: half_extents, own: Vec3f.ZERO, sides: ALL_SIDES_OPEN, brick: ONLY_CHILD }
+                sweep_box(e.f, s, travel, b, mut hit)
+            }
+            .Plane { .. } => {}
+            .Voxels { .. } => {}
+        }
+    }
+    hit
+}
+
+/// Takes away the part of a path that leads into what has been hit.
+priv fn slide_along(travel: Vec3f, groups: Vec<TouchGroup>, from: u64) -> Vec3f {
+    let left = travel
+    for i in from..groups.len() {
+        let into = left.dot(groups[i].normal)
+        if into < 0.0 {
+            left = left.sub(groups[i].normal.scale(into))
+        }
+    }
+    left
+}
+
+/// Finds the contacts between two bodies of which at least one is a volume, and leaves them in `room.records`.
+///
+/// A body that moves less than a fingertip is looked at where it is. For a faster one the search goes along
+/// its path from surface to surface, so that it neither misses a thin wall nor catches on what it only passes.
+priv fn meet_voxels(
+    voxels: cabal_voxel.VoxelWorld,
+    grids: Vec<Grid>,
+    a: Mover,
+    b: Mover,
+    dt: f64,
+    mut room: VoxelRoom,
+) {
+    room.records.clear()
+    room.groups.clear()
+    let reached = SPECULATIVE_MARGIN + swing(a, dt) + swing(b, dt)
+    let moved = b.v.sub(a.v).scale(dt)
+    let length = moved.length()
+    let is_plane = a.shape is .Plane { .. } || b.shape is .Plane { .. }
+    let offset = center_offset(a, b)
+    let margin = if is_plane {
+        reached + length
+    } else if length > LONG_TRAVEL {
+        // One corner hits first, and the others follow so fast that they have to be held in the same step.
+        reached + min_f64(length, 2.0 * min_f64(a.reach, b.reach))
+    } else {
+        reached
+    }
+    let .Some((e, start)) = face_volume(grids, a, b, offset, margin) else {
+        return
+    }
+    if is_plane || !(length > SHORT_TRAVEL) {
+        if !e.collect(voxels, start, Vec3f.ZERO, mut room) {
+            return
+        }
+        e.touch_at(voxels, start, mut room)
+        keep_groups(mut room, e.shape, start, Vec3f.ZERO, false)
+        make_records(e, a, b, start, offset, mut room)
+        return
+    }
+    let left = e.out.inv_rotate(if e.leads { moved } else { moved.neg() })
+    if !e.collect(voxels, start, left, mut room) {
+        return
+    }
+    let at = start
+    for _hit in 0u32..MAX_HITS {
+        let hit = e.sweep(voxels, at, left, mut room)
+        let known = room.groups.len()
+        if hit.stuck {
+            e.touch_at(voxels, at, mut room)
+            keep_groups(mut room, e.shape, at, left, true)
+            if room.groups.len() > known {
+                left = slide_along(left, room.groups, known)
+                continue
+            }
+        }
+        if hit.share >= 1.0 {
+            break
+        }
+        // At the hit the body is a little too deep, because its outermost layer does not count on the way.
+        at = at.add(left.scale(hit.share)).add(hit.normal.scale(GRAZE_DEPTH))
+        left = left.scale(1.0 - hit.share)
+        e.touch_at(voxels, at, mut room)
+        keep_groups(mut room, e.shape, at, left, false)
+        left = slide_along(left, room.groups, known)
+        let into = left.dot(hit.normal)
+        if into < 0.0 {
+            left = left.sub(hit.normal.scale(into))
+        }
+    }
+    at = at.add(left)
+    e.touch_at(voxels, at, mut room)
+    keep_groups(mut room, e.shape, at, left, false)
+    make_records(e, a, b, start, offset, mut room)
+}
+
+/// Turns the chosen touches into contacts in world space.
+priv fn make_records(e: Encounter, a: Mover, b: Mover, start: Vec3f, offset: Vec3f, mut room: VoxelRoom) {
+    let radius_a = core_margin(a.shape)
+    let radius_b = core_margin(b.shape)
+    for i in 0..room.groups.len() {
+        let g = room.groups[i]
+        let out = e.out.rotate(g.normal)
+        let moved = e.out.rotate(g.at.sub(start))
+        // The way from A to B at the moment when they touch.
+        let between = offset.add(if e.leads { moved } else { moved.neg() })
+        let normal = if e.leads { out } else { out.neg() }
+        let points = ContactPoints.NONE
+        let low = 0u64
+        for k in 0..g.count.to_u64() {
+            let p = g.points[k]
+            let arm = e.out.rotate(p.at.sub(e.center))
+            let on_a = if e.leads { arm } else { between.add(arm).add(out.scale(p.separation)) }
+            let on_b = if e.leads { arm.add(out.scale(p.separation)).sub(between) } else { arm }
+            points.at[k] = ContactPoint {
+                core_a: on_a.sub(normal.scale(radius_a)).single(),
+                core_b: on_b.add(normal.scale(radius_b)).single(),
+                separation: p.separation.to_f32(),
+                feature: p.feature,
+            }
+            if p.separation < g.points[low].separation {
+                low = k
+            }
+        }
+        let mine = g.points[low].brick << 2 | i.to_u32()
+        let theirs = g.points[low].other
+        let r = ContactRecord {
+            entity_a: 0,
+            entity_b: 0,
+            child_a: if e.leads { mine } else { theirs },
+            child_b: if e.leads { theirs } else { mine },
+            count: g.count,
+            touched: false,
+            normal: normal.single(),
+            radius_a: radius_a.to_f32(),
+            radius_b: radius_b.to_f32(),
+            offset: between.single(),
+            spin_a: a.q.single(),
+            spin_b: b.q.single(),
+            points,
+        }
+        let place = room.records.len()
+        room.records.push(r)
+        while place > 0 && (compare_records(r, room.records[place - 1]) is .Less) {
+            room.records[place] = room.records[place - 1]
+            place -= 1
+        }
+        room.records[place] = r
+    }
+}
