@@ -5,7 +5,7 @@ The aim has two parts:
 1. An agent builds, proves and ships a game with Cabal that people want to play.
 2. The engine gets more out of the same hardware than others do, in worlds that can be broken: full physics, voxels, and light that follows every hole.
 
-The second part is a goal and not a claim, and today we don't reach it: 1,000 awake boxes in stacks take our physics 0.46 ms on one thread, where [Box3D](research/core-performance.md) needed 0.26 to 0.28 ms for such stacks on the same computer. It was 20 times as long before the new solver. No light bounces yet, and no picture of ours has been compared with that of another engine. [STATUS.md](STATUS.md) says what else is missing. We will claim it for one area at a time, with a benchmark that anybody can repeat.
+The second part is a goal and not a claim, and today we don't reach it: 1,000 awake boxes in stacks take our physics 0.46 ms on one thread, where [Box3D](research/core-performance.md) needed 0.26 to 0.28 ms for such stacks on the same computer. It was 20 times as long before the new solver. Light bounces in screenshots but not yet on the GPU, and no picture of ours has been compared with that of another engine. [STATUS.md](STATUS.md) says what else is missing. We will claim it for one area at a time, with a benchmark that anybody can repeat.
 
 What we want to be first at is narrower: **a world that breaks at 60 frames per second on a laptop, and that can be replayed, rewound and tested to the last bit.** [Twelve targets](research/targets-and-demo.md#targets) say where we want to lead, where to draw level, and where others stay ahead.
 

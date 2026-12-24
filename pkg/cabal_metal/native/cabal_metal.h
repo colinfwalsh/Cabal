@@ -8,10 +8,13 @@
 
 // Window events: kind, code, x and y, four numbers each. The code is the key's place on the keyboard, or the
 // mouse button: 0 left, 1 right, 2 middle. After BLUR no key and no button is down. x and y say how far the
-// mouse or the wheel moved, in points and lines, to the right and down (the wheel: up).
+// mouse or the wheel moved, in points and lines, to the right and down (the wheel: up). POINTER says where the
+// pointer is, in widths and heights of the picture from its top left; it comes before each mouse button, and
+// after everything else when the pointer has moved. While the mouse is held there is none.
 enum {
     CABAL_METAL_KEY_DOWN = 1, CABAL_METAL_KEY_UP = 2, CABAL_METAL_CLOSED = 3, CABAL_METAL_BLUR = 4,
     CABAL_METAL_MOUSE_MOVE = 5, CABAL_METAL_MOUSE_DOWN = 6, CABAL_METAL_MOUSE_UP = 7, CABAL_METAL_SCROLL = 8,
+    CABAL_METAL_POINTER = 9,
 };
 // How a window opens. BACKGROUND: behind all others, without the keyboard, the mouse and a place in the
 // Dock, for tests. NO_SYNC: pictures don't wait for the display.

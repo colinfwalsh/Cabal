@@ -27,7 +27,7 @@ STEPS=("$@")
 [ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build shaders smoke same fuzz)
 
 # The Mac apps link against AppKit and Metal.
-APPS=(cabal_cli cabal_bench cabal_voxel_bench cabal_sound_bench cabal_demo_web cabal_cowboy_web)
+APPS=(cabal_cli cabal_bench cabal_voxel_bench cabal_sound_bench cabal_ui_bench cabal_demo_web cabal_cowboy_web)
 [ "$(uname -s)" = Darwin ] && APPS+=(cabal_studio cabal_demo_mac cabal_cowboy_mac)
 
 # On a new machine the packages in package.lock aren't there yet.
@@ -72,7 +72,8 @@ need_cli() { [ -x "$OUT/cabal_cli" ] || { echo "build/cabal_cli is missing: run 
 
 shaders() { scripts/check_shaders.sh "$OUT/cabal_bench"; }
 
-smoke() { need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli"; }
+# The second one compares the shader of the interface with the software renderer, without a GPU.
+smoke() { need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench"; }
 
 # The number of threads must not change a bit.
 same() {

@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 158 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 167 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -13,7 +13,7 @@ runtime   cabal_runtime ─────────────┴────�
              │  methods, checks, transactions, game rules, the tick, recordings
 systems   core  crew  physics  render  sound  media  ai  vfx  net  assets  loom
              │
-data      voxel  (render draws it, physics collides with it)
+data      voxel  (render draws it, physics collides with it)   ui  (render draws it)
              │
 Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  lz4  jsonrpc  http
 ```
@@ -22,6 +22,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
 - **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer, but not to physics yet, so nothing touches the voxels of an entity.
 - **`cabal_sound` is a library too:** a mixer that makes samples from recordings and from hits. It knows no other package of the engine. `cabal_runtime` tells it what sounds, and `cabal_speakers` brings its samples to the sound card; only `cabal_cli` uses that one.
+- **`cabal_ui` is the third:** fonts, layout and a list of shapes, letters and pictures, in whole numbers. It knows no game. `cabal_runtime` fills in the values, and both renderers draw the list.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -68,9 +69,9 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays one session through every subsystem and compares 395 answers with stored ones. `scripts/check.sh same` does so with 1 and with 8 threads. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays one session through every subsystem and compares 478 answers with stored ones. `scripts/check.sh same` does so with 1 and with 8 threads. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 21 answers are about sound, with the hashes of the samples. The 155 before them are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 83 answers are about the interface. The 21 before them are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game contains what physics remembers only if the game has voxels. Without them a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
@@ -167,6 +168,8 @@ Nothing in this is random, and all tables have a greatest size, so that a GPU ca
 
 A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. `cabal play` and `cabal screenshot --gpu-experimental` use it; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
 
+The interface of a game comes last, over the finished picture: `cabal_ui` makes one list, `draw_shapes` draws it in software and `gpu_interface.blood` on the GPU. See [the spec](specs/interface.md).
+
 ## Playing in a window
 
 `cabal play` connects five parts, and only two of them know that there is a window:
@@ -174,12 +177,13 @@ A frame for a GPU is a list of passes that Blood builds and checks, so tests nee
 | Part | What it does |
 | --- | --- |
 | `cabal_host.SharedEngine` | the engine behind a lock. The window takes it for its ticks, HTTP calls take it between them. Whoever plays goes first: a client that calls without a pause delays a picture by one call at most |
-| `cabal_play` | what a person's game needs and a test can check: how many ticks are due (`TickClock`), controls to inputs (`PlayerInput`), the free camera, and what moves between two ticks (`GameView`) |
+| `cabal_play` | what a person's game needs and a test can check: how many ticks are due (`TickClock`), controls to inputs (`PlayerInput`), the free camera, what moves between two ticks (`GameView`), and which button of an interface the pointer or the keys are at (`ScreenTouch`) |
 | `cabal_metal` | `GpuDevice` with up to three frames on their way, `GpuScreen` with the window, its events and the display |
 | `cabal_speakers` | a thread of its own that mixes what the ticks said (`SoundLine`), for the sound card or a stand-in with a clock |
 | `play_commands.blood` and `play_sound.blood` in the command line | the loop, the measuring, and what is written at the end |
 
 - **The simulation doesn't notice.** Whatever a person does becomes `sim.set_input` before a tick, the same call that an agent makes, so recordings, undo and hashes need nothing new. The free camera isn't part of the world.
+- **The interface gets a click or a key first,** and the game only what the interface doesn't use. A press becomes `ui.press` before the next tick. What the pointer is over, which button has the focus and the menu behind Escape (`overlay.blood`) are known to the window alone.
 - **When the computer can't keep up, the game gets slower.** At most four ticks run between two pictures, and the time that is left over is dropped.
 - **A picture lies between the last two ticks,** and on a display with 60 pictures a second it shows the last one as it is. Jumps aren't smoothed: what a call moved, what is new, and everything after a rewind is at its new place at once.
 - **What moved is known from the tick.** Nobody compares all instances for a picture.

@@ -6,7 +6,7 @@
     scripts/check_determinism.py build/cabal_cli --write    store new answers after an intended change
 
 It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles, terrain,
-inverse kinematics, the renderer, buildings of voxels and pictures of them. Numbers are printed with all
+inverse kinematics, the renderer, buildings of voxels, pictures of them, sounds and interfaces. Numbers are printed with all
 their digits, so equal text means equal bits. The stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
 """
 import argparse
@@ -21,6 +21,7 @@ import sys
 HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 GOLDEN = os.path.join(HOME, "tests", "determinism", "golden.json")
 MILL = os.path.join(HOME, "examples", "mill")
+ORB_RUN = os.path.join(HOME, "examples", "orb_run")
 NS = 1_000_000_000
 
 
@@ -120,7 +121,7 @@ def session():
     view = {"position": at(6, 5, 11), "target": at(0, 0.5, 0)}
     calls += [("render.screenshot", {"width": 240, "height": 136, "view": kind, "from": view, "image": False})
               for kind in ("shaded", "unlit", "normals", "depth", "entity_id")]
-    return calls + [("sim.stop_recording", {})] + voxel_session() + sound_session()
+    return calls + [("sim.stop_recording", {})] + voxel_session() + sound_session() + interface_session()
 
 
 def voxel_session():
@@ -341,6 +342,63 @@ def sound_session():
         ("sim.set_input", {"name": "west", "value": 1}),
         ("audio.listen", {"ticks": 300}),
         ("engine.status", {}),
+    ]
+
+
+def interface_session():
+    """One interface with every kind of element, in pictures of several shapes and sizes. Then orb_run from its menu
+    to "Play again", rewound to the menu and played the same way."""
+    def element(name, parent=None, data=None, **ui):
+        more = {"parent_id": parent} if parent is not None else {}
+        return spawn(name, at(0, 0, 0), components={"ui": ui}, data=data or {}, **more)
+
+    def trees():
+        return [("ui.tree", {"width": wide, "height": high, "all": True})
+                for wide, high in ((1920, 1080), (640, 360), (3840, 2160), (1024, 768), (608, 1080))]
+
+    def picture(wide, high):
+        return "render.screenshot", {"width": wide, "height": high, "ui": True, "image": False,
+                                     "from": {"position": at(4, 3, 7), "target": at(0, 0, 0)}}
+
+    with open(os.path.join(ORB_RUN, "orb_run.game.json")) as file:
+        orb_run = json.load(file)
+
+    def turn(name, value):
+        return "sim.set_input", {"name": name, "value": value}
+
+    # The way to the three coins, as in the example's own tests.
+    round_won = [turn("move_z", -1), ("sim.step", {"ticks": 60}), turn("move_z", 0), turn("move_x", -1),
+                 ("sim.step", {"ticks": 65}), ("ui.tree", {}), turn("move_x", 0), turn("move_z", -1),
+                 ("sim.step", {"ticks": 275}), turn("move_z", 0), ("ui.tree", {}), ("engine.status", {})]
+    start, again = (("ui.press", {"of": "name:" + name}) for name in ("Start", "Play again"))
+    card, row, yes = 1, 5, 7
+    return [
+        ("scene.clear", {}),
+        spawn("Player", at(0, 0, 0), data={"score": 1234.5, "health": 0.35, "label": "Áé ß – 100 %"},
+              components={"mesh_renderer": {"mesh_asset": "cube", "material_slug": "brass"}}),
+        ("ui.set_image", {"name": "map", "path": "map.png", "sha256": "0" * 64, "width": 300, "height": 200}),
+        element("Card", kind="panel", anchor="center", fill="width", margin=24, max_width=700, arrange="column", gap=13,
+                padding=31, radius=24, border=3, background="panel", background_to="raised", gradient="across"),
+        element("Heading", card, kind="text", size=71, bold=True, text="Wave AV To"),
+        element("Long", card, kind="text", size=33, wrap=True, text_align="middle",
+                text="{Player.label}: a line that is too long for a narrow picture, and\nthe next one."),
+        element("Health", card, kind="bar", value="{Player.health}", max="1", fill="width", height=22, radius=11, color="bad"),
+        element("Row", card, kind="panel", arrange="row", gap=7, fill="width", justify="end", align="middle"),
+        element("Map", row, kind="image", image="map", width=90, height=60),
+        element("Yes", row, kind="button", text="Yes", focus=True),
+        element("No", row, kind="button", text="No", enabled=False),
+        element("More", row, kind="button", text="More"),
+        element("Score", kind="text", x=20, y=20, size=48, text="{Player.score:0,000.0} {tick} {time:m:ss.00} {state_hash}"),
+        element("Too long", kind="text", anchor="bottom_right", max_width=150, wrap=False, size=30, text="cut off at the edge"),
+        element("Veil", kind="panel", anchor="bottom", width=200, height=50, opacity=0.37, background="accent"),
+        ("logic.add_rule", {"rule": {"id": "yes", "on": {"event": "ui_pressed", "a": "name:Yes"}, "actions": [
+            {"action": "add_data", "target": "name:Player", "key": "score", "amount": 0.1}]}}),
+        *trees(), picture(640, 360), picture(270, 480),
+        ("ui.next_focus", {"direction": "right"}), ("ui.next_focus", {"from": yes, "direction": "right"}),
+        ("ui.press", {"entity_id": yes}), ("sim.step", {"ticks": 95}), ("ui.tree", {}), ("engine.status", {}),
+        ("scene.load", {"scene": orb_run}), ("sim.keep_states", {"every": 30}), ("sim.step", {"ticks": 30}),
+        *trees(), start, *round_won, *trees(), picture(640, 360), again, *round_won,
+        ("sim.rewind", {"tick": 30}), start, *round_won,
     ]
 
 

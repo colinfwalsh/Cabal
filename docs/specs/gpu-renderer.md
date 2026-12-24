@@ -32,6 +32,8 @@
 
 `GpuScene` (`gpu_scene.blood`) keeps meshes, materials and instances on the GPU. `show` compares a scene with what is there and sends the difference: an unchanged scene sends 0 bytes, a thing that moves sends its row of 128 bytes. Things that turn up twice, such as equal meshes and materials, are there once. Positions are split into two numbers of 32 bits, so that something 4,700 km from the middle of the world is still drawn in its place.
 
+[The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. It has never run on a GPU. `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor.
+
 Which things a view sees is decided on the GPU, for the camera and for each shadow map: one pass finds the visible instances in groups of 64, one counts them, one lists them, and the draws take their counts from that list.
 
 | Limit | |
@@ -80,6 +82,8 @@ Not measured: a level larger than the mill, the search for the right volume amon
 
 - **Time.** The simulation runs at 60 ticks per second, whatever the display does. Pictures lie between the last two ticks. A computer that can't keep up gets a slower game: at most four ticks between two pictures, fewer when ticks are expensive.
 - **Input.** `controls` in the game file maps keys, mouse and gamepad to inputs: `{"input": "move_x", "control": "d", "value": 1}`. `sim.set_controls` sets it, refuses unknown names with a list of the right ones, and `sim.list_controls` tells what is in force. Keys mean places on the keyboard, not letters. A game without a mapping gets one from the names of its inputs, and the keys 1 to 9 for names that nobody knows.
+- **Menus.** Escape opens the window's own menu, and the game stands still behind it: go on, start again, volume, quit. "Start again" loads the file as it is now, so a version that an agent saved meanwhile counts, and what wasn't saved is lost; the menu says so when there is something to lose. A file that can't be loaded changes nothing. F1 shows the times of the pictures and the last error; without it an error stands at the lower edge for 8 seconds. While a long call has the game, menu and numbers stay as they are.
+- **Buttons of the game.** A click presses the button on which it began and ended. With the focus on a button, arrows, the gamepad's cross or its left stick choose, and Enter, Space or A press. A button with `focus` gets it by itself, and the mouse is free as long as it is there; Tab gives the focus otherwise. `--press enter@10:11` presses the button that has it.
 - **Agents.** `--http PORT` serves the same API as `serve --http`, with the same token and the same rules about who may write. Calls run between ticks. A long one holds the game but not the window, where the free camera still moves. While a transaction is open the game stands still, for at most 10 seconds.
 - **Recording.** `--record FILE` writes a file that `cabal replay` plays to the same hash. Before it has more commands than fit, it is saved and the game goes on without it.
 - **The window.** At most two pictures are on their way to the display, because each one more would show a key later. A hidden window draws nothing, a new size or another display counts from the next picture, and after the computer slept the game goes on where it was. After a failed frame the window closes with a message. A computer without Metal 4 or without a display plays without a window and says so.
