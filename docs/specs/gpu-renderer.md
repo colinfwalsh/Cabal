@@ -106,7 +106,7 @@ So this renderer doesn't use the ray-tracing hardware. Whoever tries it again sh
 | The mill, whole and collapsed, inside and outside, against the software picture: mean difference below 1.5%, the same entity on 99% of the pixels | at most 0.6%, ids on 99.94% |
 | 1,000 objects with 1.1 million triangles at 1920 × 1080 take less than 8 ms of GPU time | 1.1 ms, or 4.7 ms while the GPU is in its slow state (below) |
 | The mill at 1920 × 1080 with a sun and shadows takes less than 4 ms of GPU time | 0.7 to 0.8 ms inside, 3.0 to 3.2 ms in the slow state |
-| After an explosion in the mill, preparing and sending take less than 2 ms on the processor | 0.9 to 1.1 ms in the middle. The largest change, 955 KB, took 1.4 to 1.7 ms in four of six runs and 6 and 8 ms in two, on a busy machine |
+| After an explosion in the mill, preparing and sending take less than 2 ms on the processor | 0.9 to 1.1 ms in the middle. The largest change, 955 KB, took at most 1.7 ms in four of six runs and 6 and 8 ms in two. One tick took 43 ms for 2 KB. The machine was busy with other programs |
 | 100,000 instances that stay where they are | 0 bytes sent. 0.2 ms on the processor when the program says that nothing changed, 1.3 ms when the scene is compared |
 | A machine without a GPU, or a program built without the headers of Metal 4, answers with a clear error | the second is tested, with `-DCABAL_NO_METAL4`. The first is written for Linux and not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
