@@ -15,6 +15,10 @@ namespace cabal_voxel
 //
 // A cell at the rim, partly broken and partly just damaged, comes off if at least half of it is broken. It
 // comes off whole, so the rim is as rough as the cells are large.
+//
+// Where dust has taken most of a cell, crumbs of one or two voxels may be left of it. They join the largest
+// lump that they touch. If they touch none, they stay on the wall, and if nothing holds them there, they are
+// dust.
 
 /// Most pieces that one explosion makes.
 pub const MAX_VOXEL_BLAST_PIECES: u64 = 64
@@ -27,10 +31,14 @@ priv const CELLS_IN_RADIUS: i64 = 24
 /// 1024ths of the square's width and of its square.
 priv const JITTER: i64 = 384
 priv const HEAD_START: i64 = 400
+/// What is left of a cell is a crumb if it has at most this many voxels, and if whole cells of its material
+/// have at least `CELL_WITH_CRUMBS`.
+priv const CRUMB: u64 = 2
+priv const CELL_WITH_CRUMBS: i64 = 8
 
 @derive(Eq)
 pub struct ShatterReport {
-    /// Voxels that turned to dust, by material.
+    /// Voxels that turned to dust, by material, with loose crumbs of one or two voxels.
     pub dust: Vec<MaterialCount> = []
     /// Lumps that broke off, together with what is loose now that they and the dust are gone. `chunks` has
     /// all chunks of the volume with a changed voxel, also those that are only damaged. In a volume that
@@ -60,12 +68,16 @@ pub fn shatter(mut w: VoxelWorld, volume: u32, blast: Blast, seed: u64, options:
     let broken = w.run_blast(slot, force, plan, mut tally)
     let blasted = w.hold()
     let report = ShatterReport {}
-    let done = try w.break_off(volume, slot, before.volumes[slot].to_u64(), blasted.volumes[slot].to_u64(), cells, broken, tally.chunks, options, mut report)
+    let crumbs: Vec<VoxelFragment> = []
+    let done = try w.break_off(volume, slot, before.volumes[slot].to_u64(), blasted.volumes[slot].to_u64(), cells, broken, tally.chunks, options, mut report, mut crumbs)
     w.let_go(move blasted)
     match done {
         .Ok(_ok) => {
             w.let_go(move before)
             report.dust = tally.report().removed
+            for c in crumbs {
+                report.add_dust(c.material, c.voxels)
+            }
             report
         },
         .Err(e) => {
@@ -76,9 +88,11 @@ pub fn shatter(mut w: VoxelWorld, volume: u32, blast: Blast, seed: u64, options:
 }
 
 /// The steps after the blast. `intact` is the entry of the volume before it, `blasted` the one after it.
-priv fn VoxelWorld.break_off(mut w: VoxelWorld, volume: u32, slot: u64, intact: u64, blasted: u64, cells: Cells, broken: Vec<Broken>, damaged: Vec<u32>, options: SplitOptions, mut report: ShatterReport) fails { VoxelError } {
+priv fn VoxelWorld.break_off(mut w: VoxelWorld, volume: u32, slot: u64, intact: u64, blasted: u64, cells: Cells, broken: Vec<Broken>, damaged: Vec<u32>, options: SplitOptions, mut report: ShatterReport, mut crumbs: Vec<VoxelFragment>) fails { VoxelError } {
     let l = Lumps {}
     cells.lumps(w, intact, blasted, broken, mut l)
+    // Those that touch no lump stay on the wall.
+    let _left = l.join_crumbs(w, blasted, cells)
     let out = l.all_shares()
     w.check_take_out(slot, out)?
     let chunks = damaged.clone()
@@ -111,6 +125,10 @@ priv fn VoxelWorld.break_off(mut w: VoxelWorld, volume: u32, slot: u64, intact: 
         moved.to = o.to + shift
         l.lumps.push(moved)
     }
+    let left = l.join_crumbs(w, blasted, cells)
+    for o in left.lumps {
+        w.fragments_of(blasted, left.shares, o, mut crumbs)
+    }
     separate(mut w, slot, blasted, mut l, rest, options, mut report.split)?
     // `take_out` has listed only the chunks of loose parts.
     report.split.chunks.append_copy(chunks)
@@ -126,7 +144,7 @@ struct Cells {
     stretch: [i64; 256]
 }
 
-priv fn Cells.new(w: VoxelWorld, force: Force, seed: u64) -> Cells {
+fn Cells.new(w: VoxelWorld, force: Force, seed: u64) -> Cells {
     let c = Cells { seed, width: [0i64; 256], stretch: [1i64; 256] }
     let radius = (force.rr.to_u64().isqrt()).to_i64()
     let list = w.store.tables[w.now.table].list
@@ -193,6 +211,179 @@ priv fn Cells.lumps(c: Cells, w: VoxelWorld, intact: u64, blasted: u64, broken: 
         }
     }
     out.add_connected(w, blasted, shares, of)
+}
+
+/// Counts voxels as dust. The list stays in the order of the materials.
+priv fn ShatterReport.add_dust(mut r: ShatterReport, material: u8, voxels: u64) {
+    for i in 0u64..r.dust.len() {
+        if r.dust[i].material == material {
+            r.dust[i].voxels += voxels
+            return
+        }
+    }
+    r.dust.push(MaterialCount { material, voxels })
+    r.dust.sort_unstable_by { a, b => a.material.cmp(b.material) }
+}
+
+/// Is a lump only a crumb of a larger cell?
+priv fn Cells.is_crumb(c: Cells, w: VoxelWorld, node: u64, shares: Vec<Share>, o: Outline) -> bool {
+    if o.voxels > CRUMB {
+        return false
+    }
+    let kinds: Vec<(u64, [u64; 8])> = []
+    w.store.by_material(w.brick_of_key(node, shares[o.from].key), shares[o.from].mask, mut kinds)
+    let m = kinds[0].0
+    c.width[m] * c.width[m] * c.width[m] * c.stretch[m] >= CELL_WITH_CRUMBS * UNIT * UNIT * UNIT
+}
+
+/// Joins each crumb to the largest lump that it touches, the first of equal ones. Takes out the crumbs that
+/// touch no lump, and returns them.
+fn Lumps.join_crumbs(mut l: Lumps, w: VoxelWorld, node: u64, c: Cells) -> Lumps {
+    let left = Lumps {}
+    let crumb: Vec<bool> = std.Vec.with_capacity(l.lumps.len())
+    let any = false
+    for o in l.lumps {
+        crumb.push(c.is_crumb(w, node, l.shares, o))
+        any = any || crumb[crumb.len() - 1]
+    }
+    if !any {
+        return left
+    }
+    // Shares of the other lumps by key, to find who owns a voxel.
+    let owners: Vec<(u64, u32, u32)> = std.Vec.with_capacity(l.shares.len())
+    for n in 0u64..l.lumps.len() {
+        if !crumb[n] {
+            for t in l.lumps[n].from..l.lumps[n].to {
+                owners.push((l.shares[t].key, n.to_u32(), t.to_u32()))
+            }
+        }
+    }
+    owners.sort_unstable_by { a, b => if a.0 == b.0 { a.2.cmp(b.2) } else { a.0.cmp(b.0) } }
+    // The lump that takes in each crumb, with the crumb.
+    let joined: Vec<(u32, u32)> = []
+    for n in 0u64..l.lumps.len() {
+        if crumb[n] {
+            let best: Option<u32> = .None
+            for t in l.lumps[n].from..l.lumps[n].to {
+                l.lumps_beside(w, node, l.shares[t], owners, mut best)
+            }
+            if best is .Some(to) {
+                joined.push((to, n.to_u32()))
+            } else {
+                let o = l.lumps[n]
+                o.from = left.shares.len()
+                for t in l.lumps[n].from..l.lumps[n].to { left.shares.push(l.shares[t]) }
+                o.to = left.shares.len()
+                left.lumps.push(o)
+            }
+        }
+    }
+    joined.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out = Lumps {}
+    let next: u64 = 0
+    for n in 0u64..l.lumps.len() {
+        if crumb[n] {
+            continue
+        }
+        let o = Outline { from: out.shares.len(), to: 0 }
+        for t in l.lumps[n].from..l.lumps[n].to { out.shares.push(l.shares[t]) }
+        while next < joined.len() && joined[next].0.to_u64() == n {
+            let from = l.lumps[joined[next].1]
+            for t in from.from..from.to { out.shares.push(l.shares[t]) }
+            next += 1
+        }
+        merge_shares(mut out.shares, o.from)
+        o.to = out.shares.len()
+        for t in o.from..o.to {
+            o.add_mask(out.shares[t].mask, w.store.volumes[node].corner_of(out.shares[t].key))
+        }
+        out.lumps.push(o)
+    }
+    l = out
+    left
+}
+
+/// Looks for a larger lump than `best` that touches some voxels of a brick.
+priv fn Lumps.lumps_beside(l: Lumps, w: VoxelWorld, node: u64, crumb: Share, owners: Vec<(u64, u32, u32)>, mut best: Option<u32>) {
+    let sides: [Side; 6] = [.PlusX, .MinusX, .Up, .Down, .PlusZ, .MinusZ]
+    for side in sides {
+        // The voxels beside it, in this brick and in the next one.
+        let (inside, beyond) = moved_mask(crumb.mask, side)
+        for (mask, own) in [(inside, true), (beyond, false)] {
+            let any: u64 = 0
+            for layer in mask { any = any | layer }
+            if any == 0 {
+                continue
+            }
+            let key = crumb.key
+            if !own {
+                if w.store.volumes[node].key_beside(crumb.key, side) is .Some(other) {
+                    let cracked = match side {
+                        .PlusX | .Up | .PlusZ => w.is_crack_after(node, crumb.key, side)
+                        _ => w.is_crack_after(node, other, side.opposite())
+                    }
+                    if cracked { continue }
+                    key = other
+                } else {
+                    continue
+                }
+            }
+            let i: u64 = 0
+            let end = owners.len()
+            while i < end {
+                let middle = (i + end) / 2
+                if owners[middle].0 < key { i = middle + 1 } else { end = middle }
+            }
+            while i < owners.len() && owners[i].0 == key {
+                let (_key, lump, share) = owners[i]
+                let touches: u64 = 0
+                for z in 0u64..8 { touches = touches | (l.shares[share].mask[z] & mask[z]) }
+                if touches != 0 {
+                    let better = if best is .Some(b) {
+                        l.lumps[lump].voxels > l.lumps[b].voxels || (l.lumps[lump].voxels == l.lumps[b].voxels && lump < b)
+                    } else {
+                        true
+                    }
+                    if better { best = .Some(lump) }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// The voxels of a brick, each moved by one to a side: those that stay inside, and those that come out in the
+/// next brick.
+priv fn moved_mask(mask: [u64; 8], side: Side) -> ([u64; 8], [u64; 8]) {
+    let inside: [u64; 8] = [0u64; 8]
+    let beyond: [u64; 8] = [0u64; 8]
+    // The first and the last voxel of each row.
+    let low_x: u64 = 0x0101010101010101
+    let high_x: u64 = 0x8080808080808080
+    for z in 0u64..8 {
+        let m = mask[z]
+        match side {
+            .PlusX => {
+                inside[z] = (m & 0x7f7f7f7f7f7f7f7f) << 1
+                beyond[z] = (m & high_x) >> 7
+            },
+            .MinusX => {
+                inside[z] = (m & 0xfefefefefefefefe) >> 1
+                beyond[z] = (m & low_x) << 7
+            },
+            .Up => {
+                inside[z] = (m & 0x00ffffffffffffff) << 8
+                beyond[z] = m >> 56
+            },
+            .Down => {
+                inside[z] = m >> 8
+                beyond[z] = (m & 255) << 56
+            },
+            .PlusZ => if z < 7 { inside[z + 1] = m } else { beyond[0] = m },
+            .MinusZ => if z > 0 { inside[z - 1] = m } else { beyond[7] = m },
+        }
+    }
+    (inside, beyond)
 }
 
 /// Divides the voxels of one brick among their cells.

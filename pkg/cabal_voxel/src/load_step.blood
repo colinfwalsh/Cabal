@@ -1,0 +1,653 @@
+namespace cabal_voxel
+
+// How a structure gives way under its weight, tick by tick.
+//
+// The calculation in `load.blood` is too long for one tick of a large building. So it is spread over
+// `VOXEL_LOAD_TICKS` calls of `load_step`. It begins with the volume as it is at the first call and reads
+// nothing later. Each call does a part of it, always the same one, and the last call lets the result take
+// effect: joints above their limit wear, worn joints crack, and what hangs on nothing is taken out.
+//
+// What is state, and what isn't:
+//
+// - State is how far the calculation is, and with what it began (`LoadMemo`). It is hashed, marked and rewound
+//   with the volume. So is that a volume stands: otherwise a loaded game would begin a calculation that the
+//   original doesn't have.
+// - The half-finished calculation is not (`LoadStart.work`). After a rewind it may be further than the state
+//   says, which does no harm. If it is lost, it is done again from the same beginning, in one longer tick.
+//   For that the beginning is kept, like a mark, until the result is known.
+//
+// Edits in between change nothing about the calculation. Its result counts for what is still there: a joint
+// that has lost one of its sides doesn't wear, and a volume that nothing holds any more has no loads. The next
+// calculation then sees the edits. So a second explosion doesn't stop a collapse, and nobody can keep a
+// building up by shooting at it.
+
+/// Calls of `load_step` from the beginning of a calculation until its result takes effect, both counted.
+pub const VOXEL_LOAD_TICKS: u64 = 8
+
+/// The most that a joint wears in one calculation. A sound joint cracks at 255, so it takes two at least.
+priv const MOST_WEAR: u64 = 128
+/// Thousandths above the limit for one more step of wear, and how much that is.
+priv const WEAR_STEP: u64 = 64
+priv const WEAR_PER_STEP: u64 = 8
+
+/// Pieces of all calculations under way together that are kept from one call to the next. Beyond that a
+/// calculation is done in one go.
+priv const MAX_WORK_PIECES: u64 = 4 * MAX_VOXEL_LOAD_PIECES
+
+/// What is known about the loads of a volume.
+@derive(Copy)
+struct LoadMemo {
+    know: LoadKnowledge = .Nothing
+    /// Calls that the calculation under way has had: 1 to `VOXEL_LOAD_TICKS - 1`.
+    phase: u64 = 0
+    /// Entry in `Store.starts` of the calculation under way plus 1, or 0.
+    start: u32 = 0
+    /// Highest load of a volume that stands. It follows from the rest, so the hash leaves it out.
+    peak: u64 = 0
+}
+
+@derive(Copy, Eq)
+enum LoadKnowledge {
+    /// The next call begins a calculation.
+    Nothing
+    Running
+    /// No joint is above its limit.
+    Stands
+    /// More than `MAX_VOXEL_LOAD_PIECES` pieces.
+    TooLarge
+}
+
+/// A calculation. Versions of a volume share it, as they share pages.
+struct LoadStart {
+    refs: u32 = 0
+    /// Names the volume and the materials that it began with, and by that its result.
+    began: Hash128 = Hash128.ZERO
+    /// Those themselves: entries plus 1 in `Store.volumes` and `Store.tables`. 0 when the result is known.
+    volume: u32 = 0
+    table: u32 = 0
+    /// Not part of the state: how much is done, counted like `LoadMemo.phase`, and what there is of it.
+    done: u64 = 0
+    work: Structure = Structure {}
+    result: LoadResult = LoadResult {}
+}
+
+struct LoadResult {
+    peak: u64 = 0
+    too_large: bool = false
+    /// By chunk and joint.
+    wear: Vec<LoadWear> = []
+    cracks: Vec<LoadCrack> = []
+    /// Chunks with pieces that hung on nothing, rising.
+    loose: Vec<u32> = []
+}
+
+/// A joint that wears when the calculation under way takes effect.
+@derive(Copy, Eq, Show)
+pub struct LoadWear {
+    pub chunk: u32
+    /// 3 times the number of the brick in the chunk, plus 0, 1 or 2 for the side towards x, y or z.
+    pub joint: u8
+    pub wear: u8
+}
+
+/// What to tell about a joint that will crack. There is one for the first `MAX_VOXEL_LISTED_JOINTS`.
+@derive(Copy, Eq, Show)
+pub struct LoadCrack {
+    /// Place in the list of joints that will wear.
+    pub wear: u32
+    pub joint: VoxelJoint
+}
+
+@derive(Eq)
+pub struct LoadStep {
+    /// Only a part of a calculation was done, so this step says nothing about whether the volume is at rest.
+    pub unfinished: bool = false
+    /// Calls until the calculation under way takes effect. 0 if it did in this call, or if there is none.
+    pub ticks_left: u64 = 0
+    /// Nothing gives way, and nothing will until somebody edits the volume. Asking again costs nothing.
+    pub settled: bool = false
+    /// Highest load of a joint in thousandths of the limit when the calculation began. 0 while `ticks_left` isn't.
+    pub peak: u64 = 0
+    /// Joints that wore, without those that cracked.
+    pub worn: u64 = 0
+    /// Joints that cracked, the first `MAX_VOXEL_LISTED_JOINTS` in the order of chunks and bricks.
+    pub cracks: Vec<VoxelJoint> = []
+    /// Cracks after these.
+    pub more_cracks: u64 = 0
+    /// What came loose and is now a volume of its own or a fragment.
+    pub split: SplitReport
+    /// See `LoadReport`.
+    pub too_large: bool = false
+}
+
+/// Lets the weight of a volume work on it for one tick. Joints above their limit wear, the more the
+/// higher the load, and worn joints crack. What hangs on nothing after that is taken out, as by
+/// `split_loose`: also what earlier edits cut off.
+///
+/// Call it once per tick, or every few ticks for a slower collapse. Most calls only calculate: something
+/// happens in every `VOXEL_LOAD_TICKS`th, with the loads as they were at the first of them. `options` counts in
+/// the call in which it happens. If that call is refused, the next one tries again.
+///
+/// A volume in which nothing is above its limit never changes, and asking again costs nothing until somebody
+/// edits it. A volume that neither stands on the ground nor has a fixed voxel carries nothing.
+pub fn load_step(mut w: VoxelWorld, volume: u32, options: SplitOptions) -> LoadStep fails { VoxelError } {
+    check_options(options)?
+    let slot = volume_slot(w, volume)?
+    let node = w.now.volumes[slot].to_u64()
+    let memo = w.store.volumes[node].load
+    match memo.know {
+        .Stands => LoadStep { settled: true, peak: memo.peak, split: SplitReport {} },
+        .TooLarge => LoadStep { settled: true, too_large: true, split: SplitReport {} },
+        .Nothing => {
+            if !w.is_held(node) {
+                return LoadStep { settled: true, split: SplitReport {} }
+            }
+            let start = w.begin_loads(slot)
+            w.calculate(start, 1)
+            LoadStep { unfinished: true, ticks_left: VOXEL_LOAD_TICKS - 1, split: SplitReport {} }
+        },
+        .Running => {
+            let phase = memo.phase + 1
+            if phase == VOXEL_LOAD_TICKS {
+                return w.take_effect(slot, volume, options)?
+            }
+            let own = w.own_volume(slot)
+            w.store.volumes[own].load.phase = phase
+            w.calculate(memo.start.to_u64() - 1, phase)
+            LoadStep { unfinished: true, ticks_left: VOXEL_LOAD_TICKS - phase, split: SplitReport {} }
+        },
+    }
+}
+
+/// Remembers the volume as it is for a calculation, and returns its entry in `Store.starts`.
+priv fn VoxelWorld.begin_loads(mut w: VoxelWorld, slot: u64) -> u64 {
+    let node = w.now.volumes[slot]
+    let table = w.now.table
+    let began = w.hash_of_loads(node, table)
+    w.store.volumes[node].refs += 1
+    w.store.tables[table].refs += 1
+    let start = w.store.add_start(LoadStart { refs: 1, began, volume: node + 1, table: table + 1 })
+    // The start has the old entry now, so the present gets a new one.
+    w.set_load(slot, LoadMemo { know: .Running, phase: 1, start: start + 1 })
+    start.to_u64()
+}
+
+/// Names everything that the loads of a volume depend on.
+priv fn VoxelWorld.hash_of_loads(w: VoxelWorld, node: u32, table: u32) -> Hash128 {
+    let v = w.store.volumes[node]
+    w.hash_materials(v.spec.hash_into(Hash128 { a: 5, b: 1 }).with(v.content.a).with(v.content.b), table)
+}
+
+/// In the first phases of a calculation it looks at the chunks, and in each of the others it does one part of
+/// `Structure.work`.
+priv const FRAME_PHASES: u64 = LAST_PHASE - LOAD_PARTS
+/// The one after which the result is known.
+priv const LAST_PHASE: u64 = VOXEL_LOAD_TICKS - 1
+
+/// Brings a calculation at least as far as a phase, from wherever it is.
+priv fn VoxelWorld.calculate(mut w: VoxelWorld, start: u64, phase: u64) {
+    let s = w.store.starts[start]
+    if s.volume == 0 {
+        return
+    }
+    let done = s.done
+    let volume = s.volume.to_u64() - 1
+    let table = s.table.to_u64() - 1
+    let to = phase
+    if done <= FRAME_PHASES {
+        let t = w.load_table(table, w.store.volumes[volume].spec.voxel_mm)
+        while done < std.num.min(to, FRAME_PHASES) {
+            w.renew_frames(volume, t, done, FRAME_PHASES)
+            done += 1
+        }
+        w.store.starts[start].done = done
+        if to <= FRAME_PHASES {
+            return
+        }
+        let g = w.structure(volume, t)
+        if g.too_large {
+            w.store.finish(start, LoadResult { too_large: true })
+            return
+        }
+        let pieces = g.nodes.len()
+        if w.store.work_pieces + pieces > MAX_WORK_PIECES {
+            w.forget_unused_work()
+        }
+        if w.store.work_pieces + pieces > MAX_WORK_PIECES {
+            to = LAST_PHASE
+        }
+        w.store.work_pieces += pieces
+        w.store.starts[start].work = g
+    }
+    while done < to {
+        w.store.starts[start].work.work(done - FRAME_PHASES)
+        done += 1
+    }
+    w.store.starts[start].done = done
+    if done == LAST_PHASE {
+        let g = w.store.take_work(start)
+        let result = w.result_of(volume, table, mut g)
+        w.store.finish(start, move result)
+    }
+}
+
+/// Drops what is half finished and only marks can come back to.
+priv fn VoxelWorld.forget_unused_work(mut w: VoxelWorld) {
+    let used: Vec<bool> = std.Vec.filled(w.store.starts.len(), false)
+    for node in w.now.volumes {
+        let start = w.store.volumes[node].load.start
+        if start != 0 { used[start - 1] = true }
+    }
+    for i in 0u64..used.len() {
+        if !used[i] { let _gone = w.store.take_work(i) }
+    }
+}
+
+/// Finds out what gives way.
+priv fn VoxelWorld.result_of(w: VoxelWorld, volume: u64, table: u64, mut g: Structure) -> LoadResult {
+    let out = LoadResult {}
+    // Joints above the limit, by chunk and number in it.
+    let over: Vec<(u64, u64, u32)> = []
+    for k in 0u64..g.joints.len() {
+        let load = g.use_[k].to_u64()
+        out.peak = std.num.max(out.peak, load)
+        if load > 1000 {
+            let j = g.joints[k]
+            over.push((g.places[j.chunk], 3 * j.c.low.to_u64() + j.c.axis.to_u64(), k.to_u32()))
+        }
+    }
+    for i in 1u64..g.nodes.len() {
+        if g.nodes[i].way == std.u64.MAX {
+            out.loose.push(g.places[g.chunk_of(i)].to_u32())
+        }
+    }
+    out.loose.sort_unstable_by { a, b => a.cmp(b) }
+    out.loose.dedup()
+    if over.len() == 0 {
+        return out
+    }
+    over.sort_unstable_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    let waits = g.find_waiting()
+    let h: u64 = 0
+    while h < over.len() {
+        // The worst contact of a joint counts.
+        let (place, number, _) = over[h]
+        let worst = NONE
+        while h < over.len() && over[h].0 == place && over[h].1 == number {
+            let k = over[h].2
+            if !waits[k] && (worst == NONE || g.use_[k] > g.use_[worst]) { worst = k }
+            h += 1
+        }
+        if worst == NONE {
+            continue
+        }
+        let wear = wear_of_load(g.use_[worst].to_u64())
+        // Only calculations wear joints, so one that will crack is known now.
+        if g.joints[worst].wear.to_u64() + wear >= CRACKED && out.cracks.len() < MAX_VOXEL_LISTED_JOINTS {
+            out.cracks.push(LoadCrack { wear: out.wear.len().to_u32(), joint: w.describe(volume, table, g, worst.to_u64()) })
+        }
+        out.wear.push(LoadWear { chunk: place.to_u32(), joint: number.to_u8(), wear: wear.to_u8() })
+    }
+    out
+}
+
+/// Wear of a joint in one calculation.
+priv fn wear_of_load(load: u64) -> u64 {
+    std.num.min(MOST_WEAR, WEAR_PER_STEP * ((load - 1001) / WEAR_STEP + 1))
+}
+
+/// Joints that don't wear yet although they may be overloaded: some of their load comes through a joint that
+/// is worse off. A chain breaks at its weakest link, and then the load is gone from the others: a floor that
+/// falls tears out of the wall and doesn't take the wall with it. The most loaded joint never waits.
+priv fn Structure.find_waiting(mut g: Structure) -> Vec<bool> {
+    // The highest use on the way to each node, and to the joints that act as one cross-section.
+    let worst: Vec<u32> = std.Vec.filled(g.nodes.len(), 0u32)
+    let level: Vec<u32> = std.Vec.filled(g.joints.len(), 0u32)
+    for h in 0u64..g.order.len() {
+        let i = g.order[g.order.len() - 1 - h]
+        for e in g.ways_begin[h]..g.ways_begin[h + 1] {
+            let way = g.ways[e]
+            let root = root_of(mut g.level, way.joint.to_u64())
+            level[root] = std.num.max(level[root], worst[i])
+            worst[way.to] = std.num.max(worst[way.to], std.num.max(worst[i], g.use_[way.joint]))
+        }
+    }
+    let waits: Vec<bool> = std.Vec.filled(g.joints.len(), false)
+    for way in g.ways {
+        let k = way.joint.to_u64()
+        waits[k] = g.use_[k] < level[root_of(mut g.level, k)]
+    }
+    waits
+}
+
+/// The last call of a calculation.
+priv fn VoxelWorld.take_effect(mut w: VoxelWorld, slot: u64, volume: u32, options: SplitOptions) -> LoadStep fails { VoxelError } {
+    let node = w.now.volumes[slot]
+    let start = w.store.volumes[node].load.start.to_u64() - 1
+    w.calculate(start, LAST_PHASE)
+    let result = w.store.starts[start].result.clone()
+    let step = LoadStep { peak: result.peak, too_large: result.too_large, split: SplitReport {} }
+    if result.wear.len() == 0 && result.loose.len() == 0 {
+        // That counts for later only if nobody has changed anything.
+        let next = LoadMemo {}
+        if w.hash_of_loads(node, w.now.table) == w.store.starts[start].began {
+            next = LoadMemo { know: if result.too_large { .TooLarge } else { .Stands }, peak: result.peak }
+            step.settled = true
+        }
+        w.set_load(slot, next)
+        return step
+    }
+    if !w.is_held(node.to_u64()) {
+        w.set_load(slot, LoadMemo {})
+        return LoadStep { settled: true, split: SplitReport {} }
+    }
+    let touched: u64 = 0
+    for h in 0u64..result.wear.len() {
+        if h == 0 || result.wear[h].chunk != result.wear[h - 1].chunk { touched += 1 }
+    }
+    w.check_room(0, touched)?
+    let before = w.hold()
+    w.set_load(slot, LoadMemo {})
+    let near = w.wear_down(slot, result.wear, result.cracks, mut step)
+    for place in result.loose {
+        near.push(place)
+    }
+    if near.len() == 0 {
+        w.let_go(move before)
+        return step
+    }
+    near.sort_unstable_by { a, b => a.cmp(b) }
+    near.dedup()
+    match (try split_loose_near(mut w, volume, near, options)) {
+        .Ok(split) => {
+            w.let_go(move before)
+            step.split = split
+            step
+        },
+        .Err(e) => {
+            w.go_back(move before)
+            fail e
+        },
+    }
+}
+
+/// Wears the joints of a list that are still there. Returns the chunks in which one cracked.
+priv fn VoxelWorld.wear_down(mut w: VoxelWorld, slot: u64, list: Vec<LoadWear>, cracks: Vec<LoadCrack>, mut step: LoadStep) -> Vec<u32> {
+    let near: Vec<u32> = []
+    let next: u64 = 0
+    let h: u64 = 0
+    while h < list.len() {
+        let chunk = list[h].chunk
+        let place = chunk.to_u64()
+        let node = w.now.volumes[slot].to_u64()
+        let wear = w.store.wear_of(w.store.chunk_at(node, place))
+        while h < list.len() && list[h].chunk == chunk {
+            let entry = list[h]
+            let told: Option<VoxelJoint> = .None
+            if next < cracks.len() && cracks[next].wear.to_u64() == h {
+                told = .Some(cracks[next].joint)
+                next += 1
+            }
+            h += 1
+            let i = entry.joint.to_u64() / 3
+            let axis = entry.joint.to_u64() % 3
+            let old = wear_in(wear, i, axis)
+            if old == CRACKED || !w.touches(node, place, i, axis) {
+                continue
+            }
+            let now = std.num.min(CRACKED, old + entry.wear.to_u64())
+            set_wear(mut wear, i, axis, now)
+            if now < CRACKED {
+                step.worn += 1
+                continue
+            }
+            near.push(chunk)
+            if told is .Some(joint) {
+                step.cracks.push(joint)
+            } else {
+                step.more_cracks += 1
+            }
+        }
+        w.put_wear(slot, place, wear)
+    }
+    near
+}
+
+/// Do two bricks touch? One is brick `i` of the chunk at a place, the other the next one along an axis.
+priv fn VoxelWorld.touches(w: VoxelWorld, node: u64, place: u64, i: u64, axis: u64) -> bool {
+    let spec = w.store.volumes[node].spec
+    let next = next_places(place, spec.chunks_x.to_u64(), spec.chunks_y.to_u64(), spec.chunks_z.to_u64())[axis]
+    let shift = 2 * axis
+    let beyond = (i >> shift) & 3 == 3
+    if beyond && next == std.u64.MAX {
+        return false
+    }
+    let low = w.store.brick_of(w.store.chunk_at(node, place), i)
+    let high = if beyond {
+        w.store.brick_of(w.store.chunk_at(node, next), i - (3u64 << shift))
+    } else {
+        w.store.brick_of(w.store.chunk_at(node, place), i + (1u64 << shift))
+    }
+    let sides: [(Side, Side); 3] = [(.PlusX, .MinusX), (.Up, .Down), (.PlusZ, .MinusZ)]
+    let (up, down) = sides[axis]
+    face_bits(w.store.solid_of(low), up) & face_bits(w.store.solid_of(high), down) != 0
+}
+
+// Keeping it
+
+/// Sets what is known about the loads of the volume at `slot`. The caller gives away its reference to the start.
+priv fn VoxelWorld.set_load(mut w: VoxelWorld, slot: u64, memo: LoadMemo) {
+    let own = w.own_volume(slot)
+    let old = w.store.volumes[own].load.start
+    w.store.volumes[own].load = memo
+    w.store.drop_start(old)
+}
+
+/// After an edit nobody knows whether a volume stands. A calculation under way goes on.
+@inline
+fn LoadMemo.forget(mut m: LoadMemo) {
+    if m.know != .Running { m = LoadMemo {} }
+}
+
+/// The same for all volumes, when a material has changed.
+fn VoxelWorld.forget_loads(mut w: VoxelWorld) {
+    for slot in 0u64..w.now.volumes.len() {
+        let know = w.store.volumes[w.now.volumes[slot]].load.know
+        if know == .Stands || know == .TooLarge { w.set_load(slot, LoadMemo {}) }
+    }
+}
+
+priv fn Store.add_start(mut s: Store, move start: LoadStart) -> u32 {
+    if s.free_starts.try_pop() is .Some(i) {
+        s.starts[i] = start
+        return i
+    }
+    s.starts.push(move start)
+    (s.starts.len() - 1).to_u32()
+}
+
+/// Gives back a reference to a calculation. `start` is as in `LoadMemo`: 0 is none.
+fn Store.drop_start(mut s: Store, start: u32) {
+    if start == 0 {
+        return
+    }
+    let i = start.to_u64() - 1
+    s.starts[i].refs -= 1
+    if s.starts[i].refs == 0 {
+        s.finish(i, LoadResult {})
+        s.free_starts.push(start - 1)
+    }
+}
+
+/// Keeps the result of a calculation and lets go of everything else.
+priv fn Store.finish(mut s: Store, start: u64, move result: LoadResult) {
+    let _gone = s.take_work(start)
+    s.starts[start].result = result
+    let volume = s.starts[start].volume
+    let table = s.starts[start].table
+    s.starts[start].volume = 0
+    s.starts[start].table = 0
+    if volume != 0 {
+        s.drop_volume(volume - 1)
+        s.drop_table(table - 1)
+    }
+}
+
+fn Store.take_work(mut s: Store, start: u64) -> Structure {
+    let work = std.mem.replace(mut s.starts[start].work, Structure {})
+    s.starts[start].done = 0
+    s.work_pieces -= work.nodes.len()
+    work
+}
+
+/// Part of the hash of the world. Nothing for a volume about which nothing is known, so that worlds without
+/// loads keep their hashes.
+fn VoxelWorld.hash_load(w: VoxelWorld, h: Hash128, memo: LoadMemo) -> Hash128 {
+    match memo.know {
+        .Nothing => h,
+        .Running => {
+            let began = w.store.starts[memo.start - 1].began
+            h.with(LOAD_TAG + memo.phase).with(began.a).with(began.b)
+        },
+        .Stands => h.with(LOAD_TAG),
+        .TooLarge => h.with(LOAD_TAG + VOXEL_LOAD_TICKS),
+    }
+}
+
+/// No id of a volume and no number of materials is as large.
+priv const LOAD_TAG: u64 = 1u64 << 40
+
+// Saving it
+
+/// What `load_step` remembers about a volume from one call to the next. A saved game needs it: without it a
+/// collapse under way would begin its calculation again, and end differently.
+@derive(Eq, Show)
+pub struct LoadState {
+    /// Calls that the calculation under way has had, or 0 if there is none.
+    pub phase: u64 = 0
+    /// No calculation is under way and none is needed until somebody edits the volume.
+    pub settled: bool = false
+    /// The other fields are what the calculation found, whether it has taken effect or not.
+    pub too_large: bool = false
+    pub peak: u64 = 0
+    /// Names what the calculation under way began with.
+    pub began: [u32; 4] = [0u32; 4]
+    /// Joints that will wear, ordered by chunk and joint.
+    pub wear: Vec<LoadWear> = []
+    /// What to tell about the first of them that will crack, in the same order.
+    pub cracks: Vec<LoadCrack> = []
+    /// Chunks with something that hangs on nothing, rising.
+    pub loose: Vec<u32> = []
+}
+
+/// What `load_step` remembers about a volume. If a calculation is under way, this finishes it, which may take as
+/// long as `load_report`. The state and the hash stay the same.
+pub fn load_state(mut w: VoxelWorld, volume: u32) -> LoadState fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    w.load_state_at(slot)
+}
+
+fn VoxelWorld.load_state_at(mut w: VoxelWorld, slot: u64) -> LoadState {
+    let memo = w.store.volumes[w.now.volumes[slot]].load
+    match memo.know {
+        .Nothing => LoadState {},
+        .Stands => LoadState { settled: true, peak: memo.peak },
+        .TooLarge => LoadState { settled: true, too_large: true },
+        .Running => {
+            let start = memo.start.to_u64() - 1
+            w.calculate(start, LAST_PHASE)
+            let s = w.store.starts[start]
+            LoadState {
+                phase: memo.phase
+                too_large: s.result.too_large
+                peak: s.result.peak
+                began: s.began.in_quarters()
+                wear: s.result.wear.clone()
+                cracks: s.result.cracks.clone()
+                loose: s.result.loose.clone()
+            }
+        },
+    }
+}
+
+/// Gives a volume what `load_state` returned, after its voxels and the wear of its joints are back.
+pub fn restore_load_state(mut w: VoxelWorld, volume: u32, state: LoadState) fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    w.check_load_state(state, w.store.volumes[w.now.volumes[slot]].spec)?
+    if state.phase == 0 {
+        let know: LoadKnowledge = if !state.settled { .Nothing } else if state.too_large { .TooLarge } else { .Stands }
+        w.set_load(slot, LoadMemo { know, peak: state.peak })
+        return
+    }
+    let result = LoadResult { peak: state.peak, too_large: state.too_large, wear: state.wear.clone(), cracks: state.cracks.clone(), loose: state.loose.clone() }
+    let start = w.store.add_start(LoadStart { refs: 1, began: Hash128.from_quarters(state.began), result })
+    w.set_load(slot, LoadMemo { know: .Running, phase: state.phase, start: start + 1 })
+}
+
+priv fn VoxelWorld.check_load_state(w: VoxelWorld, state: LoadState, spec: VolumeSpec) fails { VoxelError } {
+    let places = spec.chunks_x.to_u64() * spec.chunks_y.to_u64() * spec.chunks_z.to_u64()
+    if state.phase >= VOXEL_LOAD_TICKS {
+        fail VoxelError.BadLoad { detail: "phase is ${state.phase}; a calculation has had 1 to ${VOXEL_LOAD_TICKS - 1} calls, and 0 means that there is none" }
+    }
+    if state.phase != 0 && state.settled {
+        fail VoxelError.BadLoad { detail: "settled is true and phase is ${state.phase}; a volume with a calculation under way isn't settled, so one of them must be false or 0" }
+    }
+    if state.phase == 0 && state.wear.len() + state.cracks.len() + state.loose.len() != 0 {
+        fail VoxelError.BadLoad { detail: "phase is 0 and there are ${state.wear.len()} joints in wear, ${state.cracks.len()} in cracks and ${state.loose.len()} chunks in loose; without a calculation all must be empty" }
+    }
+    if state.too_large && (state.phase == 0) != state.settled {
+        fail VoxelError.BadLoad { detail: "too_large is true, but no calculation found that; set settled as well, or phase" }
+    }
+    // Above 1000 a joint wears, so the volume doesn't stand.
+    let most = if state.too_large || (state.phase == 0 && !state.settled) { 0u64 } else if state.phase == 0 { 1000 } else { MOST_USE.to_u64() }
+    if state.peak > most {
+        fail VoxelError.BadLoad { detail: "peak is ${state.peak}; it can be up to $most here" }
+    }
+    let touched: u64 = 0
+    for i in 0u64..state.wear.len() {
+        if i == 0 || state.wear[i].chunk != state.wear[i - 1].chunk { touched += 1 }
+        let e = state.wear[i]
+        if e.chunk >= places || e.joint >= 192 {
+            fail VoxelError.BadLoad { detail: "wear[$i] is joint ${e.joint} of chunk ${e.chunk}; chunks go up to ${places - 1} and joints up to 191" }
+        }
+        if e.wear == 0 || e.wear > MOST_WEAR {
+            fail VoxelError.BadLoad { detail: "wear[$i].wear is ${e.wear}; use 1 to ${MOST_WEAR}" }
+        }
+        if i > 0 && (state.wear[i - 1].chunk > e.chunk || (state.wear[i - 1].chunk == e.chunk && state.wear[i - 1].joint >= e.joint)) {
+            fail VoxelError.BadLoad { detail: "wear[$i] doesn't come after the entry before it; order them by chunk and joint, each once" }
+        }
+    }
+    if state.cracks.len() > MAX_VOXEL_LISTED_JOINTS {
+        fail VoxelError.BadLoad { detail: "cracks has ${state.cracks.len()} entries; use up to ${MAX_VOXEL_LISTED_JOINTS}" }
+    }
+    let materials = w.store.tables[w.now.table].list.len()
+    let (x, y, z) = (spec.chunks_x * CHUNK_VOXELS.to_u32(), spec.chunks_y * CHUNK_VOXELS.to_u32(), spec.chunks_z * CHUNK_VOXELS.to_u32())
+    for i in 0u64..state.cracks.len() {
+        let c = state.cracks[i]
+        if c.wear.to_u64() >= state.wear.len() || (i > 0 && state.cracks[i - 1].wear >= c.wear) {
+            fail VoxelError.BadLoad { detail: "cracks[$i].wear is ${c.wear}; it is a place in wear, which has ${state.wear.len()} entries, and they rise" }
+        }
+        for v in [c.joint.at, c.joint.to] {
+            if v.x >= x || v.y >= y || v.z >= z {
+                fail VoxelError.BadLoad { detail: "cracks[$i] is at voxel (${v.x}, ${v.y}, ${v.z}); the volume has $x x $y x $z" }
+            }
+        }
+        if c.joint.material == 0 || c.joint.material.to_u64() > materials || c.joint.faces > 64 || c.joint.load > MOST_USE.to_u64() {
+            fail VoxelError.BadLoad { detail: "cracks[$i] has material ${c.joint.material}, ${c.joint.faces} faces and load ${c.joint.load}; use 1 to $materials, up to 64 and up to ${MOST_USE}" }
+        }
+    }
+    for i in 0u64..state.loose.len() {
+        if state.loose[i] >= places {
+            fail VoxelError.BadLoad { detail: "loose[$i] is chunk ${state.loose[i]}; the last one of the volume is ${places - 1}" }
+        }
+        if i > 0 && state.loose[i - 1] >= state.loose[i] {
+            fail VoxelError.BadLoad { detail: "loose[$i] doesn't come after the entry before it; order them by number, each once" }
+        }
+    }
+    // As many as a calculation can name, and `split_loose_near` can take.
+    if touched + state.loose.len() > 2 * MAX_VOXEL_LOAD_PIECES {
+        fail VoxelError.BadLoad { detail: "wear and loose name ${touched + state.loose.len()} chunks together; use up to ${2 * MAX_VOXEL_LOAD_PIECES}" }
+    }
+}
