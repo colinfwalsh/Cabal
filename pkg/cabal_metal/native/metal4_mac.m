@@ -103,7 +103,8 @@ typedef struct {
     // Memory for textures of one frame, by block, and the textures made in it so far.
     NSMutableArray<id<MTLHeap>> *blocks;
     NSMutableArray<CabalResource *> *textures;
-    uint64_t times[2 * (MAX_PASSES + 1) + 1];
+    // GPU time, the clock when the frame was handed over, and begin and end of each step.
+    uint64_t times[2 * (MAX_PASSES + 1) + 2];
     size_t timeCount;
     // Which slots of `table` the pass before filled.
     uint32_t boundBuffers, boundTextures;
@@ -861,6 +862,7 @@ static uint64_t submit(CabalGpu *g, uint32_t steps) {
     }];
     const id<MTL4CommandBuffer> one[1] = { g->commands };
     [g->queue commit:one count:1 options:options];
+    g->times[1] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (dispatch_semaphore_wait(answer->arrived, dispatch_time(DISPATCH_TIME_NOW, (int64_t)LIMIT_SECONDS * NSEC_PER_SEC)) != 0) {
         stuck = YES;
         g->lost = [NSString stringWithFormat:@"the GPU didn't finish a frame within %d seconds; it isn't used again in this program", LIMIT_SECONDS];
@@ -873,7 +875,7 @@ static uint64_t submit(CabalGpu *g, uint32_t steps) {
         return failWith(g->lost);
     }
     g->times[0] = (uint64_t)(answer->seconds * 1e9);
-    g->timeCount = 1;
+    g->timeCount = 2;
     NSData *d = [g->stamps resolveCounterRange:NSMakeRange(0, 2 * steps)];
     uint64_t perSecond = g->device.queryTimestampFrequency;
     if (d.length >= 2 * steps * sizeof(MTL4TimestampHeapEntry) && perSecond > 0) {
@@ -883,9 +885,9 @@ static uint64_t submit(CabalGpu *g, uint32_t steps) {
             if (s[i].timestamp != 0) first = MIN(first, s[i].timestamp);
         }
         for (uint32_t i = 0; i < 2 * steps; i++) {
-            g->times[1 + i] = s[i].timestamp == 0 ? 0 : (uint64_t)((double)(s[i].timestamp - first) * 1e9 / (double)perSecond);
+            g->times[2 + i] = s[i].timestamp == 0 ? 0 : (uint64_t)((double)(s[i].timestamp - first) * 1e9 / (double)perSecond);
         }
-        g->timeCount = 1 + 2 * steps;
+        g->timeCount = 2 + 2 * steps;
     }
     return 0;
 }

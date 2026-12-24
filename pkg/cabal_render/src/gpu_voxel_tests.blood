@@ -1,0 +1,218 @@
+namespace cabal_render
+
+/// A number from `from` to `to`; the same `state` gives the same row of numbers.
+@overflow(wrap)
+priv fn dice(mut state: u64, from: f64, to: f64) -> f64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    from + (to - from) * ((state >> 33) % 100_000).to_f64() / 100_000.0
+}
+
+/// The faces that the shaders would find for one entry of the scene's list, read only from what the
+/// recorder was sent: the chunk in the upper bits, the face in the lower 40.
+priv fn sent_faces(s: Shown, row: u64) -> Vec<u64> {
+    let v: view GpuVoxels = s.scene.voxels
+    let shown = s.recorder.words(v.shown.id)
+    let clusters = s.recorder.words(v.clusters.id)
+    let faces = s.recorder.words(v.faces.id)
+    let out: Vec<u64> = []
+    for k in 0..v.shown_count {
+        if shown[2 * k + 1].to_u64() != row { continue }
+        let c = shown[2 * k].to_u64()
+        let count = clusters[c * CLUSTER_WORDS + 1].to_u64() & 255
+        assert count >= 1 && count <= CLUSTER_FACES
+        for f in 0..count {
+            let at = 2 * (c * CLUSTER_FACES + f)
+            out.push((clusters[c * CLUSTER_WORDS].to_u64() << 40) | faces[at].to_u64() | (faces[at + 1].to_u64() << 32))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The same from the geometry itself.
+priv fn true_faces(g: cabal_voxel.VoxelGeometry, id: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(index) = g.volume_index(id) else { return out }
+    let across = g.volumes[index].spec.chunks_x.to_u64()
+    let up = g.volumes[index].spec.chunks_y.to_u64()
+    for place in 0..g.volumes[index].meshes.len() {
+        let m = g.volumes[index].meshes[place].to_u64()
+        if m == 0 { continue }
+        let at = (place % across) | ((place / across % up) << 10) | ((place / across / up) << 20)
+        for f in g.meshes[m - 1].faces { out.push((at << 40) | f) }
+    }
+    out.sort()
+    out
+}
+
+/// Whether the voxel under each face is as worn as the geometry says, found the way of the shaders.
+priv fn assert_same_damage(s: Shown, scene: SoftScene, g: cabal_voxel.VoxelGeometry) -> u64 {
+    let v: view GpuVoxels = s.scene.voxels
+    let shown = s.recorder.words(v.shown.id)
+    let clusters = s.recorder.words(v.clusters.id)
+    let faces = s.recorder.words(v.faces.id)
+    let chunks = s.recorder.words(v.chunks.id)
+    let worn = s.recorder.words(v.worn.id)
+    let broken: u64 = 0
+    for k in 0..v.shown_count {
+        let c = shown[2 * k].to_u64()
+        let volume = scene.volumes[shown[2 * k + 1].to_u64()].volume
+        let .Some(index) = g.volume_index(volume) else { assert false }
+        let at = clusters[c * CLUSTER_WORDS].to_u64()
+        let chunk = clusters[c * CLUSTER_WORDS + 4].to_u64()
+        let face = faces[2 * c * CLUSTER_FACES].to_u64()
+        let (x, y, z) = (face & 31, (face >> 5) & 31, (face >> 10) & 31)
+        let is_worn = false
+        if chunk >= 256 {
+            let brick = chunks[(chunk - 256) * 64 + (x / 8 + y / 8 * 4 + z / 8 * 16)].to_u64()
+            if brick >= 256 {
+                let bit = x % 8 + y % 8 * 8
+                is_worn = ((worn[(brick - 256) * 16 + z % 8 * 2 + bit / 32] >> (bit % 32).to_u32()) & 1) == 1
+            }
+        }
+        let voxel = cabal_voxel.Voxel { x: ((at & 1023) * 32 + x).to_u32(), y: (((at >> 10) & 1023) * 32 + y).to_u32(), z: ((at >> 20) * 32 + z).to_u32() }
+        assert g.voxel_at(index, voxel).1 == is_worn
+        if is_worn { broken += 1 }
+    }
+    broken
+}
+
+test "the GPU gets the faces of every volume, also after blasts and rewinds" {
+    let w = broken_bodies()?
+    let library = library_of(w)?
+    let s = new_shown()
+    let scene = SoftScene { camera: SoftCamera { position: Vec3r.new(0.0, 0.0, 20.0) } }
+    scene.volumes = [volume(7, 0, Vec3r.new(0.0, 0.0, 0.0)), volume(8, 1, Vec3r.new(9.0, 0.0, 0.0)), volume(9, 0, Vec3r.new(-9.0, 0.0, 0.0))]
+    let c: u64 = 11
+    let broken: u64 = 0
+    let start = cabal_voxel.mark(mut w)?
+    for turn in 0..25u64 {
+        if turn > 0 {
+            let center = cabal_voxel.Point.new(dice(mut c, 0.0, 6.4), dice(mut c, 0.0, 6.4), dice(mut c, 0.0, 6.4))
+            match turn % 5 {
+                0 => { cabal_voxel.rewind(mut w, start)? }
+                1 => { scene.volumes[1].visible = !scene.volumes[1].visible }
+                2 => { scene.volumes.swap(0, 1) }
+                3 => { cabal_voxel.fill(mut w, 0, cabal_voxel.Shape.Sphere { center, radius: 0.7 }, 2)? }
+                _ => { cabal_voxel.explode(mut w, 0, cabal_voxel.Blast { center, radius: 2.5, power: 150 })? }
+            }
+            library.voxels.update(w)?
+        }
+        let (f, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+        assert f.warnings.is_empty()
+        for row in 0..3u64 {
+            let wanted = if scene.volumes[row].visible { true_faces(library.voxels, scene.volumes[row].volume) } else { [] }
+            assert sent_faces(s, row) == wanted
+            assert s.scene.entity(FIRST_VOLUME_ID + row.to_u32() + 1) == scene.volumes[row].entity_id
+        }
+        broken += assert_same_damage(s, scene, library.voxels)
+        let (_, again) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+        assert again.kept_upload_bytes == 0
+    }
+    assert broken > 20
+}
+
+test "a volume that moves sends its row, and a blast sends the chunks around it" {
+    let w = cabal_voxel.VoxelWorld.new()
+    three_materials(mut w)?
+    let id = cabal_voxel.add_volume(mut w, cabal_voxel.VolumeSpec { voxel_mm: 100, chunks_x: 8, chunks_y: 2, chunks_z: 8, grounded: false })?
+    let c: u64 = 5
+    let far = cabal_voxel.Point.new(25.6, 5.0, 25.6)
+    cabal_voxel.fill(mut w, id, cabal_voxel.Shape.Box { min: cabal_voxel.Point.new(0.0, 0.0, 0.0), max: far }, 1)?
+    for _ in 0..200u64 {
+        let center = cabal_voxel.Point.new(dice(mut c, 0.0, 25.6), 5.0, dice(mut c, 0.0, 25.6))
+        cabal_voxel.carve(mut w, id, cabal_voxel.Shape.Sphere { center, radius: 0.6 })?
+    }
+    let library = library_of(w)?
+    let s = new_shown()
+    let scene = SoftScene { volumes: [volume(7, id, Vec3r.new(0.0, 0.0, -30.0))] }
+    let (_, first) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    scene.volumes[0].position.x = 0.25
+    let (_, moved) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert moved.kept_upload_bytes == VOLUME_WORDS * 4
+    cabal_voxel.explode(mut w, id, cabal_voxel.Blast { center: cabal_voxel.Point.new(4.8, 5.0, 4.8), radius: 0.8, power: 150 })?
+    let report = library.voxels.update(w)?
+    assert report.built_meshes >= 1 && report.built_meshes <= 4
+    let (_, blast) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert blast.kept_upload_bytes > 0
+    assert blast.kept_upload_bytes * 12 < first.kept_upload_bytes
+    assert sent_faces(s, 0) == true_faces(library.voxels, id)
+}
+
+test "volumes that can't be drawn are named" {
+    let library = library_of(two_blocks()?)?
+    let s = new_shown()
+    let scene = SoftScene { volumes: [volume(5, 1, Vec3r.new(0.0, 0.0, -5.0)), volume(6, 40, Vec3r.new(0.0, 0.0, 0.0)), volume(7, 1, Vec3r.new(std.f64.NAN, 0.0, 0.0))] }
+    let (f, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert f.warnings == ["missing voxel volume 40 of entity 6 is not drawn", "entity 7 has an unusable transform"]
+    assert f.voxel_counts != NO_RESOURCE
+    // Things out of sight need no words, and an empty volume is nothing to miss.
+    scene.volumes[1].visible = false
+    scene.volumes[2] = volume(7, 2, Vec3r.new(0.0, 0.0, 0.0))
+    let (g, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert g.warnings.is_empty()
+    // Without volumes a frame has nothing about voxels.
+    scene.volumes.clear()
+    let (h, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert h.voxel_counts == NO_RESOURCE
+    for p in h.list.pipelines { assert !p.name.contains("voxel") && !p.name.contains("clusters") }
+}
+
+/// One chunk with 512 cubes that don't touch, so that it has many faces.
+priv fn loose_cubes() -> cabal_voxel.VoxelWorld fails { cabal_voxel.VoxelError } {
+    let w = cabal_voxel.VoxelWorld.new()
+    cabal_voxel.add_material(mut w, cabal_voxel.Material { name: "brick", density_kg_m3: 2000, hardness: 60 })?
+    let id = cabal_voxel.add_volume(mut w, cabal_voxel.VolumeSpec { voxel_mm: 100, chunks_x: 1, chunks_y: 1, chunks_z: 1, grounded: false })?
+    for i in 0..512u64 {
+        let low = cabal_voxel.Point.new((i % 8).to_f64() * 0.4, (i / 8 % 8).to_f64() * 0.4, (i / 64).to_f64() * 0.4)
+        cabal_voxel.fill(mut w, id, cabal_voxel.Shape.Box { min: low, max: cabal_voxel.Point.new(low.x + 0.2, low.y + 0.2, low.z + 0.2) }, 1)?
+    }
+    w
+}
+
+test "volumes that don't fit are left out with a warning, and the rest is drawn" {
+    let library = library_of(loose_cubes()?)?
+    let s = new_shown()
+    let one = SoftScene { volumes: [volume(1, 0, Vec3r.new(0.0, 0.0, -5.0))] }
+    let _ = frame_of(mut s, one, library, SoftRenderOptions {})?
+    let each = s.scene.shown_clusters()
+    let fitting = MAX_GPU_SHOWN_CLUSTERS / each
+    assert each > 0 && fitting + 3 <= MAX_SCENE_VOLUMES
+    let crowd = SoftScene {}
+    for i in 0..fitting + 3 { crowd.volumes.push(volume(i + 1, 0, Vec3r.new(0.0, 0.0, -5.0 - i.to_f64()))) }
+    let (f, _) = frame_of(mut s, crowd, library, SoftRenderOptions {})?
+    assert s.scene.shown_clusters() == fitting * each
+    assert f.warnings.len() == 1 && f.warnings[0].starts_with("3 voxel volumes are not drawn: a picture has room for")
+    // With fewer volumes all are there again.
+    crowd.volumes.truncate(fitting)
+    let (g, _) = frame_of(mut s, crowd, library, SoftRenderOptions {})?
+    assert g.warnings.is_empty() && s.scene.shown_clusters() == fitting * each
+}
+
+test "voxels throw shadows also without other things" {
+    let library = library_of(two_blocks()?)?
+    let s = new_shown()
+    let scene = SoftScene { volumes: [volume(5, 1, Vec3r.new(0.0, 0.0, -5.0))] }
+    scene.lights = [SoftLight { kind: .Directional, direction: Vec3r.new(-0.4, -1.0, -0.6) }]
+    let (f, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert staged(f, "frame")[45] == 4
+    scene.volumes[0].cast_shadows = false
+    let (g, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert staged(g, "frame")[45] == 1
+}
+
+test "after a refused frame the voxels are sent again" {
+    let w = two_blocks()?
+    let library = library_of(w)?
+    let s = new_shown()
+    let scene = SoftScene { volumes: [volume(5, 1, Vec3r.new(0.0, 0.0, -5.0))] }
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    cabal_voxel.carve(mut w, 1, cabal_voxel.Shape.Sphere { center: cabal_voxel.Point.new(0.8, 0.8, 1.6), radius: 0.4 })?
+    library.voxels.update(w)?
+    s.scene.show(scene, library, true)
+    let f = s.scene.frame(scene, 320, 200, SoftRenderOptions {}, GpuWanted {})?
+    s.scene.failed(f)
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert sent_faces(s, 0) == true_faces(library.voxels, 1)
+    assert s.recorder.kept_count() == 21
+}
