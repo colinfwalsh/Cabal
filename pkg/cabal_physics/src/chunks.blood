@@ -1,0 +1,520 @@
+// The work of the solver, cut into chunks and stages.
+//
+// A chunk is a fixed number of joints, or of blocks of contacts, from one color. A stage does one chore with the
+// chunks of a color or with all bodies. Within a stage no chunk changes what another one reads, so its chunks can
+// be done in any order, or side by side, with the same bits. What found no color is cut into layers that take the
+// place of colors; small layers in a row are done by one thread, chunk after chunk.
+namespace cabal_physics
+
+/// Joints in one chunk, and blocks of contacts in one chunk. Both keep a core busy for about a microsecond.
+priv const CHUNK_JOINTS: u64 = 64
+priv const CHUNK_BLOCKS: u64 = 16
+/// About how many nanoseconds one thread needs for a chunk in a stage, how many more if the bodies are in a store that
+/// threads can share, and how many all of them need for the way to the next stage.
+priv const CHUNK_COST: u64 = 1_000
+priv const SHARED_CHUNK_COST: u64 = 250
+priv const GATE_COST: u64 = 1_000
+/// A stage with fewer chunks is done by one thread.
+priv const CHUNKS_WORTH_SHARING: u64 = 2
+/// Layers have few contacts, so their chunks are smaller.
+priv const LAYER_BLOCKS: u64 = 4
+/// A layer with fewer contacts is done by one thread.
+priv const LAYER_WORTH_SHARING: u64 = 33
+
+/// Some joints or some contacts of one group, and all that is known about them while a step is solved.
+pub struct Chunk {
+    /// Whether it holds contacts or joints.
+    has_contacts: bool = false
+    /// The range in `Setup.contact_order` or `Setup.joint_order`.
+    first: u64 = 0
+    end: u64 = 0
+    /// Ball joints in fours, unless the chunk has to be done in line, and all other joints.
+    fours: Vec<JointBlock> = []
+    joints: Vec<JointWork> = []
+    extras: Vec<JointExtra> = []
+    blocks: Vec<ContactBlock> = []
+    points: Vec<BlockPoint> = []
+    /// Bodies that a contact pushes away beyond holding their load.
+    stirs: Vec<Stir> = []
+    /// What becomes of the contacts.
+    outcomes: Vec<Outcome> = []
+    /// The most rounds in which something of the chunk is relaxed.
+    rounds: u32 = RELAX_ROUNDS
+    /// Whether a body of voxels that is coming to rest is among the contacts.
+    is_calming: bool = false
+    bounces: bool = false
+}
+
+/// What a contact has done in the step.
+@derive(Copy)
+struct Outcome {
+    /// The contact in `PhysicsWorld.contacts`.
+    contact: u32
+    /// One bit for each of its points.
+    points: u32 = 0
+    /// For the next step.
+    impulse: [f32; 4] = [0.0; 4]
+    friction: V3 = V3 {}
+    twist: f32 = 0.0
+    result: ContactResult = ContactResult {}
+}
+
+/// A body, by its place in `Solver.bodies`, and the speed at which a contact pushes it away.
+@derive(Copy)
+struct Stir {
+    body: u32
+    speed: f32
+}
+
+/// What all chunks of a step read and none of them changes.
+struct Setup {
+    drives: Vec<Drive> = []
+    /// Inverse inertia in world space at the start of the step.
+    inertia: Vec<Sym3> = []
+    /// Places in `Scratch.links` and in `PhysicsWorld.contacts`, sorted by group.
+    joint_order: Vec<u32> = []
+    contact_order: Vec<u32> = []
+    joint_groups: GroupBounds = GroupBounds.EMPTY
+    contact_groups: GroupBounds = GroupBounds.EMPTY
+    /// Seconds in one part of the step, and what of the impulses of the step before still counts.
+    h: f64 = 0.0
+    warm: f32 = 0.0
+    /// Contacts that close more slowly than this don't bounce.
+    slow: f32 = 0.0
+    /// Springs of contacts between bodies, of contacts with something that holds still, and of joints.
+    contact_soft: [Softness; 2] = [Softness {}; 2]
+    joint_soft: Softness = Softness {}
+}
+
+/// What a stage does with its chunks or with the bodies.
+@derive(Copy, Eq)
+enum Chore {
+    /// Works out what stays the same during the step.
+    Build
+    /// Gravity, forces and damping of all bodies.
+    Force
+    WarmStart
+    /// With springs. The first round is for joints only.
+    Push { contacts: bool, backwards: bool }
+    /// Moves all bodies.
+    Move
+    /// Without springs.
+    Relax { round: u32 }
+    Bounce
+    /// Works out what the step report and the next step need to know.
+    Finish
+}
+
+@derive(Copy)
+struct Stage {
+    chore: Chore
+    /// The range in `Solver.order`. Empty if the stage is about bodies.
+    first: u64 = 0
+    end: u64 = 0
+    /// The chunks have to be done one after another.
+    in_line: bool = false
+}
+
+/// Stages that several threads go through together: one whose chunks they share, or several in a row that one
+/// thread does alone because they are too small to share.
+@derive(Copy)
+struct Span {
+    first: u64
+    end: u64
+    is_shared: bool
+}
+
+/// The chunks of a color, of a large layer, or of small layers in a row: first those with joints, then those with
+/// contacts.
+@derive(Copy)
+struct GroupChunks {
+    /// They have to be done one after another.
+    in_line: bool = false
+    first: u64 = 0
+    contacts: u64 = 0
+    end: u64 = 0
+    /// The most that a chunk needs.
+    rounds: u32 = 0
+    bounces: bool = false
+}
+
+/// Cuts the sorted joints and contacts into chunks, which are still empty.
+priv fn plan_chunks(mut z: Solver) {
+    let used = 0u64
+    z.groups.clear()
+    // First what found no color. Small layers are not worth a gate: one thread goes through them in their order.
+    let line = GroupChunks { in_line: true }
+    open_chunks(mut z.chunks, mut used, false, CHUNK_JOINTS, z.setup.joint_groups.first(0), z.setup.joint_groups.end(0))
+    line.contacts = used
+    let from = 0u64
+    for i in 1..z.layers.len() {
+        let (begin, end) = (z.layers[i - 1].to_u64(), z.layers[i].to_u64())
+        if end - begin < LAYER_WORTH_SHARING {
+            continue
+        }
+        open_chunks(mut z.chunks, mut used, true, 4 * CHUNK_BLOCKS, from, begin)
+        line.end = used
+        z.groups.push(line)
+        open_chunks(mut z.chunks, mut used, true, 4 * LAYER_BLOCKS, begin, end)
+        z.groups.push(GroupChunks { first: line.end, contacts: line.end, end: used })
+        line = GroupChunks { first: used, contacts: used, in_line: true }
+        from = end
+    }
+    open_chunks(mut z.chunks, mut used, true, 4 * CHUNK_BLOCKS, from, z.setup.contact_groups.end(0))
+    line.end = used
+    z.groups.push(line)
+    for g in 1..GROUPS {
+        let group = GroupChunks { first: used }
+        open_chunks(mut z.chunks, mut used, false, CHUNK_JOINTS, z.setup.joint_groups.first(g), z.setup.joint_groups.end(g))
+        group.contacts = used
+        open_chunks(
+            mut z.chunks,
+            mut used,
+            true,
+            4 * CHUNK_BLOCKS,
+            z.setup.contact_groups.first(g),
+            z.setup.contact_groups.end(g),
+        )
+        group.end = used
+        z.groups.push(group)
+    }
+    z.used = used
+    // The memory of a big collapse is given back once it has come to rest.
+    if z.chunks.len() > 4 * used + 64 {
+        z.chunks.truncate(used)
+    }
+}
+
+/// Cuts a range of the sorted joints or contacts into chunks, from the chunk `used` on.
+priv fn open_chunks(
+    mut chunks: Vec<Chunk>,
+    mut used: u64,
+    has_contacts: bool,
+    size: u64,
+    from: u64,
+    to: u64,
+) {
+    let first = from
+    while first < to {
+        if used == chunks.len() {
+            chunks.push(Chunk {})
+        }
+        chunks[used].has_contacts = has_contacts
+        chunks[used].first = first
+        chunks[used].end = min_u64(first + size, to)
+        first += size
+        used += 1
+    }
+}
+
+/// Works out everything about the joints or contacts of a chunk that stays the same during the step.
+priv fn build_chunk(pw: PhysicsWorld, s: Scratch, bodies: [HotBody], setup: Setup, mut c: Chunk) {
+    c.fours.clear()
+    c.joints.clear()
+    c.extras.clear()
+    c.blocks.clear()
+    c.points.clear()
+    c.stirs.clear()
+    c.outcomes.clear()
+    c.rounds = RELAX_ROUNDS
+    c.is_calming = false
+    c.bounces = false
+    if !c.has_contacts {
+        for i in c.first..c.end {
+            add_joint(pw, s, bodies, setup, mut c, s.links[setup.joint_order[i].to_u64()])
+        }
+        // Those that found no color may push the same body.
+        if c.first >= setup.joint_groups.end(0) {
+            pack_joints(mut c.joints, mut c.fours, bodies)
+        }
+        return
+    }
+    let i = c.first
+    while i < c.end {
+        let lanes = [NONE, NONE, NONE, NONE]
+        for l in 0..min_u64(4, c.end - i) {
+            lanes[l] = setup.contact_order[i + l]
+        }
+        add_block(pw, s, bodies, setup, mut c, lanes)
+        i += 4
+    }
+}
+
+/// Contacts and joints of a body that is pushed out of another one are relaxed more often: they carry this
+/// push on. So are the contacts of a body of voxels that is coming to rest.
+priv fn count_rounds(mut z: Solver) {
+    let is_even = true
+    for i in 0..z.used {
+        is_even = is_even && z.chunks[i].stirs.is_empty() && !z.chunks[i].is_calming
+    }
+    if !is_even {
+        z.stirred.clear()
+        for _i in 0..z.bodies.len() {
+            z.stirred.push(0.0)
+        }
+        for i in 0..z.used {
+            for stir in z.chunks[i].stirs {
+                z.stirred[stir.body.to_u64()] = max_f32(z.stirred[stir.body.to_u64()], stir.speed)
+            }
+        }
+        for i in 0..z.used {
+            count_rounds_of(mut z.chunks[i], z.bodies, z.stirred)
+        }
+    }
+    for g in 0..z.groups.len() {
+        for i in z.groups[g].first..z.groups[g].end {
+            z.groups[g].rounds = std.num.max(z.groups[g].rounds, z.chunks[i].rounds)
+            z.groups[g].bounces = z.groups[g].bounces || z.chunks[i].bounces
+        }
+    }
+}
+
+priv fn count_rounds_of(mut c: Chunk, bodies: [HotBody], stirred: [f32]) {
+    for i in 0..c.fours.len() {
+        for l in 0..4u64 {
+            let (a, b) = (c.fours[i].a[l].to_u64(), c.fours[i].b[l].to_u64())
+            let rounds = rounds_for(max_f32(stirred[a], stirred[b]))
+            c.fours[i].rounds[l] = rounds
+            c.fours[i].most_rounds = std.num.max(c.fours[i].most_rounds, rounds)
+            c.rounds = std.num.max(c.rounds, rounds)
+        }
+    }
+    for i in 0..c.joints.len() {
+        let (a, b) = (c.joints[i].a.to_u64(), c.joints[i].b.to_u64())
+        c.joints[i].rounds = rounds_for(max_f32(stirred[a], stirred[b]))
+        c.rounds = std.num.max(c.rounds, c.joints[i].rounds)
+    }
+    for i in 0..c.blocks.len() {
+        for l in 0..4u64 {
+            let (a, b) = (c.blocks[i].a[l].to_u64(), c.blocks[i].b[l].to_u64())
+            let rounds = rounds_for(max_f32(stirred[a], stirred[b]))
+            if ((bodies[a].flags | bodies[b].flags) & IS_CALMING) != 0 {
+                rounds = std.num.max(rounds, CALMING_ROUNDS)
+            }
+            if rounds > RELAX_ROUNDS {
+                c.blocks[i].rounds[l] = rounds
+                c.blocks[i].most_rounds = std.num.max(c.blocks[i].most_rounds, rounds)
+                c.rounds = std.num.max(c.rounds, rounds)
+            }
+        }
+    }
+}
+
+/// Lists all chunks twice: in their own order, and then with those of each color that need the most rounds first,
+/// so that late rounds have no gaps.
+priv fn order_chunks(mut z: Solver) {
+    z.order.clear()
+    for i in 0..z.used {
+        z.order.push(i.to_u32())
+    }
+    for group in z.groups {
+        let most = if group.in_line { 0u32 } else { group.rounds }
+        for less in 0..=most {
+            for i in group.first..group.end {
+                if most == 0 || z.chunks[i].rounds == most - less {
+                    z.order.push(i.to_u32())
+                }
+            }
+        }
+    }
+}
+
+/// Adds what has to be done, in this order, for a step in `parts` parts.
+priv fn plan_stages(mut z: Solver, parts: u32) {
+    order_chunks(mut z)
+    let rounds = RELAX_ROUNDS
+    for group in z.groups {
+        rounds = std.num.max(rounds, group.rounds)
+    }
+    for _part in 0..parts {
+        z.stages.push(Stage { chore: .Force })
+        add_stages(mut z, .WarmStart)
+        for round in 0..JOINT_ROUNDS {
+            let (contacts, backwards) = (round + CONTACT_ROUNDS >= JOINT_ROUNDS, round + 1 == JOINT_ROUNDS)
+            add_stages(mut z, .Push { contacts, backwards })
+        }
+        z.stages.push(Stage { chore: .Move })
+        for round in 0..rounds {
+            add_stages(mut z, .Relax { round })
+        }
+    }
+    add_stages(mut z, .Bounce)
+}
+
+/// One stage for each group that takes part in the chore.
+priv fn add_stages(mut z: Solver, chore: Chore) {
+    for g in 0..z.groups.len() {
+        let (first, end) = (z.groups[g].first, z.groups[g].end)
+        match chore {
+            .Push { contacts: false, backwards: _ } => { end = z.groups[g].contacts }
+            .Relax { round } => {
+                if round >= z.groups[g].rounds {
+                    continue
+                }
+                first += z.used
+                end += z.used
+                while end > first && z.chunks[z.order[end - 1].to_u64()].rounds <= round {
+                    end -= 1
+                }
+            }
+            .Bounce => { if !z.groups[g].bounces { end = first } }
+            _ => {}
+        }
+        if first < end {
+            z.stages.push(Stage { chore, first, end, in_line: z.groups[g].in_line })
+        }
+    }
+}
+
+/// About how many nanoseconds of the work in these stages could be done beside other work, less what it costs that
+/// threads share it. Many small stages are better done by one thread, however long they take.
+priv fn work_beside(stages: [Stage]) -> u64 {
+    let work = 0u64
+    let extra = 0u64
+    for stage in stages {
+        let chunks = stage.end - stage.first
+        extra += chunks * SHARED_CHUNK_COST
+        if !stage.in_line && chunks >= CHUNKS_WORTH_SHARING {
+            work += (chunks - 1) * CHUNK_COST
+            extra += GATE_COST
+        }
+    }
+    std.num.max(work, extra) - extra
+}
+
+/// Finds the stages that are worth sharing.
+priv fn plan_spans(stages: [Stage], mut spans: Vec<Span>) {
+    spans.clear()
+    for i in 0..stages.len() {
+        let is_shared = stages[i].first == stages[i].end ||
+            (!stages[i].in_line && stages[i].end - stages[i].first >= CHUNKS_WORTH_SHARING)
+        let last = spans.len()
+        if !is_shared && last > 0 && !spans[last - 1].is_shared {
+            spans[last - 1].end = i + 1
+        } else {
+            spans.push(Span { first: i, end: i + 1, is_shared })
+        }
+    }
+}
+
+/// Does a chore with one chunk. `bodies` is the list in which its joints and blocks find their bodies.
+fn do_chore<S: BodyStore>(chore: Chore, setup: Setup, mut c: Chunk, store: S, mut bodies: [HotBody]) {
+    let inv_h = (1.0 / setup.h).to_f32()
+    match chore {
+        .WarmStart => {
+            warm_start_joint_blocks(c.fours, store, mut bodies)
+            warm_start_joints(c.joints, c.extras, store, mut bodies)
+            warm_start_blocks(mut c.blocks, c.points, store, mut bodies)
+        }
+        .Push { contacts, backwards } => {
+            push_joint_blocks(mut c.fours, store, mut bodies, setup.joint_soft)
+            push_joints(mut c.joints, mut c.extras, store, mut bodies, setup.joint_soft, inv_h)
+            if contacts {
+                push_blocks(mut c.blocks, mut c.points, store, mut bodies, inv_h, backwards)
+            }
+        }
+        .Relax { round } => {
+            if round < c.rounds {
+                if round == 0 {
+                    place_joint_blocks(mut c.fours, store, bodies)
+                    place_joints(mut c.joints, store, bodies)
+                }
+                relax_joint_blocks(mut c.fours, store, mut bodies, round)
+                relax_joints(mut c.joints, mut c.extras, store, mut bodies, inv_h, round)
+                relax_blocks(mut c.blocks, mut c.points, store, mut bodies, inv_h, round)
+            }
+        }
+        .Bounce => bounce_blocks(mut c.blocks, mut c.points, store, mut bodies)
+        .Build | .Force | .Move | .Finish => {}
+    }
+}
+
+/// Works out what became of the contacts of a chunk.
+fn finish_chunk(contacts: [ContactRecord], c: Chunk, mut outcomes: Vec<Outcome>) {
+    outcomes.clear()
+    for i in 0..c.blocks.len() {
+        finish_block(contacts, mut outcomes, c.blocks[i], c.points)
+    }
+}
+
+priv fn finish_block(contacts: [ContactRecord], mut outcomes: Vec<Outcome>, c: ContactBlock, points: [BlockPoint]) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let radius = [0.0f32; 4]
+    for l in 0..4u64 {
+        if c.contact[l] != NONE {
+            radius[l] = contacts[c.contact[l].to_u64()].radius_a
+        }
+    }
+    let round = std.simd.f32x4.from_array(radius)
+    let least = sound_wide(c.least).to_array()
+    let friction = c.t1.scale(c.slip1).add(c.t2.scale(c.slip2))
+    let (x, y, z) = (sound_wide(friction.x).to_array(), sound_wide(friction.y).to_array(), sound_wide(friction.z).to_array())
+    let twist = sound_wide(c.twist).to_array()
+    let out = [Outcome { contact: NONE }; 4]
+    for l in 0..4u64 {
+        out[l].contact = c.contact[l]
+        out[l].friction = V3 { x: x[l], y: y[l], z: z[l] }
+        out[l].twist = twist[l]
+        out[l].result.penetration = max_f64(-least[l].to_f64(), 0.0)
+    }
+    for k in 0..c.count.to_u64() {
+        let p = points[c.first.to_u64() + k]
+        let is_point = std.simd.f32x4.select(p.gap < std.simd.f32x4.splat(NO_POINT), one, zero).to_array()
+        let at_end = std.simd.f32x4.select(p.impulse > zero, one, std.simd.f32x4.select(p.now < zero, one, zero))
+        // It has touched if it was pushed at any time, or if the two overlap before or after.
+        let felt = std.simd.f32x4.select(p.total > zero, one, std.simd.f32x4.select(p.gap < zero, one, at_end))
+        // From the centre of A to the middle between the surfaces, or from that of B when A is a plane.
+        let far = round + std.simd.f32x4.splat(0.5) * p.gap
+        let arm = core_arms(c, p).add(c.normal.scale(far))
+        let (x, y, z) = (sound_wide(arm.x).to_array(), sound_wide(arm.y).to_array(), sound_wide(arm.z).to_array())
+        let (impulse, total) = (sound_wide(p.impulse).to_array(), sound_wide(p.total).to_array())
+        let (touches, stays) = (felt.to_array(), at_end.to_array())
+        for l in 0..4u64 {
+            if c.contact[l] == NONE || is_point[l] == 0.0 {
+                continue
+            }
+            out[l].points |= 1u32 << k.to_u32()
+            out[l].impulse[k] = impulse[l]
+            if touches[l] > 0.0 {
+                out[l].result.arms = out[l].result.arms.add(V3 { x: x[l], y: y[l], z: z[l] }.double())
+                out[l].result.touches += 1.0
+                out[l].result.impulse += total[l].to_f64()
+                out[l].result.at_end = out[l].result.at_end || stays[l] > 0.0
+            }
+        }
+    }
+    for l in 0..4u64 {
+        if c.contact[l] != NONE {
+            outcomes.push(out[l])
+        }
+    }
+}
+
+/// From the centre of A to the core of A at a point, or from that of B when A is a plane.
+@inline(always)
+fn core_arms(c: ContactBlock, p: BlockPoint) -> Wide3 {
+    c.normal.cross(p.turn_a).add(c.normal.scale(p.along_a))
+}
+
+/// Zero in the lanes with a number that cannot be calculated with.
+@inline(always)
+priv fn sound_wide(x: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0)
+    std.simd.f32x4.select(x - x >= zero, x, zero)
+}
+
+/// Goes through all stages on this thread.
+priv fn run_stages(mut z: Solver) {
+    for stage in z.stages {
+        match stage.chore {
+            .Force => apply_forces(mut z.bodies, z.setup.drives)
+            .Move => move_bodies(mut z.bodies, z.setup.h.to_f32())
+            _ => {
+                for i in stage.first..stage.end {
+                    do_chore(stage.chore, z.setup, mut z.chunks[z.order[i].to_u64()], Listed {}, mut z.bodies)
+                }
+            }
+        }
+    }
+}

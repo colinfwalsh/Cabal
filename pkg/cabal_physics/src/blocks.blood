@@ -4,9 +4,9 @@
 // Copyright (c) 2026 Erin Catto, MIT License. THIRD_PARTY_NOTICES.md has the full text.
 //
 // A block holds four contacts of one color. No two contacts of a color push the same body, so the four can be
-// solved together, and blocks of one color in any order: every pass below works on a range of blocks and gives
-// the same bits however a color is divided into ranges. A contact also gets the same result whichever others
-// share its block, so piles that don't touch have no effect on each other.
+// solved together, and blocks of one color in any order: every pass below gives the same bits however a color
+// is divided into lists. A contact also gets the same result whichever others share its block, so piles that
+// don't touch have no effect on each other.
 namespace cabal_physics
 
 /// What the solver changes of a body, 64 bytes. Velocities are in world space, the rest is the way that the
@@ -48,12 +48,12 @@ priv fn soften(hertz: f64, damping: f64, h: f64) -> Softness {
 /// Four contacts. Unused lanes have no mass.
 @derive(Copy)
 struct ContactBlock {
-    /// Places of the bodies in `Solver.bodies`.
+    /// Places of the bodies in the list that the passes get.
     a: [u32; 4]
     b: [u32; 4]
     /// The contacts in `PhysicsWorld.contacts`, or `NONE`.
     contact: [u32; 4]
-    /// The points in `Solver.points`: every lane has one in each.
+    /// The points in `Chunk.points`: every lane has one in each.
     first: u32
     count: u32
     /// One bit per lane whose body can be pushed: A in the lower four, B in the upper four.
@@ -107,8 +107,9 @@ struct BlockPoint {
     /// The part of the lever arm along the normal.
     along_a: simd<f32, 4>
     along_b: simd<f32, 4>
-    /// Separation at the beginning of the step.
+    /// Separation at the beginning of the step, and since the bodies last moved.
     gap: simd<f32, 4>
+    now: simd<f32, 4>
     mass: simd<f32, 4>
     /// Speed along the normal at the beginning of the step, negative because the two come closer. 0 for no bounce.
     /// Speeds seen later don't count: they can come from pushing overlapping bodies apart.
@@ -129,26 +130,77 @@ struct WideMotion {
     w: Wide3
 }
 
-@inline(always)
-priv fn motion_of(bodies: Vec<HotBody>, at: [u32; 4]) -> WideMotion {
-    let a = bodies[at[0].to_u64()]
-    let b = bodies[at[1].to_u64()]
-    let c = bodies[at[2].to_u64()]
-    let d = bodies[at[3].to_u64()]
-    WideMotion { v: Wide3.of(a.v, b.v, c.v, d.v), w: Wide3.of(a.w, b.w, c.w, d.w) }
+/// How four bodies have moved and turned since the step began.
+@derive(Copy)
+struct WidePose {
+    dp: Wide3
+    dq: Wide3
+    dq_w: simd<f32, 4>
 }
 
-/// Writes the velocities back. Bodies that can't be pushed are left alone, because blocks share them.
-@inline(always)
-priv fn store_motion(mut bodies: Vec<HotBody>, at: [u32; 4], pushes: u32, m: WideMotion) {
-    let (vx, vy, vz) = (m.v.x.to_array(), m.v.y.to_array(), m.v.z.to_array())
-    let (wx, wy, wz) = (m.w.x.to_array(), m.w.y.to_array(), m.w.z.to_array())
-    for l in 0..4u64 {
-        if (pushes >> l.to_u32() & 1) != 0 {
-            let i = at[l].to_u64()
-            bodies[i].v = V3 { x: vx[l], y: vy[l], z: vz[l] }
-            bodies[i].w = V3 { x: wx[l], y: wy[l], z: wz[l] }
+/// Where the passes find the bodies. One thread has them in the list `bodies`. Several threads share a store that
+/// has them itself; they pass an empty list.
+trait BodyStore {
+    fn motion(store: Self, bodies: [HotBody], at: [u32; 4]) -> WideMotion;
+    /// Writes velocities back, only for the lanes in `pushes`: blocks share the bodies that can't be pushed.
+    fn put_motion(store: Self, mut bodies: [HotBody], at: [u32; 4], pushes: u32, m: WideMotion);
+    fn pose(store: Self, bodies: [HotBody], at: [u32; 4]) -> WidePose;
+    fn body(store: Self, bodies: [HotBody], at: u32) -> HotBody;
+    /// Writes the velocities of one body back.
+    fn put_speed(store: Self, mut bodies: [HotBody], at: u32, body: HotBody);
+}
+
+/// The bodies are in the list.
+@derive(Copy)
+struct Listed {}
+
+impl BodyStore for Listed {
+    @inline(always)
+    fn motion(store: Listed, bodies: [HotBody], at: [u32; 4]) -> WideMotion {
+        let a = bodies[at[0].to_u64()]
+        let b = bodies[at[1].to_u64()]
+        let c = bodies[at[2].to_u64()]
+        let d = bodies[at[3].to_u64()]
+        WideMotion { v: Wide3.of(a.v, b.v, c.v, d.v), w: Wide3.of(a.w, b.w, c.w, d.w) }
+    }
+
+    @inline(always)
+    fn put_motion(store: Listed, mut bodies: [HotBody], at: [u32; 4], pushes: u32, m: WideMotion) {
+        let (vx, vy, vz) = (m.v.x.to_array(), m.v.y.to_array(), m.v.z.to_array())
+        let (wx, wy, wz) = (m.w.x.to_array(), m.w.y.to_array(), m.w.z.to_array())
+        for l in 0..4u64 {
+            if (pushes >> l.to_u32() & 1) != 0 {
+                let i = at[l].to_u64()
+                bodies[i].v = V3 { x: vx[l], y: vy[l], z: vz[l] }
+                bodies[i].w = V3 { x: wx[l], y: wy[l], z: wz[l] }
+            }
         }
+    }
+
+    @inline(always)
+    fn pose(store: Listed, bodies: [HotBody], at: [u32; 4]) -> WidePose {
+        let a = bodies[at[0].to_u64()]
+        let b = bodies[at[1].to_u64()]
+        let c = bodies[at[2].to_u64()]
+        let d = bodies[at[3].to_u64()]
+        WidePose {
+            dp: Wide3.of(a.dp, b.dp, c.dp, d.dp),
+            dq: Wide3 {
+                x: wide_of(a.dq.x, b.dq.x, c.dq.x, d.dq.x),
+                y: wide_of(a.dq.y, b.dq.y, c.dq.y, d.dq.y),
+                z: wide_of(a.dq.z, b.dq.z, c.dq.z, d.dq.z),
+            },
+            dq_w: wide_of(a.dq.w, b.dq.w, c.dq.w, d.dq.w),
+        }
+    }
+
+    @inline(always)
+    fn body(store: Listed, bodies: [HotBody], at: u32) -> HotBody { bodies[at.to_u64()] }
+
+    @inline(always)
+    fn put_speed(store: Listed, mut bodies: [HotBody], at: u32, body: HotBody) {
+        bodies[at.to_u64()].v = body.v
+        bodies[at.to_u64()].w = body.w
     }
 }
 
@@ -162,22 +214,13 @@ struct WideWay {
 }
 
 @inline(always)
-priv fn way_of(bodies: Vec<HotBody>, at: [u32; 4], n: Wide3) -> WideWay {
-    let a = bodies[at[0].to_u64()]
-    let b = bodies[at[1].to_u64()]
-    let c = bodies[at[2].to_u64()]
-    let d = bodies[at[3].to_u64()]
-    let u = Wide3 {
-        x: wide_of(a.dq.x, b.dq.x, c.dq.x, d.dq.x),
-        y: wide_of(a.dq.y, b.dq.y, c.dq.y, d.dq.y),
-        z: wide_of(a.dq.z, b.dq.z, c.dq.z, d.dq.z),
-    }
-    let r = wide_of(a.dq.w, b.dq.w, c.dq.w, d.dq.w)
+priv fn way_of(pose: WidePose, n: Wide3) -> WideWay {
+    let u = pose.dq
     let two = wide(2.0f32)
     let un = u.dot(n)
     WideWay {
-        way: Wide3.of(a.dp, b.dp, c.dp, d.dp).dot(n),
-        turn: u.scale(r).add(u.cross(n).scale(un)).scale(two),
+        way: pose.dp.dot(n),
+        turn: u.scale(pose.dq_w).add(u.cross(n).scale(un)).scale(two),
         stretch: two * (un * un - u.dot(u)),
     }
 }
@@ -189,7 +232,7 @@ priv fn leaving(p: BlockPoint, n: Wide3, a: WideMotion, b: WideMotion) -> simd<f
 }
 
 /// The energy that stopping the points takes from the bodies, if nothing else holds or pushes them.
-fn energy_alone(points: Vec<BlockPoint>, first: u64, count: u64, inv_m: simd<f32, 4>, speeds: [simd<f32, 4>; 4]) -> simd<f32, 4> {
+fn energy_alone(points: [BlockPoint], first: u64, count: u64, inv_m: simd<f32, 4>, speeds: [simd<f32, 4>; 4]) -> simd<f32, 4> {
     let zero = wide(0.0f32)
     let speed = speeds
     let sums = [zero; 4]
@@ -224,22 +267,24 @@ priv fn separation_now(p: BlockPoint, a: WideWay, b: WideWay) -> simd<f32, 4> {
 }
 
 /// Applies the impulses that held the contacts in the part before.
-fn warm_start_blocks(
-    mut blocks: Vec<ContactBlock>,
-    from: u64,
-    to: u64,
-    points: Vec<BlockPoint>,
-    mut bodies: Vec<HotBody>,
+fn warm_start_blocks<S: BodyStore>(
+    mut blocks: [ContactBlock],
+    points: [BlockPoint],
+    store: S,
+    mut bodies: [HotBody],
 ) {
-    for i in from..to {
-        warm_start_block(mut blocks[i], points, mut bodies)
+    for i in 0..blocks.len() {
+        warm_start_block(mut blocks[i], points, store, mut bodies)
     }
 }
 
-@inline(always)
-priv fn warm_start_block(mut c: ContactBlock, points: Vec<BlockPoint>, mut bodies: Vec<HotBody>) {
-    let a = motion_of(bodies, c.a)
-    let b = motion_of(bodies, c.b)
+// The functions for one block are never inlined. The compiler copies small helpers of other files into a
+// unit of code only up to a limit, and what else is in the unit is chance. As functions of their own they
+// get their helpers. Inlined into the loops, the wall of B9 took 25 % longer with two threads.
+@inline(never)
+priv fn warm_start_block<S: BodyStore>(mut c: ContactBlock, points: [BlockPoint], store: S, mut bodies: [HotBody]) {
+    let a = store.motion(bodies, c.a)
+    let b = store.motion(bodies, c.b)
     let slip = c.t1.scale(c.slip1).add(c.t2.scale(c.slip2))
     let around = c.normal.scale(c.twist)
     a.w = a.w.sub(c.inertia_a.mul(c.grip_a.cross(slip).add(around)))
@@ -265,37 +310,35 @@ priv fn warm_start_block(mut c: ContactBlock, points: Vec<BlockPoint>, mut bodie
             c.taken = c.taken - wide(0.5f32) * p.impulse * speeds
         }
     }
-    store_motion(mut bodies, c.a, c.pushes, a)
-    store_motion(mut bodies, c.b, c.pushes >> 4, b)
+    store.put_motion(mut bodies, c.a, c.pushes, a)
+    store.put_motion(mut bodies, c.b, c.pushes >> 4, b)
 }
 
 /// Keeps bodies apart. Overlap pushes them apart like a soft spring, at `MAX_PUSH_SPEED` at most.
-fn push_blocks(
-    mut blocks: Vec<ContactBlock>,
-    from: u64,
-    to: u64,
-    mut points: Vec<BlockPoint>,
-    mut bodies: Vec<HotBody>,
+fn push_blocks<S: BodyStore>(
+    mut blocks: [ContactBlock],
+    mut points: [BlockPoint],
+    store: S,
+    mut bodies: [HotBody],
     inv_h: f32,
     backwards: bool,
 ) {
-    for i in from..to {
-        push_block(mut blocks[i], mut points, mut bodies, inv_h, backwards)
+    for i in 0..blocks.len() {
+        push_block(mut blocks[i], mut points, store, mut bodies, inv_h, backwards)
     }
 }
 
-@inline(always)
-priv fn push_block(
+@inline(never)
+priv fn push_block<S: BodyStore>(
     mut c: ContactBlock,
-    mut points: Vec<BlockPoint>,
-    mut bodies: Vec<HotBody>,
+    mut points: [BlockPoint],
+    store: S,
+    mut bodies: [HotBody],
     inv_h: f32,
     backwards: bool,
 ) {
-    let a = motion_of(bodies, c.a)
-    let b = motion_of(bodies, c.b)
-    let way_a = way_of(bodies, c.a, c.normal)
-    let way_b = way_of(bodies, c.b, c.normal)
+    let a = store.motion(bodies, c.a)
+    let b = store.motion(bodies, c.b)
     let zero = wide(0.0f32)
     let one = wide(1.0f32)
     let fastest = wide(-MAX_PUSH_SPEED)
@@ -303,7 +346,7 @@ priv fn push_block(
     for n in 0..c.count {
         let k = (c.first + (if backwards { c.count - 1 - n } else { n })).to_u64()
         let p = points[k]
-        let s = separation_now(p, way_a, way_b)
+        let s = p.now
         let apart = s > zero
         // A gap may close within this part, but no further.
         let bias = std.simd.f32x4.select(apart, s * per_part, wide_max(c.share * c.rate * s, fastest))
@@ -321,36 +364,53 @@ priv fn push_block(
         a.w = a.w.sub(p.spin_a.scale(j))
         b.w = b.w.add(p.spin_b.scale(j))
     }
-    store_motion(mut bodies, c.a, c.pushes, a)
-    store_motion(mut bodies, c.b, c.pushes >> 4, b)
+    store.put_motion(mut bodies, c.a, c.pushes, a)
+    store.put_motion(mut bodies, c.b, c.pushes >> 4, b)
 }
 
 /// Takes the speed that pushing apart has added out of the bodies again, and applies friction.
-fn relax_blocks(
-    mut blocks: Vec<ContactBlock>,
-    from: u64,
-    to: u64,
-    mut points: Vec<BlockPoint>,
-    mut bodies: Vec<HotBody>,
+fn relax_blocks<S: BodyStore>(
+    mut blocks: [ContactBlock],
+    mut points: [BlockPoint],
+    store: S,
+    mut bodies: [HotBody],
     inv_h: f32,
     round: u32,
 ) {
-    for i in from..to {
+    if round == 0 {
+        for i in 0..blocks.len() {
+            measure_block(mut blocks[i], mut points, store, bodies)
+        }
+    }
+    for i in 0..blocks.len() {
         let most = blocks[i].most_rounds
         if most == RELAX_ROUNDS && round < most {
-            relax_block(mut blocks[i], mut points, mut bodies, inv_h, round, false)
+            relax_block(mut blocks[i], mut points, store, mut bodies, inv_h, round, false)
         } else if round < most {
-            relax_block(mut blocks[i], mut points, mut bodies, inv_h, round, true)
+            relax_block(mut blocks[i], mut points, store, mut bodies, inv_h, round, true)
         }
     }
 }
 
+/// Works out how far apart the points are now that the bodies have moved.
+@inline(never)
+priv fn measure_block<S: BodyStore>(mut c: ContactBlock, mut points: [BlockPoint], store: S, bodies: [HotBody]) {
+    let way_a = way_of(store.pose(bodies, c.a), c.normal)
+    let way_b = way_of(store.pose(bodies, c.b), c.normal)
+    for k in c.first.to_u64()..(c.first + c.count).to_u64() {
+        let s = separation_now(points[k], way_a, way_b)
+        points[k].now = s
+        c.least = wide_min(c.least, s)
+    }
+}
+
 /// If the contacts are `uneven`, some need more rounds than others. Those that are done keep everything as it is.
-@inline(always)
-priv fn relax_block(
+@inline(never)
+priv fn relax_block<S: BodyStore>(
     mut c: ContactBlock,
-    mut points: Vec<BlockPoint>,
-    mut bodies: Vec<HotBody>,
+    mut points: [BlockPoint],
+    store: S,
+    mut bodies: [HotBody],
     inv_h: f32,
     round: u32,
     uneven: bool,
@@ -360,21 +420,16 @@ priv fn relax_block(
     let left = if uneven { lanes_left(c.rounds, round) } else { 15u32 }
     let active = lanes_mask(left)
     let ends = if uneven { lanes_mask(left & ~lanes_left(c.rounds, round + 1)) } else { active }
-    let a = motion_of(bodies, c.a)
-    let b = motion_of(bodies, c.b)
-    let way_a = way_of(bodies, c.a, c.normal)
-    let way_b = way_of(bodies, c.b, c.normal)
+    let a = store.motion(bodies, c.a)
+    let b = store.motion(bodies, c.b)
     let zero = wide(0.0f32)
     let per_part = wide(inv_h)
-    let least = c.least
     let sum = zero
     let sum_twist = zero
     for n in 0..c.count {
         let k = (c.first + (if backwards { c.count - 1 - n } else { n })).to_u64()
         let p = points[k]
-        let s = separation_now(p, way_a, way_b)
-        least = wide_min(least, s)
-        let bias = wide_max(s, zero) * per_part
+        let bias = wide_max(p.now, zero) * per_part
         let vn = leaving(p, c.normal, a, b)
         let next = wide_max(p.impulse - p.mass * (vn + bias), zero)
         if uneven {
@@ -395,7 +450,6 @@ priv fn relax_block(
         a.w = a.w.sub(p.spin_a.scale(j))
         b.w = b.w.add(p.spin_b.scale(j))
     }
-    c.least = least
 
     // Turning on the spot.
     let most_twist = c.friction * sum_twist
@@ -421,8 +475,8 @@ priv fn relax_block(
     b.v = b.v.add(slip.scale(c.inv_mb))
     a.w = a.w.sub(c.inertia_a.mul(c.grip_a.cross(slip)))
     b.w = b.w.add(c.inertia_b.mul(c.grip_b.cross(slip)))
-    store_motion(mut bodies, c.a, c.pushes, a)
-    store_motion(mut bodies, c.b, c.pushes >> 4, b)
+    store.put_motion(mut bodies, c.a, c.pushes, a)
+    store.put_motion(mut bodies, c.b, c.pushes >> 4, b)
 }
 
 /// The friction impulses along `t1` and `t2` that stop the sliding, together at most `most`, if `slip1` and
@@ -474,24 +528,23 @@ priv fn lanes_mask(bits: u32) -> simd<bool, 4> {
 /// never more than the square of it of the energy that it has taken, so that a bounce adds none. Of that energy
 /// only as much counts as the two bodies brought along: the rest comes from pushing other bodies apart.
 /// Friction goes with these impulses as with all others.
-fn bounce_blocks(
-    mut blocks: Vec<ContactBlock>,
-    from: u64,
-    to: u64,
-    mut points: Vec<BlockPoint>,
-    mut bodies: Vec<HotBody>,
+fn bounce_blocks<S: BodyStore>(
+    mut blocks: [ContactBlock],
+    mut points: [BlockPoint],
+    store: S,
+    mut bodies: [HotBody],
 ) {
-    for i in from..to {
+    for i in 0..blocks.len() {
         if blocks[i].bounces {
-            bounce_block(mut blocks[i], mut points, mut bodies)
+            bounce_block(mut blocks[i], mut points, store, mut bodies)
         }
     }
 }
 
-@inline(always)
-priv fn bounce_block(mut c: ContactBlock, mut points: Vec<BlockPoint>, mut bodies: Vec<HotBody>) {
-    let a = motion_of(bodies, c.a)
-    let b = motion_of(bodies, c.b)
+@inline(never)
+priv fn bounce_block<S: BodyStore>(mut c: ContactBlock, mut points: [BlockPoint], store: S, mut bodies: [HotBody]) {
+    let a = store.motion(bodies, c.a)
+    let b = store.motion(bodies, c.b)
     let zero = wide(0.0f32)
     let two = wide(2.0f32)
     let part = c.restitution * c.restitution
@@ -531,6 +584,6 @@ priv fn bounce_block(mut c: ContactBlock, mut points: Vec<BlockPoint>, mut bodie
     b.v = b.v.add(slip.scale(c.inv_mb))
     a.w = a.w.sub(c.inertia_a.mul(c.grip_a.cross(slip)))
     b.w = b.w.add(c.inertia_b.mul(c.grip_b.cross(slip)))
-    store_motion(mut bodies, c.a, c.pushes, a)
-    store_motion(mut bodies, c.b, c.pushes >> 4, b)
+    store.put_motion(mut bodies, c.a, c.pushes, a)
+    store.put_motion(mut bodies, c.b, c.pushes >> 4, b)
 }

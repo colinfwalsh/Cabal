@@ -11,10 +11,10 @@ python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json 
 
 The mill holds 980,808 voxels of 10 cm and weighs 1,497 t. It carries itself with a reserve of 140 %: the joint with the most load, a timber beam, carries 41.5 % of what it could.
 
-What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 36 tries it lay still after 14 to 36 seconds, half of them within 25. The same tick always gives the same collapse.
+What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 32 tries it lay still after 14 to 34 seconds, half of them within 22. The same tick always gives the same collapse.
 
 - Both sides go the same way. The last charge goes off after 2.5 seconds. Two seconds later the building has come apart inside, though it still looks nearly whole from outside: the walls stand as large pieces on one another, like blocks without mortar. Then the tower sinks into the building and tears walls down as it goes.
-- What is left differs as much from tick to tick as from side to side. Often one or two walls stay up for three or four storeys. In 2 of 32 tries most of the mill stayed up, with the tower on top of its own rubble.
+- What is left differs as much from tick to tick as from side to side. Often one or two walls stay up for three or four storeys. In 9 of 32 tries most of the mill stayed up for good: cracked through everywhere, but with its walls, roof and tower still stacked on one another.
 - A loose piece breaks from a blow, not from what it carries. So a strip of roof can stick out over the gap, and thin plates of timber stand on edge.
 - Dust hangs where something broke, and chips lie about for a while. What you hear are the charges, what breaks, and what lands.
 

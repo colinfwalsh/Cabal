@@ -1,0 +1,227 @@
+// Bodies that several threads change at the same time.
+//
+// Two chunks of a color never change the same body, but only the colors say so and the compiler cannot know.
+// So the numbers of a body are kept in atomic words. The gate between two stages makes what one thread wrote
+// visible to all others.
+//
+// The functions are flat, without helpers around the atomics, because the compiler doesn't inline those. Words go
+// to and from vectors through a few bytes that never reach memory: the compiler turns that into one move for two
+// numbers, where taking the words apart would need a move for each.
+namespace cabal_physics
+
+/// The numbers of a `HotBody`, two in each word, without the flags.
+struct SharedBody {
+    /// v.x v.y
+    a: std.sync.Atomic<u64>
+    /// v.z w.x
+    b: std.sync.Atomic<u64>
+    /// w.y w.z
+    c: std.sync.Atomic<u64>
+    /// dp.x dp.y
+    d: std.sync.Atomic<u64>
+    /// dp.z dq.x
+    e: std.sync.Atomic<u64>
+    /// dq.y dq.z
+    f: std.sync.Atomic<u64>
+    /// dq.w inv_m
+    g: std.sync.Atomic<u64>
+    /// `IS_BOUND` and others.
+    h: std.sync.Atomic<u64>
+}
+
+@inline(always)
+priv fn low(bits: u64) -> f32 { f32.from_bits((bits & 0xffff_ffff).to_u32()) }
+
+@inline(always)
+priv fn high(bits: u64) -> f32 { f32.from_bits((bits >> 32).to_u32()) }
+
+@inline(always)
+priv fn pair(x: f32, y: f32) -> u64 { x.to_bits().to_u64() | (y.to_bits().to_u64() << 32) }
+
+/// Two words as four numbers.
+@inline(always)
+priv fn numbers(a: u64, b: u64) -> simd<f32, 4> {
+    let bytes: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut bytes, 0, a)
+    std.bytes.store_u64_le_slice(mut bytes, 8, b)
+    std.simd.f32x4.load(bytes, 0)
+}
+
+/// Four numbers as two words.
+@inline(always)
+priv fn words(v: simd<f32, 4>) -> (u64, u64) {
+    let bytes: [u8; 16] = [0; 16]
+    std.simd.f32x4.store(v, mut bytes, 0)
+    (std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8))
+}
+
+/// The lower numbers of four words.
+@inline(always)
+priv fn lows(p: simd<f32, 4>, q: simd<f32, 4>) -> simd<f32, 4> {
+    wide_of(
+        std.simd.f32x4.lane(p, 0),
+        std.simd.f32x4.lane(p, 2),
+        std.simd.f32x4.lane(q, 0),
+        std.simd.f32x4.lane(q, 2),
+    )
+}
+
+/// The upper numbers of four words.
+@inline(always)
+priv fn highs(p: simd<f32, 4>, q: simd<f32, 4>) -> simd<f32, 4> {
+    wide_of(
+        std.simd.f32x4.lane(p, 1),
+        std.simd.f32x4.lane(p, 3),
+        std.simd.f32x4.lane(q, 1),
+        std.simd.f32x4.lane(q, 3),
+    )
+}
+
+/// Four words, each with a number of `x` below one of `y`.
+@inline(always)
+priv fn pairs_of(x: simd<f32, 4>, y: simd<f32, 4>) -> [u64; 4] {
+    let (x, y) = (x.to_array(), y.to_array())
+    let (a, b) = words(wide_of(x[0], y[0], x[1], y[1]))
+    let (c, d) = words(wide_of(x[2], y[2], x[3], y[3]))
+    [a, b, c, d]
+}
+
+fn share_bodies(bodies: [HotBody]) -> Vec<SharedBody> {
+    let shared: Vec<SharedBody> = Vec.with_capacity(bodies.len())
+    for i in 0..bodies.len() {
+        let body = bodies[i]
+        shared.push(SharedBody {
+            a: std.sync.Atomic.new(pair(body.v.x, body.v.y)),
+            b: std.sync.Atomic.new(pair(body.v.z, body.w.x)),
+            c: std.sync.Atomic.new(pair(body.w.y, body.w.z)),
+            d: std.sync.Atomic.new(pair(body.dp.x, body.dp.y)),
+            e: std.sync.Atomic.new(pair(body.dp.z, body.dq.x)),
+            f: std.sync.Atomic.new(pair(body.dq.y, body.dq.z)),
+            g: std.sync.Atomic.new(pair(body.dq.w, body.inv_m)),
+            h: std.sync.Atomic.new(body.flags.to_u64()),
+        })
+    }
+    shared
+}
+
+/// Copies as many bodies as `bodies` holds, from place `first` on, with their flags.
+fn fetch_range(shared: [SharedBody], first: u64, mut bodies: [HotBody]) {
+    for i in 0..bodies.len() {
+        let from = first + i
+        let a = shared[from].a.load(std.sync.Ordering.Relaxed)
+        let b = shared[from].b.load(std.sync.Ordering.Relaxed)
+        let c = shared[from].c.load(std.sync.Ordering.Relaxed)
+        let d = shared[from].d.load(std.sync.Ordering.Relaxed)
+        let e = shared[from].e.load(std.sync.Ordering.Relaxed)
+        let f = shared[from].f.load(std.sync.Ordering.Relaxed)
+        let g = shared[from].g.load(std.sync.Ordering.Relaxed)
+        bodies[i] = HotBody {
+            v: V3 { x: low(a), y: high(a), z: low(b) },
+            w: V3 { x: high(b), y: low(c), z: high(c) },
+            dp: V3 { x: low(d), y: high(d), z: low(e) },
+            dq: Q4 { x: high(e), y: low(f), z: high(f), w: low(g) },
+            inv_m: high(g),
+            flags: shared[from].h.load(std.sync.Ordering.Relaxed).to_u32(),
+        }
+    }
+}
+
+/// Puts all that forces and time change back, from place `first` on.
+fn put_range(shared: [SharedBody], first: u64, bodies: [HotBody]) {
+    for i in 0..bodies.len() {
+        let to = first + i
+        let body = bodies[i]
+        shared[to].a.store(pair(body.v.x, body.v.y), std.sync.Ordering.Relaxed)
+        shared[to].b.store(pair(body.v.z, body.w.x), std.sync.Ordering.Relaxed)
+        shared[to].c.store(pair(body.w.y, body.w.z), std.sync.Ordering.Relaxed)
+        shared[to].d.store(pair(body.dp.x, body.dp.y), std.sync.Ordering.Relaxed)
+        shared[to].e.store(pair(body.dp.z, body.dq.x), std.sync.Ordering.Relaxed)
+        shared[to].f.store(pair(body.dq.y, body.dq.z), std.sync.Ordering.Relaxed)
+        shared[to].g.store(pair(body.dq.w, body.inv_m), std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Copies everything back to where [[share_bodies]] had it from.
+fn take_bodies_back(shared: [SharedBody], mut bodies: [HotBody]) {
+    fetch_range(shared, 0, mut bodies)
+}
+
+/// The bodies are in a list that several threads share.
+struct Shared { list: [SharedBody] }
+
+impl BodyStore for Shared {
+    @inline(always)
+    fn motion(store: Shared, bodies: [HotBody], at: [u32; 4]) -> WideMotion {
+        let (i, j, k, l) = (at[0].to_u64(), at[1].to_u64(), at[2].to_u64(), at[3].to_u64())
+        let a0 = numbers(store.list[i].a.load(std.sync.Ordering.Relaxed), store.list[j].a.load(std.sync.Ordering.Relaxed))
+        let a1 = numbers(store.list[k].a.load(std.sync.Ordering.Relaxed), store.list[l].a.load(std.sync.Ordering.Relaxed))
+        let b0 = numbers(store.list[i].b.load(std.sync.Ordering.Relaxed), store.list[j].b.load(std.sync.Ordering.Relaxed))
+        let b1 = numbers(store.list[k].b.load(std.sync.Ordering.Relaxed), store.list[l].b.load(std.sync.Ordering.Relaxed))
+        let c0 = numbers(store.list[i].c.load(std.sync.Ordering.Relaxed), store.list[j].c.load(std.sync.Ordering.Relaxed))
+        let c1 = numbers(store.list[k].c.load(std.sync.Ordering.Relaxed), store.list[l].c.load(std.sync.Ordering.Relaxed))
+        WideMotion {
+            v: Wide3 { x: lows(a0, a1), y: highs(a0, a1), z: lows(b0, b1) },
+            w: Wide3 { x: highs(b0, b1), y: lows(c0, c1), z: highs(c0, c1) },
+        }
+    }
+
+    @inline(always)
+    fn put_motion(store: Shared, mut bodies: [HotBody], at: [u32; 4], pushes: u32, m: WideMotion) {
+        let a = pairs_of(m.v.x, m.v.y)
+        let b = pairs_of(m.v.z, m.w.x)
+        let c = pairs_of(m.w.y, m.w.z)
+        for l in 0..4u64 {
+            if (pushes >> l.to_u32() & 1) != 0 {
+                let i = at[l].to_u64()
+                store.list[i].a.store(a[l], std.sync.Ordering.Relaxed)
+                store.list[i].b.store(b[l], std.sync.Ordering.Relaxed)
+                store.list[i].c.store(c[l], std.sync.Ordering.Relaxed)
+            }
+        }
+    }
+
+    @inline(always)
+    fn pose(store: Shared, bodies: [HotBody], at: [u32; 4]) -> WidePose {
+        let (i, j, k, l) = (at[0].to_u64(), at[1].to_u64(), at[2].to_u64(), at[3].to_u64())
+        let d0 = numbers(store.list[i].d.load(std.sync.Ordering.Relaxed), store.list[j].d.load(std.sync.Ordering.Relaxed))
+        let d1 = numbers(store.list[k].d.load(std.sync.Ordering.Relaxed), store.list[l].d.load(std.sync.Ordering.Relaxed))
+        let e0 = numbers(store.list[i].e.load(std.sync.Ordering.Relaxed), store.list[j].e.load(std.sync.Ordering.Relaxed))
+        let e1 = numbers(store.list[k].e.load(std.sync.Ordering.Relaxed), store.list[l].e.load(std.sync.Ordering.Relaxed))
+        let f0 = numbers(store.list[i].f.load(std.sync.Ordering.Relaxed), store.list[j].f.load(std.sync.Ordering.Relaxed))
+        let f1 = numbers(store.list[k].f.load(std.sync.Ordering.Relaxed), store.list[l].f.load(std.sync.Ordering.Relaxed))
+        let g0 = numbers(store.list[i].g.load(std.sync.Ordering.Relaxed), store.list[j].g.load(std.sync.Ordering.Relaxed))
+        let g1 = numbers(store.list[k].g.load(std.sync.Ordering.Relaxed), store.list[l].g.load(std.sync.Ordering.Relaxed))
+        WidePose {
+            dp: Wide3 { x: lows(d0, d1), y: highs(d0, d1), z: lows(e0, e1) },
+            dq: Wide3 { x: highs(e0, e1), y: lows(f0, f1), z: highs(f0, f1) },
+            dq_w: lows(g0, g1),
+        }
+    }
+
+    @inline(always)
+    fn body(store: Shared, bodies: [HotBody], at: u32) -> HotBody {
+        let i = at.to_u64()
+        let a = store.list[i].a.load(std.sync.Ordering.Relaxed)
+        let b = store.list[i].b.load(std.sync.Ordering.Relaxed)
+        let c = store.list[i].c.load(std.sync.Ordering.Relaxed)
+        let d = store.list[i].d.load(std.sync.Ordering.Relaxed)
+        let e = store.list[i].e.load(std.sync.Ordering.Relaxed)
+        let f = store.list[i].f.load(std.sync.Ordering.Relaxed)
+        let g = store.list[i].g.load(std.sync.Ordering.Relaxed)
+        HotBody {
+            v: V3 { x: low(a), y: high(a), z: low(b) },
+            w: V3 { x: high(b), y: low(c), z: high(c) },
+            dp: V3 { x: low(d), y: high(d), z: low(e) },
+            dq: Q4 { x: high(e), y: low(f), z: high(f), w: low(g) },
+            inv_m: high(g),
+        }
+    }
+
+    @inline(always)
+    fn put_speed(store: Shared, mut bodies: [HotBody], at: u32, body: HotBody) {
+        let i = at.to_u64()
+        store.list[i].a.store(pair(body.v.x, body.v.y), std.sync.Ordering.Relaxed)
+        store.list[i].b.store(pair(body.v.z, body.w.x), std.sync.Ordering.Relaxed)
+        store.list[i].c.store(pair(body.w.y, body.w.z), std.sync.Ordering.Relaxed)
+    }
+}

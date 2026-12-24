@@ -22,7 +22,7 @@ scripts/check.sh                     # everything CI runs, about 5 minutes
 1. **A refused call changes nothing.** Check everything first, then write. No id is used up, no counter moves.
 2. **An error tells the caller what to do.** Name the parameter, what came, what would be right.
 3. **Every caller-controlled size has a limit,** a `MAX_` constant that `limit_docs` in `rpc_describe.blood` lists. Overflow, a bad index and a huge allocation end the process, so check before calculating.
-4. **The simulation is deterministic.** No clock, no thread, no unseeded random number, no iteration in hash order. If an intended change alters results, run `scripts/check_determinism.py build/cabal_cli --write` and say why in the changelog.
+4. **The simulation is deterministic.** No clock, no unseeded random number, no iteration in hash order. Threads only through `cabal_crew`: no result may depend on their number or timing, and block sizes never come from the number of cores. Test such code with `Crew.shuffled`. If an intended change alters results, run `scripts/check_determinism.py build/cabal_cli --write` and say why in the changelog.
 5. **New engine state** goes into `capture_state`, `restore_state` and the scene file. Otherwise undo and saving lose it.
 6. **A bug fix starts with a test that fails.**
 7. **Documents say what is true today.** Plans belong in `docs/ROADMAP.md`. Update `docs/STATUS.md` when you close a gap.
