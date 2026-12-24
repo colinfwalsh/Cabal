@@ -134,6 +134,10 @@ static uint64_t putText(NSString *text, uint8_t *out, size_t out_len) {
     return n;
 }
 
+id<MTLDevice> cabal_metal_opened(void) { return gpu ? gpu->device : nil; }
+
+uint64_t cabal_metal_failed(NSString *why) { return failWith(why); }
+
 uint64_t cabal_metal_gpu_error(uint8_t *out, size_t out_len) {
     return putText(lastError, out, out_len);
 }

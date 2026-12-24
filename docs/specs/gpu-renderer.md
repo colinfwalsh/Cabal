@@ -5,7 +5,7 @@
 ## Decisions
 
 1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. The light that walls hold back, bounced light and mirrored objects are missing on the GPU so far, so tests compare it with the software renderer's `IndirectLight.Open`.
-2. **A thin driver below, everything else in Blood.** Blood's `gpu` package defines the `Gpu` service but has no driver for real hardware. A new package `cabal_metal` holds one Objective-C file and the shaders. Scene preparation, sorting and culling stay in Blood. Blood allows native code only from a program's `main`, so the command line draws with the GPU and the engine and its servers never do.
+2. **A thin driver below, everything else in Blood.** What a frame does is flat data, a [list of passes](#a-frame-is-a-list), which Blood builds and checks. `cabal_metal` holds the driver, one Objective-C file that runs such a list with Metal 4, and the shaders. Blood allows native code only from a program's `main`, so the command line draws with the GPU and the engine and its servers never do.
 3. **The simulation never waits for the GPU and never reads from it.** Drawing can't change a result, so determinism is untouched.
 4. **`render.screenshot` always uses the software renderer.** It works on servers, and its pixels are the same everywhere. GPU pixels differ between devices, so they are compared with a tolerance and never hashed.
 
@@ -16,6 +16,30 @@
 3. **The player** (below).
 4. **Textures and transparency,** together with [models](models-and-animation.md).
 5. **Linux and browsers** through WebGPU. The shaders move to one source at that point.
+
+## A frame is a list
+
+`FrameList` (`frame_list.blood`) names the buffers and textures of a frame, what is uploaded, and its passes in order: draw, compute and copy, each with everything it reads and writes. No type of Metal appears in it, so another driver could run the same list.
+
+`plan_frame_list` (`frame_plan.blood`) refuses a list that can't be right and says which pass has to change: something is read that nobody wrote, an index or a size is out of range, a pass reads what it writes, a limit is passed. From a list that is right it works out who has to wait for whom, and which textures of the frame can share memory. `FrameRecorder` runs a list without a GPU and keeps what the buffers would hold. CI tests with it, and `render.plan` tells any agent what the frame of its game would be.
+
+`GpuDevice` (`cabal_metal`) runs a checked list and waits for it. It compares the slots of each pipeline with what the compiled shader really uses, keeps the time of each pass, and gives up after 10 seconds. Only one program at a time gets the GPU: the next one waits up to 15 seconds and then says so.
+
+## Tables that stay
+
+`GpuScene` (`gpu_scene.blood`) keeps meshes, materials and instances on the GPU. `show` compares a scene with what is there and sends the difference: an unchanged scene sends 0 bytes, a thing that moves sends its row of 128 bytes. Things that turn up twice, such as equal meshes and materials, are there once. Positions are split into two numbers of 32 bits, so that something 4,700 km from the middle of the world is still drawn in its place.
+
+Which things a view sees is decided on the GPU, for the camera and for each shadow map: one pass finds the visible instances in groups of 64, one counts them, one lists them, and the draws take their counts from that list.
+
+| Limit | |
+| --- | --- |
+| Instances | 1,000,000 |
+| Materials | 65,536 |
+| Meshes, and parts of them with a material of their own | 8,192 |
+| Lights | 32 |
+| Passes of a frame | 256 |
+
+What is beyond a limit is left out, and a warning in the picture's result says what.
 
 ## The player
 
@@ -44,11 +68,13 @@ So this renderer traces no rays. Whoever tries it again should do so on a Mac th
 
 ## Checks
 
-`CABAL_GPU=1 blood test pkg/cabal_metal` runs the first two on a Mac. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-23 on an M4 Max. The highlights of the software renderer have been corrected since then, which changes its pictures of these scenes by up to 0.7%; the GPU's highlights and these results are from before that:
+`CABAL_GPU=1 blood test pkg/cabal_metal` runs the first two on a Mac. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-24 on an M4 Max with macOS 27.3:
 
 | Check | Result |
 | --- | --- |
-| On ten test scenes the mean difference to the software picture is below 4%, and the entity ids agree on 99% of the pixels | at most 1.3% (textured walls; the others are below 0.3%), and all ids agree |
-| 1,000 objects with at least 96,000 triangles at 1920 × 1080 take less than 8 ms of GPU time | 1.4 to 4.0 ms. The test's scene has 1.1 million triangles, more than the check asks for. The time depends on the GPU's clock and on what other programs draw. Reading the picture back and preparing it take another 10 ms, which a window won't need in full |
-| A machine without a GPU answers with a clear error | written for Linux, not tested there |
+| Ten test scenes, two of them again 4,700 km from the middle of the world, against the software picture: mean difference below 0.4%, 1.5% for the scene full of fine textures, and the same entity on 99.8% of the pixels | at most 0.3%, and 1.2% for the textures. All ids agree |
+| 1,000 objects with 1.1 million triangles at 1920 × 1080 take less than 8 ms of GPU time | best 1.6 ms, median 1.8 ms of 11 frames; 4.7 and 4.8 ms in a second run. The time depends on the GPU's clock and on what other programs draw |
+| A machine without a GPU, or a program built without the headers of Metal 4, answers with a clear error | the second is tested, with `-DCABAL_NO_METAL4`. The first is written for Linux and not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
+
+After a change to the shaders or the driver, first run the test "a small picture" with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. In macOS 27.3 the second of these stops a program whose textures get other sizes from one frame to the next, with `unrecognized selector … enumerateBufferIndices`; `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` avoids it and keeps the other checks.
