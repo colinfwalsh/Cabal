@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 154 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 158 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 

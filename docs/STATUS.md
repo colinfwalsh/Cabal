@@ -6,7 +6,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 156 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 158 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1099 unit and property tests | every package |
+| 1164 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 395 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -87,20 +87,22 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a thir
 
 ### A game in a window
 
-`cabal play` runs a game for a person, on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
+`cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
 
 **No window has been opened on a display yet.** A test program ran out of time on 2026-12-24, and [the rules for the GPU](specs/gpu-renderer.md#checks) then allow no more runs until a person has looked. The cause was a build without `--release`, not the GPU.
 
 | Goal | Result |
 | --- | --- |
 | The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | not measured |
-| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The simulation alone took 3.8 ms, and 46 ms for the slowest 1% of the ticks, on a computer with a load of 26 |
+| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The simulation alone takes 2.5 ms, and 6.8 ms and more in the slowest 1% of the ticks |
 | From a key to the picture in at most 3 pictures | not measured |
 | First picture of the mill in under 1 s | not measured. Loading and the processor's part take 64 to 150 ms, without the GPU's pipelines |
 | Memory doesn't grow in 60 minutes of play | holds without drawing: the mill 67 to 72 MB, `orb_run` 59 to 61 MB. With drawing not measured |
 | Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not measured |
 
-Measured on an M4 Max without the GPU, 900 ticks with the charges in the west, the middle of five runs. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
+Measured on an M4 Max without the GPU, 900 ticks with the charges in the west, the middle of five runs, at a load of 13; one of the five had 16 ticks above 16.7 ms. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
+
+Sound costs a tick nothing that can be measured. The mill coming down at 60 ticks a second, 480 ticks, five runs each in turn, the middle run: with sound (muted) the slowest 1% of the ticks took 6.2 ms and more, without it 5.9 ms. No tick began late with sound, no sample was missing, and the state at the end was the same.
 
 
 ## Physics in detail
