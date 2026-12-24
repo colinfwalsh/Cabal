@@ -39,12 +39,18 @@ The first version meant for others. If you used an earlier state of the reposito
 - `net.receive_input` reports refused packets as errors.
 - World hashes start with their version, `w2:`, and are computed six to seven times faster. Every world has another hash than before; the worlds themselves are the same. A recording made before this is refused, with a message that says what to do.
 - Recordings also compare the physics state after every `sim.step` and `sim.expect` that ran a tick (format version 2).
+- **A new physics solver. Bodies move differently than before, so the results of every game with physics have changed, and recordings made before this don't play back.** It takes 4 small steps per tick instead of sweeping many times over one, and finds collisions once per tick. Large scenes run 4 to 14 times as fast, and sleeping bodies cost nothing: see [the numbers](docs/STATUS.md#time-per-tick). It follows the design of [Box3D](THIRD_PARTY_NOTICES.md).
+- `ccd` now means: this body also can't pass through *moving* bodies. Static ones hold every fast body, with or without `ccd`.
+- `cabal_physics.PhysicsConfig` lost `solver_iterations`, `position_iterations` and `cell_size`. `substeps` is what is left to set: more of them make chains and heavy stacks stiffer.
 - Navigation takes the rotation and offset of colliders into account.
 - Screenshots use metal/roughness shading with light from the sky, so all pixel hashes changed.
 
 ### Fixed
 
 - Recordings contained no calls.
+- Fast bodies went through thin static walls unless they had `ccd`.
+- A ball with restitution 1 rose above the height it was dropped from.
+- Tall stacks of boxes leaned to one side.
 - Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
 
