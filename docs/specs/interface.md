@@ -95,7 +95,7 @@ A bar takes the same in `value` and `max`, and needs no braces: `"value": "Playe
 - One rule can serve several buttons: give them a tag and write `"a": "tag:start"`.
 - **`focus: true`** is for buttons of a menu. The keys and the gamepad go to it as soon as it can be pressed, and the game doesn't get the arrow keys, Enter, Space, the cross, the left stick or A until the menu is gone. In a game that holds the mouse, it also sets the pointer free. Leave it away for buttons that are there while people play.
 - **The next button** for an arrow is the nearest whose middle lies in that direction. One in the same row or column comes first, and a step to the side counts three times. `ui.next_focus` tells it. It doesn't depend on the order in which elements were made.
-- No action loads the game anew or goes back in time. "Play again" is a rule that puts everything in its place, as in Orb Run. Behind Escape a person finds "Start again" in every game.
+- "Play again" is a rule with `go_back` to a moment that a rule on `start` has kept, or one that puts everything in its place, as in Orb Run. Behind Escape a person finds "Start again" in every game.
 - **Clips** can move `ui.x`, `ui.y`, `ui.width`, `ui.height`, `ui.opacity` and `ui.show`.
 
 ### In a play test

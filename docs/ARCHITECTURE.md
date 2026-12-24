@@ -120,6 +120,7 @@ Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engi
 | --- | --- | --- |
 | Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
 | Rewind (`sim.keep_states`, `sim.rewind`) | the whole engine state at every nth tick of the last 900, up to 256 MB | going back and playing on from there |
+| Moment (rule actions `keep_moment`, `go_back`) | the whole engine state, up to 8 with 32 MB each | a game that goes back in time by its own rules |
 | Scene (`scene.save`) | entities, rules, controls, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
 | Recording (`sim.start_recording`) | a start state and every accepted call, with the hashes of the world and of physics after each `sim.step`, `sim.expect` and `sim.rewind` | bug reports, regression tests |
 
@@ -132,6 +133,8 @@ The rules for stored states (`rewind.blood`):
 - `sim.rewind` is refused while a transaction is open, because undoing it would need the future back, and while another agent holds a lease, because it changes everything.
 - Undoing a transaction or a batch also puts the stored states back. Those it would need are held until it ends, which can take another 256 MB each; `sim.list_states` shows them as `undo_bytes`.
 - A recording holds `sim.keep_states` and `sim.rewind` like any other call, so playback goes back too. It uses its own stored states and leaves those of the session alone.
+
+Moments (`moments.blood`) belong to the game, unlike stored states: they are saved, hashed and undone with it. A rule only notes what it wants; `look_after_moments` does it when the tick is over. The numbers of events go on, as nothing is undone for whoever reads them. For `replay` the engine remembers the changes of inputs and the presses of buttons since the last moment.
 
 **A captured state holds voxels by a mark.** `capture_state` copies everything else, but of the voxels it only remembers the version, so it takes as long with 100 MB of them as with none. Whoever drops a state has to give the mark back, or the bricks stay for ever. Three things see to that:
 

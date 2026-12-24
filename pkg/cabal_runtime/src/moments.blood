@@ -1,0 +1,632 @@
+namespace cabal_runtime
+
+// Moments: a game that goes back in time by its own rules. `keep_moment` keeps the whole state under a name,
+// and `go_back` returns to it, on request with the inputs that led on from there. `sim.rewind` is the same for
+// whoever works on a game, and its stored states belong to the session. Moments belong to the game: they are
+// part of undo, of stored states and of the saved game.
+//
+// Both actions only leave a wish. It is carried out after the tick, when no rule is running any more.
+//
+// A state is large, so `Engine.moments` holds it once, and every `GameState` that remembers the moment counts
+// as one reference: that of the running game, and that of each captured state.
+
+/// Moments that a game remembers at the same time.
+pub const MAX_MOMENTS: u64 = 8
+/// What the state of one moment may take, without its voxels. Those count towards the room of all voxels.
+pub const MAX_MOMENT_BYTES: u64 = 33_554_432
+pub const MAX_MOMENT_NAME_BYTES: u64 = 64
+/// Changes of inputs and presses that are remembered for `replay`. A mouse that turns a head makes two in a tick.
+pub const MAX_REPLAY_INPUTS: u64 = 20_000
+/// Entities that one `go_back` lets keep their data.
+pub const MAX_CARRIED: u64 = 256
+
+/// What the running game knows of a moment. The state is in `Engine.moments` under `serial`.
+@derive(Eq, Show)
+struct Moment {
+    name: str
+    serial: u64
+    tick: u64
+    bytes: u64
+}
+
+/// One thing the player did: an input got a new value, or a button of the interface was pressed.
+@derive(Eq, Show, std.Json)
+pub struct InputChange {
+    /// The first tick that sees it.
+    pub tick: u64
+    @std.Json(omit_empty)
+    pub name: str = ""
+    pub value: f64 = 0.0
+    /// The entity of the button. Then `name` and `value` say nothing.
+    @std.Json(omit_empty)
+    pub press: Option<u64> = .None
+}
+
+/// What the player did from a moment to now.
+struct InputTrail {
+    /// The name of the moment: the last one that was kept or gone back to.
+    moment: str
+    /// Inputs held at the moment.
+    start: Map<str, f64>
+    changes: Vec<InputChange>
+    /// The inputs after all `changes`.
+    latest: Map<str, f64>
+    /// There were more than `MAX_REPLAY_INPUTS`.
+    full: bool = false
+}
+
+/// The trail is being played. Until it ends, rules see its inputs instead of the ones that are held.
+struct TrailReplay {
+    /// The first change that is still to come.
+    next: u64
+    /// The last tick that it covers.
+    until: u64
+    inputs: Map<str, f64>
+}
+
+@derive(Eq)
+struct MomentWish {
+    keep: Vec<str> = []
+    back: Option<BackWish> = .None
+}
+
+@derive(Eq)
+struct BackWish {
+    moment: str
+    carry: Vec<str>
+    replay: bool
+    /// The rule that asked, for the log.
+    by: str
+}
+
+struct MomentState {
+    list: Vec<Moment> = []
+    trail: Option<InputTrail> = .None
+    replay: Option<TrailReplay> = .None
+    /// Of the tick that runs. Always empty between two ticks.
+    wish: MomentWish = MomentWish {}
+}
+
+struct KeptMoment {
+    serial: u64
+    /// How many game states remember it.
+    held_by: u64
+    state: EngineState
+}
+
+struct MomentStore {
+    next_serial: u64 = 1
+    kept: Vec<KeptMoment> = []
+}
+
+// --- References ---
+
+priv fn kept_slot(store: MomentStore, serial: u64) -> Option<u64> {
+    for i in 0..store.kept.len() {
+        if store.kept[i].serial == serial {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// One more state remembers the moments in `list`.
+fn hold_moments(mut engine: Engine, list: Vec<Moment>) {
+    for m in list {
+        if kept_slot(engine.moments, m.serial) is .Some(i) {
+            engine.moments.kept[i].held_by += 1
+        }
+    }
+}
+
+/// A state that remembered the moments in `list` is gone.
+fn let_go_of_moments(mut engine: Engine, list: Vec<Moment>) {
+    for m in list {
+        let .Some(i) = kept_slot(engine.moments, m.serial) else {
+            continue
+        }
+        engine.moments.kept[i].held_by -= 1
+        if engine.moments.kept[i].held_by > 0 {
+            continue
+        }
+        if (try engine.moments.kept.remove(i)) is .Ok(gone) {
+            // The state of a moment remembers no moments itself, so this ends here.
+            forget_state(mut engine, take_state(move gone.state))
+        }
+    }
+}
+
+/// Voxel marks of the moments that nobody remembers but the states whose moments are listed in `held`, with
+/// one entry for each reference.
+fn marks_of_moments(engine: Engine, held: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..engine.moments.kept.len() {
+        let serial = engine.moments.kept[i].serial
+        let count: u64 = 0
+        for h in held {
+            if h == serial { count += 1 }
+        }
+        if count == engine.moments.kept[i].held_by {
+            out.push(engine.moments.kept[i].state.voxels)
+        }
+    }
+    out
+}
+
+// --- The actions ---
+
+priv fn moment_name_problem(action: str, field: str, name: str) -> Option<str> {
+    if name.is_empty() {
+        return .Some("action ${action}: `${field}` is missing; name the moment, for example \"before the blast\"")
+    }
+    if name.len() > MAX_MOMENT_NAME_BYTES {
+        return .Some("action ${action}: `${field}` has ${name.len()} bytes; use a name of up to ${MAX_MOMENT_NAME_BYTES}")
+    }
+    .None
+}
+
+fn moment_problem(a: GameAction) -> Option<str> {
+    let name = a.moment ?? ""
+    if moment_name_problem(a.action, "moment", name) is .Some(problem) {
+        return .Some(problem)
+    }
+    let carry = a.carry ?? []
+    for who in carry {
+        if who == "self" || who == "other" {
+            return .Some("action ${a.action}: carry can't name ${who}, because the game goes back after the tick, when the rule has ended; use id:N, name:X or tag:X")
+        }
+        if selector_problem(who) is .Some(problem) {
+            return .Some("action ${a.action}: carry: ${problem}")
+        }
+    }
+    if carry.len() > MAX_CARRIED {
+        return .Some("action ${a.action}: carry names ${carry.len()} selectors; use up to ${MAX_CARRIED}")
+    }
+    .None
+}
+
+/// Notes what a rule wants. Returns what is wrong, if anything is.
+fn wish_for_moment(mut engine: Engine, a: GameAction, by: str) -> Option<str> {
+    let name = a.moment ?? ""
+    let known = engine.game.moments.list.any { m => m.name == name }
+    let wished = engine.game.moments.wish.keep.any { n => n == name }
+    if a.action == "keep_moment" {
+        if !known && !wished {
+            let new: u64 = 0
+            for n in engine.game.moments.wish.keep {
+                if !(engine.game.moments.list.any { m => m.name == n }) { new += 1 }
+            }
+            if engine.game.moments.list.len() + new >= MAX_MOMENTS {
+                return .Some("keep_moment: the game remembers ${MAX_MOMENTS} moments, which is the limit; use the name of one that isn't needed any more")
+            }
+        }
+        if !wished { engine.game.moments.wish.keep.push(name.clone()) }
+        return .None
+    }
+    if !known && !wished {
+        let names: Vec<str> = []
+        for m in engine.game.moments.list { names.push(m.name.clone()) }
+        let there = if names.is_empty() { "none was kept so far" } else { "there are: ${std.text.join(names, ", ")}" }
+        return .Some("go_back: no moment is called ${name}; ${there}. A rule keeps one with the action keep_moment")
+    }
+    let replay = a.replay ?? false
+    if replay {
+        // A moment that is kept in this very tick has nothing to replay, and that is all right.
+        if !wished && trail_problem(engine.game.moments, name) is .Some(problem) {
+            return .Some("go_back: ${problem}")
+        }
+    }
+    if engine.game.moments.wish.back is .Some(first) {
+        return .Some("go_back: ${first.by} already goes back to ${first.moment} in this tick; only the first one counts")
+    }
+    engine.game.moments.wish.back = .Some(BackWish { moment: name.clone(), carry: a.carry.clone() ?? [], replay, by: by.clone() })
+    .None
+}
+
+/// Why the inputs since the moment `name` can't be replayed.
+priv fn trail_problem(m: MomentState, name: str) -> Option<str> {
+    let (of, full) = match m.trail {
+        .Some(t) => (t.moment.clone(), t.full),
+        .None => ("", false),
+    }
+    if of != name {
+        return .Some("the inputs since ${name} are not remembered, only those since ${of}, the last moment that was kept or gone back to; leave out `replay`")
+    }
+    if full {
+        return .Some("there were more than ${MAX_REPLAY_INPUTS} changes of inputs since ${name}, too many to replay; leave out `replay`, or keep the moment later")
+    }
+    .None
+}
+
+// --- Between the ticks ---
+
+priv fn InputTrail.add(mut trail: InputTrail, move change: InputChange) {
+    if trail.changes.len() >= MAX_REPLAY_INPUTS { trail.full = true }
+    if !trail.full { trail.changes.push(change) }
+}
+
+/// Before a tick. Follows what the player does since the last moment, or plays it again.
+fn follow_inputs(mut engine: Engine) {
+    if engine.game.moments.trail is .None {
+        return
+    }
+    let tick = engine.world.tick + 1
+    let .Some(trail) = std.mem.replace(mut engine.game.moments.trail, .None) else {
+        return
+    }
+    let playing = false
+    if std.mem.replace(mut engine.game.moments.replay, .None) is .Some(r) {
+        // What is held now waits in `r.inputs` until the tick is over.
+        let replay = r
+        let live = std.mem.replace(mut engine.game.inputs, replay.inputs)
+        engine.game.last_inputs = engine.game.inputs.clone()
+        // The buttons are those of the replay too. What the player presses meanwhile has no effect.
+        engine.game.ui.pressed = []
+        while replay.next < trail.changes.len() && trail.changes[replay.next].tick <= tick {
+            let c = trail.changes[replay.next]
+            if c.press is .Some(button) {
+                engine.game.ui.pressed.push(button)
+            } else {
+                let _ = engine.game.inputs.insert(c.name.clone(), c.value)
+            }
+            replay.next += 1
+        }
+        replay.inputs = live
+        engine.game.moments.replay = .Some(replay)
+        playing = true
+    }
+    if !playing {
+        // In the order of the names, because a map has none.
+        let names = engine.game.inputs.keys()
+        names.sort()
+        for name in names {
+            let value = engine.game.input(name)
+            if trail.latest.lookup(name) == .Some(value) {
+                continue
+            }
+            let _ = trail.latest.insert(name.clone(), value)
+            trail.add(InputChange { tick, name: name.clone(), value })
+        }
+        for button in engine.game.ui.pressed {
+            trail.add(InputChange { tick, press: .Some(button) })
+        }
+        if trail.full { trail.changes = [] }
+    }
+    engine.game.moments.trail = .Some(trail)
+}
+
+/// After a tick. Gives the player's inputs back if they were replaced, and does what rules wished for.
+fn look_after_moments(mut engine: Engine) {
+    if std.mem.replace(mut engine.game.moments.replay, .None) is .Some(r) {
+        let replay = r
+        let played = std.mem.replace(mut engine.game.inputs, replay.inputs)
+        // What the player holds by now is no key that they press on the next tick.
+        engine.game.last_inputs = engine.game.inputs.clone()
+        replay.inputs = played
+        if engine.world.tick < replay.until {
+            engine.game.moments.replay = .Some(replay)
+        } else {
+            engine.game.note(engine.world.tick, "moment", .None, .None, "the replay has ended")
+        }
+    }
+    let wish = std.mem.replace(mut engine.game.moments.wish, MomentWish {})
+    if !wish.keep.is_empty() {
+        keep_moments(mut engine, wish.keep)
+    }
+    if wish.back is .Some(back) {
+        go_back(mut engine, back)
+    }
+}
+
+/// Keeps the state of now under each of `names`.
+priv fn keep_moments(mut engine: Engine, names: Vec<str>) {
+    let tick = engine.world.tick
+    // Physics catches up first, as at the end of a `sim.step`.
+    sync_ecs_to_physics(mut engine)
+    // The state of a moment holds neither moments nor a trail. Those of now stay when the game goes back.
+    let mine = std.mem.replace(mut engine.game.moments, MomentState {})
+    let state = shelve_state(capture_state(mut engine))
+    engine.game.moments = mine
+    let bytes = state_size(state)
+    if bytes > MAX_MOMENT_BYTES {
+        forget_state(mut engine, take_state(move state))
+        engine.game.note_problem(tick, .None, "keep_moment: the state of this game takes more than ${MAX_MOMENT_BYTES} bytes, which is the limit for a moment; nothing was kept")
+        return
+    }
+    let serial = engine.moments.next_serial
+    engine.moments.next_serial += 1
+    engine.moments.kept.push(KeptMoment { serial, held_by: names.len(), state })
+    for name in names {
+        let one = Moment { name: name.clone(), serial, tick, bytes }
+        let known: Option<u64> = for i in 0u64..engine.game.moments.list.len() {
+            if engine.game.moments.list[i].name == name {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        if known is .Some(i) {
+            let old = std.mem.replace(mut engine.game.moments.list[i], one)
+            let_go_of_moments(mut engine, [old])
+        } else {
+            engine.game.moments.list.push(one)
+        }
+        engine.game.note(tick, "moment", .None, .None, "kept ${name}")
+        begin_trail(mut engine, name)
+    }
+}
+
+/// From now on the inputs since `moment` are remembered. In a replay, those still to come belong to it.
+priv fn begin_trail(mut engine: Engine, moment: str) {
+    let start = engine.game.inputs.clone()
+    let changes: Vec<InputChange> = []
+    let latest = start.clone()
+    if engine.game.moments.replay is .Some(r) {
+        start = r.inputs.clone()
+        if std.mem.replace(mut engine.game.moments.trail, .None) is .Some(old) {
+            changes = old.changes.view_of()[r.next..].to_vec()
+            latest = old.latest.clone()
+        }
+        engine.game.moments.replay = .Some(TrailReplay { next: 0, until: r.until, inputs: r.inputs.clone() })
+    }
+    engine.game.moments.trail = .Some(InputTrail { moment: moment.clone(), start, changes, latest })
+}
+
+priv fn go_back(mut engine: Engine, wish: BackWish) {
+    let from = engine.world.tick
+    let found: Option<Moment> = for m in engine.game.moments.list {
+        if m.name == wish.moment {
+            break .Some(m.clone())
+        }
+    } else {
+        .None
+    }
+    // It isn't there if the same tick failed to keep it, which has been reported.
+    let .Some(moment) = found else {
+        return
+    }
+    let .Some(slot) = kept_slot(engine.moments, moment.serial) else {
+        return
+    }
+    let carried: Vec<(cabal_core.EntityId, Map<str, std.json.Value>)> = []
+    for who in wish.carry {
+        for id in select_entities(engine.world, who, .None, .None) {
+            if carried.len() >= MAX_CARRIED {
+                engine.game.note_problem(from, .Some(id.to_u64()), "go_back: `carry` finds more than ${MAX_CARRIED} entities; only the data of the first ones came along")
+                break
+            }
+            carried.push((id, cabal_core.get_all_data(engine.world, id) ?? Map.new()))
+        }
+    }
+    // What stays as it is now: the moments, the keys that are held, and what was logged.
+    let mine = std.mem.replace(mut engine.game.moments, MomentState {})
+    let inputs = engine.game.inputs.clone()
+    let log = std.mem.replace(mut engine.game.log, [])
+    let problems = std.mem.replace(mut engine.game.problems, Map.new())
+    let next_seq = engine.game.next_seq
+    let _ = restore_state(mut engine, copy_state(mut engine, engine.moments.kept[slot].state))
+    engine.game.moments = mine
+    engine.game.log = log
+    engine.game.problems = problems
+    engine.game.next_seq = next_seq
+    engine.game.tick_seq = next_seq
+    engine.game.last_inputs = inputs.clone()
+    engine.game.inputs = inputs
+    engine.changes = engine.changes.saturating_add(1)
+    for (id, data) in carried {
+        put_all_data(mut engine, id, data)
+    }
+    engine.game.moments.replay = .None
+    let how = ""
+    if wish.replay {
+        // The tick that asked for it isn't part of the replay, or it would go back again.
+        if std.mem.replace(mut engine.game.moments.trail, .None) is .Some(t) {
+            let trail = t
+            trail.changes.retain { c => c.tick < from }
+            trail.latest = trail.start.clone()
+            for c in trail.changes {
+                if c.press is .None { let _ = trail.latest.insert(c.name.clone(), c.value) }
+            }
+            if from > moment.tick + 1 {
+                engine.game.moments.replay = .Some(TrailReplay { next: 0, until: from - 1, inputs: trail.start.clone() })
+                how = ", with the same inputs again"
+            }
+            engine.game.moments.trail = .Some(trail)
+        }
+    } else {
+        begin_trail(mut engine, moment.name)
+    }
+    engine.game.note(engine.world.tick, "moment", .None, .None, "${wish.by} went back from tick ${from} to ${moment.name}${how}")
+}
+
+/// Gives an entity exactly this custom data, if it is there.
+priv fn put_all_data(mut engine: Engine, id: cabal_core.EntityId, data: Map<str, std.json.Value>) {
+    if !cabal_core.is_alive(engine.world, id) {
+        return
+    }
+    let before = cabal_core.get_all_data(engine.world, id) ?? Map.new()
+    for key in before.keys() {
+        if !data.contains(key) {
+            let _ = try cabal_core.remove_data(mut engine.world, id, key)
+        }
+    }
+    let keys = data.keys()
+    keys.sort()
+    for key in keys {
+        if data.lookup(key) is .Some(value) {
+            let _ = try cabal_core.set_data(mut engine.world, id, key, value)
+        }
+    }
+}
+
+// --- Hash, size and file ---
+
+/// What the hash of the game has to know: which moments it can go back to. "" without any. Inputs aren't part
+/// of the hash, so neither is what is remembered of them.
+fn moments_hash_text(m: MomentState) -> str {
+    let text = ""
+    for one in m.list {
+        text = "${text};moment:${one.name.len()}:${one.name}:${one.tick}"
+    }
+    text
+}
+
+priv fn inputs_size(inputs: Map<str, f64>) -> u64 {
+    let bytes = table_size<str, f64>(inputs.len())
+    inputs.for_each { k, _ => bytes += text_size(k) }
+    bytes
+}
+
+/// What the running game remembers of its moments, without their states.
+fn moments_size(m: MomentState) -> u64 {
+    let bytes = list_size(m.list)
+    for one in m.list { bytes += text_size(one.name) }
+    match m.trail {
+        .Some(t) => {
+            bytes += text_size(t.moment) + inputs_size(t.start) + inputs_size(t.latest) + list_size(t.changes)
+            for c in t.changes { bytes += text_size(c.name) }
+        },
+        .None => {},
+    }
+    match m.replay {
+        .Some(r) => bytes += inputs_size(r.inputs),
+        .None => {},
+    }
+    bytes
+}
+
+/// A moment in a game file.
+@derive(Eq, std.Json)
+pub struct MomentFile {
+    pub name: str
+    /// The whole game as it was.
+    pub game: GameFile
+}
+
+/// The inputs since the last moment in a game file.
+@derive(Eq, std.Json)
+pub struct TrailFile {
+    /// The name of the moment.
+    pub since: str
+    /// Inputs held then.
+    pub start: Map<str, f64>
+    pub changes: Vec<InputChange> = []
+    /// There were too many changes to replay them.
+    pub full: bool = false
+    /// There while the inputs are replayed: the last tick that is a replay.
+    @std.Json(omit_empty)
+    pub replay_until: Option<u64> = .None
+}
+
+fn moments_to_file(mut engine: Engine) -> Vec<MomentFile> {
+    let out: Vec<MomentFile> = []
+    if engine.game.moments.list.is_empty() {
+        return out
+    }
+    let now = capture_state(mut engine)
+    for m in now.state.game.moments.list {
+        if kept_slot(engine.moments, m.serial) is .Some(i) {
+            let _ = restore_state(mut engine, copy_state(mut engine, engine.moments.kept[i].state))
+            out.push(MomentFile { name: m.name.clone(), game: save_game(mut engine, "") })
+        }
+    }
+    let _ = restore_state(mut engine, move now)
+    out
+}
+
+fn trail_to_file(m: MomentState) -> Option<TrailFile> {
+    let until: Option<u64> = match m.replay {
+        .Some(r) => .Some(r.until),
+        .None => .None,
+    }
+    match m.trail {
+        .Some(t) => .Some(TrailFile { since: t.moment.clone(), start: t.start.clone(), changes: t.changes.clone(), full: t.full, replay_until: until }),
+        .None => .None,
+    }
+}
+
+/// Takes the moments from a file, each a whole game that is loaded for a while.
+fn load_moments(mut engine: Engine, move files: Vec<MomentFile>) fails { jsonrpc.RpcError } {
+    if files.len() > MAX_MOMENTS {
+        fail limit_exceeded("moments", MAX_MOMENTS)
+    }
+    for file in move files {
+        let name = file.name.clone()
+        if moment_name_problem("keep_moment", "name", name) is .Some(problem) {
+            fail invalid_scene("moments: ${problem}")
+        }
+        if (engine.game.moments.list.any { m => m.name == name }) {
+            fail invalid_scene("moments: two are called ${name}")
+        }
+        if !file.game.moments.is_empty() || file.game.input_trail is .Some(_) {
+            fail invalid_scene("moments: the game of ${name} has moments itself; only the game around it may have them")
+        }
+        let now = capture_state(mut engine)
+        let loaded = try load_apart(mut engine, move file.game)
+        if loaded is .Err(e) {
+            let _ = restore_state(mut engine, move now)
+            fail invalid_scene("moments: the game of ${name}: ${e.message}")
+        }
+        let state = shelve_state(capture_state(mut engine))
+        let _ = restore_state(mut engine, move now)
+        let bytes = state_size(state)
+        let tick = state.world.tick
+        let serial = engine.moments.next_serial
+        engine.moments.next_serial += 1
+        engine.moments.kept.push(KeptMoment { serial, held_by: 1, state })
+        engine.game.moments.list.push(Moment { name, serial, tick, bytes })
+        if bytes > MAX_MOMENT_BYTES {
+            fail limit_exceeded("bytes in the state of a moment", MAX_MOMENT_BYTES)
+        }
+    }
+}
+
+fn load_trail(mut engine: Engine, file: Option<TrailFile>) fails { jsonrpc.RpcError } {
+    let .Some(file) = file else {
+        if engine.game.moments.list.is_empty() {
+            return
+        }
+        fail invalid_scene("input_trail is missing; a game with moments has one")
+    }
+    let known: Option<Moment> = for m in engine.game.moments.list {
+        if m.name == file.since {
+            break .Some(m.clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(moment) = known else {
+        fail invalid_scene("input_trail.since: no moment is called ${file.since}")
+    }
+    if file.changes.len() > MAX_REPLAY_INPUTS {
+        fail limit_exceeded("changes of inputs, `input_trail.changes`", MAX_REPLAY_INPUTS)
+    }
+    let now = engine.world.tick
+    let last = file.replay_until ?? now
+    if last < now || (file.replay_until is .Some(_) && (last == now || file.full)) {
+        fail invalid_scene("input_trail.replay_until is ${last}, and the game is at tick ${now}; a replay ends later than that and has its changes, so leave the field out")
+    }
+    let latest = file.start.clone()
+    let next: u64 = 0
+    let inputs = file.start.clone()
+    let tick = moment.tick
+    for i in 0u64..file.changes.len() {
+        let c = file.changes[i]
+        if !std.f64.is_finite(c.value) || c.tick < tick || c.tick <= moment.tick || c.tick > last {
+            fail invalid_scene("input_trail.changes[${i}]: use a finite value and a tick from ${std.num.max(tick, moment.tick + 1)} to ${last}, in rising order")
+        }
+        tick = c.tick
+        if c.press is .None {
+            let _ = latest.insert(c.name.clone(), c.value)
+            if c.tick <= now { let _ = inputs.insert(c.name.clone(), c.value) }
+        }
+        if c.tick <= now { next = i + 1 }
+    }
+    if latest.len() > GAME_MAX_INPUTS {
+        fail limit_exceeded("inputs", GAME_MAX_INPUTS)
+    }
+    engine.game.moments.trail = .Some(InputTrail { moment: file.since.clone(), start: file.start.clone(), changes: file.changes.clone(), latest, full: file.full })
+    if file.replay_until is .Some(until) {
+        engine.game.moments.replay = .Some(TrailReplay { next, until, inputs })
+    }
+}
