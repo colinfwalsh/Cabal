@@ -1,0 +1,409 @@
+namespace cabal_core
+
+// The hash that `snapshot_hash` replaced. It says which worlds count as equal, and it notices every
+// field that JSON holds, so the tests here measure the new hash against it.
+priv fn json_hash(w: World) -> str {
+    std.json.encode(take_snapshot(w))
+}
+
+priv fn number(text: str) -> std.json.Value {
+    .Number { value: std.json.Number { text: text.clone() } }
+}
+
+/// A world that uses every component, every optional value and every kind of custom data.
+priv fn full_world() -> World fails { CoreError, std.json.Bad } {
+    let w = World.new()
+    let parent = spawn(mut w, "parent")
+    let gone = spawn(mut w, "gone")
+    let e = spawn(mut w, "everything")
+    let child = spawn(mut w, "child")
+    set_transform(mut w, e, TransformComp.from_position(Vec3Data.new(1.5, 2.5, 3.5)))?
+    set_name(mut w, e, NameComp { name: "everything", tag: "tag", layer: 3 })?
+    set_parent(mut w, e, .Some(parent))?
+    set_parent(mut w, child, .Some(e))?
+    set_mesh_renderer(mut w, e, MeshRendererComp { mesh_asset: "mesh", material_slug: "material", shader_id: "shader" })?
+    set_camera(mut w, e, CameraComp { fov_deg: 50.0 })?
+    set_light(mut w, e, LightComp { kind: .Point })?
+    set_rigid_body(mut w, e, RigidBodyComp { mass: 2.0 })?
+    set_collider(mut w, e, ColliderComp { shape: .Box { half_extents: Vec3Data.new(0.5, 0.25, 0.125) } })?
+    set_audio_source(mut w, e, AudioSourceComp { clip_asset: "clip" })?
+    set_animator(mut w, e, AnimatorComp { clip_name: "walk", state: "walking" })?
+    set_agent_note(mut w, e, AgentNoteComp { owner_agent: "agent", intent: "intent", metadata_json: "{}" })?
+    set_joint(mut w, e, JointComp { body_a: e, body_b: .Some(parent), kind: .Hinge, reference: .Some(QuatData.identity()) })?
+    set_data(mut w, e, "text", .Str { value: "hello" })?
+    set_data(mut w, e, "list", std.json.Value.parse("[1, true]")?)?
+    set_data(mut w, e, "object", std.json.Value.parse("{\"a\": 2.5}")?)?
+
+    // One entity for each other shape.
+    let shapes: Vec<ColliderShape> = [
+        .Sphere { radius: 0.5 },
+        .Plane { normal: Vec3Data.new(0.0, 1.0, 0.0), offset: 0.5 },
+        .Capsule { radius: 0.5, half_height: 1.5 },
+    ]
+    for i in 0..shapes.len() {
+        let id = spawn(mut w, "shape")
+        set_collider(mut w, id, ColliderComp { shape: shapes[i] })?
+    }
+    despawn(mut w, gone)?
+
+    let root = snapshot_entity(w, e)
+    let leaf = Prefab { name: "leaf", root_components: root.clone(), children: [] }
+    register_prefab(mut w, Prefab { name: "prefab", root_components: root, children: [leaf] })
+    let _ = advance_tick(mut w)
+    w
+}
+
+/// How to change one value in the JSON form of a snapshot.
+priv enum Edit {
+    Other
+    Variant { name: str }
+    Null
+    DropLast
+}
+
+/// Writes a JSON value again with one change, and says where the change is.
+priv struct Rewrite {
+    target: u64
+    edit: Edit
+    seen: u64 = 0
+    path: str = ""
+    changed: bool = false
+    out: str = ""
+}
+
+priv fn rewrite(mut r: Rewrite, v: std.json.Value, path: str) {
+    let here = r.seen == r.target
+    r.seen += 1
+    if here {
+        r.path = path.clone()
+        if r.edit is .Null {
+            r.changed = !v.is_null()
+            r.out.push("null")
+            return
+        }
+        let other: Option<str> = match v {
+            .Null => .None,
+            .Bool { value } => if r.edit is .Other { .Some(if value { "false" } else { "true" }) } else { .None },
+            .Number { value } => if !(r.edit is .Other) {
+                .None
+            } else if v.as_u64() is .Some(n) {
+                .Some(if n > 1000 { "${n - 1}" } else { "${n + 1000}" })
+            } else {
+                .Some(std.json.encode((v.as_f64() ?? 0.0) + 1000.0))
+            },
+            .Str { value } => match r.edit {
+                .Other => .Some(std.json.encode("${value}x")),
+                .Variant { name } => if name == value { .None } else { .Some(std.json.encode(name)) },
+                _ => .None,
+            },
+            _ => .None,
+        }
+        if other is .Some(text) {
+            r.changed = true
+            r.out.push(text)
+            return
+        }
+    }
+    let drop: u64 = if here && r.edit is .DropLast && v.len() > 0 { 1 } else { 0 }
+    match v {
+        .List { items } => {
+            r.changed = r.changed || drop > 0
+            r.out.push("[")
+            for i in 0..items.len() - drop {
+                if i > 0 { r.out.push(",") }
+                rewrite(mut r, items[i], "$path[$i]")
+            }
+            r.out.push("]")
+        },
+        .Object { keys, values } => {
+            r.changed = r.changed || drop > 0
+            r.out.push("{")
+            for i in 0..keys.len() - drop {
+                if i > 0 { r.out.push(",") }
+                r.out.push(std.json.encode(keys[i]))
+                r.out.push(":")
+                rewrite(mut r, values[i], "$path.${keys[i]}")
+            }
+            r.out.push("}")
+        },
+        _ => r.out.push(v.encode()),
+    }
+}
+
+/// `path` without the numbers in it, and with the prefabs inside prefabs seen as one kind.
+priv fn path_kind(path: str) -> str {
+    let out: str = ""
+    let raw: [u8] = path
+    let i: u64 = 0
+    while i < raw.len {
+        if raw[i] < '0' || raw[i] > '9' {
+            out.push(path[i..i + 1])
+        }
+        i += 1
+    }
+    while out.contains("prefabs[].children[]") {
+        out = out.replace("prefabs[].children[]", "prefabs[]")
+    }
+    out
+}
+
+/// Collects the kinds of path that hold something, and those that hold nothing.
+priv fn survey(v: std.json.Value, path: str, mut filled: Set<str>, mut empty: Set<str>) {
+    let kind = path_kind(path)
+    match v {
+        .Null => { let _ = empty.insert(kind) },
+        .List { items } => {
+            let _ = if items.len() == 0 { empty.insert(kind) } else { filled.insert(kind) }
+            for i in 0..items.len() {
+                survey(items[i], "$path[$i]", mut filled, mut empty)
+            }
+        },
+        .Object { keys, values } => {
+            let _ = if keys.len() == 0 { empty.insert(kind) } else { filled.insert(kind) }
+            for i in 0..keys.len() {
+                survey(values[i], "$path.${keys[i]}", mut filled, mut empty)
+            }
+        },
+        _ => { let _ = filled.insert(kind) },
+    }
+}
+
+// Whoever adds a field meets this test. It takes every value in the JSON form of a world that uses
+// everything, changes it, and wants another hash. The names of new enum variants go into `variants`.
+test "every field of the world changes its hash" {
+    let w = full_world()?
+    let before = json_hash(w)
+    let hash = snapshot_hash(w)
+    let tree = std.json.Value.parse(before)?
+
+    let filled: Set<str> = Set.new()
+    let empty: Set<str> = Set.new()
+    survey(tree, "", mut filled, mut empty)
+    let unused: Vec<str> = []
+    for kind in empty.items() {
+        if !filled.contains(kind) {
+            unused.push(kind.clone())
+        }
+    }
+    // Not empty? Then `full_world` leaves a field out, and has to fill it.
+    assert std.text.join(unused, "; ") == ""
+
+    let edits: Vec<Edit> = [.Other, .Null, .DropLast]
+    let variants: Vec<str> = ["Directional", "Point", "Spot", "Fixed", "Ball", "Hinge", "Slider", "Distance"]
+    for i in 0..variants.len() {
+        edits.push(.Variant { name: variants[i].clone() })
+    }
+    let whole = Rewrite { target: u64.MAX, edit: .Other }
+    rewrite(mut whole, tree, "")
+    assert whole.out == before
+
+    let missed: Vec<str> = []
+    let tried: Set<str> = Set.new()
+    let values: Set<str> = Set.new()
+    for target in 0..whole.seen {
+        for k in 0..edits.len() {
+            let r = Rewrite { target, edit: edits[k].clone() }
+            rewrite(mut r, tree, "")
+            if r.edit is .Other && r.changed {
+                let _ = values.insert(r.path.clone())
+            }
+            if !r.changed || !((try std.json.decode<WorldSnapshot>(r.out)) is .Ok(_)) {
+                continue
+            }
+            let other = World.new()
+            restore_snapshot(mut other, std.json.decode<WorldSnapshot>(r.out)?)
+            let differs = json_hash(other) != before
+            if differs != (snapshot_hash(other) != hash) {
+                missed.push("${r.path}: ${r.out.len()} bytes, the worlds differ: $differs")
+            }
+            if differs && (r.edit is .Other || r.edit is .Variant { .. }) {
+                let _ = tried.insert(r.path.clone())
+            }
+        }
+    }
+    // Not empty? Then `snapshot_hash` doesn't write these fields.
+    assert std.text.join(missed, "; ") == ""
+
+    // Every single value took part, except the generation of a used slot, which its entity repeats.
+    let skipped: Vec<str> = []
+    for path in values.items() {
+        if !tried.contains(path) && !path.starts_with(".slot_generations") {
+            skipped.push(path.clone())
+        }
+    }
+    assert std.text.join(skipped, "; ") == ""
+    assert values.len() > 400
+}
+
+/// Repeatable choices for the worlds below.
+priv struct Dice {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state * 6364136223846793005u64 + 1442695040888963407u64
+    (d.state >> 33u64) % sides
+}
+
+/// A number from a small set, so that worlds are often equal, with every kind that JSON can't tell apart.
+priv fn some_number(mut d: Dice) -> f64 {
+    match roll(mut d, 7) {
+        0 => 0.0,
+        1 => -0.0,
+        2 => 1.0,
+        3 => f64.NAN,
+        4 => f64.INFINITY,
+        5 => -f64.INFINITY,
+        _ => 0.1,
+    }
+}
+
+priv fn some_value(mut d: Dice) -> std.json.Value fails { std.json.Bad } {
+    let texts: Vec<str> = [
+        "null", "true", "false", "0", "-0", "-0.0", "1", "1.0", "1e0", "10", "\"\"", "\"1\"", "\"null\"", "[]", "[[]]",
+        "[null]", "[1,2]", "[12]", "{}", "{\"a\":1}", "{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}", "{\"a\":1,\"a\":1}",
+    ]
+    let odd: Vec<str> = ["", "nonsense", "01", "1.", "-", "1e", "1e+", ".5", "+1", "0x1", "NaN", " 1", "1 "]
+    let n = roll(mut d, texts.len() + odd.len())
+    if n < texts.len() { std.json.Value.parse(texts[n])? } else { number(odd[n - texts.len()]) }
+}
+
+/// Changes one random thing in `w`, or sets it to what it was.
+priv fn disturb(mut w: World, mut d: Dice) fails { CoreError, std.json.Bad } {
+    let ids = list_entities(w)
+    let what = roll(mut d, 12)
+    if ids.is_empty() || what == 0 {
+        let _ = spawn(mut w, "e")
+        return
+    }
+    let id = ids[roll(mut d, ids.len())]
+    match what {
+        1 => {
+            if ids.len() > 1 { despawn(mut w, id)? }
+        },
+        2 => set_light(mut w, id, LightComp { kind: .Point, intensity: some_number(mut d) })?,
+        3 => {
+            let _ = remove_light(mut w, id)?
+        },
+        4 => set_name(mut w, id, NameComp { name: if roll(mut d, 2) == 0 { "ab" } else { "a" }, tag: if roll(mut d, 2) == 0 { "c" } else { "bc" } })?,
+        5 => {
+            let _ = try set_parent(mut w, id, .Some(ids[0]))
+        },
+        6 => set_parent(mut w, id, .None)?,
+        7 => set_joint(mut w, id, JointComp { body_a: id, body_b: if roll(mut d, 2) == 0 { .None } else { .Some(ids[0]) }, rest_length: some_number(mut d) })?,
+        8 | 9 => set_data(mut w, id, if roll(mut d, 2) == 0 { "a" } else { "b" }, some_value(mut d)?)?,
+        10 => {
+            let _ = remove_data(mut w, id, "a")?
+        },
+        _ => register_prefab(mut w, capture_prefab(w, id, if roll(mut d, 2) == 0 { "p" } else { "q" })?),
+    }
+}
+
+test "two worlds have equal hashes exactly when their snapshots are equal" {
+    let d = Dice { state: 2024 }
+    let to_new: Map<str, str> = Map.new()
+    let to_old: Map<str, str> = Map.new()
+    let equal: u64 = 0
+    for _ in 0..400u64 {
+        let w = World.new()
+        let _ = spawn(mut w, "e")
+        for _ in 0..12u64 {
+            disturb(mut w, mut d)?
+            let old = json_hash(w)
+            let new = snapshot_hash(w)
+            if to_new.lookup(old) is .Some(expected) {
+                equal += 1
+                assert new == expected
+            } else {
+                // A world never seen before must not have the hash of another one.
+                assert !to_old.contains(new)
+                to_new.insert(old.clone(), new.clone())
+                to_old.insert(new, old)
+            }
+        }
+    }
+    // Both cases came up often enough to mean something.
+    assert equal > 300
+    assert to_new.len() > 1000
+}
+
+test "every pair of custom values gets the same answer from both hashes" {
+    let texts: Vec<str> = [
+        "", "nonsense", "01", "00", "-01", "1.", "-", "1e", "1e+", ".5", "+1", "0x1", "NaN", " 1", "1 ", "1.5.2",
+        "0", "-0", "-0.0", "0.0", "1", "10", "1.0", "1e0", "1E0", "1e+0", "1e-05", "-12.50e10",
+    ]
+    let old: Vec<str> = []
+    let new: Vec<str> = []
+    for i in 0..texts.len() {
+        let w = World.new()
+        let e = spawn(mut w, "e")
+        set_data(mut w, e, "k", number(texts[i]))?
+        old.push(json_hash(w))
+        new.push(snapshot_hash(w))
+    }
+    for i in 0..texts.len() {
+        for j in 0..texts.len() {
+            assert (old[i] == old[j]) == (new[i] == new[j])
+        }
+    }
+}
+
+test "the order in which things were added doesn't change the hash, except for free slots" {
+    let hashes: Vec<str> = []
+    for order in 0..2u64 {
+        let w = World.new()
+        let a = spawn(mut w, "a")
+        let b = spawn(mut w, "b")
+        for i in 0..2u64 {
+            let e = if i == order { a } else { b }
+            set_camera(mut w, e, CameraComp {})?
+            set_data(mut w, a, if i == order { "x" } else { "y" }, .Null)?
+            register_prefab(mut w, capture_prefab(w, a, if i == order { "p" } else { "q" })?)
+        }
+        // The prefabs were captured with different data, so only one of them stays the same.
+        w.prefabs = Map.new()
+        hashes.push(snapshot_hash(w))
+        despawn(mut w, if order == 0 { a } else { b })?
+        despawn(mut w, if order == 0 { b } else { a })?
+        hashes.push(snapshot_hash(w))
+    }
+    assert hashes[0] == hashes[2]
+    assert hashes[1] != hashes[3]
+}
+
+test "texts longer than the buffer and many entities are hashed whole" {
+    let w = World.new()
+    let long: str = "0123456789abcdef".repeat(40_000)
+    let e = spawn(mut w, "e")
+    set_data(mut w, e, "k", .Str { value: long.clone() })?
+    let first = snapshot_hash(w)
+    set_data(mut w, e, "k", .Str { value: "${long}x" })?
+    assert snapshot_hash(w) != first
+    set_data(mut w, e, "k", .Str { value: long })?
+    assert snapshot_hash(w) == first
+
+    let last = e
+    for _ in 0..5000u64 {
+        last = spawn(mut w, "box")
+    }
+    let many = snapshot_hash(w)
+    set_name(mut w, last, NameComp { name: "bax" })?
+    assert snapshot_hash(w) != many
+}
+
+// The same on every machine. A new value here means that recordings of the last version no longer
+// match, so raise `WORLD_HASH_VERSION` with it.
+test "the hash of a known world stays what it is" {
+    assert snapshot_hash(full_world()?) == "w2:1e8092d49e59ee2ac57a0639665bd468ee554105f90f52629fdb368178178941"
+}
+
+test "a world hash starts with its version" {
+    let hash = snapshot_hash(World.new())
+    assert hash.len() == 67
+    assert hash.starts_with("w2:")
+    assert world_hash_version(hash) == WORLD_HASH_VERSION
+    assert world_hash_version("w3:00") == "w3"
+    // Before `w2` a hash was 64 digits without a version.
+    assert world_hash_version("0".repeat(64)) == "w1"
+}

@@ -72,7 +72,7 @@ build/cabal_cli describe --category physics            # methods with their para
 | `mcp`, `serve` | the agent servers, on stdio or with `--http PORT` |
 | `test [PATH]` | runs `*.test.json` play tests; exit code 1 if one fails or none are found |
 | `run GAME.json` | runs a game without a window |
-| `replay RECORDING.json` | replays a session and checks the hash of the world after every `sim.step` and `sim.expect` |
+| `replay RECORDING.json` | replays a session and checks the hashes of the world and of physics after every `sim.step` and `sim.expect` |
 | `screenshot GAME.json OUT.png` | renders a game |
 | `describe`, `call METHOD` | explore the API by hand |
 

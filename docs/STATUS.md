@@ -26,7 +26,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 509 unit and property tests | every package |
+| 524 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving and replay restore every hash |
@@ -41,7 +41,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | --- | --- |
 | Physics tick, 1,000 boxes in stacks | 1.4 ms settled, 5.2 ms at first contact |
 | Physics tick, 2,000 boxes in a pile | 3.6 ms settled, 12.7 ms at worst |
-| `sim.step` of one tick, 5,000 entities without physics | 3.1 ms |
+| `sim.step` of one tick, 5,000 entities without physics | 0.5 ms |
 | Screenshot 320 × 240, 100 objects, shadows | about 11 ms * |
 | Screenshot 1280 × 720, same scene | about 96 ms * |
 | Calls over HTTP, 8 agents | about 13,000 per second |

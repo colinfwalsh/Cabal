@@ -32,6 +32,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - `scene.load` checks the whole file before it replaces the world, and holds it to the same limits as calls.
 - `sim.events` refuses a cursor from the future.
 - `net.receive_input` reports refused packets as errors.
+- World hashes start with their version, `w2:`, and are computed six to seven times faster. Every world has another hash than before; the worlds themselves are the same. A recording made before this is refused, with a message that says what to do.
+- Recordings also compare the physics state after every `sim.step` and `sim.expect` that ran a tick (format version 2).
 - Navigation takes the rotation and offset of colliders into account.
 - Screenshots use metal/roughness shading with light from the sky, so all pixel hashes changed.
 
