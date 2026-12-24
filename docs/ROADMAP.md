@@ -61,8 +61,8 @@ About three minutes, playable, in real time, built by agents through the public 
 
 | | Outcome | Basis |
 | --- | --- | --- |
-| 4.1 | **The mill as data,** with both outcomes as play tests. First clips from the software renderer | [demo](research/targets-and-demo.md#4-build-order), step 4 |
-| 4.2 | **The grey mill, playable:** hammer, charge, free camera, plain colours. The first thing to give to strangers | step 6 |
+| 4.1 | **Done: the mill as data,** with both outcomes as play tests, and films of all shots from the software renderer | [demo](research/targets-and-demo.md#4-build-order), step 4 |
+| 4.2 | **The grey mill, playable.** [All seven shots](../examples/load_bearing/README.md) can be played through, and 16 play tests do so; `scripts/check_demo.py` says what is still missing. Nobody has played it in a window yet. Next: a rewind that is seen, both collapses side by side, steel that shows, and a choice of column that means something. Then it can be given to strangers | step 6 |
 | 4.3 | **The agent's part:** load report, test worlds side by side, recorded session | step 8 |
 | 4.4 | **Origin of every asset:** source, licence, tool and hash. Nothing is packed without it | [content](research/characters-and-content.md), step 1 |
 | 4.5 | **Content checks** that a script runs: scale, seams, overlaps, loudness | [content](research/characters-and-content.md), step 2 |
