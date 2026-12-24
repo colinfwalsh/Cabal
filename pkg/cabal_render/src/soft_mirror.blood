@@ -1,0 +1,585 @@
+namespace cabal_render
+
+// Reflections that show the things around a surface.
+//
+// Rough surfaces get their mirrored light from the probes in `soft_light.blood`. For smoother ones, the
+// picture is divided into blocks of 1, 2, 4 ... pixels, small enough for the picture's shiny parts to fit
+// the limit. One ray leaves the surface in the middle of each shiny block:
+//
+// 1. A mirror sends its ray exactly where light must come from. The rougher the surface, the more the
+//    ray leaves that direction, each block of sixteen in another way.
+// 2. Where the ray ends, lamps and the cells of light tell what comes back. If the surface there is a
+//    mirror too, the ray goes on. Cells side by side blend into each other, or a mirror would show them.
+// 3. Blocks side by side on a rough surface share their light, so that all sixteen directions count. Where
+//    a surface bends too much for that, or ends, a block sends rays in all sixteen directions itself.
+// 4. In a sharp mirror, blocks that differ from a block beside them send a ray for each of their pixels, so
+//    that edges stay sharp.
+// 5. Other pixels mix the blocks around them that lie on their surface.
+
+/// Greatest number of blocks that send mirror rays.
+pub const MAX_MIRROR_BLOCKS: u64 = 65_536
+/// Greatest number of mirror rays that leave the surfaces of a picture. Each can go on from two mirrors.
+pub const MAX_MIRROR_RAYS: u64 = 98_304
+
+/// Greatest number of blocks in a picture, shiny or not.
+priv const MAX_BLOCKS: u64 = 1_048_576
+/// Surfaces that one mirror ray visits.
+priv const MIRROR_STEPS: u64 = 3
+priv const MIRROR_DIRECTIONS: u64 = 16
+priv const NO_BLOCK: u32 = std.u32.MAX
+
+/// Light that comes from a cell by way of a mirror ray, and where in the cell the ray ended.
+@derive(Copy)
+priv struct MirrorStep { cell: u32, place: u32, share: RgbColor }
+
+/// What one mirror ray found.
+@derive(Copy)
+priv struct MirrorRay {
+    /// How much it counts among other rays; 0 when it could not leave.
+    weight: f64
+    /// Light that comes back along it. Before `settle_mirrors`, that of the cells is missing.
+    light: RgbColor
+    steps: [MirrorStep; 3]
+}
+
+/// A shiny block.
+@derive(Copy)
+priv struct MirrorBlock {
+    /// The pixel in its middle.
+    pixel: u64
+    position: Vec3r
+    normal: Vec3r
+    roughness: f64
+    first_ray: u64
+    rays: u64
+    /// The ray of the block's first pixel if its pixels have rays of their own, or else `NO_BLOCK`.
+    fine: u32
+    /// Light arriving there from where it mirrors, and how much that counts.
+    light: RgbColor
+    weight: f64
+}
+
+priv struct MirrorField {
+    /// Pixels along the side of a block.
+    side: u64
+    /// Blocks in a row; 0 when nothing in the picture is shiny.
+    columns: u64
+    rows: u64
+    /// The place in `blocks` of each block of the picture, `NO_BLOCK` for those that are not shiny.
+    numbers: Vec<u32>
+    blocks: Vec<MirrorBlock>
+    rays: Vec<MirrorRay>
+}
+
+priv fn no_mirrors() -> MirrorField { MirrorField { side: 1, columns: 0, rows: 0, numbers: [], blocks: [], rays: [] } }
+
+@inline(always)
+priv fn smooth_step(low: f64, high: f64, x: f64) -> f64 {
+    let t = std.f64.clamp((x - low) / (high - low), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+priv fn peak(c: RgbColor) -> f64 { std.f64.max(c.r, std.f64.max(c.g, c.b)) }
+
+/// Rougher surfaces than this mirror no shapes. What the probes know is as good for them as rays of their own.
+priv const ROUGHEST_MIRROR: f64 = 0.6
+
+/// How much of a surface's mirrored light comes from mirror rays: 1 for mirrors, 0 where a surface is so
+/// rough or mirrors so little that nobody sees a difference.
+@inline(always)
+priv fn traced_part(s: PathLobes) -> f64 {
+    if s.roughness >= ROUGHEST_MIRROR { return 0.0 }
+    let mirrored = peak(s.mirror_total)
+    let share = mirrored / (mirrored + peak(s.scatter_total) + 1.0e-9)
+    smooth_step(0.08, 0.2, share * (1.0 - smooth_step(0.5 * ROUGHEST_MIRROR, ROUGHEST_MIRROR, s.roughness)))
+}
+
+/// How far rays leave the exact direction, and how much blocks share: 0 for a mirror, 1 for rougher ones.
+@inline(always)
+priv fn mirror_spread(roughness: f64) -> f64 { smooth_step(0.05, 0.15, roughness) }
+
+/// Whether the material of an item is the same everywhere on each part of its mesh.
+priv fn is_plain(item: DrawItem) -> bool {
+    item.volume == NO_VOLUME && item.recipe == NO_SURFACE_SLOT && item.texture == NO_SURFACE_SLOT
+}
+
+/// Whether any part of an item may be shiny.
+priv fn may_mirror(item: DrawItem, library: MeshLibrary) -> bool {
+    if !is_plain(item) { return true }
+    if item.roughness is .Some(r) { return r < ROUGHEST_MIRROR }
+    for sub in library.meshes[item.mesh].submeshes { if mesh_material(sub).roughness < ROUGHEST_MIRROR { return true } }
+    false
+}
+
+/// Finds the shiny blocks and sends their rays.
+priv fn trace_mirrors(f: PreparedFrame, library: MeshLibrary, mut b: LightBench) -> MirrorField {
+    let shiny: Vec<bool> = Vec.with_capacity(f.rays.items.len())
+    let any = false
+    for item in f.rays.items {
+        shiny.push(may_mirror(item, library))
+        any = any || shiny[shiny.len() - 1u64]
+    }
+    if !any { return no_mirrors() }
+    let width = f.projection.width
+    let height = f.projection.height
+    // A look at every eighth pixel tells about how many there are.
+    let coarse: u64 = 8
+    while tiles_along(width, coarse) * tiles_along(height, coarse) > MAX_BLOCKS { coarse *= 2u64 }
+    let looks = shiny_places(f, library, shiny, coarse)
+    let count = looks.len()
+    // Only things that are shiny at one of these pixels are looked at more closely, or those that are
+    // shiny everywhere.
+    let found: Vec<bool> = Vec.filled(shiny.len(), false)
+    for pixel in looks { found[item_of_tag(f, f.target.item[pixel])] = true }
+    for i in 0..shiny.len() { shiny[i] = shiny[i] && (found[i] || is_plain(f.rays.items[i])) }
+    let side: u64 = 1
+    while tiles_along(width, side) * tiles_along(height, side) > MAX_BLOCKS || count * coarse * coarse / (side * side) > MAX_MIRROR_BLOCKS {
+        side *= 2u64
+    }
+    let places = shiny_places(f, library, shiny, side)
+    while places.len() > MAX_MIRROR_BLOCKS {
+        side *= 2u64
+        places = shiny_places(f, library, shiny, side)
+    }
+    if places.is_empty() { return no_mirrors() }
+
+    let field = MirrorField {
+        side
+        columns: tiles_along(width, side)
+        rows: tiles_along(height, side)
+        numbers: Vec.filled(tiles_along(width, side) * tiles_along(height, side), NO_BLOCK)
+        blocks: Vec.with_capacity(places.len())
+        rays: []
+    }
+    let tri = empty_triangle_frame()
+    for pixel in places {
+        field.numbers[block_of(field, pixel, width)] = field.blocks.len().to_u32()
+        let hit = surface_hit(f, library, mut tri, pixel % width, pixel / width)
+        field.blocks.push(MirrorBlock {
+            pixel
+            position: hit.position
+            normal: hit.normal
+            roughness: hit.roughness
+            first_ray: 0
+            rays: 1
+            fine: NO_BLOCK
+            light: RgbColor {}
+            weight: 0.0
+        })
+    }
+    let alone: u64 = 0
+    for i in 0..field.blocks.len() {
+        if !is_alone(field, block_of(field, field.blocks[i].pixel, width)) { continue }
+        field.blocks[i].rays = MIRROR_DIRECTIONS
+        alone += 1u64
+    }
+    let most = MIRROR_DIRECTIONS
+    while field.blocks.len() - alone + alone * most > MAX_MIRROR_RAYS { most /= 2u64 }
+    for i in 0..field.blocks.len() {
+        let pixel = field.blocks[i].pixel
+        let count = std.num.min(field.blocks[i].rays, most)
+        field.blocks[i].first_ray = field.rays.len()
+        field.blocks[i].rays = count
+        let hit = surface_hit(f, library, mut tri, pixel % width, pixel / width)
+        let first = pixel % width / side % 4u64 + 4u64 * (pixel / width / side % 4u64)
+        for k in 0..count {
+            field.rays.push(follow_mirror(f, library, hit, (first + k * (MIRROR_DIRECTIONS / count)) % MIRROR_DIRECTIONS, side, mut b))
+        }
+    }
+    if side > 1u64 { trace_edges(f, library, mut field, mut b) }
+    field
+}
+
+/// Sends a ray for each pixel of the blocks in sharp mirrors that differ from a block beside them.
+priv fn trace_edges(f: PreparedFrame, library: MeshLibrary, mut field: MirrorField, mut b: LightBench) {
+    let width = f.projection.width
+    let side = field.side
+    // A block hides the edges of a mirror whose rays spread less than this.
+    let block_angle = side.to_f64() * f.projection.tan_y / f.projection.half_h
+    let is_edge: Vec<bool> = Vec.filled(field.blocks.len(), false)
+    for i in 0..field.blocks.len() {
+        let pixel = field.blocks[i].pixel
+        let column = pixel % width / side
+        let row = pixel / width / side
+        // The blocks to the right, below and on both diagonals below. The others look at this one.
+        for (x, y) in [(column + 1u64, row), (column.wrapping_sub(1u64), row + 1u64), (column, row + 1u64), (column + 1u64, row + 1u64)] {
+            if x >= field.columns || y >= field.rows { continue }
+            let number = field.numbers[y * field.columns + x]
+            if number == NO_BLOCK { continue }
+            if !differs(field.rays[field.blocks[i].first_ray], field.rays[field.blocks[number.to_u64()].first_ray]) { continue }
+            is_edge[i] = true
+            is_edge[number.to_u64()] = true
+        }
+    }
+    let tri = empty_triangle_frame()
+    for i in 0..field.blocks.len() {
+        let block = field.blocks[i]
+        if !is_edge[i] || block.roughness * block.roughness > 0.5 * block_angle { continue }
+        if field.rays.len() + side * side > MAX_MIRROR_RAYS { return }
+        field.blocks[i].fine = field.rays.len().to_u32()
+        let left = block.pixel % width / side * side
+        let top = block.pixel / width / side * side
+        for k in 0..side * side {
+            let x = left + k % side
+            let y = top + k / side
+            if x >= width || y >= f.projection.height || !is_same_item(f, y * width + x, block.pixel) {
+                field.rays.push(empty_ray())
+                continue
+            }
+            field.rays.push(follow_mirror(f, library, surface_hit(f, library, mut tri, x, y), 0u64, 1u64, mut b))
+        }
+    }
+}
+
+@inline(always)
+priv fn is_same_item(f: PreparedFrame, a: u64, b: u64) -> bool {
+    f.target.item[a] != 0u32 && item_of_tag(f, f.target.item[a]) == item_of_tag(f, f.target.item[b])
+}
+
+/// Whether two rays found things of different brightness or colour.
+priv fn differs(a: MirrorRay, b: MirrorRay) -> bool {
+    let apart = add_color(a.light, scale_color(b.light, -1.0))
+    let most = std.f64.max(apart.r.abs(), std.f64.max(apart.g.abs(), apart.b.abs()))
+    if most > 0.05 * (peak(a.light) + peak(b.light)) { return true }
+    let share = RgbColor {}
+    for step in a.steps { share = add_color(share, step.share) }
+    for step in b.steps { share = add_color(share, scale_color(step.share, -1.0)) }
+    std.f64.max(share.r.abs(), std.f64.max(share.g.abs(), share.b.abs())) > 0.05
+}
+
+priv fn empty_ray() -> MirrorRay {
+    let nothing = MirrorStep { cell: NO_CELL, place: 0, share: RgbColor {} }
+    MirrorRay { weight: 0.0, light: RgbColor {}, steps: [nothing, nothing, nothing] }
+}
+
+/// The place in `MirrorField.numbers` of the block around a pixel.
+@inline(always)
+priv fn block_of(field: MirrorField, pixel: u64, width: u64) -> u64 {
+    pixel / width / field.side * field.columns + pixel % width / field.side
+}
+
+/// Pixels in the middle of the shiny blocks.
+priv fn shiny_places(f: PreparedFrame, library: MeshLibrary, shiny: [bool], side: u64) -> Vec<u64> {
+    let width = f.projection.width
+    let height = f.projection.height
+    let out: Vec<u64> = []
+    let tri = empty_triangle_frame()
+    let y = side / 2u64
+    while y < height {
+        let x = side / 2u64
+        while x < width {
+            let pixel = y * width + x
+            if f.target.item[pixel] != 0u32 && shiny[item_of_tag(f, f.target.item[pixel])] {
+                let hit = surface_hit(f, library, mut tri, x, y)
+                if hit.roughness < ROUGHEST_MIRROR && traced_part(path_lobes(hit.normal, hit.to_viewer, hit.base, hit.metallic, hit.roughness, true)) > 0.0 {
+                    out.push(pixel)
+                }
+            }
+            x += side
+        }
+        y += side
+    }
+    out
+}
+
+/// Half the angle between the directions beside `dir` in which the sixteen rays leave a surface.
+priv fn direction_width(s: PathLobes, dir: Vec3r) -> f64 {
+    let nh = s.to_viewer.add(dir).normalize().dot(s.normal)
+    let d = 1.0 + (s.a2 - 1.0) * nh * nh
+    let facing = s.nv + std.f64.sqrt(s.a2 + (1.0 - s.a2) * s.nv * s.nv)
+    // How many of all directions `visible_facet` chooses from each unit of solid angle.
+    let density = s.a2 / (2.0 * std.f64.PI * d * d * facing)
+    let angle = mirror_spread(s.roughness) / (MIRROR_DIRECTIONS.to_f64() * density)
+    std.f64.min(std.f64.sqrt(angle / std.f64.PI), 0.5)
+}
+
+/// How far the normal of a surface turns within a metre, in radians.
+priv fn bend_of(p: RayScene, library: MeshLibrary, hit: PathHit, place: Vec3r, normal: Vec3r) -> f64 {
+    let item: view DrawItem = p.items[hit.item]
+    if item.volume != NO_VOLUME { return 0.0 }
+    let mesh: view SoftMesh = library.meshes[item.mesh]
+    let most: f64 = 0.0
+    if mesh.shape == ShadowShape.Triangles {
+        let k = hit.triangle * 3u64
+        for (i, j) in [(0u64, 1u64), (1u64, 2u64), (2u64, 0u64)] {
+            let (a, b) = (mesh.indices[k + i].to_u64(), mesh.indices[k + j].to_u64())
+            let edge = affine_vector(item.to_world, vec3_at(mesh.positions, b).sub(vec3_at(mesh.positions, a)))
+            let na = affine_vector(item.normal_to_world, vec3_at(mesh.normals, a)).normalize()
+            let nb = affine_vector(item.normal_to_world, vec3_at(mesh.normals, b)).normalize()
+            most = std.f64.max(most, nb.sub(na).length() / (edge.length() + 1.0e-9))
+        }
+        return most
+    }
+    if mesh.shape == ShadowShape.Box || mesh.shape == ShadowShape.PlaneXz || mesh.shape == ShadowShape.QuadXy { return 0.0 }
+    // The normal a small step to the side and a small step up.
+    let step = 1.0e-3 * item.radius
+    let (x_axis, y_axis) = tangents(normal)
+    for axis in [x_axis, y_axis] {
+        let local = affine_point(p.to_local[hit.item], place.add(axis.scale(step)))
+        let there = affine_vector(item.normal_to_world, shape_normal(mesh.shape, item.shaft, local)).normalize()
+        most = std.f64.max(most, there.cross(normal).length() / step)
+    }
+    most
+}
+
+/// Sends a ray from the surface `hit` into one of sixteen directions.
+priv fn follow_mirror(f: PreparedFrame, library: MeshLibrary, hit: SurfaceHit, direction: u64, side: u64, mut b: LightBench) -> MirrorRay {
+    let p: view RayScene = f.rays
+    let ray = empty_ray()
+    let lobes = path_lobes(hit.normal, hit.to_viewer, hit.base, hit.metallic, hit.roughness, true)
+    let u1 = (direction.to_f64() + 0.5) / MIRROR_DIRECTIONS.to_f64()
+    let u2 = ((direction * 7u64 % MIRROR_DIRECTIONS).to_f64() + 0.5) / MIRROR_DIRECTIONS.to_f64()
+    let (dir, weight) = mirror_direction(lobes, u1, u2 * mirror_spread(hit.roughness))
+    if !(peak(weight) > 0.0 && hit.face.dot(dir) > 0.0) { return ray }
+    ray.weight = peak(weight) / peak(lobes.mirror_total)
+    let is_round = p.items[hit.item].volume == NO_VOLUME && library.meshes[p.items[hit.item].mesh].shape != ShadowShape.Triangles
+    let skip = if is_round { hit.item } else { NO_ITEM }
+    let origin = hit.position.add(hit.face.scale(path_lift(hit.position)))
+    let through = RgbColor { r: 1.0, g: 1.0, b: 1.0 }
+    // Width of the ray, which starts as wide as its block, and how fast it grows.
+    let growth = f.projection.tan_y / f.projection.half_h * side.to_f64()
+    let footprint = growth * hit.position.length()
+    growth += direction_width(lobes, dir)
+    for step in 0..MIRROR_STEPS {
+        b.work.rays += 1u64
+        let end = nearest_hit(p, library, origin, dir, 0.0, std.f64.INFINITY, skip, false, mut b.scratch)
+        if end.item == NO_ITEM {
+            ray.light = add_color(ray.light, tint_color(through, scale_color(p.ambient, surroundings(dir.y, 0.0))))
+            break
+        }
+        if end.from_behind && !is_two_sided(p, library, end) { break }
+        footprint += growth * end.t
+        let there = path_surface(p, library, end, origin, dir, footprint)
+        // The normal turns by `turn` within the width of the ray, and the direction to the viewer by `growth`.
+        // Each of the sixteen directions shows a highlight at another place. If it is as wide as the ray,
+        // they blend into one spot. Its variance along an axis is half the square of GGX's a.
+        let turn = std.f64.min(footprint * bend_of(p, library, end, origin.add(dir.scale(end.t)), there.normal), 1.0)
+        let width = turn + 0.5 * growth
+        let a2 = there.roughness * there.roughness * there.roughness * there.roughness
+        let widened = std.f64.sqrt(std.f64.sqrt(a2 + 2.0 * width * width))
+        let l = path_lobes(there.normal, dir.scale(-1.0), there.base, there.metallic, std.f64.min(widened, 1.0), true)
+        let lamps = light_from_all_lamps(p, library, there, l, mut b.scratch)
+        ray.light = add_color(ray.light, tint_color(through, add_color(there.emissive, lamps)))
+        through = scale_color(through, there.ao)
+        let mirrored = there.normal.scale(2.0 * l.nv).add(dir).normalize()
+        let goes_on = step + 1u64 < MIRROR_STEPS && traced_part(l) > 0.5 && there.face.dot(mirrored) > 0.0
+        let share = if goes_on { l.scatter_total } else { add_color(l.scatter_total, l.mirror_total) }
+        ray.steps[step] = MirrorStep {
+            cell: cell_of(p, library, f.camera.origin, there, true, mut b)
+            place: place_in_cell(p, f.camera.origin, there)
+            share: tint_color(through, share)
+        }
+        if !goes_on { break }
+        through = tint_color(through, l.mirror_total)
+        growth += 2.0 * turn + 0.5 * there.roughness * there.roughness
+        origin = there.origin
+        skip = there.skip
+        dir = mirrored
+    }
+    ray
+}
+
+/// The two directions along the faces of a cell, as numbers of axes.
+@inline(always)
+priv fn axes_along(key: u64) -> (u64, u64) {
+    let across = (key >> 48 & 7u64) / 2u64
+    (if across == 0u64 { 1u64 } else { 0u64 }, if across == 2u64 { 1u64 } else { 2u64 })
+}
+
+/// Where a point lies on the square that its cell covers: 16 bits for each of the two directions.
+priv fn place_in_cell(p: RayScene, camera: Vec3r, s: PathSurface) -> u32 {
+    let (key, side) = cell_key(p, camera, s)
+    let at = point_in_cells(camera, s, side)
+    let (a, b) = axes_along(key)
+    let along = [at.x, at.y, at.z]
+    let u = (along[a] - std.f64.floor(along[a])) * 65535.0
+    let v = (along[b] - std.f64.floor(along[b])) * 65535.0
+    u.to_u32() | (v.to_u32() << 16)
+}
+
+/// A cell and the eight around it on the same surface, row by row. `NO_CELL` stands for those that don't
+/// exist or lie behind something.
+priv fn cells_around(p: RayScene, library: MeshLibrary, camera: Vec3r, number: u32, mut b: LightBench) -> [u32; 9] {
+    let around: [u32; 9] = [NO_CELL, NO_CELL, NO_CELL, NO_CELL, number, NO_CELL, NO_CELL, NO_CELL, NO_CELL]
+    let s = b.cells[number.to_u64()].s
+    let (key, side) = cell_key(p, camera, s)
+    let (a_axis, b_axis) = axes_along(key)
+    let from = s.origin.add(s.face.scale(0.02 * side))
+    for i in 0..9u64 {
+        if i == 4u64 { continue }
+        let place = moved_key(moved_key(key, a_axis, i % 3u64), b_axis, i / 3u64)
+        for variant in 0..CELL_VARIANTS {
+            let found = existing_cell(b, place | (variant << 57))
+            if found == NO_CELL { break }
+            let other = b.cells[found.to_u64()].s
+            let way = other.origin.add(other.face.scale(0.02 * side)).sub(from)
+            let distance = way.length()
+            b.scratch.checks += 1u64
+            if distance >= 1.0e-6 && is_blocked(p, library, from, way.scale(1.0 / distance), distance, NO_ITEM, true, mut b.scratch) { continue }
+            around[i] = found
+            break
+        }
+    }
+    around
+}
+
+/// The key of the cell one step back (0), here (1) or one step on (2) along an axis.
+@inline(always)
+priv fn moved_key(key: u64, axis: u64, step: u64) -> u64 {
+    let shift = 16u64 * axis
+    let place = ((key >> shift & 0xFFFFu64) + step + 0xFFFFu64) & 0xFFFFu64
+    (key & ~(0xFFFFu64 << shift)) | (place << shift)
+}
+
+/// The light at a place in a cell, mixed from the four cells whose middles are nearest.
+priv fn light_between(cells: [LightCell], around: [u32; 9], place: u32) -> RgbColor {
+    let u = (place & 0xFFFFu32).to_f64() / 65535.0 - 0.5
+    let v = (place >> 16).to_f64() / 65535.0 - 0.5
+    let column: u64 = if u < 0.0 { 0 } else { 2 }
+    let row: u64 = if v < 0.0 { 0 } else { 2 }
+    let sum = RgbColor {}
+    let weight: f64 = 0.0
+    for (i, share) in [
+        (4u64, (1.0 - u.abs()) * (1.0 - v.abs())),
+        (3u64 + column, u.abs() * (1.0 - v.abs())),
+        (row * 3u64 + 1u64, (1.0 - u.abs()) * v.abs()),
+        (row * 3u64 + column, u.abs() * v.abs()),
+    ] {
+        if around[i] == NO_CELL { continue }
+        sum = add_color(sum, scale_color(cells[around[i].to_u64()].light, share))
+        weight += share
+    }
+    scale_color(sum, 1.0 / weight)
+}
+
+/// Adds the light of the cells, and lets blocks on rough surfaces share what they found.
+priv fn settle_mirrors(p: RayScene, library: MeshLibrary, camera: Vec3r, mut field: MirrorField, mut b: LightBench) {
+    // Which cells lie side by side is found once for each cell that a mirror shows.
+    let groups: Vec<[u32; 9]> = []
+    let group_of: Vec<u32> = Vec.filled(b.cells.len(), NO_CELL)
+    for k in 0..field.rays.len() {
+        let light = field.rays[k].light
+        for step in field.rays[k].steps {
+            if step.cell == NO_CELL { continue }
+            let cell = step.cell.to_u64()
+            if group_of[cell] == NO_CELL {
+                group_of[cell] = groups.len().to_u32()
+                groups.push(cells_around(p, library, camera, step.cell, mut b))
+            }
+            light = add_color(light, tint_color(step.share, light_between(b.cells, groups[group_of[cell].to_u64()], step.place)))
+        }
+        field.rays[k].light = light
+    }
+    for i in 0..field.blocks.len() {
+        let block = field.blocks[i]
+        let sum = RgbColor {}
+        for k in block.first_ray..block.first_ray + block.rays {
+            sum = add_color(sum, scale_color(field.rays[k].light, field.rays[k].weight))
+            block.weight += field.rays[k].weight
+        }
+        if block.weight > 0.0 { block.light = scale_color(sum, 1.0 / block.weight) }
+        block.weight /= block.rays.to_f64()
+        field.blocks[i] = block
+    }
+    let shared: Vec<(RgbColor, f64)> = Vec.with_capacity(field.blocks.len())
+    for place in 0..field.numbers.len() {
+        if field.numbers[place] != NO_BLOCK { shared.push(shared_mirror(field, place)) }
+    }
+    for i in 0..shared.len() {
+        let (light, weight) = shared[i]
+        field.blocks[i].light = light
+        field.blocks[i].weight = weight
+    }
+}
+
+/// How much block `q` counts for block `a`, by how alike their surfaces are. `x` and `y` tell where it
+/// lies in the square of five by five blocks around `a`.
+@inline(always)
+priv fn likeness(a: MirrorBlock, q: MirrorBlock, x: u64, y: u64) -> f64 {
+    // Normals may differ by a part of the angle that the surface spreads light over.
+    let a2 = a.roughness * a.roughness * a.roughness * a.roughness
+    let turn = 1.0 - (1.0 - q.normal.dot(a.normal)) / (0.5 * a2 + 1.0e-9)
+    let change = 1.0 - (q.roughness - a.roughness).abs() / 0.1
+    let off = 1.0 - q.position.sub(a.position).dot(a.normal).abs() / plane_slack(a.position)
+    if !(turn > 0.0 && change > 0.0 && off > 0.0) { return 0.0 }
+    // Half of the outermost blocks, so that each of the sixteen directions counts the same.
+    turn * change * off * (if x % 4u64 == 0u64 { 0.5 } else { 1.0 }) * (if y % 4u64 == 0u64 { 0.5 } else { 1.0 })
+}
+
+/// Whether the block at `place` has too few blocks like it around it for all directions to count.
+priv fn is_alone(field: MirrorField, place: u64) -> bool {
+    let a: view MirrorBlock = field.blocks[field.numbers[place].to_u64()]
+    if mirror_spread(a.roughness) == 0.0 { return false }
+    let (column, row) = (place % field.columns, place / field.columns)
+    let total = 0.0
+    for y in row.saturating_sub(2u64)..std.num.min(row + 3u64, field.rows) {
+        for x in column.saturating_sub(2u64)..std.num.min(column + 3u64, field.columns) {
+            let number = field.numbers[y * field.columns + x]
+            if number != NO_BLOCK { total += likeness(a, field.blocks[number.to_u64()], x + 2u64 - column, y + 2u64 - row) }
+        }
+    }
+    total < 0.7 * MIRROR_DIRECTIONS.to_f64()
+}
+
+/// Light of the blocks around the block at `place`, as far as their surfaces are alike.
+priv fn shared_mirror(field: MirrorField, place: u64) -> (RgbColor, f64) {
+    let a: view MirrorBlock = field.blocks[field.numbers[place].to_u64()]
+    let spread = mirror_spread(a.roughness)
+    if spread == 0.0 { return (a.light, a.weight) }
+    let (column, row) = (place % field.columns, place / field.columns)
+    let sum = RgbColor {}
+    let total = 0.0
+    for y in row.saturating_sub(2u64)..std.num.min(row + 3u64, field.rows) {
+        for x in column.saturating_sub(2u64)..std.num.min(column + 3u64, field.columns) {
+            let number = field.numbers[y * field.columns + x]
+            if number == NO_BLOCK { continue }
+            let q: view MirrorBlock = field.blocks[number.to_u64()]
+            let weight = q.weight
+            if x != column || y != row { weight *= spread * likeness(a, q, x + 2u64 - column, y + 2u64 - row) }
+            if weight == 0.0 { continue }
+            sum = add_color(sum, scale_color(q.light, weight))
+            total += weight
+        }
+    }
+    if total < 1.0e-6 { return (RgbColor {}, 0.0) }
+    (scale_color(sum, 1.0 / total), 1.0)
+}
+
+/// Light that mirror rays found for a surface point, if any block nearby shows its surface.
+priv fn mirror_light(field: MirrorField, x: u64, y: u64, at: Vec3r, n: Vec3r) -> Option<RgbColor> {
+    if field.columns == 0u64 { return .None }
+    let own = field.numbers[y / field.side * field.columns + x / field.side]
+    if own != NO_BLOCK {
+        let q: view MirrorBlock = field.blocks[own.to_u64()]
+        if field.side == 1u64 && q.weight > 0.0 { return .Some(q.light) }
+        if q.fine != NO_BLOCK {
+            let ray: view MirrorRay = field.rays[q.fine.to_u64() + y % field.side * field.side + x % field.side]
+            if ray.weight > 0.0 { return .Some(ray.light) }
+        }
+    }
+    if field.side == 1u64 { return .None }
+    let half = field.side / 2u64
+    let slack = plane_slack(at)
+    let sum = RgbColor {}
+    let total = 0.0
+    // Counted from the block before the first one.
+    let right = (x + half) / field.side
+    let below = (y + half) / field.side
+    let fx = ((x + half) % field.side).to_f64() / field.side.to_f64()
+    let fy = ((y + half) % field.side).to_f64() / field.side.to_f64()
+    for k in 0..4u64 {
+        let column = right + k % 2u64
+        let row = below + k / 2u64
+        if column == 0u64 || row == 0u64 || column > field.columns || row > field.rows { continue }
+        let number = field.numbers[(row - 1u64) * field.columns + column - 1u64]
+        if number == NO_BLOCK { continue }
+        let q: view MirrorBlock = field.blocks[number.to_u64()]
+        let share = (if k % 2u64 == 0u64 { 1.0 - fx } else { fx }) * (if k / 2u64 == 0u64 { 1.0 - fy } else { fy })
+        let weight = q.weight * probe_weight(q.position, q.normal, at, n, slack, share)
+        if weight == 0.0 { continue }
+        sum = add_color(sum, scale_color(q.light, weight))
+        total += weight
+    }
+    if total > 0.0 { .Some(scale_color(sum, 1.0 / total)) } else { .None }
+}
