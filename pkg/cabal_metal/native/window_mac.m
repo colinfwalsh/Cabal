@@ -30,6 +30,8 @@ static CFTimeInterval leastSeconds;
 
 static Event events[MAX_EVENTS];
 static size_t eventCount;
+// Where the pointer was when it was told last.
+static NSPoint pointer;
 
 // The picture taken for the next frame, until that frame is sent.
 static id<CAMetalDrawable> held;
@@ -47,6 +49,15 @@ static void pushEvent(uint32_t kind, uint32_t code, double x, double y) {
         return;
     }
     if (eventCount < MAX_EVENTS) events[eventCount++] = (Event){ (float)kind, (float)code, (float)x, (float)y };
+}
+
+// Tells where a point of the window is in the picture, if that is news.
+static void pushPointer(NSPoint inWindow) {
+    if (grabbed || inBackground || NSEqualPoints(inWindow, pointer)) return;
+    NSRect picture = window.contentView.frame;
+    if (picture.size.width < 1 || picture.size.height < 1) return;
+    pointer = inWindow;
+    pushEvent(CABAL_METAL_POINTER, 0, (inWindow.x - picture.origin.x) / picture.size.width, 1 - (inWindow.y - picture.origin.y) / picture.size.height);
 }
 
 static void grab(BOOL on) {
@@ -146,6 +157,7 @@ uint64_t cabal_metal_window_open(uint32_t width, uint32_t height, const uint8_t 
         window.releasedWhenClosed = NO;
         window.title = [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] ?: @"Cabal";
         window.contentMinSize = NSMakeSize(160, 120);
+        pointer = NSMakePoint(-1e6, -1e6);
         window.delegate = windowDelegate;
         window.acceptsMouseMovedEvents = YES;
         window.tabbingMode = NSWindowTabbingModeDisallowed;
@@ -234,11 +246,17 @@ uint64_t cabal_metal_window_poll(float *out, size_t out_len) {
             case NSEventTypeLeftMouseDown:
             case NSEventTypeRightMouseDown:
             case NSEventTypeOtherMouseDown:
-                if (inPicture(event)) pushEvent(CABAL_METAL_MOUSE_DOWN, (uint32_t)event.buttonNumber, 0, 0);
+                if (inPicture(event)) {
+                    pushPointer(event.locationInWindow);
+                    pushEvent(CABAL_METAL_MOUSE_DOWN, (uint32_t)event.buttonNumber, 0, 0);
+                }
                 break;
             case NSEventTypeLeftMouseUp:
             case NSEventTypeRightMouseUp:
-            case NSEventTypeOtherMouseUp: pushEvent(CABAL_METAL_MOUSE_UP, (uint32_t)event.buttonNumber, 0, 0); break;
+            case NSEventTypeOtherMouseUp:
+                if (event.window == window) pushPointer(event.locationInWindow);
+                pushEvent(CABAL_METAL_MOUSE_UP, (uint32_t)event.buttonNumber, 0, 0);
+                break;
             case NSEventTypeScrollWheel:
                 // A trackpad counts in points, a wheel in lines of about ten.
                 pushEvent(CABAL_METAL_SCROLL, 0, 0, event.hasPreciseScrollingDeltas ? event.scrollingDeltaY / 10 : event.scrollingDeltaY);
@@ -247,6 +265,7 @@ uint64_t cabal_metal_window_poll(float *out, size_t out_len) {
             }
             [NSApp sendEvent:event];
         }
+        if (window) pushPointer(window.mouseLocationOutsideOfEventStream);
         size_t n = MIN(eventCount, out_len / 4);
         memcpy(out, events, n * sizeof(Event));
         memmove(events, events + n, (eventCount - n) * sizeof(Event));

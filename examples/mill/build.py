@@ -132,6 +132,83 @@ def light(side):
             "when": [{"check": "data", "of": "self", "key": "side", "value": side}],
             "actions": [{"action": "set_data", "key": "lit", "value": True}]}
 
+# A zone that only notices what is in it. The tower reaches up to 24 m.
+TOWER_TOP = {"name": "Tower top", "components": {
+    "transform": {"position": at(0, 21.5, 0)},
+    "collider": {"shape": {"Box": {"half_extents": at(4, 2.5, 4)}}, "is_trigger": True}}}
+
+
+def element(name, parent=None, tag=None, data=None, **ui):
+    """A part of the interface. `parent` is the name of the element that holds it."""
+    more = {"parent": parent, "tag": tag, "data": data}
+    return {"name": name, "components": {"ui": ui}, **{key: value for key, value in more.items() if value}}
+
+
+def number(name, value, label):
+    """A line of the numbers in the corner. All digits are equally wide and end at the same place, so nothing jiggles."""
+    return [element(f"{name} line", "Numbers", kind="panel", arrange="row", gap=16, align="middle"),
+            element(name, f"{name} line", kind="text", size=32, bold=True, width=152, text_align="end", text=value),
+            element(f"{name} label", f"{name} line", kind="text", size=28, color="muted", text=label)]
+
+
+CARD = {"kind": "panel", "anchor": "bottom", "y": -32, "fill": "width", "margin": 24, "max_width": 880, "arrange": "column",
+        "padding": 32, "gap": 16, "radius": 24, "background": "panel"}
+SIDE = {"kind": "button", "size": 36, "fill": "width"}
+
+# The values in braces are read again for every picture. The clock shows the time of the scene, so it runs backwards
+# with sim.rewind.
+INTERFACE = [
+    element("Numbers", kind="panel", x=32, y=32, arrange="column", gap=4, background="panel", padding=20, radius=16),
+    element("Clock", "Numbers", kind="text", size=72, bold=True, text="{time:m:ss.00}"),
+    *number("Voxels", "{Mill.voxels:0,000}", "voxels joined"),
+    *number("Pieces", "{tag:voxel_piece.count:0,000}", "loose pieces"),
+    *number("State", "{state_hash}", "state"),
+    element("Menu", **CARD),
+    element("Title", "Menu", kind="text", size=56, bold=True, text="The Mill"),
+    element("Goal", "Menu", kind="text", size=30, wrap=True,
+            text="Every wall and floor carries its own weight. Which side do the charges go off on?"),
+    element("Sides", "Menu", kind="panel", arrange="row", gap=16, fill="width"),
+    element("West", "Sides", tag="start", text="West", focus=True, **SIDE),
+    element("East", "Sides", tag="start", text="East", **SIDE),
+    element("End", data={"state": "menu", "seconds": 0, "result": ""}, show=False, **CARD),
+    element("Result", "End", kind="text", size=56, bold=True, text="{End.result}"),
+    element("Score", "End", kind="text", size=30, wrap=True,
+            text="After {End.seconds:0.0} seconds. {Mill.voxels:0,000} of 980,808 voxels are still joined to the ground."),
+    element("Again", "End", kind="text", size=26, wrap=True, color="muted", text="Escape, then Start again, brings it back."),
+]
+
+
+def pressed(side):
+    """The button does what the input does."""
+    return {**light(side), "id": f"button {side}", "on": {"event": "ui_pressed", "a": f"name:{side.capitalize()}"}}
+
+
+def begin(name, trigger):
+    return {"id": f"begin {name}", "on": trigger, "when": [state("menu")],
+            "actions": [set_data("state", "falling"), show("Menu", False)]}
+
+
+def state(name):
+    return {"check": "data", "of": "name:End", "key": "state", "value": name}
+
+
+def set_data(key, value):
+    return {"action": "set_data", "target": "name:End", "key": key, "value": value}
+
+
+def show(name, shown):
+    return {"action": "set_component", "target": f"name:{name}", "component": "ui", "value": {"show": shown}}
+
+
+def end(name, when, result):
+    return {"id": name, "on": {"event": "tick"}, "when": [state("falling"), *when],
+            "actions": [set_data("state", name), set_data("result", result), {"action": "raise", "topic": name}, show("End", True)]}
+
+
+def joined(op, metres):
+    """How high the middle of the mill reaches with what is still joined to the ground."""
+    return {"check": "height", "of": "name:Mill", "at": at(0, 0, 0), "within": 4, "op": op, "value": metres}
+
 
 RULES = [
     # Buildings carry their weight from the first tick on, and give way when they can't.
@@ -144,6 +221,19 @@ RULES = [
     {"id": "bang", "on": {"event": "tick"}, "each": "tag:charge",
      "when": [{"check": "data", "of": "self", "key": "fuse", "op": "<=", "value": 0}],
      "actions": [{"action": "explode", "radius": 3, "power": 9000}, {"action": "despawn"}]},
+    # The interface.
+    pressed("west"),
+    pressed("east"),
+    begin("with a button", {"event": "ui_pressed", "a": "tag:start"}),
+    begin("with west", {"event": "input_pressed", "name": "west"}),
+    begin("with east", {"event": "input_pressed", "name": "east"}),
+    {"id": "seconds", "on": {"event": "tick"}, "when": [state("falling")],
+     "actions": [{"action": "add_data", "target": "name:End", "key": "seconds", "amount": 1 / 60}]},
+    # A tower that has come loose can stay where it is for a while.
+    end("down", [joined("<", 6), {"check": "touching", "of": "name:Tower top", "to": "tag:voxel_piece", "negate": True}],
+        "The tower is down"),
+    end("stands", [joined(">", 20), {"check": "data", "of": "name:End", "key": "seconds", "op": ">=", "value": 10}],
+        "The tower still stands"),
 ]
 
 
@@ -161,8 +251,13 @@ def main(binary):
     for material in MATERIALS:
         call("voxel.set_material", **material)
     made = [call("voxel.create", **building) for building in BUILDINGS]
-    for entity in CHARGES + [SUN]:
+    for entity in CHARGES + [SUN, TOWER_TOP]:
         call("world.spawn", **entity)
+    # Last, so that the numbers of the other entities don't depend on them.
+    ids = {}
+    for part in INTERFACE:
+        parent = part.pop("parent", None)
+        ids[part["name"]] = call("world.spawn", **part, **({"parent_id": ids[parent]} if parent else {}))["entity_u64"]
     for rule in RULES:
         call("logic.add_rule", rule=rule)
     with open(os.path.join(HERE, "mill.game.json"), "w") as file:
