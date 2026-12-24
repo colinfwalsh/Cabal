@@ -95,6 +95,11 @@ The first version meant for others. If you used an earlier state of the reposito
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
 - `procedural_materials: false` did nothing in the software renderer. It now draws materials in their average colour, and `capture_preview_draft`, which asks for it, takes less than half the time in a picture full of materials.
 - A lamp close in front of voxels lights the room. Its shadow rays went on to the wall behind it, by up to 8 voxels, so the wall shadowed everything.
+- A play test whose game isn't found only named the file. Now the error says where such paths start, and which folder below the project has the game, as after `cabal test examples/mill` without `--project`.
+- `engine.describe` listed the limit `voxel_load_pieces` twice.
+- Pieces of voxels a hundred quadrillion metres away could never part, and searching them for contacts took up to 0.4 s per tick. Voxels touch nothing more than a million kilometres from the origin now (`voxel_touch_distance_m`).
+- A box as large as numbers go could touch another in a place that was no number, and the engine then refused the game that it had saved itself. Such a place is no contact now.
+- After `sim.rewind` or loading, a body that a rule pushed could get another `physics_hash` than when the game played on: the sign of a zero in its spin was lost. Physics now gets every zero without a sign. Some games have another `physics_hash` than before because of it, and `sim.replay` ends with `ok: false` for older recordings of them; `world_hash` and everything that moves are the same.
 
 ### Removed
 
