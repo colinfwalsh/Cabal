@@ -4,7 +4,7 @@
 
 ## Decisions
 
-1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests.
+1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. The light that walls hold back, bounced light and mirrored objects are missing on the GPU so far, so tests compare it with the software renderer's `IndirectLight.Open`.
 2. **A thin driver below, everything else in Blood.** Blood's `gpu` package defines the `Gpu` service but has no driver for real hardware. A new package `cabal_metal` holds one Objective-C file and the shaders. Scene preparation, sorting and culling stay in Blood. Blood allows native code only from a program's `main`, so the command line draws with the GPU and the engine and its servers never do.
 3. **The simulation never waits for the GPU and never reads from it.** Drawing can't change a result, so determinism is untouched.
 4. **`render.screenshot` always uses the software renderer.** It works on servers, and its pixels are the same everywhere. GPU pixels differ between devices, so they are compared with a tolerance and never hashed.
@@ -44,7 +44,7 @@ So this renderer traces no rays. Whoever tries it again should do so on a Mac th
 
 ## Checks
 
-`CABAL_GPU=1 blood test pkg/cabal_metal` runs the first two on a Mac. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-23 on an M4 Max:
+`CABAL_GPU=1 blood test pkg/cabal_metal` runs the first two on a Mac. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-23 on an M4 Max. The highlights of the software renderer have been corrected since then, which changes its pictures of these scenes by up to 0.7%; the GPU's highlights and these results are from before that:
 
 | Check | Result |
 | --- | --- |
