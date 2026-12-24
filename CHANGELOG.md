@@ -18,7 +18,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **`.glb` import** of geometry and material factors.
 - **Physics:** capsules, hinge, slider, ball, fixed and distance joints with limits and motors, continuous collision, sleeping, collision groups, sweeps.
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
-- **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
+- **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with buildings of voxels, shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
 - **`cabal_crew`,** a package that spreads work over several CPU cores and gives the same bits with every number of threads. Only the reference pictures use it so far; the simulation still runs on one thread.
 - **`cabal_voxel`,** a library for destructible voxel worlds: edits, undo, a hash, rays, explosions that throw lumps and splinters, and buildings that give way when they lose their supports. The software renderer and the path tracer can draw them. See [the architecture](docs/ARCHITECTURE.md#voxels).
 - **Buildings that agents can break:** `voxel.create` builds an entity from a recipe, `voxel.edit` changes it, `voxel.explode` blows up everything in reach and makes entities of the lumps that come off, and `voxel.describe`, `voxel.slice` and `voxel.raycast` look at the result. `voxel.check` says whether a building carries its own weight, which joints are the weakest, and which step of a recipe helps. With `voxel.set_collapse` on, buildings give way under their weight: joints wear and crack, what is cut off becomes entities of its own, and the topics `voxels_cracked` and `voxels_loose` tell the rules. Rules have an action `explode` and a topic `voxels_broke`. Undo, rewinding, saved games and recordings contain the voxels. An example is [the powder house](examples/powder_house/README.md).
@@ -63,6 +63,9 @@ The first version meant for others. If you used an earlier state of the reposito
 - Navigation takes the rotation and offset of colliders into account.
 - **Screenshots show light as it falls.** Shading uses metal and roughness, walls hold back the light of the sky, surfaces and glowing things light each other, and mirrors show what stands around them. Closed rooms without a lamp are black now. All pixel hashes changed. A picture of 1280 × 720 usually takes 1 to 1.7 times as long as before, and up to 2.7 times when it is full of metal or small pieces; one of 320 × 240 takes about 3 times as long. The numbers are in [the status](docs/STATUS.md#pictures-in-detail).
 
+- **`render.plan`** answers with the entities in view, the passes of a frame on a GPU and the bytes they need. `pass_name` and `draw_calls` are gone, and `visible_entities` is in the order of the ids.
+- **The experimental GPU renderer** (`cabal screenshot --gpu-experimental`) runs on a new driver for Metal 4 and needs macOS 26. It keeps meshes, materials and instances on the GPU and sends only what changed, and its highlights are as bright as those of the software renderer.
+
 ### Fixed
 
 - Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
@@ -78,7 +81,9 @@ The first version meant for others. If you used an earlier state of the reposito
 - Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
 - `procedural_materials: false` did nothing in the software renderer. It now draws materials in their average colour, and `capture_preview_draft`, which asks for it, takes less than half the time in a picture full of materials.
+- A lamp close in front of voxels lights the room. Its shadow rays went on to the wall behind it, by up to 8 voxels, so the wall shadowed everything.
 
 ### Removed
 
+- `render.submit_sim` and `render.submit_multipass_sim`, which sent a made-up frame to a simulated GPU. `render.plan` tells what a real frame does.
 - Claims in the documentation that the code didn't back: feature parity with Unity and Unreal, formal proofs of the lease protocol, packaging for five platforms.

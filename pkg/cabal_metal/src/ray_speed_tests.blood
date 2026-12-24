@@ -1,0 +1,125 @@
+namespace cabal_metal
+
+/// Rays that a view of a building needs, for its volume: from the camera, from what they hit towards the
+/// sun, and from there in directions as diffuse light leaves a surface.
+priv struct ViewRays { camera: Vec<cabal_render.GpuRay>, sun: Vec<cabal_render.GpuRay>, bounced: Vec<cabal_render.GpuRay> }
+
+/// 1712 x 960 pixels in squares of 8 x 8, as a compute shader would go through them, so that the 64 rays of
+/// a group are neighbours. A view with much sky goes through the pixels again, until each list has a
+/// million rays.
+priv fn view_rays(scene: cabal_render.SoftScene, g: cabal_voxel.VoxelGeometry, volume: u64) -> Option<ViewRays> {
+    let row: u64 = 0
+    while row < scene.volumes.len() && scene.volumes[row].volume != g.volumes[volume].id { row += 1 }
+    if row == scene.volumes.len() { return .None }
+    let place = scene.volumes[row]
+    let back = cabal_render.Quatr { x: -place.rotation.x, y: -place.rotation.y, z: -place.rotation.z, w: place.rotation.w }
+    let scale = 1000.0 / g.volumes[volume].spec.voxel_mm.to_f64()
+    let c = scene.camera
+    let eye = back.rotate(c.position.sub(place.position)).scale(scale)
+    let from = cabal_voxel.Point.new(eye.x, eye.y, eye.z)
+    let up = std.f64.tan(c.fov_y_deg * 3.141592653589793 / 360.0)
+    let sun = back.rotate(scene.lights[0].direction.scale(-1.0))
+    let to_sun = cabal_voxel.Point.new(sun.x, sun.y, sun.z)
+    let out = ViewRays { camera: [], sun: [], bounced: [] }
+    let dice: u64 = 5
+    for turn in 0..8u64 {
+        if out.sun.len() >= 1_000_000 { break }
+        for tile in 0..214u64 * 120 {
+            for k in 0..64u64 {
+                let x = (tile % 214 * 8 + k % 8).to_f64() + 0.5
+                let y = (tile / 214 * 8 + k / 8).to_f64() + 0.5
+                let seen = cabal_render.Vec3r.new((x / 1712.0 * 2.0 - 1.0) * up * 1712.0 / 960.0, (1.0 - y / 960.0 * 2.0) * up, -1.0)
+                let d = back.rotate(c.rotation.rotate(seen))
+                let r = ray_of(volume, from, cabal_voxel.Point.new(d.x, d.y, d.z), 1_000_000.0)
+                if turn == 0 { out.camera.push(r) }
+                if trace_here(g, r) is .Some(hit) {
+                    let (p, side) = in_front(r, hit)
+                    out.sun.push(ray_of(volume, p, to_sun, 1_000_000.0))
+                    out.bounced.push(ray_of(volume, p, scattered(side, mut dice), 1_000_000.0))
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Rays of a frame of 1707 x 960 pixels.
+priv const PLAN_PIXELS: u64 = 1_638_720
+
+/// How often a frame traces its rays. The first time only brings the clock of the GPU up.
+priv const TIMES: u64 = 6
+
+/// How many rays each pixel of the plan gets in `ms`, from millions of rays per second.
+priv fn rays_a_pixel(per_second: f64, ms: f64) -> f64 {
+    (per_second * ms * 100_000.0 / PLAN_PIXELS.to_f64()).round() / 100.0
+}
+
+/// Times the same rays in 5 frames, after one that sends them. Gives the milliseconds of the median.
+priv fn time_rays(mut gpu: GpuTracer, name: str, rays: [cabal_render.GpuRay]) -> f64 needs { MetalC, std.sys.Stdio } fails { GpuError } {
+    try { gpu.grid.set_rays(rays)? } catch { cabal_render.GpuGridError { message } => fail GpuError { message } }
+    let times: Vec<u64> = []
+    let words = trace_aloud(mut gpu, TIMES)?.words
+    for _ in 0..5u64 {
+        let run = trace_aloud(mut gpu, TIMES)?.run
+        if run.kept_upload_bytes != 0 { fail GpuError { message: "the same rays were sent again: ${run.kept_upload_bytes} bytes" } }
+        let last = run.steps.len() - 1
+        times.push((run.steps[last].end_ns - run.steps[last + 1 - TIMES].end_ns) / (TIMES - 1))
+    }
+    times.sort()
+    let (hits, steps, most, lost) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..rays.len() {
+        let s = cabal_render.gpu_ray_steps(words, i)
+        steps += s
+        most = std.num.max(most, s)
+        match cabal_render.gpu_ray_end(words, i) {
+            .Hit { voxel: _, side: _ } => { hits += 1 }
+            .GaveUp => { lost += 1 }
+            .Nothing => {}
+        }
+    }
+    let median = rays.len().to_f64() / times[2].to_f64() * 1000.0
+    let best = rays.len().to_f64() / times[0].to_f64() * 1000.0
+    std.sys.Stdio.eprintln("$name: ${rays.len()} rays, ${100 * hits / rays.len()} % hit, ${steps / rays.len()} steps, at most $most, $lost gave up; ${spread(times)}; million rays a second ${best.round()} at best, ${median.round()} median; rays a pixel ${rays_a_pixel(median, 2.8)} in 2.8 ms, ${rays_a_pixel(median, 2.4)} in 2.4 ms")
+    times[2].to_f64() / 1e6
+}
+
+/// The same rays, but of every 4,096 the ones into the same octant beside each other.
+priv fn by_octant(rays: [cabal_render.GpuRay]) -> Vec<cabal_render.GpuRay> {
+    let out: Vec<cabal_render.GpuRay> = Vec.with_capacity(rays.len())
+    let from: u64 = 0
+    while from < rays.len() {
+        let to = std.num.min(from + 4096, rays.len())
+        for octant in 0..8u64 {
+            for i in from..to {
+                let d = rays[i].direction
+                let mine = (if d[0] > 0.0 { 1u64 } else { 0 }) + (if d[1] > 0.0 { 2u64 } else { 0 }) + (if d[2] > 0.0 { 4u64 } else { 0 })
+                if mine == octant { out.push(rays[i]) }
+            }
+        }
+        from = to
+    }
+    out
+}
+
+test "how fast rays cross the mill, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, MetalC } {
+        if !gpu_wanted() { return }
+        let wanted = std.sys.Env.var_non_empty("CABAL_RAY_VIEW") ?? "inside"
+        let e = loaded_mill()?
+        if wanted == "ruin" {
+            light_west(mut e)?
+            let _events = cabal_runtime.step_simulation(mut e, 200)
+        }
+        let inside = seen(mut e, 1712, 960)?
+        let scene = if wanted == "outside" { from_outside(inside) } else { inside }
+        let (building, _) = building_of(e.meshes.voxels)
+        let .Some(rays) = view_rays(scene, e.meshes.voxels, building) else { assert false }
+        let gpu = tracer_aloud()?
+        defer { GpuTracer.close(move gpu) }
+        gpu.grid.follow(e.meshes.voxels)?
+        let sorted = by_octant(rays.bounced)
+        for (name, list) in [("camera", rays.camera), ("sun", rays.sun), ("bounced", rays.bounced), ("bounced, sorted", sorted)] {
+            let _ = time_rays(mut gpu, "$wanted $name", list)?
+        }
+    }
+}

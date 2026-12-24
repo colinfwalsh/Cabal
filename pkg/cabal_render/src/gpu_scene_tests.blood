@@ -8,79 +8,281 @@ priv fn balls(move all: Vec<SoftInstance>) -> SoftScene {
     SoftScene { camera: SoftCamera { position: Vec3r.new(0.0, 0.0, 8.0) }, instances: all }
 }
 
-test "equal meshes share one upload and later frames send none" {
-    let library = MeshLibrary.new()
-    let cache = GpuCache.new()
-    let scene = balls([ball(1, -1.0), ball(2, 1.0)])
-    let first = build_gpu_frame(mut cache, scene, library, 320, 200, SoftRenderOptions {})?
-    assert first.new_meshes.len() == 1
-    assert first.instances.len() == 2 * GPU_INSTANCE_FLOATS
-    let second = build_gpu_frame(mut cache, scene, library, 320, 200, SoftRenderOptions {})?
-    assert second.new_meshes.is_empty()
-    assert second.instances.len() == 2 * GPU_INSTANCE_FLOATS
+/// A scene as the GPU would have it: every frame goes through the checker and the recorder.
+priv struct Shown {
+    scene: GpuScene
+    recorder: FrameRecorder
 }
 
-test "meshes that are no longer drawn don't pile up" {
+priv fn new_shown() -> Shown { Shown { scene: GpuScene.new(), recorder: FrameRecorder.new() } }
+
+priv fn frame_of(mut s: Shown, scene: SoftScene, library: MeshLibrary, options: SoftRenderOptions) -> (GpuFrame, FrameRecord) fails { SoftRenderError, FrameError } {
+    s.scene.show(scene, library, options.procedural_materials)
+    let f = s.scene.frame(scene, 320, 200, options, GpuWanted {})?
+    let record = s.recorder.run(f.list)?
+    (move f, move record)
+}
+
+/// The words that one frame's buffer `name` was staged with.
+priv fn staged(f: GpuFrame, name: str) -> Vec<u32> {
+    for i in 0..f.list.resources.len() {
+        if f.list.resources[i].name != name { continue }
+        for u in f.list.uploads {
+            if u.resource == i { return f.list.staging[u.first_word..u.first_word + u.words].to_vec() }
+        }
+    }
+    []
+}
+
+priv fn real(word: u32) -> f64 { f32.from_bits(word).to_f64() }
+
+/// What the shaders would find to draw: for each draw the entity and the place of every instance, read
+/// only from what the recorder was sent.
+priv fn drawn(s: Shown, first_draw: u64, draws: u64) -> Vec<str> {
+    let i: view GpuInstances = s.scene.instances
+    let table = s.recorder.words(i.table.id)
+    let members = s.recorder.words(i.members.id)
+    let batches = s.recorder.words(i.batches.id)
+    let draw_rows = s.recorder.words(i.draws.id)
+    let pairs = s.recorder.words(i.pairs.id)
+    let out: Vec<str> = []
+    for d in first_draw..first_draw + draws {
+        for k in 0..draw_rows[8 * d + 5].to_u64() {
+            assert pairs[draw_rows[8 * d + 6].to_u64() + k] == d.to_u32()
+            let batch = draw_rows[8 * d + 4].to_u64() + k
+            assert batches[4 * batch + 1] >= 1 && batches[4 * batch + 1].to_u64() <= BATCH_SIZE
+            for m in 0..batches[4 * batch + 1].to_u64() {
+                let row = members[batches[4 * batch].to_u64() + m].to_u64()
+                let x = real(table[row * INSTANCE_WORDS + 3]) + real(table[row * INSTANCE_WORDS + 12])
+                out.push("${s.scene.entity(row.to_u32() + 1)} at ${std.f64.round(x * 1000.0)} mesh ${table[row * INSTANCE_WORDS + 15]}")
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+test "an unchanged scene sends nothing, and equal meshes are sent once" {
     let library = MeshLibrary.new()
-    let cache = GpuCache.new()
-    for i in 0..MAX_GPU_MESH_SLOTS { cache.mesh_slots.insert("old $i", i.to_u32()) }
-    let f = build_gpu_frame(mut cache, balls([ball(1, 0.0)]), library, 320, 200, SoftRenderOptions {})?
-    assert cache.mesh_slots.len() == 1
-    assert f.new_meshes[0].slot == 0u32
+    let s = new_shown()
+    let scene = balls([ball(1, -1.0), ball(2, 1.0)])
+    let (first, sent) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert sent.kept_upload_bytes > 0
+    assert first.draw_triangles.len() == 1
+    assert s.scene.assets.slots.len() == 1
+    let (_, again) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert again.kept_upload_bytes == 0
+    // The camera is no part of the tables.
+    scene.camera.position.x = 0.5
+    let (_, moved) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert moved.kept_upload_bytes == 0
+}
+
+test "a thing that moves sends its row and no other" {
+    let library = MeshLibrary.new()
+    let s = new_shown()
+    let all: Vec<SoftInstance> = []
+    for i in 0..200u64 { all.push(ball(i + 1, i.to_f64())) }
+    let scene = balls(move all)
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    scene.instances[70].position.x = 0.25
+    let (_, one) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert one.kept_upload_bytes == INSTANCE_WORDS * 4
+    // The direct way does the same without comparing.
+    scene.instances[9].position.x = 0.75
+    assert s.scene.move_instance(9, scene.instances[9], library)
+    assert !s.scene.move_instance(200, scene.instances[9], library)
+    let f = s.scene.frame(scene, 320, 200, SoftRenderOptions {}, GpuWanted {})?
+    assert s.recorder.run(f.list)?.kept_upload_bytes == INSTANCE_WORDS * 4
+}
+
+/// Every instance that a scene shows, once for each part of its mesh.
+priv fn expected(s: Shown, scene: SoftScene, library: MeshLibrary, shadows: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for inst in scene.instances {
+        if !inst.visible || (shadows && !inst.cast_shadows) { continue }
+        let (mesh, _) = resolve_mesh_index(library, inst.mesh_asset)
+        let slot: u64 = 0
+        while s.scene.assets.slots[slot].mesh != mesh { slot += 1 }
+        out.push("${inst.entity_id} at ${std.f64.round(inst.position.x * 1000.0)} mesh $slot")
+    }
+    out.sort()
+    out
+}
+
+test "after any changes the GPU has exactly the present scene" {
+    // A small generator with a fixed start, so that a failure can be repeated.
+    let state: u64 = 5
+    let library = MeshLibrary.new()
+    let meshes = ["sphere", "box", "cone", "cylinder"]
+    let s = new_shown()
+    let scene = balls([])
+    let next_id: u64 = 1
+    for turn in 0..60u64 {
+        for _ in 0..(if turn % 7 == 0 { 90u64 } else { 6u64 }) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = state >> 33
+            let count = scene.instances.len()
+            if count == 0 || dice % 5 < 2 {
+                let b = ball(next_id, (dice % 1000).to_f64() * 0.1)
+                b.mesh_asset = meshes[dice / 1000 % 4].clone()
+                scene.instances.push(b)
+                next_id += 1
+                continue
+            }
+            let k = dice / 16 % count
+            match dice % 5 {
+                2 => { let _ = scene.instances.remove(k)? }
+                3 => { scene.instances[k].position.x += 0.5 }
+                _ => {
+                    match dice / 4096 % 4 {
+                        0 => { scene.instances[k].visible = !scene.instances[k].visible }
+                        1 => { scene.instances[k].cast_shadows = !scene.instances[k].cast_shadows }
+                        2 => { scene.instances[k].mesh_asset = meshes[dice / 65536 % 4].clone() }
+                        // Another order of the list is no other scene.
+                        _ => { scene.instances.swap(k, count - 1) }
+                    }
+                }
+            }
+        }
+        let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+        let i: view GpuInstances = s.scene.instances
+        assert drawn(s, 0, i.camera_draws.len()) == expected(s, scene, library, false)
+        assert s.recorder.words(i.table.id) == i.table.words
+        assert s.recorder.words(i.members.id) == i.members.words
+        assert s.recorder.words(i.batches.id) == i.batches.words
+        assert s.recorder.words(i.draws.id) == i.draws.words
+        assert s.recorder.words(i.pairs.id) == i.pairs.words
+        let casters: u64 = 0
+        for inst in scene.instances { if inst.visible && inst.cast_shadows { casters += 1 } }
+        assert i.casters == casters
+    }
+    // Old buffers were given up when larger ones took over.
+    assert s.recorder.kept_count() == 13
+}
+
+test "after a frame that was refused, the next one sends everything" {
+    let library = MeshLibrary.new()
+    let s = new_shown()
+    let scene = balls([ball(1, 0.0)])
+    let (_, first) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    // Many more things need larger buffers, but this frame never runs.
+    for i in 2..600u64 { scene.instances.push(ball(i, i.to_f64())) }
+    s.scene.show(scene, library, true)
+    let f = s.scene.frame(scene, 320, 200, SoftRenderOptions {}, GpuWanted {})?
+    f.list.passes[0].name = ""
+    f.list.passes[0].dispatches.clear()
+    assert (try s.recorder.run(f.list)) is .Err(_)
+    s.scene.failed(f)
+    let (_, next) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert next.kept_upload_bytes > first.kept_upload_bytes
+    assert drawn(s, 0, 1).len() == 599
+    assert s.recorder.kept_count() == 13
+    let (_, last) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert last.kept_upload_bytes == 0
+}
+
+test "far from the middle of the world, places keep their millimetres" {
+    let s = new_shown()
+    let scene = balls([ball(1, 4_000_000.123)])
+    let _ = frame_of(mut s, scene, MeshLibrary.new(), SoftRenderOptions {})?
+    let t = s.recorder.words(s.scene.instances.table.id)
+    assert std.f64.abs(real(t[3]) + real(t[12]) - 4_000_000.123) < 1e-6
+    assert std.f64.abs(real(t[3]) - 4_000_000.123) > 0.01
+}
+
+test "what can't be drawn as wished is said" {
+    let scene = balls([ball(1, 0.0), ball(2, 1.0), ball(3, 2.0)])
+    scene.instances[1].mesh_asset = "no such mesh"
+    scene.instances[2].position.x = std.f64.NAN
+    let s = new_shown()
+    let (f, _) = frame_of(mut s, scene, MeshLibrary.new(), SoftRenderOptions {})?
+    assert f.warnings == ["missing mesh 'no such mesh' drawn as a box for entity 2", "entity 3 has an unusable transform"]
+    // The complaint goes when its cause does.
+    scene.instances[1].mesh_asset = "box"
+    let _ = scene.instances.remove(2)?
+    let (g, _) = frame_of(mut s, scene, MeshLibrary.new(), SoftRenderOptions {})?
+    assert g.warnings.is_empty()
+}
+
+test "an empty scene is a valid frame" {
+    let s = new_shown()
+    let (f, _) = frame_of(mut s, balls([]), MeshLibrary.new(), SoftRenderOptions {})?
+    assert f.draw_triangles.is_empty()
+    let options = SoftRenderOptions { post: PostProcessConfig { bloom_enabled: true } }
+    let _ = frame_of(mut s, balls([]), MeshLibrary.new(), options)?
 }
 
 priv fn lit_by(move lights: Vec<SoftLight>) -> SoftScene {
     SoftScene { lights, ..balls([ball(1, 0.0), ball(2, 2.0)]) }
 }
 
-priv fn map_frame(move lights: Vec<SoftLight>) -> GpuFrame fails { SoftRenderError } {
-    let cache = GpuCache.new()
-    build_gpu_frame(mut cache, lit_by(move lights), MeshLibrary.new(), 320, 200, SoftRenderOptions {})?
+/// The frame's views without the camera's, and the table of lights.
+priv struct Lit {
+    maps: Vec<u32>
+    lights: Vec<u32>
+    warnings: Vec<str>
 }
 
-priv fn map_row(maps: Vec<f32>, at: u64, p: Vec3r) -> f64 {
-    maps[at].to_f64() * p.x + maps[at + 1u64].to_f64() * p.y + maps[at + 2u64].to_f64() * p.z + maps[at + 3u64].to_f64()
+priv fn lit_frame(scene: SoftScene) -> Lit fails { SoftRenderError, FrameError } {
+    let s = new_shown()
+    let (f, _) = frame_of(mut s, scene, MeshLibrary.new(), SoftRenderOptions {})?
+    // Constants are padded, so the frame's numbers say how many views there are.
+    let views = staged(f, "frame")[45].to_u64()
+    Lit {
+        maps: staged(f, "views")[VIEW_WORDS..views * VIEW_WORDS].to_vec()
+        lights: s.recorder.words(s.scene.lights.id)
+        warnings: f.warnings.clone()
+    }
 }
 
-/// Where map `k` shows a point: across, up and depth, or nothing when the map doesn't cover it.
-priv fn on_map(maps: Vec<f32>, k: u64, p: Vec3r) -> Option<Vec3r> {
-    let at = k * GPU_SHADOW_FLOATS
-    let w = map_row(maps, at + 12u64, p)
+priv fn map_row(maps: Vec<u32>, at: u64, p: Vec3r) -> f64 {
+    real(maps[at]) * p.x + real(maps[at + 1]) * p.y + real(maps[at + 2]) * p.z + real(maps[at + 3])
+}
+
+/// Where map `k` shows a point: across, up and depth, or nothing when the map doesn't cover it. The
+/// planes of the view must say the same.
+priv fn on_map(maps: Vec<u32>, k: u64, p: Vec3r) -> Option<Vec3r> {
+    let at = k * VIEW_WORDS
+    let w = map_row(maps, at + 12, p)
+    let inside = true
+    for plane in 0..6u64 { if map_row(maps, at + 16 + 4 * plane, p) < 0.0 { inside = false } }
     if !(w > 0.0) { return .None }
-    let c = Vec3r.new(map_row(maps, at, p) / w, map_row(maps, at + 4u64, p) / w, map_row(maps, at + 8u64, p) / w)
-    if c.x.abs() <= 1.0 && c.y.abs() <= 1.0 && c.z >= 0.0 && c.z <= 1.0 { .Some(c) } else { .None }
+    let c = Vec3r.new(map_row(maps, at, p) / w, map_row(maps, at + 4, p) / w, map_row(maps, at + 8, p) / w)
+    let covered = c.x.abs() <= 1.0 && c.y.abs() <= 1.0 && c.z >= 0.0 && c.z <= 1.0
+    assert inside || !covered
+    if covered { .Some(c) } else { .None }
 }
 
 test "a directional light has three maps that cover all one can see" {
     let sun = SoftLight { kind: .Directional, direction: Vec3r.new(-0.4, -1.0, -0.6) }
-    let f = map_frame([sun])?
-    assert f.shadow_maps.len() == 3 * GPU_SHADOW_FLOATS
-    assert f.lights[14] == 0.0f32 && f.lights[15] == 3.0f32
+    let f = lit_frame(lit_by([sun]))?
+    assert f.maps.len() == 3 * VIEW_WORDS
+    assert f.lights[16] == 0 && f.lights[17] == 3
     // The camera looks along -Z from 8 metres away; points are relative to it.
     for p in [Vec3r.new(0.0, 0.0, -7.6), Vec3r.new(2.5, 0.0, -8.5), Vec3r.new(0.0, 2.0, -8.5)] {
         let covered = false
-        for k in 0..3u64 { if on_map(f.shadow_maps, k, p).is_some() { covered = true } }
+        for k in 0..3u64 { if on_map(f.maps, k, p).is_some() { covered = true } }
         assert covered
     }
     // Towards the light, things stay at their place on the map and come nearer.
     let toward = Vec3r.new(0.4, 1.0, 0.6).normalize()
     let p = Vec3r.new(0.0, 0.0, -8.0)
-    let .Some(a) = on_map(f.shadow_maps, 2, p) else { assert false }
-    let .Some(b) = on_map(f.shadow_maps, 2, p.add(toward)) else { assert false }
+    let .Some(a) = on_map(f.maps, 2, p) else { assert false }
+    let .Some(b) = on_map(f.maps, 2, p.add(toward)) else { assert false }
     assert (a.x - b.x).abs() < 1e-5 && (a.y - b.y).abs() < 1e-5
     assert b.z > a.z
 }
 
 test "the maps of a directional light move in whole texels" {
     let sun = SoftLight { kind: .Directional, direction: Vec3r.new(-0.4, -1.0, -0.6) }
-    let here = map_frame([sun.clone()])?
+    let here = lit_frame(lit_by([sun.clone()]))?
     let scene = lit_by([sun])
     scene.camera.position.x += 0.0137
-    let cache = GpuCache.new()
-    let there = build_gpu_frame(mut cache, scene, MeshLibrary.new(), 320, 200, SoftRenderOptions {})?
+    let there = lit_frame(scene)?
     // The same place in the world, relative to both cameras.
-    let .Some(a) = on_map(here.shadow_maps, 2, Vec3r.new(0.0137, 0.0, -8.0)) else { assert false }
-    let .Some(b) = on_map(there.shadow_maps, 2, Vec3r.new(0.0, 0.0, -8.0)) else { assert false }
+    let .Some(a) = on_map(here.maps, 2, Vec3r.new(0.0137, 0.0, -8.0)) else { assert false }
+    let .Some(b) = on_map(there.maps, 2, Vec3r.new(0.0, 0.0, -8.0)) else { assert false }
     let texels = (a.x - b.x) * GPU_SHADOW_SIDE.to_f64() / 2.0
     assert (texels - std.f64.round(texels)).abs() < 0.01
 }
@@ -88,53 +290,52 @@ test "the maps of a directional light move in whole texels" {
 test "a point light sees every direction, a spot light its beam" {
     let lamp = SoftLight { kind: .Point, position: Vec3r.new(0.0, 0.0, 8.0), range: 9.0 }
     let beam = SoftLight { kind: .Spot, position: Vec3r.new(0.0, 0.0, 8.0), direction: Vec3r.new(0.0, 0.0, -1.0), range: 9.0, inner_angle_deg: 20.0, outer_angle_deg: 30.0 }
-    let f = map_frame([lamp, beam])?
-    assert f.shadow_maps.len() == 7 * GPU_SHADOW_FLOATS
-    assert f.lights[GPU_LIGHT_FLOATS + 14] == 6.0f32 && f.lights[GPU_LIGHT_FLOATS + 15] == 1.0f32
+    let f = lit_frame(lit_by([lamp, beam]))?
+    assert f.maps.len() == 7 * VIEW_WORDS
+    assert f.lights[LIGHT_WORDS + 16] == 6 && f.lights[LIGHT_WORDS + 17] == 1
     // The lamp is where the camera is, so these are directions from it.
-    for x in [-1.0f64, -0.3f64, 0.6f64, 1.0f64] {
-        for y in [-1.0f64, 0.1f64, 1.0f64] {
-            for z in [-1.0f64, 0.2f64, 1.0f64] {
+    for x in [-1.0f64, -0.3, 0.6, 1.0] {
+        for y in [-1.0f64, 0.1, 1.0] {
+            for z in [-1.0f64, 0.2, 1.0] {
                 let seen: u64 = 0
-                for k in 0..6u64 { if on_map(f.shadow_maps, k, Vec3r.new(x * 3.0, y * 3.0, z * 3.0)).is_some() { seen += 1u64 } }
+                for k in 0..6u64 { if on_map(f.maps, k, Vec3r.new(x * 3.0, y * 3.0, z * 3.0)).is_some() { seen += 1 } }
                 assert seen >= 1
             }
         }
     }
-    assert on_map(f.shadow_maps, 6, Vec3r.new(0.5, 0.0, -1.0)).is_some()
-    assert on_map(f.shadow_maps, 6, Vec3r.new(0.7, 0.0, -1.0)).is_none()
-    let .Some(near) = on_map(f.shadow_maps, 6, Vec3r.new(0.0, 0.0, -1.0)) else { assert false }
-    let .Some(far) = on_map(f.shadow_maps, 6, Vec3r.new(0.0, 0.0, -8.9)) else { assert false }
+    assert on_map(f.maps, 6, Vec3r.new(0.5, 0.0, -1.0)).is_some()
+    assert on_map(f.maps, 6, Vec3r.new(0.7, 0.0, -1.0)).is_none()
+    let .Some(near) = on_map(f.maps, 6, Vec3r.new(0.0, 0.0, -1.0)) else { assert false }
+    let .Some(far) = on_map(f.maps, 6, Vec3r.new(0.0, 0.0, -8.9)) else { assert false }
     assert near.z > far.z
 }
 
 test "lights beyond the shadow maps still shine, and the picture says so" {
     let lamps: Vec<SoftLight> = []
     for i in 0..3u64 { lamps.push(SoftLight { kind: .Point, position: Vec3r.new(i.to_f64(), 3.0, 0.0) }) }
-    let f = map_frame(move lamps)?
-    assert f.shadow_maps.len() == MAX_GPU_SHADOW_MAPS * GPU_SHADOW_FLOATS
-    assert f.lights.len() == 3 * GPU_LIGHT_FLOATS
-    assert f.lights[2 * GPU_LIGHT_FLOATS + 15] == 0.0f32
+    let f = lit_frame(lit_by(move lamps))?
+    assert f.maps.len() == MAX_GPU_SHADOW_MAPS * VIEW_WORDS
+    assert f.lights[2 * LIGHT_WORDS + 17] == 0
     assert f.warnings.len() == 1 && f.warnings[0].starts_with("light 2 casts no shadow")
+    let many: Vec<SoftLight> = []
+    for i in 0..MAX_GPU_LIGHTS + 1 { many.push(SoftLight { kind: .Point, cast_shadows: false, position: Vec3r.new(i.to_f64(), 3.0, 0.0) }) }
+    assert lit_frame(lit_by(move many))?.warnings == ["only the first 32 lights are drawn"]
 }
 
-test "only what casts shadows is drawn into the maps" {
+test "without shadows or casters there are no shadow maps" {
     let sun = SoftLight { kind: .Directional, direction: Vec3r.new(0.0, -1.0, 0.0) }
     let scene = lit_by([sun])
-    scene.instances[0].cast_shadows = false
-    let cache = GpuCache.new()
-    let f = build_gpu_frame(mut cache, scene, MeshLibrary.new(), 320, 200, SoftRenderOptions {})?
-    assert f.shadow_draws.len() == GPU_DRAW_INTS
-    assert f.shadow_draws[4] == 1u32
-    assert f.visible[f.shadow_draws[3].to_u64()] == 1u32
+    let s = new_shown()
     let dark = SoftRenderOptions { post: PostProcessConfig { shadows_enabled: false } }
-    let without = build_gpu_frame(mut cache, scene, MeshLibrary.new(), 320, 200, dark)?
-    assert without.shadow_maps.is_empty() && without.shadow_draws.is_empty()
+    let (f, _) = frame_of(mut s, scene, MeshLibrary.new(), dark)?
+    assert staged(f, "frame")[45] == 1
+    for i in 0..2u64 { scene.instances[i].cast_shadows = false }
+    assert lit_frame(scene)?.maps.is_empty()
 }
 
 test "a picture without pixels is refused" {
-    let cache = GpuCache.new()
-    assert (try build_gpu_frame(mut cache, balls([]), MeshLibrary.new(), 0, 200, SoftRenderOptions {})) is .Err(_)
+    let s = GpuScene.new()
+    assert (try s.frame(balls([]), 0, 200, SoftRenderOptions {}, GpuWanted {})) is .Err(_)
 }
 
 test "between two steps things are half way, also when the list changed" {
@@ -147,19 +348,6 @@ test "between two steps things are half way, also when the list changed" {
     assert half.instances[1].position.x == 50.0
     assert half.instances[2].position.x == 7.0
     assert SoftScene.between(before, after, 9.0).instances[0].position.x == 3.0
-}
-
-test "a picture without the voxels says so" {
-    let cache = GpuCache.new()
-    let scene = balls([ball(1, 0.0)])
-    scene.volumes = [
-        SoftVolume { entity_id: 5, volume: 0 },
-        SoftVolume { entity_id: 6, volume: 1 },
-        SoftVolume { entity_id: 7, volume: 2, visible: false },
-    ]
-    let f = build_gpu_frame(mut cache, scene, MeshLibrary.new(), 320, 200, SoftRenderOptions {})?
-    assert f.instances.len() == GPU_INSTANCE_FLOATS
-    assert f.warnings == ["2 voxel volumes are not drawn: only the software renderer can draw voxels so far"]
 }
 
 priv fn piece(id: u64, x: f64) -> SoftVolume {

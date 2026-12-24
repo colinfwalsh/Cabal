@@ -20,62 +20,232 @@ priv fn compare(soft: cabal_render.SoftFrame, gpu: GpuPicture) -> (f64, f64) {
     (total.to_f64() * 100.0 / (n * 3.0 * 255.0), same.to_f64() / n)
 }
 
-test "every scene can be described for the GPU" {
-    let library = cabal_render.MeshLibrary.new()
-    for s in cabal_render_scenes.basic_scenes() {
-        if s.key == "materials" { continue }
-        let cache = cabal_render.GpuCache.new()
-        let f = cabal_render.build_gpu_frame(mut cache, s.scene, library, 320, 200, cabal_render.SoftRenderOptions {})?
-        assert f.frame.len() == cabal_render.GPU_FRAME_FLOATS
-        assert f.instances.len() == s.scene.instances.len() * cabal_render.GPU_INSTANCE_FLOATS
-        assert f.draw_materials.len() / cabal_render.GPU_DRAW_FLOATS == f.draws.len() / cabal_render.GPU_DRAW_INTS
-        for x in f.instances { assert std.f32.is_finite(x) }
-        assert f.warnings.is_empty()
-    }
-}
-
 priv fn gpu_wanted() -> bool needs { std.sys.Env } {
     (std.sys.Env.var_non_empty("CABAL_GPU") ?? "") == "1"
 }
 
-test "GPU pictures match the software renderer, when CABAL_GPU is 1" {
-    provide { std.sys.SystemEnv, MetalC } {
+/// A test that fails with an error doesn't show its words, so these two print them.
+priv fn open_aloud() -> GpuRenderer needs { MetalC, std.sys.Stdio } fails { GpuError } {
+    match (try GpuRenderer.open()) {
+        .Ok(gpu) => gpu
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            fail e
+        }
+    }
+}
+
+priv fn draw_aloud(
+    mut gpu: GpuRenderer,
+    scene: cabal_render.SoftScene,
+    library: cabal_render.MeshLibrary,
+    width: u32,
+    height: u32,
+    options: cabal_render.SoftRenderOptions,
+) -> GpuPicture needs { MetalC, std.sys.Stdio } fails { GpuError } {
+    match (try gpu.render(scene, library, width, height, options)) {
+        .Ok(picture) => picture
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            fail e
+        }
+    }
+}
+
+priv fn ms(ns: u64) -> str { "${(ns / 10_000).to_f64() / 100.0}" }
+
+priv fn spread(sorted: Vec<u64>) -> str {
+    "best ${ms(sorted[0])}, median ${ms(sorted[sorted.len() / 2])}, worst ${ms(sorted[sorted.len() - 1])} ms"
+}
+
+/// After a change to the shaders, run this one first, with MTL_DEBUG_LAYER=1 and MTL_SHADER_VALIDATION=1.
+test "a small picture has the ball where the software renderer has it, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, MetalC } {
         if !gpu_wanted() { return }
         let library = cabal_render.MeshLibrary.new()
-        let gpu = GpuRenderer.open()?
+        let ball = cabal_render.SoftInstance { entity_id: 7, mesh_asset: "sphere", material_slug: "" }
+        let scene = cabal_render.SoftScene { lights: [cabal_render_scenes.sun()], instances: [ball] }
+        scene.camera.position = cabal_render.Vec3r.new(0.0, 0.0, 3.0)
+        let gpu = open_aloud()?
+        defer { GpuRenderer.close(move gpu) }
+        let options = cabal_render.SoftRenderOptions { indirect: .Open }
+        let soft = cabal_render.render_soft_scene(scene, library, 64, 64, options)?
+        let picture = draw_aloud(mut gpu, scene, library, 64, 64, options)?
+        let (difference, same) = compare(soft, picture)
+        std.sys.Stdio.eprintln("64 x 64: $difference % different, $same the same entity, ${picture.draws} draws, ${picture.triangles} triangles, ${picture.scene_bytes} bytes sent")
+        assert difference < 1.0 && same > 0.98
+        assert picture.draws == 1
+        assert draw_aloud(mut gpu, scene, library, 64, 64, options)?.scene_bytes == 0
+    }
+}
+
+test "GPU pictures match the software renderer, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, MetalC } {
+        if !gpu_wanted() { return }
+        let library = cabal_render.MeshLibrary.new()
+        let gpu = open_aloud()?
         defer { GpuRenderer.close(move gpu) }
         let bad: Vec<str> = []
-        for s in cabal_render_scenes.basic_scenes() {
+        // Far from the middle of the world a number of 32 bits can't tell one side of a box from the other.
+        let all = cabal_render_scenes.basic_scenes()
+        all.push(far_away("shapes")?)
+        all.push(far_away("lamps")?)
+        for s in all {
             // The GPU's walls don't hold back light yet, and its surfaces don't light each other.
             let options = cabal_render.SoftRenderOptions { indirect: .Open }
             let soft = cabal_render.render_soft_scene(s.scene, library, 320, 200, options)?
-            let picture = gpu.render(s.scene, library, 320, 200, options)?
+            let picture = draw_aloud(mut gpu, s.scene, library, 320, 200, options)?
             let (difference, same) = compare(soft, picture)
-            if difference >= 4.0 || same <= 0.99 { bad.push("${s.key}: ${difference} % different, ${same} the same entity") }
+            let line = "${s.key}: $difference % different, $same the same entity"
+            std.sys.Stdio.eprintln(line)
+            // The fine grain of recipes is averaged in another way: 1.2 % where they fill the picture.
+            let most = if s.key == "materials" { 1.5 } else { 0.4 }
+            if difference >= most || same <= 0.998 || !picture.warnings.is_empty() { bad.push(line) }
+        }
+        let shapes = cabal_render_scenes.basic_scenes()[1].clone()
+        for view in [cabal_render.SoftViewMode.Unlit, .Normals, .Depth, .EntityId] {
+            let options = cabal_render.SoftRenderOptions { view }
+            let soft = cabal_render.render_soft_scene(shapes.scene, library, 320, 200, options)?
+            let (difference, same) = compare(soft, draw_aloud(mut gpu, shapes.scene, library, 320, 200, options)?)
+            let line = "$view: $difference % different, $same the same entity"
+            std.sys.Stdio.eprintln(line)
+            if difference >= 0.4 || same <= 0.998 { bad.push(line) }
         }
         assert std.text.join(bad, "; ") == ""
     }
 }
 
+priv fn far_away(key: str) -> cabal_render_scenes.PictureScene fails { GpuError } {
+    let by = cabal_render.Vec3r.new(4_000_000.0, 0.0, 2_500_000.0)
+    for s in cabal_render_scenes.basic_scenes() {
+        if s.key != key { continue }
+        let out = s.clone()
+        out.key = "$key, 4,700 km away"
+        out.scene.camera.position = out.scene.camera.position.add(by)
+        for i in 0..out.scene.instances.len() { out.scene.instances[i].position = out.scene.instances[i].position.add(by) }
+        for i in 0..out.scene.lights.len() { out.scene.lights[i].position = out.scene.lights[i].position.add(by) }
+        return out
+    }
+    fail GpuError { message: "there is no scene '$key'" }
+}
+
+test "every scene becomes a list of passes that the driver would take" {
+    let library = cabal_render.MeshLibrary.new()
+    let g = cabal_render.GpuScene.new()
+    let recorder = cabal_render.FrameRecorder.new()
+    for s in cabal_render_scenes.basic_scenes() {
+        g.show(s.scene, library, true)
+        let frame = g.frame(s.scene, 320, 200, cabal_render.SoftRenderOptions {}, cabal_render.GpuWanted {})?
+        let record = recorder.run(frame.list)?
+        assert frame.warnings.is_empty()
+        assert frame_words(frame.list, record.plan).len() > 0
+    }
+}
+
 test "the GPU draws a thousand objects in 8 milliseconds, when CABAL_GPU is 1" {
-    provide { std.sys.SystemEnv, MetalC } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, MetalC } {
         if !gpu_wanted() { return }
         let library = cabal_render.MeshLibrary.new()
         let camera = cabal_render.SoftCamera { position: cabal_render.Vec3r.new(0.0, 14.0, 10.0), rotation: cabal_render.Quatr.from_axis_angle(cabal_render.Vec3r.new(1.0, 0.0, 0.0), -25.0 * std.f64.PI / 180.0) }
-        let gpu = GpuRenderer.open()?
+        let gpu = open_aloud()?
         defer { GpuRenderer.close(move gpu) }
         // One picture can take much longer or shorter than the rest, so the middle one counts.
         let times: Vec<u64> = []
         for count in [100u64, 1000] {
             let scene = cabal_render.SoftScene { camera: camera.clone(), lights: [cabal_render_scenes.sun()], instances: cabal_render_scenes.crowd(count) }
             times.clear()
+            let colors: Vec<u64> = []
             for _ in 0..11u64 {
-                let picture = gpu.render(scene, library, 1920, 1080, cabal_render.SoftRenderOptions {})?
+                let picture = draw_aloud(mut gpu, scene, library, 1920, 1080, cabal_render.SoftRenderOptions {})?
                 assert picture.triangles >= count * 96
                 times.push(picture.gpu_ns)
+                colors.push(picture.color_ns)
             }
+            times.sort()
+            colors.sort()
+            std.sys.Stdio.eprintln("$count objects, all: ${spread(times)}; only the colors: ${spread(colors)}")
         }
-        times.sort()
         assert times[5] < 8_000_000
+    }
+}
+
+/// `count` things on a square field: boxes, and a sphere, a cylinder and a cone among each hundred.
+priv fn field(count: u64) -> cabal_render.SoftScene {
+    let side: u64 = 1
+    while side * side < count { side += 1 }
+    let half = side.to_f64() / 2.0
+    let instances: Vec<cabal_render.SoftInstance> = []
+    for i in 0..count {
+        let mesh = match i % 100 {
+            17 => "sphere"
+            43 => "cylinder"
+            71 => "cone"
+            _ => "cube"
+        }
+        instances.push(cabal_render.SoftInstance {
+            entity_id: i + 1
+            mesh_asset: mesh.clone()
+            material_slug: ""
+            position: cabal_render.Vec3r.new((i % side).to_f64() - half, 0.0, (i / side).to_f64() - half)
+            scale: cabal_render.Vec3r.new(0.5, 0.5, 0.5)
+        })
+    }
+    let camera = cabal_render.SoftCamera.looking_at(cabal_render.Vec3r.new(0.0, half * 0.3 + 2.0, half + 2.0), cabal_render.Vec3r.new(0.0, 0.0, 0.0), cabal_render.Vec3r.new(0.0, 1.0, 0.0))
+    cabal_render.SoftScene { camera, lights: [cabal_render_scenes.sun()], instances }
+}
+
+test "a hundred thousand things that stay where they are send nothing, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, MetalC } {
+        if !gpu_wanted() { return }
+        let library = cabal_render.MeshLibrary.new()
+        let gpu = open_aloud()?
+        defer { GpuRenderer.close(move gpu) }
+        let again: Vec<u64> = []
+        // Each step tells whether the next one is safe for the GPU.
+        for count in [1_000u64, 10_000, 100_000] {
+            let scene = field(count)
+            let options = cabal_render.SoftRenderOptions {}
+            let first = draw_aloud(mut gpu, scene, library, 1920, 1080, options)?
+            for w in first.warnings { std.sys.Stdio.eprintln(w) }
+            assert first.warnings.is_empty()
+            again.clear()
+            let compared: Vec<u64> = []
+            let turned: Vec<u64> = []
+            let moved: Vec<u64> = []
+            let gpu_times: Vec<u64> = []
+            let sent: u64 = 0
+            for k in 0..11u64 {
+                let same = gpu.draw(scene, 1920, 1080, options)?
+                assert same.scene_bytes == 0 && (k > 0 || same.triangles == first.triangles)
+                again.push(same.processor_ns)
+                gpu_times.push(same.gpu_ns)
+                let looked = draw_aloud(mut gpu, scene, library, 1920, 1080, options)?
+                assert looked.scene_bytes == 0
+                compared.push(looked.processor_ns)
+                // The camera goes on: how far the scene reaches is asked again for its shadows.
+                scene.camera.position.y += 0.01 * (k + 1).to_f64()
+                turned.push(gpu.draw(scene, 1920, 1080, options)?.processor_ns)
+                // A hundred things move.
+                let start = MetalC.now_ns()
+                for m in 0..100u64 {
+                    let at = m * count / 100
+                    scene.instances[at].position.y += 0.05
+                    assert gpu.scene.move_instance(at, scene.instances[at], library)
+                }
+                let told = MetalC.now_ns() - start
+                let after = gpu.draw(scene, 1920, 1080, options)?
+                moved.push(told + after.processor_ns)
+                sent = after.scene_bytes
+            }
+            again.sort()
+            compared.sort()
+            turned.sort()
+            moved.sort()
+            gpu_times.sort()
+            std.sys.Stdio.eprintln("$count things, ${first.triangles} triangles, ${first.scene_bytes} bytes at first: GPU ${spread(gpu_times)}")
+            std.sys.Stdio.eprintln("  processor, unchanged ${spread(again)}; compared ${spread(compared)}; camera moves ${spread(turned)}; 100 things move ${spread(moved)}, $sent bytes")
+            assert gpu_times[10] < 25_000_000
+        }
+        assert again[5] < 1_000_000
     }
 }
