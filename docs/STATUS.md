@@ -42,9 +42,11 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Physics tick, 1,000 boxes in stacks | 1.4 ms settled, 5.2 ms at first contact |
 | Physics tick, 2,000 boxes in a pile | 3.6 ms settled, 12.7 ms at worst |
 | `sim.step` of one tick, 5,000 entities without physics | 3.1 ms |
-| Screenshot 320 × 240, 100 objects, shadows | about 11 ms |
-| Screenshot 1280 × 720, same scene | about 96 ms |
+| Screenshot 320 × 240, 100 objects, shadows | about 11 ms * |
+| Screenshot 1280 × 720, same scene | about 96 ms * |
 | Calls over HTTP, 8 agents | about 13,000 per second |
+
+\* Measured before metal and roughness shading was added. The current numbers are probably higher and still have to be taken.
 
 A frame at 60 Hz lasts 16.7 ms. The physics fits games with up to about 2,000 moving bodies. The renderer doesn't fit play at all, and isn't meant to.
 
