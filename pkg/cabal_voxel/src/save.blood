@@ -1,0 +1,577 @@
+namespace cabal_voxel
+
+// A world as data, for a file. A volume that still is what its recipe makes is saved as the recipe and the
+// hash of its voxels. The others are saved in full, in sections of numbers, lowest byte first:
+//
+//     bricks   512 bytes each, a material per voxel, x fastest, then y, then z
+//     marked   u32: which of these bricks have damaged or fixed voxels, in rising order
+//     extras   512 bytes for each of those: 128 for fixed, plus damage from 0 to 127
+//     chunks   64 u32 each: a material below 256, or 256 plus a brick
+//     map      u32 for every chunk of every such volume: a material below 256, or 256 plus a chunk
+//
+// Equal bricks and chunks are there once, numbered as the volumes come to them, so equal worlds give equal
+// data. A section is cut into pieces of 4 MiB, each packed with LZ4 and written as base64.
+//
+// A new kind of data gets a section of its own. An engine that doesn't know it refuses the file.
+
+pub const VOXEL_SAVE_VERSION: u32 = 1
+/// Steps in all recipes of a file, and chunks that they touch. What goes beyond is saved in full.
+pub const MAX_VOXEL_SAVED_RECIPE_COST: u64 = 2_097_152
+
+const PIECE_BYTES: u64 = 4_194_304
+priv const PLANE_BYTES: u64 = 512
+priv const CHUNK_WORDS_BYTES: u64 = 256
+priv const SECTIONS: [str; 5] = ["bricks", "marked", "extras", "chunks", "map"]
+
+@derive(Eq, std.Json)
+pub struct SavedVolume {
+    pub id: u32
+    pub voxel_mm: u32 = 100
+    pub chunks_x: u32
+    pub chunks_y: u32
+    pub chunks_z: u32
+    pub grounded: bool = false
+    /// Place in `recipes`. Without it the voxels are in the sections.
+    @std.Json(omit_empty)
+    pub recipe: Option<u32> = .None
+    /// Of the voxels. A volume that turns out different when it is loaded is refused; without a hash
+    /// nobody checks.
+    @std.Json(omit_empty)
+    pub hash: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct SavedSection {
+    pub name: str
+    /// Length of the data.
+    pub bytes: u64
+    pub pieces: Vec<str>
+}
+
+@derive(Eq, std.Json)
+pub struct VoxelSave {
+    pub version: u32
+    /// Id of the next volume.
+    pub next_volume: u32 = 0
+    /// The first is number 1.
+    pub materials: Vec<Material> = []
+    @std.Json(omit_empty)
+    pub recipes: Vec<Recipe> = []
+    @std.Json(omit_empty)
+    pub volumes: Vec<SavedVolume> = []
+    @std.Json(omit_empty)
+    pub sections: Vec<SavedSection> = []
+}
+
+// Writing
+
+struct SectionWriter {
+    name: str
+    bytes: u64 = 0
+    buffer: Vec<u8> = []
+    used: u64 = 0
+    pieces: Vec<str> = []
+}
+
+/// Makes room for `count` bytes in the buffer and returns where they go. A piece holds a whole number of
+/// planes, chunks and words.
+priv fn SectionWriter.next(mut s: SectionWriter, count: u64) -> u64 {
+    if s.used == PIECE_BYTES {
+        s.pack()
+    }
+    while s.used + count > s.buffer.len() {
+        s.buffer.append_move(std.Vec.filled(std.num.max(s.buffer.len(), 4096u64), 0u8))
+    }
+    let at = s.used
+    s.used += count
+    s.bytes += count
+    at
+}
+
+priv fn SectionWriter.pack(mut s: SectionWriter) {
+    if s.used > 0 {
+        s.pieces.push(std.enc.base64_str(lz4.compress_frame(s.buffer[0..s.used]), .Standard))
+        s.used = 0
+    }
+}
+
+priv fn SectionWriter.put_word(mut s: SectionWriter, word: u32) {
+    let at = s.next(4)
+    std.bytes.store_u32_le_slice(mut s.buffer, at, word)
+}
+
+priv fn SectionWriter.put_plane(mut s: SectionWriter, plane: [u64; 64]) {
+    let at = s.next(PLANE_BYTES)
+    for k in 0u64..64 {
+        std.bytes.store_u64_le_slice(mut s.buffer, at + 8 * k, plane[k])
+    }
+}
+
+/// Collects the volumes that are saved in full.
+struct FullWriter {
+    /// By entry in the store: 0, or the number in the file plus 1.
+    brick_numbers: Vec<u32>
+    chunk_numbers: Vec<u32>
+    /// The first brick and the first chunk with a hash, by entry.
+    brick_of: std.Map<Hash128, u32>
+    chunk_of: std.Map<Hash128, u32>
+    brick_count: u32 = 0
+    chunk_count: u32 = 0
+    bricks: SectionWriter
+    marked: SectionWriter
+    extras: SectionWriter
+    chunks: SectionWriter
+    map: SectionWriter
+}
+
+priv fn FullWriter.new(s: Store) -> FullWriter {
+    FullWriter {
+        brick_numbers: std.Vec.filled(s.rows.len(), 0u32)
+        chunk_numbers: std.Vec.filled(s.chunks.len(), 0u32)
+        brick_of: []
+        chunk_of: []
+        bricks: SectionWriter { name: "bricks" }
+        marked: SectionWriter { name: "marked" }
+        extras: SectionWriter { name: "extras" }
+        chunks: SectionWriter { name: "chunks" }
+        map: SectionWriter { name: "map" }
+    }
+}
+
+/// Number of a brick in the file, written there if it is the first of its kind.
+priv fn FullWriter.brick(mut f: FullWriter, s: Store, brick: u32) -> u32 {
+    if brick < STORED {
+        return brick
+    }
+    let i = brick - STORED
+    if f.brick_numbers[i] != 0 {
+        return f.brick_numbers[i] - 1 + STORED
+    }
+    if f.brick_of.lookup(s.brick_hash[i]) is .Some(first) {
+        if s.same_brick(i, first) {
+            f.brick_numbers[i] = f.brick_numbers[first]
+            return f.brick_numbers[i] - 1 + STORED
+        }
+    } else {
+        f.brick_of.insert(s.brick_hash[i], i)
+    }
+    let number = f.brick_count
+    f.brick_count += 1
+    f.brick_numbers[i] = number + 1
+    f.bricks.put_plane(s.rows[i])
+    let e = s.brick_extra[i]
+    if e != 0 {
+        f.marked.put_word(number)
+        f.extras.put_plane(s.extras[e - 1])
+    }
+    number + STORED
+}
+
+priv fn Store.same_brick(s: Store, a: u32, b: u32) -> bool {
+    let x = s.brick_extra[a]
+    let y = s.brick_extra[b]
+    s.rows[a] == s.rows[b] && (x == 0) == (y == 0) && (x == 0 || s.extras[x - 1] == s.extras[y - 1])
+}
+
+priv fn Store.same_chunk(s: Store, a: u32, b: u32) -> bool {
+    for k in 0u64..64 {
+        let x = s.chunks[a].bricks[k]
+        let y = s.chunks[b].bricks[k]
+        if x != y && (x < STORED || y < STORED || !s.same_brick(x - STORED, y - STORED)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn FullWriter.chunk(mut f: FullWriter, s: Store, chunk: u32) -> u32 {
+    if chunk < STORED {
+        return chunk
+    }
+    let i = chunk - STORED
+    if f.chunk_numbers[i] != 0 {
+        return f.chunk_numbers[i] - 1 + STORED
+    }
+    if f.chunk_of.lookup(s.chunks[i].content) is .Some(first) {
+        if s.same_chunk(i, first) {
+            f.chunk_numbers[i] = f.chunk_numbers[first]
+            return f.chunk_numbers[i] - 1 + STORED
+        }
+    } else {
+        f.chunk_of.insert(s.chunks[i].content, i)
+    }
+    for k in 0u64..64 {
+        let number = f.brick(s, s.chunks[i].bricks[k])
+        f.chunks.put_word(number)
+    }
+    f.chunk_count += 1
+    f.chunk_numbers[i] = f.chunk_count
+    f.chunk_count - 1 + STORED
+}
+
+/// A recipe that is worked out for one size of volume.
+@derive(Copy, Eq, Hash)
+struct RecipeUse {
+    recipe: u32
+    voxel_mm: u32
+    chunks_x: u32
+    chunks_y: u32
+    chunks_z: u32
+}
+
+/// Everything that `load_world` needs to make a world with the same hash, which also gives the next volume
+/// the same id.
+pub fn save_world(w: VoxelWorld) -> VoxelSave {
+    let s = w.store
+    let save = VoxelSave { version: VOXEL_SAVE_VERSION, next_volume: w.now.next_volume, materials: materials(w) }
+    let full = FullWriter.new(s)
+    // By entry in the store, and by the hash of the text.
+    let recipe_numbers: std.Map<u32, u32> = []
+    let by_key: std.Map<Hash128, u32> = []
+    let used: std.Set<RecipeUse> = []
+    let left = MAX_VOXEL_SAVED_RECIPE_COST
+    for node in w.now.volumes {
+        let v = s.volumes[node]
+        let one = SavedVolume {
+            id: v.id
+            voxel_mm: v.spec.voxel_mm
+            chunks_x: v.spec.chunks_x
+            chunks_y: v.spec.chunks_y
+            chunks_z: v.spec.chunks_z
+            grounded: v.spec.grounded
+            hash: v.content.text()
+        }
+        if w.kept_recipe(node.to_u64()) is .Some(r) {
+            let entry = r.to_u32()
+            let number = save.recipes.len().to_u32()
+            let known = false
+            if recipe_numbers.lookup(entry) is .Some(n) {
+                number = n
+                known = true
+            } else if by_key.lookup(s.recipes[r].key) is .Some(n) {
+                if save.recipes[n] == s.recipes[r].recipe {
+                    number = n
+                    known = true
+                }
+            }
+            let use = RecipeUse { recipe: number, voxel_mm: one.voxel_mm, chunks_x: one.chunks_x, chunks_y: one.chunks_y, chunks_z: one.chunks_z }
+            // The loader works each of these out once.
+            let cost = if used.contains(use) { 0u64 } else { s.recipes[r].cost }
+            if cost <= left {
+                left -= cost
+                used.insert(use)
+                if !known {
+                    save.recipes.push(s.recipes[r].recipe.clone())
+                    by_key.insert(s.recipes[r].key, number)
+                }
+                recipe_numbers.insert(entry, number)
+                one.recipe = .Some(number)
+            }
+        }
+        if one.recipe == .None {
+            for place in 0u64..v.places() {
+                let number = full.chunk(s, s.chunk_at(node.to_u64(), place))
+                full.map.put_word(number)
+            }
+        }
+        save.volumes.push(one)
+    }
+    save.sections = full.sections()
+    save
+}
+
+priv fn FullWriter.sections(move f: FullWriter) -> Vec<SavedSection> {
+    let out: Vec<SavedSection> = []
+    let writers: Vec<SectionWriter> = [f.bricks, f.marked, f.extras, f.chunks, f.map]
+    for one in move writers {
+        one.pack()
+        if one.bytes > 0 {
+            out.push(SavedSection { name: one.name, bytes: one.bytes, pieces: one.pieces })
+        }
+    }
+    out
+}
+
+// Reading
+
+/// The data of a file on its way into the store. It holds a reference to each brick and chunk.
+struct FullReader {
+    bricks: Vec<u32> = []
+    chunks: Vec<u32> = []
+}
+
+/// Replaces the world by a saved one. If it is refused, the world is half of this and half of that: take a
+/// mark first and go back to it.
+pub fn load_world(mut w: VoxelWorld, save: VoxelSave) fails { VoxelError } {
+    if save.version != VOXEL_SAVE_VERSION {
+        fail bad_save("version", "it is ${save.version}, and this engine reads ${VOXEL_SAVE_VERSION}; open the file with the engine that wrote it, or a newer one")
+    }
+    clear(mut w)
+    for i in 0u64..save.materials.len() {
+        try {
+            add_material(mut w, save.materials[i])?
+        } catch {
+            e => fail bad_save("materials[$i]", e.message()),
+        }
+    }
+    let left = MAX_VOXEL_SAVED_RECIPE_COST
+    let places: u64 = 0
+    for i in 0u64..save.volumes.len() {
+        let v = save.volumes[i]
+        let at = "volumes[$i]"
+        if v.id < w.now.next_volume || v.id >= save.next_volume {
+            fail bad_save("$at.id", "it is ${v.id}; ids rise from volume to volume and are less than next_volume, which is ${save.next_volume}")
+        }
+        w.now.next_volume = v.id
+        let spec = VolumeSpec { voxel_mm: v.voxel_mm, chunks_x: v.chunks_x, chunks_y: v.chunks_y, chunks_z: v.chunks_z, grounded: v.grounded }
+        if v.recipe is .Some(r) {
+            if r.to_u64() >= save.recipes.len() {
+                fail bad_save("$at.recipe", "it is $r, and the file has ${save.recipes.len()} recipes, counted from 0")
+            }
+            let (_id, cost) = try {
+                build_within(mut w, spec, save.recipes[r], left)?
+            } catch {
+                VoxelError.StoreFull { what, needed, free } => fail VoxelError.StoreFull { what, needed, free },
+                e => fail bad_save(at, e.message()),
+            }
+            left -= cost
+        } else {
+            try {
+                add_volume(mut w, spec)?
+            } catch {
+                e => fail bad_save(at, e.message()),
+            }
+            places += v.chunks_x.to_u64() * v.chunks_y.to_u64() * v.chunks_z.to_u64()
+        }
+    }
+    let r = FullReader {}
+    let refused: Option<VoxelError> = try {
+        r.read(mut w, save, places)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    for chunk in r.chunks {
+        w.store.drop_chunk(chunk)
+    }
+    for brick in r.bricks {
+        w.store.drop_brick(brick)
+    }
+    if refused is .Some(e) {
+        fail e
+    }
+    for i in 0u64..save.volumes.len() {
+        let v = save.volumes[i]
+        let found = w.store.volumes[w.now.volumes[i]].content.text()
+        if v.hash.is_empty() || v.hash == found {
+            continue
+        }
+        let why = if v.recipe.is_some() {
+            "its recipe makes voxels with the hash $found here, and the file says '${v.hash}'. Either this engine works recipes out in another way than the one that saved the file, or somebody changed the file. To get the voxels as they were, save the game in the old engine after a small edit of this volume, which saves it in full. To take what the recipe makes now, remove \"hash\" from the volume"
+        } else {
+            "its voxels have the hash $found, and the file says '${v.hash}', so the file was damaged or changed; use another copy, or remove \"hash\" from the volume to take the voxels as they are"
+        }
+        fail bad_save("volumes[$i]", why)
+    }
+    w.now.next_volume = save.next_volume
+}
+
+priv fn bad_save(place: str, detail: str) -> VoxelError {
+    VoxelError.BadSave { place: place.clone(), detail: detail.clone() }
+}
+
+/// Finds a section and checks its size against the number of records it may hold, before anything is
+/// unpacked. Returns that number, and the section's place if there is one.
+priv fn section_of(save: VoxelSave, name: str, record: u64, most: u64) -> (u64, Option<u64>) fails { VoxelError } {
+    let found: Option<u64> = .None
+    for i in 0u64..save.sections.len() {
+        if save.sections[i].name == name {
+            if found.is_some() {
+                fail bad_save("sections[$i]", "there are two sections '$name'; keep one")
+            }
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else {
+        return (0, .None)
+    }
+    let bytes = save.sections[i].bytes
+    if bytes % record != 0 || bytes / record > most {
+        fail bad_save("sections[$i].bytes", "'$name' has $bytes bytes; it can be a multiple of $record up to ${most * record}")
+    }
+    let pieces = (bytes + PIECE_BYTES - 1) / PIECE_BYTES
+    if save.sections[i].pieces.len() != pieces {
+        fail bad_save("sections[$i].pieces", "'$name' has ${save.sections[i].pieces.len()} pieces; $bytes bytes are $pieces pieces of at most ${PIECE_BYTES}")
+    }
+    (bytes / record, .Some(i))
+}
+
+/// Unpacks one piece, which has just the length that the section's size says.
+priv fn unpack(save: VoxelSave, section: u64, piece: u64) -> Vec<u8> fails { VoxelError } {
+    let one = save.sections[section]
+    let length = std.num.min(one.bytes - piece * PIECE_BYTES, PIECE_BYTES)
+    let at = "sections[$section].pieces[$piece]"
+    // What packing can add at most, in base64.
+    if one.pieces[piece].len() > (length + length / 128 + 1024) / 3 * 4 {
+        fail bad_save(at, "it has ${one.pieces[piece].len()} characters, too many for $length bytes")
+    }
+    let .Some(packed): Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(one.pieces[piece]), .Standard) else {
+        fail bad_save(at, "it is not valid base64; use another copy of the file")
+    }
+    let .Some(data): Option<Vec<u8>> = try lz4.decompress_frame(packed, length) else {
+        fail bad_save(at, "it can't be unpacked as LZ4 to $length bytes; use another copy of the file")
+    }
+    if data.len() != length {
+        fail bad_save(at, "it unpacks to ${data.len()} bytes instead of $length; use another copy of the file")
+    }
+    data
+}
+
+priv fn plane_at(data: Vec<u8>, at: u64) -> [u64; 64] {
+    let plane: [u64; 64] = [0u64; 64]
+    for k in 0u64..64 {
+        plane[k] = std.bytes.load_u64_le(data, at + 8 * k)
+    }
+    plane
+}
+
+/// Puts the voxels into the volumes that have no recipe; those have `places` chunks together.
+priv fn FullReader.read(mut r: FullReader, mut w: VoxelWorld, save: VoxelSave, places: u64) fails { VoxelError } {
+    for i in 0u64..save.sections.len() {
+        let known = false
+        for name in SECTIONS {
+            known = known || save.sections[i].name == name
+        }
+        if !known {
+            fail bad_save("sections[$i].name", "this engine doesn't know '${save.sections[i].name}'; a newer one wrote the file, so open it with that")
+        }
+    }
+    let materials = w.store.tables[w.now.table].list.len()
+    let (brick_count, bricks) = section_of(save, "bricks", PLANE_BYTES, MAX_VOXEL_BRICKS)?
+    let (marked_count, marked) = section_of(save, "marked", 4, brick_count)?
+    let (extra_count, extras) = section_of(save, "extras", PLANE_BYTES, brick_count)?
+    let (chunk_count, chunks) = section_of(save, "chunks", CHUNK_WORDS_BYTES, MAX_VOXEL_STORED_CHUNKS)?
+    let (map_count, map) = section_of(save, "map", 4, places)?
+    if extra_count != marked_count {
+        fail bad_save("sections", "'marked' names $marked_count bricks and 'extras' has $extra_count; they must be as many")
+    }
+    if map_count != places {
+        fail bad_save("sections", "'map' has $map_count chunks, and the volumes without a recipe have $places")
+    }
+    let free = w.free_room()
+    if brick_count > free.bricks {
+        fail VoxelError.StoreFull { what: "bricks", needed: brick_count, free: free.bricks }
+    }
+    if chunk_count > free.chunks {
+        fail VoxelError.StoreFull { what: "chunks", needed: chunk_count, free: free.chunks }
+    }
+    let marks: Vec<u32> = []
+    if marked is .Some(section) {
+        for piece in 0u64..save.sections[section].pieces.len() {
+            let data = unpack(save, section, piece)?
+            for k in 0u64..data.len() / 4 {
+                let brick = std.bytes.load_u32_le(data, 4 * k)
+                if brick.to_u64() >= brick_count || (marks.len() > 0 && brick <= marks[marks.len() - 1]) {
+                    fail bad_save("sections[$section]", "'marked' has brick $brick at place ${marks.len()}; the numbers rise and are less than $brick_count")
+                }
+                marks.push(brick)
+            }
+        }
+    }
+    if bricks is .Some(section) {
+        let next: u64 = 0
+        let extra_data: Vec<u8> = []
+        for piece in 0u64..save.sections[section].pieces.len() {
+            let data = unpack(save, section, piece)?
+            for k in 0u64..data.len() / PLANE_BYTES {
+                let rows = plane_at(data, k * PLANE_BYTES)
+                let number = r.bricks.len()
+                let highest = highest_byte(rows)
+                if highest > materials {
+                    fail bad_save("sections[$section]", "brick $number has a voxel of material $highest, and there are $materials materials")
+                }
+                let extra: [u64; 64] = [0u64; 64]
+                let has_extra = next < marks.len() && marks[next].to_u64() == number
+                if has_extra && extras is .Some(from) {
+                    let at = next * PLANE_BYTES
+                    if at % PIECE_BYTES == 0 {
+                        extra_data = unpack(save, from, at / PIECE_BYTES)?
+                    }
+                    extra = plane_at(extra_data, at % PIECE_BYTES)
+                    next += 1
+                    for row in 0u64..64 {
+                        if extra[row] & spread_bits(255 & ~filled_bits(rows[row])) != 0 {
+                            fail bad_save("sections[$from]", "brick $number has damage or a fixed mark where it has no voxel")
+                        }
+                    }
+                }
+                r.bricks.push(w.add_brick(rows, extra, has_extra))
+            }
+        }
+    }
+    if chunks is .Some(section) {
+        for piece in 0u64..save.sections[section].pieces.len() {
+            let data = unpack(save, section, piece)?
+            for k in 0u64..data.len() / CHUNK_WORDS_BYTES {
+                let list: [u32; 64] = [0u32; 64]
+                for b in 0u64..64 {
+                    let number = std.bytes.load_u32_le(data, k * CHUNK_WORDS_BYTES + 4 * b)
+                    list[b] = pick(number, r.bricks, materials) ?? {
+                        fail bad_save("sections[$section]", "chunk ${r.chunks.len()} has the number $number; use a material up to $materials, or 256 plus a brick below $brick_count")
+                    }
+                }
+                r.chunks.push(w.make_chunk(list))
+            }
+        }
+    }
+    if map is .Some(section) {
+        let slot: u64 = 0
+        let place: u64 = 0
+        for piece in 0u64..save.sections[section].pieces.len() {
+            let data = unpack(save, section, piece)?
+            for k in 0u64..data.len() / 4 {
+                while save.volumes[slot].recipe.is_some() || place == w.store.volumes[w.now.volumes[slot]].places() {
+                    slot += 1
+                    place = 0
+                }
+                let number = std.bytes.load_u32_le(data, 4 * k)
+                let chunk = pick(number, r.chunks, materials) ?? {
+                    fail bad_save("sections[$section]", "place $place of volume ${save.volumes[slot].id} has the number $number; use a material up to $materials, or 256 plus a chunk below $chunk_count")
+                }
+                if chunk != 0 {
+                    if place % PAGE_CHUNKS == 0 || w.store.volumes[w.now.volumes[slot]].pages[place / PAGE_CHUNKS] == 0 {
+                        if w.free_room().pages == 0 {
+                            fail VoxelError.StoreFull { what: "pages", needed: 1, free: 0 }
+                        }
+                    }
+                    w.store.keep_chunk(chunk)
+                    w.put_chunk(slot, place, chunk)
+                }
+                place += 1
+            }
+        }
+    }
+}
+
+/// What a number in the file stands for: a material, or one of `list`.
+priv fn pick(number: u32, list: Vec<u32>, materials: u64) -> Option<u32> {
+    if number < STORED {
+        return if number.to_u64() <= materials { .Some(number) } else { .None }
+    }
+    let i = (number - STORED).to_u64()
+    if i < list.len() { .Some(list[i]) } else { .None }
+}
+
+priv fn highest_byte(rows: [u64; 64]) -> u64 {
+    let highest: u64 = 0
+    for k in 0u64..64 {
+        // Most rows are of one material, and most repeat the one before.
+        if k > 0 && rows[k] == rows[k - 1] {
+            continue
+        }
+        for x in 0u64..8 {
+            highest = std.num.max(highest, (rows[k] >> (8 * x)) & 255)
+        }
+    }
+    highest
+}
