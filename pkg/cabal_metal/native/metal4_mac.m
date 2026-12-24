@@ -36,7 +36,7 @@ enum {
     // A frame that takes longer has gone wrong. The system itself ends one after a few seconds.
     LIMIT_SECONDS = 5,
     // How long to wait until another program of this engine has closed the GPU.
-    TURN_SECONDS = 15,
+    TURN_SECONDS = 8,
 };
 
 enum { STAGE_VERTEX = 1, STAGE_FRAGMENT = 2, STAGE_COMPUTE = 4, STAGE_COPY = 8 };
@@ -204,6 +204,8 @@ static uint64_t takeTurn(void) {
             return 0;
         }
         if (errno != EWOULDBLOCK && errno != EINTR) break;
+        // Whoever looks at a slow start or a test that ran out of time has to see that it was this.
+        if (i == 100) fputs("cabal: another Cabal program uses the GPU; waiting for it to end\n", stderr);
         usleep(10000);
     }
     close(file);
