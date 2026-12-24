@@ -117,6 +117,8 @@ So this renderer doesn't use the ray-tracing hardware. Whoever tries it again sh
 
 ## Checks
 
+Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_bench` compiles all of them with Apple's compiler. That needs no GPU. CI does it for every change, on its Mac.
+
 `CABAL_GPU=1 blood test pkg/cabal_metal --release` runs those that need a GPU on a Mac; without `--release` the processor copies the pictures so slowly that tests run out of time. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-24 on an M4 Max with macOS 27.3:
 
 | Check | Result |
