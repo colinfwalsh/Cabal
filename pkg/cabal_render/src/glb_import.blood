@@ -1,0 +1,1212 @@
+namespace cabal_render
+
+/// Hard limits applied while importing an untrusted `.glb`. Every allocation the importer makes is
+/// charged against these limits first, so a small hostile file cannot expand into a large mesh.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GlbImportBudget {
+    pub max_file_bytes: u64 = 268435456
+    pub max_triangles: u64 = 2000000
+    pub max_decoded_bytes: u64 = 268435456
+    pub max_nodes: u64 = 65536
+    pub max_primitives: u64 = 16384
+}
+
+/// Typed reasons why a `.glb` was refused.
+@derive(Eq, Show, std.Json)
+pub enum MeshImportError {
+    InvalidHeader { detail: str }
+    MissingChunk { detail: str }
+    MalformedJson { detail: str }
+    UnsupportedFormat { detail: str }
+    OutOfBounds { detail: str }
+    NonFiniteData { detail: str }
+    NoGeometry { detail: str }
+    UnsupportedExtension { name: str }
+    BudgetExceeded { what: str, limit: u64, actual: u64 }
+}
+
+/// Renders an import failure as one line an agent can act on.
+pub fn MeshImportError.message(e: MeshImportError) -> str {
+    match e {
+        .InvalidHeader { detail } => "invalid GLB header: $detail"
+        .MissingChunk { detail } => "missing GLB chunk: $detail"
+        .MalformedJson { detail } => "malformed glTF JSON: $detail"
+        .UnsupportedFormat { detail } => "unsupported glTF data: $detail"
+        .OutOfBounds { detail } => "glTF reference out of bounds: $detail"
+        .NonFiniteData { detail } => "glTF data is not finite: $detail"
+        .NoGeometry { detail } => "glTF has nothing to draw: $detail"
+        .UnsupportedExtension { name } => "glTF requires unsupported extension $name"
+        .BudgetExceeded { what, limit, actual } => "glTF exceeds the $what budget: $actual > $limit"
+    }
+}
+
+priv const GLB_MAGIC: u32 = 0x46546C67u32
+priv const GLB_VERSION: u32 = 2u32
+priv const GLB_CHUNK_JSON: u32 = 0x4E4F534Au32
+priv const GLB_CHUNK_BIN: u32 = 0x004E4942u32
+
+priv const GLTF_COMP_I8: u64 = 5120u64
+priv const GLTF_COMP_U8: u64 = 5121u64
+priv const GLTF_COMP_I16: u64 = 5122u64
+priv const GLTF_COMP_U16: u64 = 5123u64
+priv const GLTF_COMP_U32: u64 = 5125u64
+priv const GLTF_COMP_F32: u64 = 5126u64
+
+priv const GLTF_MODE_TRIANGLES: u64 = 4u64
+priv const GLTF_MODE_STRIP: u64 = 5u64
+priv const GLTF_MODE_FAN: u64 = 6u64
+
+priv const MAX_IMPORT_WARNINGS: u64 = 32
+priv const NO_SLOT: u64 = std.u64.MAX
+
+@derive(Copy)
+priv struct GltfBufferView {
+    buffer: u64
+    byte_offset: u64
+    byte_length: u64
+    byte_stride: u64
+}
+
+@derive(Copy)
+priv struct GltfSparse {
+    count: u64
+    index_view: u64
+    index_offset: u64
+    index_component: u64
+    value_view: u64
+    value_offset: u64
+}
+
+priv struct GltfAccessor {
+    view_index: Option<u64>
+    byte_offset: u64
+    component_type: u64
+    normalized: bool
+    count: u64
+    accessor_type: str
+    sparse: Option<GltfSparse>
+}
+
+/// Material exactly as the file declares it, with glTF 2.0 defaults for everything it omits.
+priv struct GltfMaterial {
+    name: str
+    base_color: RgbColor
+    base_alpha: f64
+    has_base_color: bool
+    metallic: f64
+    roughness: f64
+    has_roughness: bool
+    emissive: RgbColor
+    double_sided: bool
+    transmissive: bool
+    textured: bool
+}
+
+priv struct GltfPrimitive {
+    mode: u64
+    position: Option<u64>
+    normal: Option<u64>
+    indices: Option<u64>
+    material: Option<u64>
+}
+
+priv struct GltfMesh {
+    primitives: Vec<GltfPrimitive>
+}
+
+priv struct GltfNode {
+    mesh: Option<u64>
+    skinned: bool
+    children: Vec<u64>
+    local: Affine3
+}
+
+/// One node's use of one mesh, with the node's world transform already composed.
+priv struct GltfPlacement {
+    mesh: u64
+    world: Affine3
+}
+
+priv struct GltfModel {
+    views: Vec<GltfBufferView>
+    accessors: Vec<GltfAccessor>
+    materials: Vec<GltfMaterial>
+    meshes: Vec<GltfMesh>
+    placements: Vec<GltfPlacement>
+    allow_quantized: bool
+}
+
+/// Accessors decoded so far. Each accessor is decoded at most once however many primitives share it.
+priv struct AccessorCache {
+    vec3_slot: Vec<u64>
+    vec3_data: Vec<Vec<f32>>
+    index_slot: Vec<u64>
+    index_data: Vec<Vec<u32>>
+}
+
+/// Running totals charged against a `GlbImportBudget`.
+@derive(Copy)
+priv struct ImportLedger {
+    budget: GlbImportBudget
+    decoded_bytes: u64
+    triangles: u64
+    primitives: u64
+}
+
+priv struct ImportedGlb {
+    asset: MeshAsset
+    materials: Vec<GltfMaterial>
+    /// Index into `materials` for each entry of `asset.primitives`.
+    primitive_material: Vec<Option<u64>>
+    warnings: Vec<str>
+    decoded_bytes: u64
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn read_f32_le(data: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(data, off))
+}
+
+priv fn checked_add_u64(a: u64, b: u64, ctx: str) -> u64 fails { MeshImportError } {
+    if a > std.u64.MAX - b {
+        fail MeshImportError.OutOfBounds { detail: "integer overflow in $ctx" }
+    }
+    a + b
+}
+
+priv fn checked_mul_u64(a: u64, b: u64, ctx: str) -> u64 fails { MeshImportError } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail MeshImportError.OutOfBounds { detail: "integer overflow in $ctx" }
+    }
+    a * b
+}
+
+priv fn push_warning(mut warnings: Vec<str>, text: str) {
+    if warnings.len() >= MAX_IMPORT_WARNINGS || warnings.contains(text) { return }
+    warnings.push(text.clone())
+}
+
+priv fn charge_decoded_bytes(mut ledger: ImportLedger, bytes: u64) fails { MeshImportError } {
+    let total = checked_add_u64(ledger.decoded_bytes, bytes, "decoded byte total")?
+    if total > ledger.budget.max_decoded_bytes {
+        fail MeshImportError.BudgetExceeded {
+            what: "decoded bytes"
+            limit: ledger.budget.max_decoded_bytes
+            actual: total
+        }
+    }
+    ledger.decoded_bytes = total
+}
+
+priv fn component_size(component_type: u64) -> u64 {
+    if component_type == GLTF_COMP_I8 || component_type == GLTF_COMP_U8 {
+        1
+    } else if component_type == GLTF_COMP_I16 || component_type == GLTF_COMP_U16 {
+        2
+    } else if component_type == GLTF_COMP_U32 || component_type == GLTF_COMP_F32 {
+        4
+    } else {
+        0
+    }
+}
+
+/// Splits a GLB container into its JSON and BIN chunk ranges: `(json_end, bin_start, bin_end)`.
+/// The JSON chunk always starts at byte 20.
+priv fn split_glb_chunks(bytes: [u8]) -> (u64, u64, u64) fails { MeshImportError } {
+    if bytes.len() < 12u64 {
+        fail MeshImportError.InvalidHeader { detail: "glb shorter than 12-byte header" }
+    }
+    if read_u32_le(bytes, 0u64) != GLB_MAGIC {
+        fail MeshImportError.InvalidHeader { detail: "invalid glTF magic bytes" }
+    }
+    let version = read_u32_le(bytes, 4u64)
+    if version != GLB_VERSION {
+        fail MeshImportError.InvalidHeader { detail: "unsupported glTF version $version (expected 2)" }
+    }
+    let total_len = read_u32_le(bytes, 8u64).to_u64()
+    if total_len < 12u64 || total_len > bytes.len() {
+        fail MeshImportError.InvalidHeader { detail: "declared GLB length $total_len invalid for ${bytes.len()} bytes" }
+    }
+    if 20u64 > total_len {
+        fail MeshImportError.MissingChunk { detail: "missing JSON chunk header" }
+    }
+    let json_len = read_u32_le(bytes, 12u64).to_u64()
+    if read_u32_le(bytes, 16u64) != GLB_CHUNK_JSON {
+        fail MeshImportError.MissingChunk { detail: "chunk 0 is not JSON (0x4E4F534A)" }
+    }
+    let json_end = 20u64 + json_len
+    if json_end > total_len {
+        fail MeshImportError.OutOfBounds { detail: "JSON chunk exceeds GLB total length" }
+    }
+    // The BIN chunk may be preceded by unknown chunks, which the spec says to skip.
+    loop (pos: u64 = json_end) {
+        if pos + 8u64 > total_len {
+            fail MeshImportError.MissingChunk { detail: "missing BIN chunk (0x004E4942)" }
+        }
+        let data_start = pos + 8u64
+        let data_end = data_start + read_u32_le(bytes, pos).to_u64()
+        if data_end > total_len {
+            fail MeshImportError.OutOfBounds { detail: "GLB chunk exceeds total length" }
+        }
+        if read_u32_le(bytes, pos + 4u64) == GLB_CHUNK_BIN {
+            break (json_end, data_start, data_end)
+        }
+        continue(data_end)
+    }
+}
+
+/// Extensions that change how vertex data is stored or placed cannot be ignored. Material and
+/// texture extensions can: the importer reads only the core PBR factors.
+priv fn is_ignorable_extension(name: str) -> bool {
+    name == "KHR_mesh_quantization"
+        || name == "KHR_texture_transform"
+        || name == "KHR_texture_basisu"
+        || name == "KHR_lights_punctual"
+        || name == "KHR_xmp_json_ld"
+        || name == "EXT_texture_webp"
+        || name == "EXT_texture_avif"
+        || name.starts_with("KHR_materials_")
+}
+
+/// Refuses files whose required extensions the importer cannot honour, and returns whether the file
+/// declares `KHR_mesh_quantization` (which allows integer POSITION and NORMAL accessors).
+priv fn read_extensions(root: std.json.Cursor) -> bool fails { MeshImportError } {
+    let required: Vec<str> = []
+    let quantized = false
+    try {
+        if root.opt_field("extensionsUsed")? is .Some(arr) {
+            while arr.next_elem()? is .Some(el) {
+                if el.as_str()? == "KHR_mesh_quantization" { quantized = true }
+            }
+        }
+        if root.opt_field("extensionsRequired")? is .Some(arr) {
+            while arr.next_elem()? is .Some(el) {
+                required.push(el.as_str()?)
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "extensions: ${e.format()}" }
+    }
+    for name in required {
+        if !is_ignorable_extension(name) {
+            fail MeshImportError.UnsupportedExtension { name: name.clone() }
+        }
+        if name == "KHR_mesh_quantization" { quantized = true }
+    }
+    quantized
+}
+
+priv fn parse_buffer_views(root: std.json.Cursor) -> Vec<GltfBufferView> fails { MeshImportError } {
+    let out: Vec<GltfBufferView> = []
+    try {
+        if root.opt_field("bufferViews")? is .Some(arr) {
+            while arr.next_elem()? is .Some(bv) {
+                let buffer = bv.u64_or("buffer", 0u64)?
+                let byte_offset = bv.u64_or("byteOffset", 0u64)?
+                let byte_length = bv.field("byteLength")?.as_u64()?
+                let byte_stride = bv.u64_or("byteStride", 0u64)?
+                out.push(GltfBufferView { buffer, byte_offset, byte_length, byte_stride })
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "bufferViews: ${e.format()}" }
+    }
+    out
+}
+
+priv fn parse_sparse(c: std.json.Cursor) -> GltfSparse fails { std.json.Bad } {
+    let idx = c.field("indices")?
+    let val = c.field("values")?
+    GltfSparse {
+        count: c.field("count")?.as_u64()?
+        index_view: idx.field("bufferView")?.as_u64()?
+        index_offset: idx.u64_or("byteOffset", 0u64)?
+        index_component: idx.field("componentType")?.as_u64()?
+        value_view: val.field("bufferView")?.as_u64()?
+        value_offset: val.u64_or("byteOffset", 0u64)?
+    }
+}
+
+priv fn parse_accessors(root: std.json.Cursor) -> Vec<GltfAccessor> fails { MeshImportError } {
+    let out: Vec<GltfAccessor> = []
+    try {
+        if root.opt_field("accessors")? is .Some(arr) {
+            while arr.next_elem()? is .Some(acc) {
+                let sparse: Option<GltfSparse> = match acc.opt_field("sparse")? {
+                    .Some(s) => .Some(parse_sparse(s)?)
+                    .None => .None
+                }
+                out.push(GltfAccessor {
+                    view_index: acc.opt_u64("bufferView")?
+                    byte_offset: acc.u64_or("byteOffset", 0u64)?
+                    component_type: acc.field("componentType")?.as_u64()?
+                    normalized: acc.bool_or("normalized", false)?
+                    count: acc.field("count")?.as_u64()?
+                    accessor_type: acc.field("type")?.as_str()?
+                    sparse
+                })
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "accessors: ${e.format()}" }
+    }
+    out
+}
+
+/// Reads a JSON number array of at most `max_len` entries; extra entries are an error.
+priv fn read_f64_array(c: std.json.Cursor, max_len: u64) -> Vec<f64> fails { std.json.Bad } {
+    let vals: Vec<f64> = []
+    let arr = c
+    while arr.next_elem()? is .Some(el) {
+        if vals.len() < max_len { vals.push(el.as_f64()?) }
+    }
+    vals
+}
+
+priv fn parse_materials(root: std.json.Cursor) -> Vec<GltfMaterial> fails { MeshImportError } {
+    let out: Vec<GltfMaterial> = []
+    try {
+        if root.opt_field("materials")? is .Some(arr) {
+            while arr.next_elem()? is .Some(m) {
+                let mat = GltfMaterial {
+                    name: m.str_or("name", "")?
+                    base_color: RgbColor.new(1.0, 1.0, 1.0)
+                    base_alpha: 1.0
+                    has_base_color: false
+                    metallic: 1.0
+                    roughness: 1.0
+                    has_roughness: false
+                    emissive: RgbColor {}
+                    double_sided: m.bool_or("doubleSided", false)?
+                    transmissive: false
+                    textured: false
+                }
+                if m.opt_field("pbrMetallicRoughness")? is .Some(pbr) {
+                    if pbr.opt_field("baseColorFactor")? is .Some(col) {
+                        let v = read_f64_array(col, 4)?
+                        if v.len() >= 3u64 {
+                            mat.base_color = RgbColor.new(v[0], v[1], v[2]).clamp01()
+                            mat.has_base_color = true
+                        }
+                        if v.len() >= 4u64 { mat.base_alpha = std.f64.clamp(v[3], 0.0, 1.0) }
+                    }
+                    if pbr.opt_f64("metallicFactor")? is .Some(mf) {
+                        mat.metallic = std.f64.clamp(mf, 0.0, 1.0)
+                    }
+                    if pbr.opt_f64("roughnessFactor")? is .Some(rf) {
+                        mat.roughness = std.f64.clamp(rf, 0.0, 1.0)
+                        mat.has_roughness = true
+                    }
+                    if pbr.opt_field("baseColorTexture")? is .Some(_) { mat.textured = true }
+                }
+                if m.opt_field("emissiveFactor")? is .Some(em) {
+                    let v = read_f64_array(em, 3)?
+                    if v.len() == 3u64 { mat.emissive = RgbColor.new(v[0], v[1], v[2]).clamp01() }
+                }
+                if m.opt_field("extensions")? is .Some(ext) {
+                    if ext.opt_field("KHR_materials_transmission")? is .Some(_) { mat.transmissive = true }
+                    if ext.opt_field("KHR_materials_emissive_strength")? is .Some(es) {
+                        let k = std.f64.clamp(es.f64_or("emissiveStrength", 1.0)?, 0.0, 1.0e4)
+                        mat.emissive = RgbColor.new(mat.emissive.r * k, mat.emissive.g * k, mat.emissive.b * k)
+                    }
+                }
+                out.push(mat)
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "materials: ${e.format()}" }
+    }
+    out
+}
+
+priv fn parse_meshes(root: std.json.Cursor) -> Vec<GltfMesh> fails { MeshImportError } {
+    let meshes: Vec<GltfMesh> = []
+    try {
+        if root.opt_field("meshes")? is .Some(arr) {
+            while arr.next_elem()? is .Some(mesh_cur) {
+                let primitives: Vec<GltfPrimitive> = []
+                if mesh_cur.opt_field("primitives")? is .Some(prims) {
+                    while prims.next_elem()? is .Some(p) {
+                        let attrs = p.field("attributes")?
+                        primitives.push(GltfPrimitive {
+                            mode: p.u64_or("mode", GLTF_MODE_TRIANGLES)?
+                            position: attrs.opt_u64("POSITION")?
+                            normal: attrs.opt_u64("NORMAL")?
+                            indices: p.opt_u64("indices")?
+                            material: p.opt_u64("material")?
+                        })
+                    }
+                }
+                meshes.push(GltfMesh { primitives })
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "meshes: ${e.format()}" }
+    }
+    meshes
+}
+
+/// Reads a node's local transform: a column-major `matrix`, or `translation`/`rotation`/`scale`.
+priv fn parse_node_local(n: std.json.Cursor) -> Affine3 fails { std.json.Bad } {
+    if n.opt_field("matrix")? is .Some(mc) {
+        let m = read_f64_array(mc, 16)?
+        if m.len() == 16u64 {
+            return Affine3 {
+                xx: m[0], xy: m[4], xz: m[8], tx: m[12]
+                yx: m[1], yy: m[5], yz: m[9], ty: m[13]
+                zx: m[2], zy: m[6], zz: m[10], tz: m[14]
+            }
+        }
+    }
+    let t = Vec3r.new(0.0, 0.0, 0.0)
+    let q = Quatr {}
+    let s = Vec3r.new(1.0, 1.0, 1.0)
+    if n.opt_field("translation")? is .Some(c) {
+        let v = read_f64_array(c, 3)?
+        if v.len() == 3u64 { t = Vec3r.new(v[0], v[1], v[2]) }
+    }
+    if n.opt_field("rotation")? is .Some(c) {
+        let v = read_f64_array(c, 4)?
+        if v.len() == 4u64 { q = Quatr.new(v[0], v[1], v[2], v[3]).normalize() }
+    }
+    if n.opt_field("scale")? is .Some(c) {
+        let v = read_f64_array(c, 3)?
+        if v.len() == 3u64 { s = Vec3r.new(v[0], v[1], v[2]) }
+    }
+    affine_from_trs(t, q, s)
+}
+
+priv fn parse_nodes(root: std.json.Cursor, max_nodes: u64) -> Vec<GltfNode> fails { MeshImportError } {
+    let nodes: Vec<GltfNode> = []
+    let over_budget = false
+    try {
+        if root.opt_field("nodes")? is .Some(arr) {
+            while !over_budget && arr.next_elem()? is .Some(n) {
+                if nodes.len() >= max_nodes {
+                    over_budget = true
+                } else {
+                    let children: Vec<u64> = []
+                    if n.opt_field("children")? is .Some(kids) {
+                        while kids.next_elem()? is .Some(k) { children.push(k.as_u64()?) }
+                    }
+                    nodes.push(GltfNode {
+                        mesh: n.opt_u64("mesh")?
+                        skinned: n.opt_u64("skin")?.is_some()
+                        children
+                        local: parse_node_local(n)?
+                    })
+                }
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "nodes: ${e.format()}" }
+    }
+    if over_budget {
+        fail MeshImportError.BudgetExceeded { what: "nodes", limit: max_nodes, actual: max_nodes + 1u64 }
+    }
+    nodes
+}
+
+/// Returns the root nodes to instantiate: the default scene's, else scene 0's, else every node that
+/// no other node lists as a child.
+priv fn parse_scene_roots(root: std.json.Cursor, nodes: [GltfNode]) -> Vec<u64> fails { MeshImportError } {
+    let roots: Vec<u64> = []
+    let found_scene = false
+    let scene_count: u64 = 0
+    let wanted: Option<u64> = .None
+    try {
+        wanted = root.opt_u64("scene")?
+        let pick = match wanted {
+            .Some(w) => w
+            .None => 0u64
+        }
+        if root.opt_field("scenes")? is .Some(arr) {
+            while arr.next_elem()? is .Some(sc) {
+                if scene_count == pick {
+                    found_scene = true
+                    if sc.opt_field("nodes")? is .Some(ns) {
+                        while ns.next_elem()? is .Some(n) { roots.push(n.as_u64()?) }
+                    }
+                }
+                scene_count += 1u64
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "scenes: ${e.format()}" }
+    }
+    if found_scene { return roots }
+    if wanted is .Some(w) {
+        fail MeshImportError.OutOfBounds { detail: "scene $w does not exist ($scene_count scenes)" }
+    }
+    let is_child: Vec<bool> = Vec.filled(nodes.len(), false)
+    for n in nodes {
+        for c in n.children {
+            if c < is_child.len() { is_child[c] = true }
+        }
+    }
+    for i in 0..nodes.len() {
+        if !is_child[i] { roots.push(i) }
+    }
+    roots
+}
+
+/// Walks the node forest breadth-first and composes world transforms. The walk uses a queue, so depth
+/// cannot exhaust the stack, and a node reached twice (a cycle or shared child) is refused.
+priv fn place_meshes(
+    nodes: [GltfNode],
+    roots: [u64],
+    mesh_count: u64,
+    mut warnings: Vec<str>,
+) -> Vec<GltfPlacement> fails { MeshImportError } {
+    let placements: Vec<GltfPlacement> = []
+    if nodes.len() == 0u64 {
+        // No node graph at all: a mesh-only file still has one obvious meaning.
+        for m in 0..mesh_count {
+            placements.push(GltfPlacement { mesh: m, world: Affine3 {} })
+        }
+        return placements
+    }
+    let seen: Vec<bool> = Vec.filled(nodes.len(), false)
+    let queue: Vec<u64> = []
+    let queue_world: Vec<Affine3> = []
+    for r in roots {
+        if r >= nodes.len() {
+            fail MeshImportError.OutOfBounds { detail: "scene root node $r of ${nodes.len()}" }
+        }
+        if seen[r] { fail MeshImportError.MalformedJson { detail: "node $r is reachable twice" } }
+        seen[r] = true
+        queue.push(r)
+        queue_world.push(nodes[r].local.clone())
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let id = queue[head]
+        let world = queue_world[head].clone()
+        head += 1u64
+        let node: view GltfNode = nodes[id]
+        for c in node.children {
+            if c >= nodes.len() {
+                fail MeshImportError.OutOfBounds { detail: "node $id child $c of ${nodes.len()}" }
+            }
+            if seen[c] { fail MeshImportError.MalformedJson { detail: "node $c is reachable twice" } }
+            seen[c] = true
+            queue.push(c)
+            queue_world.push(affine_mul(world, nodes[c].local))
+        }
+        if node.mesh is .Some(m) {
+            if m >= mesh_count {
+                fail MeshImportError.OutOfBounds { detail: "node $id mesh $m of $mesh_count" }
+            }
+            if node.skinned {
+                // The spec ignores a skinned node's own transform; joints place the vertices.
+                push_warning(mut warnings, "skinned mesh $m imported in its bind pose")
+                placements.push(GltfPlacement { mesh: m, world: Affine3 {} })
+            } else {
+                placements.push(GltfPlacement { mesh: m, world })
+            }
+        }
+    }
+    placements
+}
+
+/// Validates that `count` elements of `elem_bytes` fit inside `view_index`, and returns
+/// `(first_byte, stride)` within the BIN chunk.
+priv fn element_range(
+    views: [GltfBufferView],
+    bin_len: u64,
+    view_index: u64,
+    byte_offset: u64,
+    count: u64,
+    elem_bytes: u64,
+    label: str,
+) -> (u64, u64) fails { MeshImportError } {
+    if view_index >= views.len() {
+        fail MeshImportError.OutOfBounds { detail: "$label bufferView index out of range" }
+    }
+    let bv = views[view_index]
+    if bv.buffer != 0u64 {
+        fail MeshImportError.UnsupportedFormat { detail: "$label uses external buffer ${bv.buffer}" }
+    }
+    let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { elem_bytes }
+    if stride < elem_bytes {
+        fail MeshImportError.UnsupportedFormat { detail: "$label byteStride smaller than element size" }
+    }
+    if checked_add_u64(bv.byte_offset, bv.byte_length, "$label bufferView end")? > bin_len {
+        fail MeshImportError.OutOfBounds { detail: "$label bufferView exceeds BIN chunk length" }
+    }
+    if count > 0u64 {
+        let span = checked_mul_u64(count - 1u64, stride, "$label accessor span")?
+        let start = checked_add_u64(byte_offset, elem_bytes, "$label accessor offset")?
+        if checked_add_u64(start, span, "$label accessor end")? > bv.byte_length {
+            fail MeshImportError.OutOfBounds { detail: "$label accessor exceeds bufferView byteLength" }
+        }
+        return (bv.byte_offset + byte_offset, stride)
+    }
+    (bv.byte_offset, stride)
+}
+
+/// Reads one vertex component as `f32`, applying the glTF normalized-integer rules.
+priv fn read_component(bin: [u8], off: u64, component_type: u64, normalized: bool) -> f32 {
+    if component_type == GLTF_COMP_F32 { return read_f32_le(bin, off) }
+    let raw: f64 = 0.0
+    let full: f64 = 1.0
+    if component_type == GLTF_COMP_I8 {
+        raw = bin[off].to_i8().to_f64()
+        full = 127.0
+    } else if component_type == GLTF_COMP_U8 {
+        raw = bin[off].to_f64()
+        full = 255.0
+    } else if component_type == GLTF_COMP_I16 {
+        raw = read_u16_le(bin, off).to_i16().to_f64()
+        full = 32767.0
+    } else {
+        raw = read_u16_le(bin, off).to_f64()
+        full = 65535.0
+    }
+    if normalized { std.f64.max(raw / full, -1.0).to_f32() } else { raw.to_f32() }
+}
+
+priv fn read_index(bin: [u8], off: u64, component_type: u64) -> u32 {
+    if component_type == GLTF_COMP_U8 {
+        bin[off].to_u32()
+    } else if component_type == GLTF_COMP_U16 {
+        read_u16_le(bin, off).to_u32()
+    } else {
+        read_u32_le(bin, off)
+    }
+}
+
+priv fn is_index_component(component_type: u64) -> bool {
+    component_type == GLTF_COMP_U8 || component_type == GLTF_COMP_U16 || component_type == GLTF_COMP_U32
+}
+
+/// Decodes a sparse accessor's override positions: strictly increasing and below `count`.
+priv fn read_sparse_positions(
+    model: GltfModel,
+    bin: [u8],
+    sparse: GltfSparse,
+    count: u64,
+    label: str,
+) -> Vec<u32> fails { MeshImportError } {
+    if sparse.count > count {
+        fail MeshImportError.OutOfBounds { detail: "$label sparse count ${sparse.count} exceeds accessor count $count" }
+    }
+    if !is_index_component(sparse.index_component) {
+        fail MeshImportError.UnsupportedFormat { detail: "$label sparse index componentType ${sparse.index_component}" }
+    }
+    let size = component_size(sparse.index_component)
+    let (base, stride) = element_range(
+        model.views, bin.len(), sparse.index_view, sparse.index_offset, sparse.count, size,
+        "$label sparse indices",
+    )?
+    let out: Vec<u32> = Vec.with_capacity(sparse.count)
+    for i in 0..sparse.count {
+        let at = read_index(bin, base + i * stride, sparse.index_component)
+        if at.to_u64() >= count {
+            fail MeshImportError.OutOfBounds { detail: "$label sparse index $at of $count" }
+        }
+        if i > 0u64 && at <= out[i - 1u64] {
+            fail MeshImportError.OutOfBounds { detail: "$label sparse indices are not strictly increasing" }
+        }
+        out.push(at)
+    }
+    out
+}
+
+/// Decodes a VEC3 accessor (dense, sparse, or both) and returns its cache slot.
+priv fn cached_vec3_slot(
+    model: GltfModel,
+    bin: [u8],
+    accessor: u64,
+    label: str,
+    mut cache: AccessorCache,
+    mut ledger: ImportLedger,
+) -> u64 fails { MeshImportError } {
+    if accessor >= model.accessors.len() {
+        fail MeshImportError.OutOfBounds { detail: "$label accessor index out of range" }
+    }
+    if cache.vec3_slot[accessor] != NO_SLOT { return cache.vec3_slot[accessor] }
+    let acc: view GltfAccessor = model.accessors[accessor]
+    let comp = acc.component_type
+    let quantized_ok = model.allow_quantized
+        && (comp == GLTF_COMP_I8 || comp == GLTF_COMP_U8 || comp == GLTF_COMP_I16 || comp == GLTF_COMP_U16)
+    if acc.accessor_type != "VEC3" || (comp != GLTF_COMP_F32 && !quantized_ok) {
+        fail MeshImportError.UnsupportedFormat { detail: "$label must be FLOAT (5126) VEC3" }
+    }
+    charge_decoded_bytes(mut ledger, checked_mul_u64(acc.count, 12u64, "$label decoded size")?)?
+    let size = component_size(comp)
+    let data: Vec<f32> = match acc.view_index {
+        .Some(vi) => {
+            let (base, stride) = element_range(
+                model.views, bin.len(), vi, acc.byte_offset, acc.count, size * 3u64, label,
+            )?
+            let dense: Vec<f32> = Vec.with_capacity(acc.count * 3u64)
+            for i in 0..acc.count {
+                let off = base + i * stride
+                dense.push(read_component(bin, off, comp, acc.normalized))
+                dense.push(read_component(bin, off + size, comp, acc.normalized))
+                dense.push(read_component(bin, off + size * 2u64, comp, acc.normalized))
+            }
+            dense
+        }
+        .None => {
+            if acc.sparse.is_none() {
+                fail MeshImportError.UnsupportedFormat { detail: "$label accessor missing bufferView" }
+            }
+            Vec.filled(acc.count * 3u64, 0.0f32)
+        }
+    }
+    if acc.sparse is .Some(sp) {
+        let at = read_sparse_positions(model, bin, sp, acc.count, label)?
+        let (base, stride) = element_range(
+            model.views, bin.len(), sp.value_view, sp.value_offset, sp.count, size * 3u64,
+            "$label sparse values",
+        )?
+        for i in 0..sp.count {
+            let off = base + i * stride
+            let dst = at[i].to_u64() * 3u64
+            data[dst] = read_component(bin, off, comp, acc.normalized)
+            data[dst + 1u64] = read_component(bin, off + size, comp, acc.normalized)
+            data[dst + 2u64] = read_component(bin, off + size * 2u64, comp, acc.normalized)
+        }
+    }
+    let slot = cache.vec3_data.len()
+    cache.vec3_data.push(data)
+    cache.vec3_slot[accessor] = slot
+    slot
+}
+
+/// Decodes a SCALAR index accessor (dense, sparse, or both) and returns its cache slot.
+priv fn cached_index_slot(
+    model: GltfModel,
+    bin: [u8],
+    accessor: u64,
+    mut cache: AccessorCache,
+    mut ledger: ImportLedger,
+) -> u64 fails { MeshImportError } {
+    if accessor >= model.accessors.len() {
+        fail MeshImportError.OutOfBounds { detail: "indices accessor index out of range" }
+    }
+    if cache.index_slot[accessor] != NO_SLOT { return cache.index_slot[accessor] }
+    let acc: view GltfAccessor = model.accessors[accessor]
+    if acc.accessor_type != "SCALAR" {
+        fail MeshImportError.UnsupportedFormat { detail: "indices accessor must be SCALAR" }
+    }
+    let comp = acc.component_type
+    if !is_index_component(comp) {
+        fail MeshImportError.UnsupportedFormat { detail: "unsupported indices componentType $comp" }
+    }
+    charge_decoded_bytes(mut ledger, checked_mul_u64(acc.count, 4u64, "indices decoded size")?)?
+    let size = component_size(comp)
+    let data: Vec<u32> = match acc.view_index {
+        .Some(vi) => {
+            let (base, stride) = element_range(
+                model.views, bin.len(), vi, acc.byte_offset, acc.count, size, "indices",
+            )?
+            let dense: Vec<u32> = Vec.with_capacity(acc.count)
+            for i in 0..acc.count { dense.push(read_index(bin, base + i * stride, comp)) }
+            dense
+        }
+        .None => {
+            if acc.sparse.is_none() {
+                fail MeshImportError.UnsupportedFormat { detail: "indices accessor missing bufferView" }
+            }
+            Vec.filled(acc.count, 0u32)
+        }
+    }
+    if acc.sparse is .Some(sp) {
+        let at = read_sparse_positions(model, bin, sp, acc.count, "indices")?
+        let (base, stride) = element_range(
+            model.views, bin.len(), sp.value_view, sp.value_offset, sp.count, size,
+            "indices sparse values",
+        )?
+        for i in 0..sp.count { data[at[i].to_u64()] = read_index(bin, base + i * stride, comp) }
+    }
+    let slot = cache.index_data.len()
+    cache.index_data.push(data)
+    cache.index_slot[accessor] = slot
+    slot
+}
+
+priv fn triangle_count_for_mode(mode: u64, corners: u64) -> u64 {
+    if mode == GLTF_MODE_TRIANGLES {
+        corners / 3u64
+    } else if corners >= 3u64 {
+        corners - 2u64
+    } else {
+        0
+    }
+}
+
+/// Corner positions of triangle `t` in the index stream, in counter-clockwise order.
+priv fn triangle_corners(mode: u64, t: u64) -> (u64, u64, u64) {
+    if mode == GLTF_MODE_TRIANGLES {
+        (t * 3u64, t * 3u64 + 1u64, t * 3u64 + 2u64)
+    } else if mode == GLTF_MODE_FAN {
+        (t + 1u64, t + 2u64, 0)
+    } else if t % 2u64 == 0u64 {
+        (t, t + 1u64, t + 2u64)
+    } else {
+        (t, t + 2u64, t + 1u64)
+    }
+}
+
+/// Vertex remap scratch shared by all primitives. `stamp[v] == pass` marks `remap[v]` as current, so
+/// starting a new primitive costs nothing even when the shared vertex buffer is large.
+priv struct RemapScratch {
+    stamp: Vec<u32>
+    remap: Vec<u32>
+    pass: u32
+}
+
+@derive(Copy)
+priv struct MeshBounds {
+    seen: bool = false
+    min: Vec3r = Vec3r { x: 0.0, y: 0.0, z: 0.0 }
+    max: Vec3r = Vec3r { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn grow_bounds(mut b: MeshBounds, p: Vec3r) {
+    if !b.seen {
+        b.min = p
+        b.max = p
+        b.seen = true
+        return
+    }
+    b.min = Vec3r.new(std.f64.min(b.min.x, p.x), std.f64.min(b.min.y, p.y), std.f64.min(b.min.z, p.z))
+    b.max = Vec3r.new(std.f64.max(b.max.x, p.x), std.f64.max(b.max.y, p.y), std.f64.max(b.max.z, p.z))
+}
+
+priv fn vec3_at(data: [f32], vertex: u64) -> Vec3r {
+    let o = vertex * 3u64
+    Vec3r { x: data[o].to_f64(), y: data[o + 1u64].to_f64(), z: data[o + 2u64].to_f64() }
+}
+
+priv fn push_vec3(mut dst: Vec<f32>, v: Vec3r) {
+    dst.push(v.x.to_f32())
+    dst.push(v.y.to_f32())
+    dst.push(v.z.to_f32())
+}
+
+priv fn placed_vertex(world: Affine3, positions: [f32], vertex: u64) -> Vec3r fails { MeshImportError } {
+    let p = affine_point(world, vec3_at(positions, vertex))
+    let limit = 1.0e30
+    if !(p.x.abs() < limit) || !(p.y.abs() < limit) || !(p.z.abs() < limit) {
+        fail MeshImportError.NonFiniteData { detail: "POSITION $vertex is not a usable coordinate" }
+    }
+    p
+}
+
+/// Unit face normal, or `+Y` when the triangle has no area.
+priv fn face_normal(a: Vec3r, b: Vec3r, c: Vec3r) -> Vec3r {
+    let n = b.sub(a).cross(c.sub(a))
+    let len = n.length()
+    if len > 0.0 && std.f64.is_finite(len) { n.scale(1.0 / len) } else { Vec3r.new(0.0, 1.0, 0.0) }
+}
+
+/// Emits one placed primitive: only the vertices its triangles use, in world space, with wound-out
+/// normals. Missing normals become flat face normals, as glTF 2.0 requires.
+priv fn emit_primitive(
+    positions: [f32],
+    normals: [f32],
+    stream: [u32],
+    corner_count: u64,
+    mode: u64,
+    world: Affine3,
+    mut scratch: RemapScratch,
+    mut bounds: MeshBounds,
+) -> MeshPrimitive fails { MeshImportError } {
+    let vertex_count = positions.len() / 3u64
+    let has_normals = normals.len() > 0u64
+    let indexed = stream.len() > 0u64
+    let tri_count = triangle_count_for_mode(mode, corner_count)
+    let mirrored = affine_determinant(world) < 0.0
+    let normal_world = affine_normal_matrix(world)
+    while scratch.stamp.len() < vertex_count {
+        scratch.stamp.push(0u32)
+        scratch.remap.push(0u32)
+    }
+    scratch.pass += 1u32
+
+    let out_pos: Vec<f32> = []
+    let out_nrm: Vec<f32> = []
+    let out_idx: Vec<u32> = Vec.with_capacity(tri_count * 3u64)
+    let next: u32 = 0
+    for t in 0..tri_count {
+        let (c0, c1, c2) = triangle_corners(mode, t)
+        let i0 = if indexed { stream[c0].to_u64() } else { c0 }
+        let ia = if indexed { stream[c1].to_u64() } else { c1 }
+        let ib = if indexed { stream[c2].to_u64() } else { c2 }
+        if i0 >= vertex_count || ia >= vertex_count || ib >= vertex_count {
+            fail MeshImportError.OutOfBounds { detail: "triangle vertex index out of bounds" }
+        }
+        // A mirroring transform reverses winding; swap back so CCW stays outward.
+        let i1 = if mirrored { ib } else { ia }
+        let i2 = if mirrored { ia } else { ib }
+        let p0 = placed_vertex(world, positions, i0)?
+        let p1 = placed_vertex(world, positions, i1)?
+        let p2 = placed_vertex(world, positions, i2)?
+        if has_normals {
+            for k in 0u64..3u64 {
+                let v = if k == 0u64 { i0 } else if k == 1u64 { i1 } else { i2 }
+                if scratch.stamp[v] != scratch.pass {
+                    scratch.stamp[v] = scratch.pass
+                    scratch.remap[v] = next
+                    next += 1u32
+                    let p = if k == 0u64 { p0 } else if k == 1u64 { p1 } else { p2 }
+                    let n = affine_vector(normal_world, vec3_at(normals, v))
+                    let len = n.length()
+                    let usable = len > 1.0e-30 && std.f64.is_finite(len)
+                    push_vec3(mut out_pos, p)
+                    push_vec3(mut out_nrm, if usable { n.scale(1.0 / len) } else { face_normal(p0, p1, p2) })
+                    grow_bounds(mut bounds, p)
+                }
+                out_idx.push(scratch.remap[v])
+            }
+        } else {
+            let n = face_normal(p0, p1, p2)
+            push_vec3(mut out_pos, p0)
+            push_vec3(mut out_pos, p1)
+            push_vec3(mut out_pos, p2)
+            for k in 0u32..3u32 {
+                push_vec3(mut out_nrm, n)
+                out_idx.push(next + k)
+            }
+            next += 3u32
+            grow_bounds(mut bounds, p0)
+            grow_bounds(mut bounds, p1)
+            grow_bounds(mut bounds, p2)
+        }
+    }
+    MeshPrimitive {
+        positions: out_pos
+        normals: out_nrm
+        indices: out_idx
+        material: PbrMaterial {}
+    }
+}
+
+priv fn pbr_from_gltf(m: GltfMaterial) -> PbrMaterial {
+    PbrMaterial {
+        base_r: m.base_color.r
+        base_g: m.base_color.g
+        base_b: m.base_color.b
+        base_a: m.base_alpha
+        metallic: m.metallic
+        roughness: m.roughness
+        is_glass: m.transmissive
+    }
+}
+
+/// Everything the import accumulates while it walks the placed primitives.
+priv struct ImportRun {
+    cache: AccessorCache
+    ledger: ImportLedger
+    scratch: RemapScratch
+    bounds: MeshBounds
+    primitives: Vec<MeshPrimitive>
+    primitive_material: Vec<Option<u64>>
+    warnings: Vec<str>
+}
+
+/// Charges `tri_count` triangles, plus an upper bound on what `emit_primitive` allocates for them:
+/// 12 index bytes per triangle and 24 bytes per vertex, where shared vertices are emitted once and
+/// flat-shaded ones once per corner.
+priv fn charge_primitive(
+    mut ledger: ImportLedger,
+    tri_count: u64,
+    source_vertices: u64,
+    shares_vertices: bool,
+) fails { MeshImportError } {
+    // Emitted indices are u32, so a budget above what they can address is lowered to that.
+    let max_triangles = std.num.min(ledger.budget.max_triangles, 1000000000u64)
+    ledger.triangles += tri_count
+    if ledger.triangles > max_triangles {
+        fail MeshImportError.BudgetExceeded {
+            what: "triangles"
+            limit: max_triangles
+            actual: ledger.triangles
+        }
+    }
+    let corners = tri_count * 3u64
+    let max_verts = if shares_vertices { std.num.min(corners, source_vertices) } else { corners }
+    charge_decoded_bytes(mut ledger, tri_count * 12u64 + max_verts * 24u64)?
+}
+
+/// Decodes and emits one placed primitive, or records why it was skipped.
+priv fn import_primitive(
+    model: GltfModel,
+    bin: [u8],
+    prim: GltfPrimitive,
+    world: Affine3,
+    mut run: ImportRun,
+) fails { MeshImportError } {
+    run.ledger.primitives += 1u64
+    if run.ledger.primitives > run.ledger.budget.max_primitives {
+        fail MeshImportError.BudgetExceeded {
+            what: "primitives"
+            limit: run.ledger.budget.max_primitives
+            actual: run.ledger.primitives
+        }
+    }
+    if prim.mode != GLTF_MODE_TRIANGLES && prim.mode != GLTF_MODE_STRIP && prim.mode != GLTF_MODE_FAN {
+        push_warning(
+            mut run.warnings,
+            "skipped primitive mode ${prim.mode}: only triangles, strips and fans are drawn",
+        )
+        return
+    }
+    let .Some(pos_accessor) = prim.position else {
+        push_warning(mut run.warnings, "skipped a primitive without POSITION")
+        return
+    }
+    if prim.material is .Some(mi) && mi >= model.materials.len() {
+        fail MeshImportError.OutOfBounds { detail: "material index out of range" }
+    }
+
+    let pos_slot = cached_vec3_slot(model, bin, pos_accessor, "POSITION", mut run.cache, mut run.ledger)?
+    let nrm_slot = match prim.normal {
+        .Some(n) => cached_vec3_slot(model, bin, n, "NORMAL", mut run.cache, mut run.ledger)?
+        .None => NO_SLOT
+    }
+    let idx_slot = match prim.indices {
+        .Some(i) => cached_index_slot(model, bin, i, mut run.cache, mut run.ledger)?
+        .None => NO_SLOT
+    }
+    let no_normals: Vec<f32> = []
+    let no_indices: Vec<u32> = []
+    let positions = run.cache.vec3_data[pos_slot].view_of()
+    let normals = if nrm_slot != NO_SLOT {
+        run.cache.vec3_data[nrm_slot].view_of()
+    } else {
+        no_normals.view_of()
+    }
+    let stream = if idx_slot != NO_SLOT {
+        run.cache.index_data[idx_slot].view_of()
+    } else {
+        no_indices.view_of()
+    }
+    if nrm_slot != NO_SLOT && normals.len() != positions.len() {
+        fail MeshImportError.OutOfBounds { detail: "NORMAL count does not match POSITION count" }
+    }
+    let corner_count = if idx_slot != NO_SLOT { stream.len() } else { positions.len() / 3u64 }
+    let tri_count = triangle_count_for_mode(prim.mode, corner_count)
+    if tri_count == 0u64 {
+        push_warning(mut run.warnings, "skipped a primitive with no complete triangle")
+        return
+    }
+    if prim.mode == GLTF_MODE_TRIANGLES && corner_count % 3u64 != 0u64 {
+        push_warning(mut run.warnings, "ignored trailing indices that do not complete a triangle")
+    }
+    charge_primitive(mut run.ledger, tri_count, positions.len() / 3u64, nrm_slot != NO_SLOT)?
+
+    let out = emit_primitive(
+        positions, normals, stream, corner_count, prim.mode, world,
+        mut run.scratch, mut run.bounds,
+    )?
+    if prim.material is .Some(mi) {
+        let gm: view GltfMaterial = model.materials[mi]
+        out.material = pbr_from_gltf(gm)
+        out.material_name = gm.name.clone()
+        out.emissive = gm.emissive
+        out.double_sided = gm.double_sided
+        if gm.textured {
+            push_warning(
+                mut run.warnings,
+                "material '${gm.name}' has a baseColorTexture; only its baseColorFactor is used",
+            )
+        }
+    } else {
+        // glTF's default material: white, fully metallic, fully rough.
+        out.material = PbrMaterial { metallic: 1.0, roughness: 1.0 }
+    }
+    run.primitives.push(out)
+    run.primitive_material.push(prim.material)
+}
+
+/// Imports every mesh the default scene places, baked into one model space, or a typed failure.
+/// Hostile input cannot trap: every offset is range-checked and every allocation is budgeted.
+priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedGlb fails { MeshImportError } {
+    if bytes.len() > budget.max_file_bytes {
+        fail MeshImportError.BudgetExceeded {
+            what: "file bytes"
+            limit: budget.max_file_bytes
+            actual: bytes.len()
+        }
+    }
+    let (json_end, bin_start, bin_end) = split_glb_chunks(bytes)?
+    let bin = bytes[bin_start..bin_end]
+    let root = std.json.Cursor.new(bytes[20u64..json_end])
+    let root_kind = try { root.kind()? } catch {
+        e => fail MeshImportError.MalformedJson { detail: "root: ${e.format()}" }
+    }
+    if root_kind != std.json.Kind.Object {
+        fail MeshImportError.MalformedJson { detail: "GLB JSON root must be an object" }
+    }
+
+    let allow_quantized = read_extensions(root)?
+    let views = parse_buffer_views(root)?
+    let accessors = parse_accessors(root)?
+    let materials = parse_materials(root)?
+    let meshes = parse_meshes(root)?
+    let nodes = parse_nodes(root, budget.max_nodes)?
+    let roots = parse_scene_roots(root, nodes)?
+    let warnings: Vec<str> = []
+    let placements = place_meshes(nodes, roots, meshes.len(), mut warnings)?
+
+    let accessor_count = accessors.len()
+    let mesh_count = meshes.len()
+    let run = ImportRun {
+        cache: AccessorCache {
+            vec3_slot: Vec.filled(accessor_count, NO_SLOT)
+            vec3_data: []
+            index_slot: Vec.filled(accessor_count, NO_SLOT)
+            index_data: []
+        }
+        ledger: ImportLedger { budget, decoded_bytes: 0, triangles: 0, primitives: 0 }
+        scratch: RemapScratch { stamp: [], remap: [], pass: 0 }
+        bounds: MeshBounds {}
+        primitives: []
+        primitive_material: []
+        warnings
+    }
+    let model = GltfModel { views, accessors, materials, meshes, placements, allow_quantized }
+    for place in model.placements {
+        let mesh: view GltfMesh = model.meshes[place.mesh]
+        for prim in mesh.primitives { import_primitive(model, bin, prim, place.world, mut run)? }
+    }
+    if run.primitives.len() == 0u64 {
+        fail MeshImportError.NoGeometry {
+            detail: "$mesh_count meshes and ${run.ledger.primitives} placed primitives, none with triangles"
+        }
+    }
+
+    let GltfModel { materials: model_materials, .. } = model
+    let ImportRun { primitives, primitive_material, warnings: run_warnings, ledger, bounds, .. } = run
+    ImportedGlb {
+        asset: MeshAsset {
+            name: name.clone()
+            primitives
+            total_triangles: ledger.triangles
+            bounds_min: bounds.min
+            bounds_max: bounds.max
+        }
+        materials: model_materials
+        primitive_material
+        warnings: run_warnings
+        decoded_bytes: ledger.decoded_bytes
+    }
+}

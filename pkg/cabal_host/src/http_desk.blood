@@ -1,0 +1,124 @@
+namespace cabal_host
+
+// One engine for several clients, over HTTP on this computer. Requests run one at a time in the
+// order they arrive, so the result only depends on that order.
+
+priv const ROUTE_HEALTH: u32 = 1u32
+priv const ROUTE_RPC: u32 = 2u32
+priv const ROUTE_MCP: u32 = 3u32
+
+/// Names the agent a request speaks for, so that its calls needn't.
+priv const AGENT_HEADER: str = "Cabal-Agent"
+
+/// The largest request body. The same as for a line on standard input.
+pub const MAX_BODY_BYTES: u64 = MAX_LINE_BYTES
+
+/// Responses hold data and never a page.
+priv const DATA_POLICY: str = "default-src 'none'; frame-ancestors 'none'"
+
+priv fn json_reply(status: u16, body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json",
+        body: http.Body.Text(body.clone()),
+        ..http.Response.status(status)
+    }
+}
+
+/// A JSON-RPC error that isn't about one particular request.
+priv fn rpc_problem(status: u16, code: i32, message: str) -> http.Response {
+    json_reply(status, cabal_runtime.encode_response_safe(jsonrpc.Response.err(jsonrpc.Id.null(), jsonrpc.RpcError.new(code, message.clone()))))
+}
+
+/// Whether the request may proceed, judged by its headers.
+priv fn refusal_of(req: http.Request, port: u16, token: str) -> Option<http.Response> {
+    if cabal_web.guard_response(req, port) is .Some(refusal) {
+        return .Some(refusal)
+    }
+    if req.route_id() == ROUTE_HEALTH {
+        return .None
+    }
+    let given = req.bearer() ?? ""
+    if std.crypto.ct_eq(std.bytes.of_str(given).view_of(), std.bytes.of_str(token).view_of()) {
+        return .None
+    }
+    .Some(rpc_problem(401u16, -32600i32, "unauthorized: send the header `Authorization: Bearer TOKEN` with the token that the server was started with")
+        .with_header("WWW-Authenticate", "Bearer"))
+}
+
+/// Answers a POST to `/rpc` or `/mcp`.
+priv fn answer_post(mut server: McpServer, req: http.Request, text: str) -> http.Response needs { std.sys.Fs } {
+    if (try cabal_runtime.speak_as(mut server.host.engine, req.header(AGENT_HEADER))) is .Err(e) {
+        return rpc_problem(400u16, e.code, "${AGENT_HEADER} header: ${e.message}")
+    }
+    if req.route_id() == ROUTE_MCP {
+        let headers = McpHeaders {
+            version: req.header("mcp-protocol-version"),
+            method: req.header("mcp-method"),
+            name: req.header("mcp-name"),
+        }
+        let reply = server.handle_post(headers, text)
+        return json_reply(reply.status, reply.body)
+    }
+    let reply = server.host.handle_rpc(text)
+    json_reply(if reply.is_empty() { 202u16 } else { 200u16 }, reply)
+}
+
+/// An engine that [[EngineDesk]] can serve.
+pub fn shared_server(move host: Host) -> std.sync.Shared<std.sync.Mutex<McpServer>> fails { cabal_runtime.ApiNotationError } {
+    std.sync.Shared.new_mutex<McpServer>(McpServer.new(move host)?)
+}
+
+/// The engine behind HTTP on `port`. Everything but `/health` needs `token`.
+pub layer EngineDesk(port: u16, move token: str, move shared: std.sync.Shared<std.sync.Mutex<McpServer>>): cabal_web.WebDesk needs { std.sys.Fs } {
+    fn refuse_early(req: http.Request) -> Option<http.Response> { refusal_of(req, port, token) }
+
+    fn answer(mut req: http.Request) -> http.Response {
+        let resp = if refusal_of(req, port, token) is .Some(refusal) {
+            refusal
+        } else if http.unmatched_response(req) is .Some(unmatched) {
+            unmatched
+        } else if req.route_id() == ROUTE_HEALTH {
+            json_reply(200u16, "{\"ok\":true,\"engine\":\"cabal\",\"version\":${std.json.encode(cabal_runtime.version())}}")
+        } else {
+            match (try std.text.from_utf8_slice(req.body_bytes())) {
+                .Ok(text) => std.sync.Shared.with_mutex<McpServer, http.Response>(shared) { mut s => answer_post(mut s, req, text) },
+                .Err(_) => rpc_problem(400u16, -32700i32, "parse error: the body is not valid UTF-8"),
+            }
+        }
+        cabal_web.secure_response(move resp.with_header("Cache-Control", "no-store"), DATA_POLICY)
+    }
+
+    fn csp() -> str { DATA_POLICY.clone() }
+}
+
+/// `/rpc` and `/mcp` share the engine, so they run on the one worker. `/health` always answers.
+pub layer EngineRoutes: http.App needs { cabal_web.WebDesk } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+        b.add_with_plan(http.Method.Post, "/rpc", ROUTE_RPC, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/mcp", ROUTE_MCP, http.BodyPlan.Worker {})?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response { cabal_web.WebDesk.answer(mut req) }
+}
+
+/// A token nobody can guess.
+pub fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.base64_str(std.sys.Random.bytes(24)?.view_of(), .Url)
+}
+
+/// Serves until SIGINT or SIGTERM. Returns the process exit code.
+pub fn serve_http(port: u16) -> u8 needs {
+    http.App,
+    cabal_web.WebDesk,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    cabal_web.serve_app(port, "cabal", "Cabal engine", MAX_BODY_BYTES)
+}

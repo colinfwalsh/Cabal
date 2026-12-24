@@ -1,0 +1,388 @@
+namespace cabal_runtime
+
+// The `render.*` methods. Pictures come from the software renderer, so they work on any machine.
+
+/// Where to look from, when not through a camera of the scene.
+@derive(Copy, Eq, std.Json)
+pub struct ViewFrom {
+    pub position: cabal_core.Vec3Data
+    pub target: cabal_core.Vec3Data
+    pub up: cabal_core.Vec3Data = cabal_core.Vec3Data { x: 0.0, y: 1.0, z: 0.0 }
+    pub fov_deg: f64 = 60.0
+}
+
+@derive(Eq, std.Json)
+pub struct ScreenshotParams {
+    pub width: u32 = 320u32
+    pub height: u32 = 180u32
+    pub view: str = "shaded"
+    pub from: Option<ViewFrom> = .None
+    pub camera_entity: Option<u64> = .None
+    pub focus: Option<u64> = .None
+    pub grid: bool = false
+    pub post_fx: bool = false
+    pub image: bool = true
+}
+
+/// One entity as the picture shows it.
+@derive(Eq, std.Json)
+pub struct SeenEntity {
+    pub entity_id: u64
+    pub name: str
+    pub visibility: str
+    pub visible_pixels: u64
+    /// Share of the entity's own outline that nothing covers.
+    pub visible_fraction: f64
+    pub screen_box: Option<cabal_render.ScreenBox>
+    pub distance: Option<f64>
+    /// Its colour in the `entity_id` view, as `#rrggbb`.
+    pub id_color: str
+}
+
+@derive(Eq, std.Json)
+pub struct ScreenshotResult {
+    pub width: u32
+    pub height: u32
+    pub view: str
+    pub mime_type: str
+    pub png_base64: str
+    pub pixel_hash: str
+    pub avg_luma: f64
+    pub camera_position: cabal_core.Vec3Data
+    pub camera_target: cabal_core.Vec3Data
+    pub background_fraction: f64
+    pub entities: Vec<SeenEntity>
+    /// Names that stand for nothing, drawn as a placeholder.
+    pub unresolved_meshes: Vec<cabal_render.UnresolvedMesh>
+    pub unresolved_materials: Vec<str>
+    pub unresolved_shaders: Vec<str>
+    pub skipped_lights: Vec<cabal_render.SkippedLight>
+}
+
+@derive(Eq, std.Json)
+pub struct PickParams {
+    pub x: u32
+    pub y: u32
+    pub width: u32 = 320u32
+    pub height: u32 = 180u32
+    pub from: Option<ViewFrom> = .None
+    pub camera_entity: Option<u64> = .None
+    pub focus: Option<u64> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct PickResult {
+    pub entity_id: Option<u64>
+    pub name: str
+    pub distance: Option<f64>
+}
+
+priv fn hex_byte(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let n = v.to_u64()
+    "${substring(digits, n / 16, n / 16 + 1)}${substring(digits, n % 16, n % 16 + 1)}"
+}
+
+priv fn visibility_word(v: cabal_render.EntityVisibility) -> str {
+    match v {
+        .Visible => "visible",
+        .PartiallyOccluded => "partly_covered",
+        .FullyOccluded => "covered",
+        .SubPixel => "too_small",
+        .OffScreen => "off_screen",
+        .BackFacing => "facing_away",
+        .Hidden => "hidden",
+        .InvalidTransform => "invalid_transform",
+    }
+}
+
+priv fn view_mode(word: str) -> cabal_render.SoftViewMode {
+    match word {
+        "unlit" => .Unlit,
+        "normals" => .Normals,
+        "depth" => .Depth,
+        "entity_id" => .EntityId,
+        _ => .Shaded,
+    }
+}
+
+priv fn draw_refused(e: cabal_render.SoftRenderError) -> jsonrpc.RpcError {
+    match e {
+        .InvalidSize { max_side, .. } => jsonrpc.RpcError.invalid_params("width and height must be from 1 to ${max_side}"),
+        .InvalidCamera { detail } => jsonrpc.RpcError.invalid_params("the camera can't be used: ${detail}"),
+        .InvalidOptions { detail } => jsonrpc.RpcError.invalid_params(detail.clone()),
+        .EncodeFailed { detail } => jsonrpc.RpcError.internal_error("the picture could not be encoded: ${detail}"),
+    }
+}
+
+/// A view of `id` and what hangs below it, from the front, a little above and to the right.
+priv fn view_around(engine: Engine, id: cabal_core.EntityId, fov_deg: f64) -> ViewFrom {
+    let box = cabal_core.world_aabb(engine.world, id)
+    for member in subtree_of(engine, id) {
+        let part = cabal_core.world_aabb(engine.world, member)
+        box = cabal_core.AabbData {
+            min: cabal_core.Vec3Data.new(
+                std.f64.min(box.min.x, part.min.x),
+                std.f64.min(box.min.y, part.min.y),
+                std.f64.min(box.min.z, part.min.z),
+            )
+            max: cabal_core.Vec3Data.new(
+                std.f64.max(box.max.x, part.max.x),
+                std.f64.max(box.max.y, part.max.y),
+                std.f64.max(box.max.z, part.max.z),
+            )
+        }
+    }
+    let center = box.min.add(box.max).scale_by(0.5)
+    let radius = std.f64.max(0.5 * box.max.sub(box.min).length(), 0.25)
+    let distance = 1.15 * radius / std.f64.sin(fov_deg * std.f64.PI / 360.0)
+    let direction = cabal_core.Vec3Data.new(0.45, 0.45, 0.77)
+    ViewFrom {
+        position: center.add(direction.scale_by(distance / direction.length()))
+        target: center
+        fov_deg
+    }
+}
+
+priv fn screenshot_scene(engine: Engine, p: ScreenshotParams) -> cabal_render.RenderScene fails { jsonrpc.RpcError } {
+    let scene = extract_render_scene(engine, p.width, p.height)
+    let ways: u64 = 0
+    if p.from.is_some() {
+        ways += 1
+    }
+    if p.camera_entity.is_some() {
+        ways += 1
+    }
+    if p.focus.is_some() {
+        ways += 1
+    }
+    if ways > 1 {
+        fail jsonrpc.RpcError.invalid_params("give only one of from, camera_entity and focus")
+    }
+    if p.camera_entity is .Some(raw) {
+        let id = living_entity(engine, raw)?
+        let .Some(view) = camera_view(engine, id, p.width, p.height) else {
+            fail jsonrpc.RpcError.new(-32004i32, "component_not_found: entity ${raw} has no camera")
+        }
+        scene.camera = view
+        return scene
+    }
+    let from: Option<ViewFrom> = match p.focus {
+        .Some(raw) => .Some(view_around(engine, living_entity(engine, raw)?, 50.0)),
+        .None => p.from,
+    }
+    if from is .Some(v) {
+        let reach = v.position.sub(v.target).length()
+        scene.camera = cabal_render.RenderCamera {
+            position: to_vec3r(v.position)
+            target: to_vec3r(v.target)
+            up: to_vec3r(v.up)
+            fov_deg: v.fov_deg
+            near: std.f64.clamp(reach * 0.01, 0.01, 1.0)
+            far: std.f64.max(1000.0, reach * 10.0)
+            width: p.width
+            height: p.height
+        }
+    }
+    scene
+}
+
+priv fn entity_name(engine: Engine, raw: u64) -> str {
+    match cabal_core.get_name(engine.world, cabal_core.EntityId.from_u64(raw)) {
+        .Some(n) => n.name,
+        .None => "",
+    }
+}
+
+priv fn from_vec3r(v: cabal_render.Vec3r) -> cabal_core.Vec3Data {
+    cabal_core.Vec3Data.new(v.x, v.y, v.z)
+}
+
+priv fn seen_entities(engine: Engine, report: cabal_render.SoftFrameReport) -> Vec<SeenEntity> {
+    let seen: Vec<SeenEntity> = Vec.with_capacity(report.entities.len())
+    for e in report.entities {
+        let (r, g, b) = cabal_render.entity_id_color(e.entity_id)
+        seen.push(SeenEntity {
+            entity_id: e.entity_id
+            name: entity_name(engine, e.entity_id)
+            visibility: visibility_word(e.visibility)
+            visible_pixels: e.visible_pixels
+            visible_fraction: e.visible_fraction
+            screen_box: e.screen_box
+            distance: e.mean_depth
+            id_color: "#${hex_byte(r)}${hex_byte(g)}${hex_byte(b)}"
+        })
+    }
+    seen
+}
+
+/// Draws the scene and reports, for every entity with a mesh, whether it can be seen and why not.
+pub fn take_screenshot(engine: Engine, p: ScreenshotParams) -> ScreenshotResult fails { jsonrpc.RpcError } {
+    let scene = screenshot_scene(engine, p)?
+    let options = cabal_render.SoftRenderOptions {
+        view: view_mode(p.view)
+        post: if p.post_fx { engine.post_fx } else { cabal_render.plain_preview_fx() }
+        grid: if p.grid { .Some(cabal_render.SoftGrid {}) } else { .None }
+    }
+    let frame = draw(engine, scene, options)?
+    let summary = cabal_render.summarize_frame(frame)
+    let png_base64 = ""
+    if p.image {
+        let png = try {
+            frame.png_bytes()?
+        } catch {
+            e => fail draw_refused(e),
+        }
+        png_base64 = std.enc.base64_str(png, .Standard)
+    }
+    ScreenshotResult {
+        width: frame.width
+        height: frame.height
+        view: p.view.clone()
+        mime_type: "image/png"
+        png_base64
+        pixel_hash: summary.pixel_hash
+        avg_luma: summary.avg_luma
+        camera_position: from_vec3r(scene.camera.position)
+        camera_target: from_vec3r(scene.camera.target)
+        background_fraction: frame.report.background_pixels.to_f64() / (frame.width.to_f64() * frame.height.to_f64())
+        entities: seen_entities(engine, frame.report)
+        unresolved_meshes: frame.report.unresolved_meshes.clone()
+        unresolved_materials: frame.report.unresolved_materials.clone()
+        unresolved_shaders: frame.report.unresolved_shaders.clone()
+        skipped_lights: frame.report.skipped_lights.clone()
+    }
+}
+
+priv fn draw(
+    engine: Engine,
+    scene: cabal_render.RenderScene,
+    options: cabal_render.SoftRenderOptions,
+) -> cabal_render.SoftFrame fails { jsonrpc.RpcError } {
+    try {
+        cabal_render.render_scene_frame(scene, engine.meshes, options)?
+    } catch {
+        e => fail draw_refused(e),
+    }
+}
+
+priv fn capture(engine: Engine, params: Option<str>, post: cabal_render.PostProcessConfig) -> cabal_render.SoftFrame fails { jsonrpc.RpcError } {
+    let p = decode_opt_params<RenderSizeParams>(params, RenderSizeParams {})?
+    draw(engine, extract_render_scene(engine, p.width, p.height), cabal_render.SoftRenderOptions { post })?
+}
+
+priv fn capture_answer(frame: cabal_render.SoftFrame) -> str {
+    let cap = cabal_render.summarize_frame(frame)
+    std.json.encode(RenderCaptureResult {
+        width: cap.width
+        height: cap.height
+        pixel_hash: cap.pixel_hash
+        avg_luma: cap.avg_luma
+        visible_entity_ids: cap.visible_entity_ids
+        ascii_preview: cap.ascii_preview
+        rgba_byte_count: cap.rgba_bytes.len()
+    })
+}
+
+fn dispatch_render(mut engine: Engine, method: str, params: Option<str>) -> str fails { jsonrpc.RpcError } {
+    match method {
+        "render.materials" => {
+            let materials = cabal_render.list_materials()
+            std.json.encode(RenderMaterialsResult { count: materials.len(), materials })
+        },
+        "render.shaders" => {
+            let p = decode_opt_params<RenderShadersParams>(params, RenderShadersParams {})?
+            let schema = match p.shader_id {
+                .Some(sid) => cabal_render.inspect_shader_schema(sid),
+                .None => Option<str>.None,
+            }
+            std.json.encode(RenderShadersResult { shaders: cabal_render.list_builtin_shaders(), schema })
+        },
+        "render.screenshot" => {
+            let p = decode_opt_params<ScreenshotParams>(params, ScreenshotParams {})?
+            std.json.encode(take_screenshot(engine, p)?)
+        },
+        "render.pick" => {
+            let p = decode_req_params<PickParams>(params)?
+            if p.x >= p.width || p.y >= p.height {
+                fail jsonrpc.RpcError.invalid_params("the pixel ${p.x}, ${p.y} is outside a picture of ${p.width} by ${p.height}")
+            }
+            let same_shot = ScreenshotParams {
+                width: p.width
+                height: p.height
+                from: p.from
+                camera_entity: p.camera_entity
+                focus: p.focus
+            }
+            let scene = screenshot_scene(engine, same_shot)?
+            let frame = draw(engine, scene, cabal_render.SoftRenderOptions { view: .EntityId })?
+            let entity_id = frame.pick(p.x, p.y)
+            let name = match entity_id {
+                .Some(raw) => entity_name(engine, raw),
+                .None => "",
+            }
+            std.json.encode(PickResult { entity_id, name, distance: frame.depth_at(p.x, p.y) })
+        },
+        "render.plan" => {
+            let p = decode_opt_params<RenderSizeParams>(params, RenderSizeParams {})?
+            std.json.encode(cabal_render.plan_frame(extract_render_scene(engine, p.width, p.height)))
+        },
+        "render.capture" => capture_answer(capture(engine, params, cabal_render.plain_preview_fx())?),
+        "render.capture_fx" => capture_answer(capture(engine, params, engine.post_fx)?),
+        "render.capture_png_info" => {
+            let frame = capture(engine, params, engine.post_fx)?
+            let png = try {
+                frame.png_bytes()?
+            } catch {
+                e => fail draw_refused(e),
+            }
+            let cap = cabal_render.summarize_frame(frame)
+            std.json.encode(RenderPngInfoResult {
+                width: cap.width
+                height: cap.height
+                png_byte_len: png.len()
+                png_magic_ok: has_png_magic(png)
+                pixel_hash: cap.pixel_hash
+                avg_luma: cap.avg_luma
+                visible_entity_ids: cap.visible_entity_ids
+            })
+        },
+        "render.set_post_fx" => {
+            let p = decode_req_params<RenderSetPostFxParams>(params)?
+            engine.post_fx = p.config
+            std.json.encode(RenderSetPostFxResult { ok: true, config: engine.post_fx })
+        },
+        "render.get_post_fx" => std.json.encode(engine.post_fx),
+        "render.plan_lod" => {
+            let p = decode_opt_params<RenderPlanLodParams>(params, RenderPlanLodParams {})?
+            let scene = extract_render_scene(engine, p.width, p.height)
+            std.json.encode(cabal_render.plan_meshlets(scene, engine.meshes, p.max_pixel_error))
+        },
+        "render.submit_sim" => {
+            let p = decode_opt_params<RenderSizeParams>(params, RenderSizeParams {})?
+            let scene = extract_render_scene(engine, p.width, p.height)
+            let report = provide { gpu.Gpu.Sim } {
+                try {
+                    cabal_render.submit_gpu_frame(scene)?
+                } catch {
+                    _ => fail jsonrpc.RpcError.internal_error("gpu_sim_submission_failed"),
+                }
+            }
+            std.json.encode(report)
+        },
+        "render.submit_multipass_sim" => {
+            let p = decode_opt_params<RenderSizeParams>(params, RenderSizeParams {})?
+            let scene = extract_render_scene(engine, p.width, p.height)
+            let fx = engine.post_fx
+            let report = provide { gpu.Gpu.Sim } {
+                try {
+                    cabal_render.submit_multipass_gpu_frame(scene, fx)?
+                } catch {
+                    _ => fail jsonrpc.RpcError.internal_error("gpu_multipass_sim_failed"),
+                }
+            }
+            std.json.encode(report)
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}

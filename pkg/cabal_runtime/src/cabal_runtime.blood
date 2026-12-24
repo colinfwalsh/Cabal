@@ -5,14 +5,6 @@ pub fn version() -> str {
     "0.1.0"
 }
 
-/// Captured pre-transaction state across ECS world, physics, and media sequencer.
-pub struct TransactionSnapshot {
-    pub label: str
-    pub world_snapshot: cabal_core.WorldSnapshot
-    pub physics_snapshot: cabal_physics.PhysicsWorld
-    pub sequencer_snapshot: cabal_media.Sequencer
-}
-
 /// Unified Agent-First Engine Runtime integrating all Phase 1, 2, and 3 Cabal subsystems.
 pub struct Engine {
     pub world: cabal_core.World
@@ -34,6 +26,20 @@ pub struct Engine {
     pub rollback: Option<cabal_net.RollbackSession>
     pub net_channel: Option<cabal_net.SimNetChannel>
     pub replication_hashes: Map<str, str>
+    /// What physics and the ECS last agreed on, by raw entity ID.
+    pub body_links: Map<u64, BodyLink>
+    /// Events, inputs, rules and blackboards of the running game.
+    pub game: GameState
+    /// Meshes that `mesh_asset` can name besides the built-in shapes. Not part of a saved game.
+    pub meshes: cabal_render.MeshLibrary
+    /// What has been done since `sim.start_recording`.
+    pub recording: Option<Recording>
+    /// Every method's parameters, parsed on the first call.
+    pub api: Option<ApiCatalog>
+    /// Simulation ticks the current request may still use.
+    pub tick_budget: u64
+    /// Who the current calls are from, when the connection says so. See [[speak_as]].
+    pub caller: Option<str>
 }
 
 /// Creates a fresh deterministic `Engine` with 60 Hz fixed timestep and initialized subsystems.
@@ -58,19 +64,14 @@ pub fn Engine.new() -> Engine {
         rollback: .None
         net_channel: .None
         replication_hashes: Map.new()
+        body_links: Map.new()
+        game: GameState.new()
+        meshes: cabal_render.MeshLibrary.new()
+        recording: .None
+        api: .None
+        tick_budget: MAX_TICKS_PER_REQUEST
+        caller: .None
     }
-}
-
-/// Result returned by `step_simulation` and the `sim.step` JSON-RPC method.
-@derive(Eq, std.Json)
-pub struct SimStepSummary {
-    pub tick: u64
-    pub ticks_executed: u64
-    pub contacts: Vec<cabal_physics.Contact>
-    pub triggers: Vec<cabal_physics.Contact>
-    pub world_hash: str
-    pub physics_hash: str
-    pub total_kinetic_energy: f64
 }
 
 /// High-level runtime status snapshot returned by `engine.status`.
@@ -83,6 +84,8 @@ pub struct EngineStatus {
     pub asset_count: u64
     pub active_tx: bool
     pub active_tx_label: Option<str>
+    /// Who began it, when they gave a name.
+    pub active_tx_agent: Option<str>
     pub loom_epoch: u64
     pub loom_remaining_weight: u64
     pub world_hash: str
@@ -98,395 +101,6 @@ pub fn point_scope(p: cabal_core.Vec3Data) -> cabal_loom.ScopeRegion {
         max_x: p.x
         max_y: p.y
         max_z: p.z
-    }
-}
-
-priv fn find_conflicting_holder(
-    mesh: cabal_loom.LoomMesh,
-    agent_id: str,
-    target: cabal_loom.ScopeRegion,
-) -> Option<(str, cabal_loom.ScopeRegion)> {
-    for m in mesh.membranes {
-        if m.agent == agent_id {
-            continue
-        }
-        for owned in m.own_set {
-            if cabal_loom.regions_intersect(owned, target) {
-                return .Some((m.agent.clone(), owned.clone()))
-            }
-        }
-    }
-    .None
-}
-
-priv fn entity_subtree_authorized(
-    engine: Engine,
-    agent_id: str,
-    entity_id: cabal_core.EntityId,
-) -> bool {
-    let cur: Option<cabal_core.EntityId> = .Some(entity_id)
-    let limit = cabal_core.entity_count(engine.world) + 2
-    let steps: u64 = 0
-    while cur is .Some(eid) {
-        if steps >= limit {
-            break
-        }
-        steps += 1
-        let sub_scope = cabal_loom.ScopeRegion.EntitySubtree { root_id: eid.to_u64() }
-        if cabal_loom.authorize_write(engine.loom, agent_id, sub_scope) {
-            return true
-        }
-        cur = match cabal_core.get_hierarchy(engine.world, eid) {
-            .Some(h) => h.parent,
-            .None => .None,
-        }
-    }
-    false
-}
-
-/// Checks Cabal Loom write authorization for an optional `agent` parameter.
-///
-/// If `agent` is `.Some(agent_id)` and registered in `engine.loom`, verifies that `agent_id`
-/// owns a lease covering `target_scope` (or an owning `EntitySubtree` / `Subsystem`).
-/// On denial, emits a `MessageKind.ConflictPulse` via `cabal_loom.send_direct` to both the
-/// requesting agent and any conflicting lease holder, and fails with JSON-RPC error `-32010`.
-pub fn authorize_agent_write(
-    mut engine: Engine,
-    agent: Option<str>,
-    target_scope: cabal_loom.ScopeRegion,
-    entity_id: Option<cabal_core.EntityId>,
-    subsystem: Option<str>,
-) fails { jsonrpc.RpcError } {
-    let .Some(agent_id) = agent else {
-        return
-    }
-    if agent_id.is_empty() {
-        return
-    }
-    if cabal_loom.get_membrane(engine.loom, agent_id) is .None {
-        return
-    }
-
-    if cabal_loom.authorize_write(engine.loom, agent_id, target_scope) {
-        return
-    }
-    if entity_id is .Some(eid) {
-        if entity_subtree_authorized(engine, agent_id, eid) {
-            return
-        }
-    }
-    if subsystem is .Some(sub) {
-        if cabal_loom.authorize_write(engine.loom, agent_id, cabal_loom.ScopeRegion.Subsystem { name: sub.clone() }) {
-            return
-        }
-    }
-
-    let (holder, conflicting_lease) = match find_conflicting_holder(engine.loom, agent_id, target_scope) {
-        .Some((h, lease)) => (h, lease),
-        .None => ("unclaimed", target_scope.clone()),
-    }
-    let detail = cabal_loom.ConflictDetail {
-        requester: agent_id.clone()
-        holder: holder.clone()
-        requested: target_scope.clone()
-        conflicting_lease: conflicting_lease.clone()
-        remediation: "claim a disjoint lease, submit a split bid, or write within own_set"
-    }
-    let payload = std.json.encode(detail)
-    let _ = cabal_loom.send_direct(
-        mut engine.loom,
-        agent_id,
-        agent_id,
-        target_scope,
-        cabal_loom.MessageKind.ConflictPulse,
-        "",
-        payload,
-    )
-    if holder != "unclaimed" && holder != agent_id {
-        let _ = cabal_loom.send_direct(
-            mut engine.loom,
-            agent_id,
-            holder,
-            target_scope,
-            cabal_loom.MessageKind.ConflictPulse,
-            "",
-            payload,
-        )
-    }
-    fail jsonrpc.RpcError.with_data(-32010i32, "loom_scope_denied", detail)
-}
-
-priv fn convert_collider_shape(
-    shape: cabal_core.ColliderShape,
-    scale: cabal_core.Vec3Data,
-) -> cabal_physics.Shape {
-    let sx = if scale.x.abs() > 1.0e-6 { scale.x.abs() } else { 1.0 }
-    let sy = if scale.y.abs() > 1.0e-6 { scale.y.abs() } else { 1.0 }
-    let sz = if scale.z.abs() > 1.0e-6 { scale.z.abs() } else { 1.0 }
-    match shape {
-        .Box { half_extents } => cabal_physics.Shape.Box {
-            half_extents: cabal_physics.Vec3f.new(
-                half_extents.x.abs() * sx,
-                half_extents.y.abs() * sy,
-                half_extents.z.abs() * sz,
-            )
-        },
-        .Sphere { radius } => {
-            let max_s = std.num.max(sx, std.num.max(sy, sz))
-            cabal_physics.Shape.Sphere { radius: radius.abs() * max_s }
-        },
-        .Plane { normal, offset } => cabal_physics.Shape.Plane {
-            normal: cabal_physics.Vec3f.new(normal.x, normal.y, normal.z)
-            offset
-        },
-        .Capsule { radius, half_height } => {
-            let horiz_s = std.num.max(sx, sz)
-            cabal_physics.Shape.Capsule {
-                radius: radius.abs() * horiz_s
-                half_height: half_height.abs() * sy
-            }
-        },
-    }
-}
-
-/// Synchronizes all alive ECS entities with `ColliderComp` into `engine.physics`,
-/// removing stale bodies whose entities were despawned or lost their collider.
-pub fn sync_ecs_to_physics(mut engine: Engine) {
-    let ids = cabal_core.list_entities(engine.world)
-    let active_ids: Set<u64> = Set.new()
-
-    for id in ids {
-        if cabal_core.get_collider(engine.world, id) is .Some(col) {
-            let raw_id = id.to_u64()
-            let _ = active_ids.insert(raw_id)
-            let wt = cabal_core.compute_world_transform(engine.world, id)
-            let shape = convert_collider_shape(col.shape, wt.scale)
-            let pos = cabal_physics.Vec3f.new(wt.position.x, wt.position.y, wt.position.z)
-
-            let desc = match cabal_core.get_rigid_body(engine.world, id) {
-                .Some(rb) => {
-                    let kind = if rb.is_kinematic {
-                        cabal_physics.BodyKind.Kinematic
-                    } else if rb.mass <= 0.0 {
-                        cabal_physics.BodyKind.Static
-                    } else {
-                        cabal_physics.BodyKind.Dynamic
-                    }
-                    cabal_physics.BodyDesc {
-                        entity_id: raw_id
-                        kind
-                        position: pos
-                        velocity: cabal_physics.Vec3f.new(rb.linear_vel.x, rb.linear_vel.y, rb.linear_vel.z)
-                        mass: rb.mass
-                        restitution: rb.restitution
-                        friction: rb.friction
-                        linear_damping: rb.linear_damping
-                        use_gravity: rb.use_gravity
-                        is_trigger: col.is_trigger
-                        shape
-                    }
-                },
-                .None => cabal_physics.BodyDesc {
-                    entity_id: raw_id
-                    kind: cabal_physics.BodyKind.Static
-                    position: pos
-                    velocity: cabal_physics.Vec3f.ZERO
-                    mass: 0.0
-                    restitution: 0.2
-                    friction: 0.5
-                    linear_damping: 0.0
-                    use_gravity: false
-                    is_trigger: col.is_trigger
-                    shape
-                },
-            }
-            cabal_physics.upsert_body(mut engine.physics, move desc)
-        }
-    }
-
-    let stale: Vec<u64> = []
-    for body in engine.physics.bodies {
-        if !active_ids.contains(body.entity_id) {
-            stale.push(body.entity_id)
-        }
-    }
-    for dead_id in stale {
-        let _ = cabal_physics.remove_body(mut engine.physics, dead_id)
-    }
-}
-
-/// Writes stepped dynamic physics body positions and velocities back to ECS
-/// `TransformComp` and `RigidBodyComp` stores.
-pub fn sync_physics_to_ecs(mut engine: Engine) {
-    let body_count = engine.physics.bodies.len()
-    for i in 0..body_count {
-        let kind = engine.physics.bodies[i].kind
-        if !(kind is .Dynamic) {
-            continue
-        }
-        let raw_id = engine.physics.bodies[i].entity_id
-        let pos = engine.physics.bodies[i].position
-        let vel = engine.physics.bodies[i].velocity
-        let eid = cabal_core.EntityId.from_u64(raw_id)
-        if !cabal_core.is_alive(engine.world, eid) {
-            continue
-        }
-
-        let new_local_pos = match cabal_core.get_hierarchy(engine.world, eid) {
-            .Some(h) => match h.parent {
-                .Some(pid) => {
-                    let parent_wt = cabal_core.compute_world_transform(engine.world, pid)
-                    cabal_core.Vec3Data.new(
-                        pos.x - parent_wt.position.x,
-                        pos.y - parent_wt.position.y,
-                        pos.z - parent_wt.position.z,
-                    )
-                },
-                .None => cabal_core.Vec3Data.new(pos.x, pos.y, pos.z),
-            },
-            .None => cabal_core.Vec3Data.new(pos.x, pos.y, pos.z),
-        }
-
-        if cabal_core.get_transform(engine.world, eid) is .Some(t) {
-            let updated_t = cabal_core.TransformComp {
-                position: new_local_pos
-                rotation: t.rotation
-                scale: t.scale
-            }
-            if (try cabal_core.set_transform(mut engine.world, eid, move updated_t)).is_err() {
-                continue
-            }
-        }
-        if cabal_core.get_rigid_body(engine.world, eid) is .Some(rb) {
-            let updated_rb = cabal_core.RigidBodyComp {
-                mass: rb.mass
-                linear_vel: cabal_core.Vec3Data.new(vel.x, vel.y, vel.z)
-                angular_vel: rb.angular_vel
-                is_kinematic: rb.is_kinematic
-                use_gravity: rb.use_gravity
-                linear_damping: rb.linear_damping
-                restitution: rb.restitution
-                friction: rb.friction
-            }
-            if (try cabal_core.set_rigid_body(mut engine.world, eid, move updated_rb)).is_err() {
-                continue
-            }
-        }
-    }
-}
-
-priv fn rotate_vec3(q: cabal_core.QuatData, x: f64, y: f64, z: f64) -> cabal_core.Vec3Data {
-    let mq = q.to_math().normalize_or_identity()
-    let v = mq.mul_vec3(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()))
-    cabal_core.Vec3Data.from_math(v)
-}
-
-/// Extracts a complete `cabal_render.RenderScene` from the active ECS camera (or fallback
-/// camera at `(0, 3, 10)` looking at `(0, 1, 0)`), all lights, and all visible meshes.
-pub fn extract_render_scene(engine: Engine, width: u32, height: u32) -> cabal_render.RenderScene {
-    let w_eff = if width == 0u32 { 64u32 } else { width }
-    let h_eff = if height == 0u32 { 32u32 } else { height }
-
-    let camera = cabal_render.RenderCamera {
-        position: cabal_render.Vec3r.new(0.0, 3.0, 10.0)
-        target: cabal_render.Vec3r.new(0.0, 1.0, 0.0)
-        up: cabal_render.Vec3r.new(0.0, 1.0, 0.0)
-        fov_deg: 60.0
-        near: 0.1
-        far: 1000.0
-        width: w_eff
-        height: h_eff
-    }
-    let found_cam = false
-    let lights: Vec<cabal_render.RenderLight> = []
-    let instances: Vec<cabal_render.RenderInstance> = []
-
-    let ids = cabal_core.list_entities(engine.world)
-    for id in ids {
-        let wt = cabal_core.compute_world_transform(engine.world, id)
-
-        if !found_cam {
-            if cabal_core.get_camera(engine.world, id) is .Some(cam) {
-                if cam.active {
-                    let fwd = rotate_vec3(wt.rotation, 0.0, 0.0, -1.0)
-                    let up = rotate_vec3(wt.rotation, 0.0, 1.0, 0.0)
-                    let cam_pos = cabal_render.Vec3r.new(wt.position.x, wt.position.y, wt.position.z)
-                    let cam_target = cabal_render.Vec3r.new(
-                        wt.position.x + fwd.x,
-                        wt.position.y + fwd.y,
-                        wt.position.z + fwd.z,
-                    )
-                    camera = cabal_render.RenderCamera {
-                        position: cam_pos
-                        target: cam_target
-                        up: cabal_render.Vec3r.new(up.x, up.y, up.z)
-                        fov_deg: cam.fov_deg
-                        near: cam.near
-                        far: cam.far
-                        width: w_eff
-                        height: h_eff
-                    }
-                    found_cam = true
-                }
-            }
-        }
-
-        if cabal_core.get_light(engine.world, id) is .Some(lt) {
-            let kind_str = match lt.kind {
-                .Directional => "directional",
-                .Point => "point",
-                .Spot => "spot",
-            }
-            let dir = rotate_vec3(wt.rotation, 0.0, -1.0, 0.0)
-            lights.push(cabal_render.RenderLight {
-                entity_id: id.to_u64()
-                kind: kind_str
-                position: cabal_render.Vec3r.new(wt.position.x, wt.position.y, wt.position.z)
-                direction: cabal_render.Vec3r.new(dir.x, dir.y, dir.z)
-                color: cabal_render.RgbColor.new(lt.color.r, lt.color.g, lt.color.b)
-                intensity: lt.intensity
-                range: lt.range
-            })
-        }
-
-        if cabal_core.get_mesh_renderer(engine.world, id) is .Some(mr) {
-            if mr.visible {
-                let aabb = cabal_core.world_aabb(engine.world, id)
-                let center = cabal_render.Vec3r.new(
-                    0.5 * (aabb.min.x + aabb.max.x),
-                    0.5 * (aabb.min.y + aabb.max.y),
-                    0.5 * (aabb.min.z + aabb.max.z),
-                )
-                let half = cabal_render.Vec3r.new(
-                    0.5 * (aabb.max.x - aabb.min.x),
-                    0.5 * (aabb.max.y - aabb.min.y),
-                    0.5 * (aabb.max.z - aabb.min.z),
-                )
-                instances.push(cabal_render.RenderInstance {
-                    entity_id: id.to_u64()
-                    mesh_asset: mr.mesh_asset.clone()
-                    material_slug: mr.material_slug.clone()
-                    shader_id: mr.shader_id.clone()
-                    position: center
-                    half_extents: half
-                    visible: true
-                })
-            }
-        }
-    }
-
-    let time_sec = if engine.sequencer.time_ns > 0u64 {
-        engine.sequencer.time_ns.to_f64() / 1_000_000_000.0
-    } else {
-        engine.world.tick.to_f64() * engine.fixed_dt
-    }
-
-    cabal_render.RenderScene {
-        camera
-        ambient: cabal_render.RgbColor.new(0.14, 0.16, 0.20)
-        lights
-        instances
-        time_sec
     }
 }
 
@@ -527,8 +141,8 @@ pub fn extract_audio_listener_and_sources(
         if !found_cam {
             if cabal_core.get_camera(engine.world, id) is .Some(cam) {
                 if cam.active {
-                    let fwd = rotate_vec3(wt.rotation, 0.0, 0.0, -1.0)
-                    let right = rotate_vec3(wt.rotation, 1.0, 0.0, 0.0)
+                    let fwd = wt.rotation.rotate(cabal_core.Vec3Data.new(0.0, 0.0, -1.0))
+                    let right = wt.rotation.rotate(cabal_core.Vec3Data.new(1.0, 0.0, 0.0))
                     listener = cabal_media.AudioListener {
                         position: cabal_media.Vec3m.new(wt.position.x, wt.position.y, wt.position.z)
                         forward: cabal_media.Vec3m.new(fwd.x, fwd.y, fwd.z)
@@ -562,111 +176,65 @@ pub fn extract_audio_listener_and_sources(
     (listener, sources)
 }
 
-priv fn apply_property_samples(mut engine: Engine, samples: Vec<cabal_media.PropertySample>) {
-    for sample in samples {
-        let eid = cabal_core.EntityId.from_u64(sample.target_entity)
-        if !cabal_core.is_alive(engine.world, eid) {
-            continue
-        }
-        if sample.property == "position.x" || sample.property == "position.y" || sample.property == "position.z" {
-            if cabal_core.get_transform(engine.world, eid) is .Some(t) {
-                let new_pos = if sample.property == "position.x" {
-                    cabal_core.Vec3Data.new(sample.value, t.position.y, t.position.z)
-                } else if sample.property == "position.y" {
-                    cabal_core.Vec3Data.new(t.position.x, sample.value, t.position.z)
-                } else {
-                    cabal_core.Vec3Data.new(t.position.x, t.position.y, sample.value)
-                }
-                let updated = cabal_core.TransformComp {
-                    position: new_pos
-                    rotation: t.rotation
-                    scale: t.scale
-                }
-                if (try cabal_core.set_transform(mut engine.world, eid, move updated)).is_err() {
-                    continue
-                }
-            }
-        } else if sample.property == "light.intensity" {
-            if cabal_core.get_light(engine.world, eid) is .Some(lt) {
-                let updated = cabal_core.LightComp {
-                    kind: lt.kind
-                    color: lt.color
-                    intensity: sample.value
-                    range: lt.range
-                    spot_angle_deg: lt.spot_angle_deg
-                }
-                if (try cabal_core.set_light(mut engine.world, eid, updated)).is_err() {
-                    continue
-                }
-            }
-        } else if sample.property == "audio.volume" {
-            if cabal_core.get_audio_source(engine.world, eid) is .Some(aud) {
-                let updated = cabal_core.AudioSourceComp {
-                    clip_asset: aud.clip_asset
-                    volume: sample.value
-                    pitch: aud.pitch
-                    max_distance: aud.max_distance
-                    spatial: aud.spatial
-                    playing: aud.playing
-                    looping: aud.looping
-                }
-                if (try cabal_core.set_audio_source(mut engine.world, eid, move updated)).is_err() {
-                    continue
-                }
+/// Most pieces that one side of a turned box is cut into.
+const NAV_BOX_PIECES: f64 = 16.0
+/// Pieces of a turned box are at least this long.
+const NAV_PIECE_SIZE: f64 = 0.5
+
+priv fn nav_obstacle(position: cabal_physics.Vec3f, rotation: cabal_physics.Quatf, shape: cabal_physics.Shape) -> cabal_ai.ObstacleAabb {
+    let bounds = cabal_physics.compute_rotated_bounds(position, rotation, shape)
+    cabal_ai.ObstacleAabb.new(
+        cabal_ai.Vec3a.new(bounds.min.x, bounds.min.y, bounds.min.z),
+        cabal_ai.Vec3a.new(bounds.max.x, bounds.max.y, bounds.max.z),
+    )
+}
+
+/// Adds the bounds of a shape. The bounds of a wall that stands at an angle would block far more than
+/// the wall, so a turned box is cut into short pieces first, along its two most level sides.
+priv fn add_nav_obstacles(
+    mut obstacles: Vec<cabal_ai.ObstacleAabb>,
+    position: cabal_physics.Vec3f,
+    rotation: cabal_physics.Quatf,
+    shape: cabal_physics.Shape,
+) {
+    if shape is .Plane { .. } {
+        return
+    }
+    let .Box { half_extents: half } = shape else {
+        obstacles.push(nav_obstacle(position, rotation, shape))
+        return
+    }
+    let x_axis = rotation.rotate(cabal_physics.Vec3f.new(1.0, 0.0, 0.0))
+    let y_axis = rotation.rotate(cabal_physics.Vec3f.new(0.0, 1.0, 0.0))
+    let z_axis = rotation.rotate(cabal_physics.Vec3f.new(0.0, 0.0, 1.0))
+    let steepest = std.num.max(x_axis.y.abs(), std.num.max(y_axis.y.abs(), z_axis.y.abs()))
+    let longest = std.num.max(half.x, std.num.max(half.y, half.z)) * 2.0
+    let piece = std.num.max(longest / NAV_BOX_PIECES, NAV_PIECE_SIZE)
+    let nx = nav_pieces(x_axis, half.x, piece, steepest)
+    let ny = nav_pieces(y_axis, half.y, piece, steepest)
+    let nz = nav_pieces(z_axis, half.z, piece, steepest)
+    let part = cabal_physics.Vec3f.new(half.x / nx.to_f64(), half.y / ny.to_f64(), half.z / nz.to_f64())
+    for ix in 0..nx {
+        for iy in 0..ny {
+            for iz in 0..nz {
+                let local = cabal_physics.Vec3f.new(
+                    part.x * (2 * ix + 1).to_f64() - half.x,
+                    part.y * (2 * iy + 1).to_f64() - half.y,
+                    part.z * (2 * iz + 1).to_f64() - half.z,
+                )
+                obstacles.push(nav_obstacle(position.add(rotation.rotate(local)), rotation, .Box { half_extents: part }))
             }
         }
     }
 }
 
-/// Deterministically advances the entire multi-system simulation by `ticks` fixed ticks:
-/// ECS tick -> Sequencer frame + springs -> PropertySample application -> ECS->Physics sync ->
-/// Physics step -> Physics->ECS writeback -> VFX step -> Crowd steering step.
-pub fn step_simulation(mut engine: Engine, ticks: u64) -> SimStepSummary {
-    let all_contacts: Vec<cabal_physics.Contact> = []
-    let all_triggers: Vec<cabal_physics.Contact> = []
-    let last_ke: f64 = 0.0
-
-    for _ in 0..ticks {
-        let _ = cabal_core.advance_tick(mut engine.world)
-        let cur_ns = engine.sequencer.advance_frames(1u64)
-        let samples = cabal_media.evaluate_at(engine.sequencer, cur_ns)
-        apply_property_samples(mut engine, samples)
-
-        sync_ecs_to_physics(mut engine)
-        let rep = cabal_physics.step(mut engine.physics, engine.fixed_dt)
-        last_ke = rep.total_kinetic_energy
-        all_contacts.append_move(move rep.contacts)
-        all_triggers.append_move(move rep.triggers)
-        sync_physics_to_ecs(mut engine)
-
-        if !engine.vfx.emitters.is_empty() {
-            let _ = cabal_vfx.step_all(mut engine.vfx, engine.fixed_dt)
-        }
-        if !engine.crowd.is_empty() {
-            if engine.navmesh is .Some(nav) {
-                let _ = cabal_ai.step_crowd(nav, mut engine.crowd, engine.fixed_dt)
-            }
-        }
+/// Into how many pieces to cut the side along `axis`: one if it runs along a world axis or stands upright.
+priv fn nav_pieces(axis: cabal_physics.Vec3f, half: f64, piece: f64, steepest: f64) -> u64 {
+    let straight = std.num.max(axis.x.abs(), std.num.max(axis.y.abs(), axis.z.abs())) > 1.0 - 1.0e-6
+    if straight || axis.y.abs() >= steepest {
+        return 1
     }
-
-    if ticks == 0u64 {
-        sync_ecs_to_physics(mut engine)
-        for b in engine.physics.bodies {
-            if b.kind is .Dynamic && b.inv_mass > 0.0 {
-                last_ke += 0.5 * b.mass * b.velocity.length_sq()
-            }
-        }
-    }
-
-    SimStepSummary {
-        tick: engine.world.tick
-        ticks_executed: ticks
-        contacts: all_contacts
-        triggers: all_triggers
-        world_hash: cabal_core.snapshot_hash(engine.world)
-        physics_hash: cabal_physics.state_hash(engine.physics)
-        total_kinetic_energy: last_ke
-    }
+    std.num.max((half * 2.0 / piece).ceil(), 1.0).to_u64()
 }
 
 /// Auto-extracts static non-trigger ECS `ColliderComp` volumes (boxes, spheres, capsules)
@@ -682,42 +250,15 @@ pub fn extract_nav_obstacles(engine: Engine) -> Vec<cabal_ai.ObstacleAabb> {
         if col.is_trigger {
             continue
         }
-        if cabal_core.get_rigid_body(engine.world, id) is .Some(rb) {
-            if rb.mass > 0.0 && !rb.is_kinematic {
-                continue
-            }
+        // A collider that hangs below a moving body moves with it.
+        let moves = if carrying_body(engine.world, id) is .Some(carrier) &&
+            cabal_core.get_rigid_body(engine.world, carrier) is .Some(rb) { body_kind(rb) is .Dynamic } else { false }
+        if moves {
+            continue
         }
         let wt = cabal_core.compute_world_transform(engine.world, id)
-        let sx = if wt.scale.x.abs() > 1.0e-6 { wt.scale.x.abs() } else { 1.0 }
-        let sy = if wt.scale.y.abs() > 1.0e-6 { wt.scale.y.abs() } else { 1.0 }
-        let sz = if wt.scale.z.abs() > 1.0e-6 { wt.scale.z.abs() } else { 1.0 }
-        match col.shape {
-            .Box { half_extents } => {
-                let hx = half_extents.x.abs() * sx
-                let hy = half_extents.y.abs() * sy
-                let hz = half_extents.z.abs() * sz
-                obstacles.push(cabal_ai.ObstacleAabb.new(
-                    cabal_ai.Vec3a.new(wt.position.x - hx, wt.position.y - hy, wt.position.z - hz),
-                    cabal_ai.Vec3a.new(wt.position.x + hx, wt.position.y + hy, wt.position.z + hz),
-                ))
-            },
-            .Sphere { radius } => {
-                let r = radius.abs() * std.num.max(sx, std.num.max(sy, sz))
-                obstacles.push(cabal_ai.ObstacleAabb.new(
-                    cabal_ai.Vec3a.new(wt.position.x - r, wt.position.y - r, wt.position.z - r),
-                    cabal_ai.Vec3a.new(wt.position.x + r, wt.position.y + r, wt.position.z + r),
-                ))
-            },
-            .Capsule { radius, half_height } => {
-                let r = radius.abs() * std.num.max(sx, sz)
-                let hh = half_height.abs() * sy + r
-                obstacles.push(cabal_ai.ObstacleAabb.new(
-                    cabal_ai.Vec3a.new(wt.position.x - r, wt.position.y - hh, wt.position.z - r),
-                    cabal_ai.Vec3a.new(wt.position.x + r, wt.position.y + hh, wt.position.z + r),
-                ))
-            },
-            .Plane { .. } => {},
-        }
+        let centre = collider_centre(wt, col.offset)
+        add_nav_obstacles(mut obstacles, to_vec3f(centre), to_quatf(wt.rotation), convert_collider_shape(col.shape, wt, centre))
     }
     obstacles
 }
@@ -743,20 +284,7 @@ pub fn extract_replicated_entities(engine: Engine) -> Vec<cabal_net.ReplicatedEn
     let out: Vec<cabal_net.ReplicatedEntity> = Vec.with_capacity(ids.len())
     for id in ids {
         let wt = cabal_core.compute_world_transform(engine.world, id)
-        let snap = cabal_core.EntitySnapshot {
-            id
-            transform: cabal_core.get_transform(engine.world, id)
-            name: cabal_core.get_name(engine.world, id)
-            hierarchy: cabal_core.get_hierarchy(engine.world, id)
-            mesh_renderer: cabal_core.get_mesh_renderer(engine.world, id)
-            camera: cabal_core.get_camera(engine.world, id)
-            light: cabal_core.get_light(engine.world, id)
-            rigid_body: cabal_core.get_rigid_body(engine.world, id)
-            collider: cabal_core.get_collider(engine.world, id)
-            audio_source: cabal_core.get_audio_source(engine.world, id)
-            animator: cabal_core.get_animator(engine.world, id)
-            agent_note: cabal_core.get_agent_note(engine.world, id)
-        }
+        let snap = cabal_core.snapshot_entity(engine.world, id)
         let payload_json = std.json.encode(snap)
         let state_hash = digest32_to_hex(std.hash.blake3(payload_json))
         let priority = if cabal_core.get_rigid_body(engine.world, id) is .Some(rb) && rb.mass > 0.0 {
@@ -943,9 +471,9 @@ pub fn render_demo_scene_png(
 
 /// Returns a structured `EngineStatus` snapshot of all runtime subsystems.
 pub fn engine_status(engine: Engine) -> EngineStatus {
-    let (active_tx, active_tx_label) = match engine.active_tx {
-        .Some(tx) => (true, Option<str>.Some(tx.label.clone())),
-        .None => (false, Option<str>.None),
+    let (active_tx, active_tx_label, active_tx_agent) = match engine.active_tx {
+        .Some(tx) => (true, Option<str>.Some(tx.label.clone()), if tx.agent.is_empty() { Option<str>.None } else { Option<str>.Some(tx.agent.clone()) }),
+        .None => (false, Option<str>.None, Option<str>.None),
     }
     EngineStatus {
         version: version()
@@ -955,6 +483,7 @@ pub fn engine_status(engine: Engine) -> EngineStatus {
         asset_count: cabal_assets.asset_count(engine.assets)
         active_tx
         active_tx_label
+        active_tx_agent
         loom_epoch: engine.loom.epoch
         loom_remaining_weight: cabal_loom.total_remaining_weight(engine.loom)
         world_hash: cabal_core.snapshot_hash(engine.world)

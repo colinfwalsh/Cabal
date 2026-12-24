@@ -1,0 +1,347 @@
+namespace cabal_loom
+
+/// Footprint for a caller that knows only the region. No cross-kind overlap can
+/// be found from it, except against facts stored with existing leases.
+pub fn region_footprint(scope: ScopeRegion) -> LeaseFootprint {
+    LeaseFootprint { scope: scope.clone() }
+}
+
+/// Footprint of an entity write or an `EntitySubtree` lease.
+///
+/// `entity_ids` are all entities the operation changes (the root plus every
+/// descendant for a subtree lease, a move, or a despawn; only the root for an
+/// edit that does not reach the children). `ancestor_ids` are the root's strict
+/// ancestors. `bounds` are the world bounds of those entities; for a move, pass
+/// both the old and the new bounds.
+pub fn entity_footprint(
+    root_id: u64,
+    entity_ids: [u64],
+    ancestor_ids: [u64],
+    bounds: [WorldBox],
+) -> LeaseFootprint {
+    let ids = entity_ids.to_vec()
+    ids.push(root_id)
+    LeaseFootprint {
+        scope: ScopeRegion.EntitySubtree { root_id },
+        resolved: true,
+        entity_ids: sorted_unique_ids(move ids),
+        ancestor_ids: sorted_unique_ids(ancestor_ids.to_vec()),
+        bounds: bounds.to_vec(),
+    }
+}
+
+/// Footprint of a `SpatialBox` lease, or of a write to everything in a box.
+///
+/// `occupant_ids` are the entities whose world bounds intersect the box, and
+/// `occupant_ancestor_ids` the strict ancestors of those entities.
+pub fn spatial_footprint(
+    scope: ScopeRegion,
+    occupant_ids: [u64],
+    occupant_ancestor_ids: [u64],
+) -> LeaseFootprint {
+    LeaseFootprint {
+        scope: scope.clone(),
+        resolved: true,
+        entity_ids: sorted_unique_ids(occupant_ids.to_vec()),
+        ancestor_ids: sorted_unique_ids(occupant_ancestor_ids.to_vec()),
+    }
+}
+
+priv fn sorted_unique_ids(move ids: Vec<u64>) -> Vec<u64> {
+    ids.sort()
+    let out: Vec<u64> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if out.is_empty() || out[out.len() - 1] != id {
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn ids_strictly_sorted(ids: Vec<u64>) -> bool {
+    for i in 1u64..ids.len() {
+        if ids[i - 1] >= ids[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sorted_ids_contain(ids: Vec<u64>, id: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ids[mid] == id {
+            return true
+        }
+        if ids[mid] < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn world_box_region(b: WorldBox) -> ScopeRegion {
+    ScopeRegion.SpatialBox {
+        min_x: b.min_x,
+        min_y: b.min_y,
+        min_z: b.min_z,
+        max_x: b.max_x,
+        max_y: b.max_y,
+        max_z: b.max_z,
+    }
+}
+
+/// Reason why `fp` is malformed, or `.None`.
+priv fn footprint_problem(fp: LeaseFootprint) -> Option<str> {
+    if !is_valid_region(fp.scope) {
+        return .Some("invalid region: bounds must be finite and ordered, paths must stay inside the project root")
+    }
+    for b in fp.bounds {
+        if !is_valid_region(world_box_region(b)) {
+            return .Some("invalid world bounds: values must be finite with min <= max")
+        }
+    }
+    for p in fp.paths {
+        if normalize_scope_path(p) is .None {
+            return .Some("path '${p}' climbs above the project root")
+        }
+    }
+    if fp.ticks is .Some(range) && range.start >= range.end {
+        return .Some("empty tick range ${range.start}..${range.end}")
+    }
+    .None
+}
+
+/// `fp` with sorted ids, so that lookups against many leases stay logarithmic.
+priv fn canonical_footprint(fp: LeaseFootprint) -> LeaseFootprint {
+    let out = fp.clone()
+    if !ids_strictly_sorted(out.entity_ids) {
+        out.entity_ids = sorted_unique_ids(fp.entity_ids.clone())
+    }
+    if !ids_strictly_sorted(out.ancestor_ids) {
+        out.ancestor_ids = sorted_unique_ids(fp.ancestor_ids.clone())
+    }
+    out
+}
+
+priv fn any_str_shared(a: Vec<str>, b: Vec<str>) -> bool {
+    for x in a {
+        if b.contains(x) {
+            return true
+        }
+    }
+    false
+}
+
+/// `true` when component or tick facets prove that both sides are disjoint.
+priv fn facets_disjoint(a: LeaseFootprint, b: LeaseFootprint) -> bool {
+    if !a.components.is_empty() && !b.components.is_empty() {
+        if !any_str_shared(a.components, b.components) {
+            return true
+        }
+    }
+    if a.ticks is .Some(ta) && b.ticks is .Some(tb) {
+        return ta.end <= tb.start || tb.end <= ta.start
+    }
+    false
+}
+
+/// `true` if `claim` touches the region or any resolved fact of `facts`.
+priv fn claim_touches(claim: ScopeRegion, facts: LeaseFootprint) -> bool {
+    if regions_intersect(claim, facts.scope) {
+        return true
+    }
+    match claim {
+        .Global => true,
+        .SpatialBox { .. } => {
+            for b in facts.bounds {
+                if regions_intersect(claim, world_box_region(b)) {
+                    return true
+                }
+            }
+            false
+        },
+        .EntitySubtree { root_id } => {
+            sorted_ids_contain(facts.entity_ids, root_id)
+                || sorted_ids_contain(facts.ancestor_ids, root_id)
+        },
+        .Subsystem { name } => facts.subsystems.contains(name),
+        .PathPrefix { prefix } => {
+            for p in facts.paths {
+                if path_prefix_contains(prefix, p) || path_prefix_contains(p, prefix) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// `true` if a request with footprint `requested` collides with a lease on
+/// `held`. Both must have sorted ids (`canonical_footprint`).
+///
+/// The request is resolved against the current world, the lease against the
+/// world at grant time. So the lease's claim is tested against the request's
+/// facts; the lease's own facts are used only if the request brought none.
+priv fn footprint_conflicts(held: LeaseFootprint, requested: LeaseFootprint) -> bool {
+    if facets_disjoint(held, requested) {
+        return false
+    }
+    if claim_touches(held.scope, requested) {
+        return true
+    }
+    !requested.resolved && claim_touches(requested.scope, held)
+}
+
+/// `true` if two footprints overlap when both describe the same world state.
+pub fn footprints_overlap(a: LeaseFootprint, b: LeaseFootprint) -> bool {
+    if footprint_problem(a) is .Some(_) || footprint_problem(b) is .Some(_) {
+        return false
+    }
+    let ca = canonical_footprint(a)
+    let cb = canonical_footprint(b)
+    !facets_disjoint(ca, cb) && (claim_touches(ca.scope, cb) || claim_touches(cb.scope, ca))
+}
+
+/// `true` if a lease on `held` covers everything `requested` touches.
+priv fn footprint_covers(held: LeaseFootprint, requested: LeaseFootprint) -> bool {
+    if !held.components.is_empty() {
+        if requested.components.is_empty() {
+            return false
+        }
+        for c in requested.components {
+            if !held.components.contains(c) {
+                return false
+            }
+        }
+    }
+    if held.ticks is .Some(outer) {
+        let .Some(inner) = requested.ticks else {
+            return false
+        }
+        if inner.start < outer.start || inner.end > outer.end {
+            return false
+        }
+    }
+    if region_contains(held.scope, requested.scope) {
+        return true
+    }
+    match held.scope {
+        .EntitySubtree { root_id: held_root } => {
+            if requested.scope is .EntitySubtree { .. } {
+                sorted_ids_contain(requested.ancestor_ids, held_root)
+            } else {
+                false
+            }
+        },
+        .SpatialBox { .. } => {
+            if requested.scope is .EntitySubtree { .. } && !requested.bounds.is_empty() {
+                for b in requested.bounds {
+                    if !region_contains(held.scope, world_box_region(b)) {
+                        return false
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        },
+        .PathPrefix { prefix } => {
+            if requested.scope is .EntitySubtree { .. } && !requested.paths.is_empty() {
+                for p in requested.paths {
+                    if !path_prefix_contains(prefix, p) {
+                        return false
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        },
+        .Subsystem { .. } | .Global => false,
+    }
+}
+
+priv fn push_slab(
+    mut out: Vec<ScopeRegion>,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64,
+) {
+    out.push(ScopeRegion.SpatialBox {
+        min_x: x0,
+        min_y: y0,
+        min_z: z0,
+        max_x: x1,
+        max_y: y1,
+        max_z: z1,
+    })
+}
+
+priv fn axis_cut_is_exact(held_lo: f64, held_hi: f64, cut_lo: f64, cut_hi: f64) -> bool {
+    // A zero-width cut out of a wider interval leaves an open end, which
+    // half-open boxes cannot express.
+    cut_lo < cut_hi || held_lo == held_hi
+}
+
+/// Exact remainder of box `held` after removing `cut`, as at most six disjoint
+/// half-open boxes. `.None` if it cannot be expressed as such boxes.
+priv fn subtract_box(held: ScopeRegion, cut: ScopeRegion) -> Option<Vec<ScopeRegion>> {
+    let .SpatialBox {
+        min_x: hx0,
+        min_y: hy0,
+        min_z: hz0,
+        max_x: hx1,
+        max_y: hy1,
+        max_z: hz1,
+    } = held else {
+        return .None
+    }
+    let .SpatialBox {
+        min_x: cx0,
+        min_y: cy0,
+        min_z: cz0,
+        max_x: cx1,
+        max_y: cy1,
+        max_z: cz1,
+    } = cut else {
+        return .None
+    }
+    let exact = axis_cut_is_exact(hx0, hx1, cx0, cx1)
+        && axis_cut_is_exact(hy0, hy1, cy0, cy1)
+        && axis_cut_is_exact(hz0, hz1, cz0, cz1)
+    if !exact {
+        return .None
+    }
+    let out: Vec<ScopeRegion> = []
+    if hx0 < cx0 {
+        push_slab(mut out, hx0, cx0, hy0, hy1, hz0, hz1)
+    }
+    if cx1 < hx1 {
+        push_slab(mut out, cx1, hx1, hy0, hy1, hz0, hz1)
+    }
+    let mx0 = if cx0 > hx0 { cx0 } else { hx0 }
+    let mx1 = if cx1 < hx1 { cx1 } else { hx1 }
+    if hy0 < cy0 {
+        push_slab(mut out, mx0, mx1, hy0, cy0, hz0, hz1)
+    }
+    if cy1 < hy1 {
+        push_slab(mut out, mx0, mx1, cy1, hy1, hz0, hz1)
+    }
+    let my0 = if cy0 > hy0 { cy0 } else { hy0 }
+    let my1 = if cy1 < hy1 { cy1 } else { hy1 }
+    if hz0 < cz0 {
+        push_slab(mut out, mx0, mx1, my0, my1, hz0, cz0)
+    }
+    if cz1 < hz1 {
+        push_slab(mut out, mx0, mx1, my0, my1, cz1, hz1)
+    }
+    .Some(out)
+}

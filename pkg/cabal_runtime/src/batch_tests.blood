@@ -1,0 +1,156 @@
+namespace cabal_runtime
+
+test "a batch makes everything, and later calls can use what earlier ones made" {
+    let engine = Engine.new()
+    let done = ask(mut engine, "tx.batch", r#"{"calls":[
+        {"method":"world.spawn","params":{"name":"Tower"}},
+        {"method":"world.spawn","params":{"name":"Flag","parent_id":"$0.entity_u64"}},
+        {"method":"world.set_data","params":{"entity_id":"$1.entity_u64","key":"team","value":"red"}}
+    ]}"#)
+    assert flag(done, "ok")
+    let flag_id = num(done, "results.1.entity_u64").to_u64()
+    let seen = ask(mut engine, "world.get_data", "{\"entity_id\":${flag_id}}")
+    assert text(seen, "data.team") == "red"
+    let found = ask(mut engine, "world.inspect_entity", "{\"entity_id\":${flag_id}}")
+    assert !part(found, "snapshot.hierarchy").is_null()
+}
+
+test "a batch with one refused call leaves the world as it was" {
+    let engine = Engine.new()
+    let _ = spawn_with(mut engine, r#"{"name":"Kept"}"#)
+    let before = engine_status(engine).world_hash
+    let e = refusal(mut engine, "tx.batch", r#"{"calls":[
+        {"method":"world.spawn","params":{"name":"Gone"}},
+        {"method":"logic.add_rule","params":{"rule":{"id":"r","on":{"event":"tick"},"actions":[{"action":"despawn","target":"name:Kept"}]}}},
+        {"method":"world.despawn","params":{"entity_id":999}}
+    ]}"#)
+    assert code(e) == -32001
+    assert num(e, "data.failed_call") == 2.0
+    assert text(e, "data.method") == "world.despawn"
+    assert engine_status(engine).world_hash == before
+    assert engine.game.rules.is_empty()
+}
+
+test "a batch refuses what it could not undo, bad references and too many calls" {
+    let engine = Engine.new()
+    for body in [
+        r#"{"calls":[{"method":"tx.begin"}]}"#,
+        r#"{"calls":[{"method":"tx.batch","params":{"calls":[]}}]}"#,
+        r#"{"calls":[{"method":"sim.start_recording"}]}"#,
+        r#"{"calls":[{"method":"world.spawn","params":{"name":"A","parent_id":"$0.entity_u64"}}]}"#,
+        r#"{"calls":[{"method":"world.spawn","params":{"name":"A"}},{"method":"world.despawn","params":{"entity_id":"$0.nothing"}}]}"#,
+    ] {
+        let e = refusal(mut engine, "tx.batch", body)
+        assert code(e) != 0
+        assert cabal_core.entity_count(engine.world) == 0
+    }
+    let many: Vec<str> = []
+    for _ in 0u64..=BATCH_MAX_CALLS {
+        many.push("{\"method\":\"engine.status\"}")
+    }
+    let e = refusal(mut engine, "tx.batch", "{\"calls\":[${std.text.join(many, ",")}]}")
+    assert code(e) == -32602 || code(e) == -32008
+}
+
+test "a batch inside a transaction goes when the transaction is rolled back" {
+    let engine = Engine.new()
+    let _ = ask(mut engine, "tx.begin", "{}")
+    let _ = ask(mut engine, "tx.batch", r#"{"calls":[{"method":"world.spawn","params":{"name":"A"}}]}"#)
+    assert cabal_core.entity_count(engine.world) == 1
+    let _ = ask(mut engine, "tx.rollback", "{}")
+    assert cabal_core.entity_count(engine.world) == 0
+}
+
+test "a batch can't be used to step around another agent's lease" {
+    let engine = Engine.new()
+    let id = spawn_with(mut engine, r#"{"name":"Vault"}"#)
+    for agent in ["ann", "bob"] {
+        let _ = ask(mut engine, "loom.register_agent", "{\"agent\":\"${agent}\"}")
+    }
+    let _ = ask(mut engine, "loom.claim_lease", "{\"agent\":\"ann\",\"scope\":{\"EntitySubtree\":{\"root_id\":${id}}}}")
+    let calls = "\"calls\":[{\"method\":\"world.set_data\",\"params\":{\"entity_id\":${id},\"key\":\"open\",\"value\":true}}]"
+    assert code(refusal(mut engine, "tx.batch", "{${calls}}")) == -32010
+    assert code(refusal(mut engine, "tx.batch", "{\"agent\":\"bob\",${calls}}")) == -32010
+    assert flag(ask(mut engine, "tx.batch", "{\"agent\":\"ann\",${calls}}"), "ok")
+}
+
+test "batches are part of a recording, failed ones are not" {
+    let engine = Engine.new()
+    let _ = ask(mut engine, "sim.start_recording", "{}")
+    let _ = ask(mut engine, "tx.batch", r#"{"calls":[{"method":"world.spawn","params":{"name":"A","components":{"rigid_body":{}}}},{"method":"sim.step","params":{"ticks":5}}]}"#)
+    let _ = refusal(mut engine, "tx.batch", r#"{"calls":[{"method":"world.spawn","params":{"name":"B"}},{"method":"world.despawn","params":{"entity_id":77}}]}"#)
+    let _ = ask(mut engine, "sim.step", r#"{"ticks":5}"#)
+    let recording = ask(mut engine, "sim.stop_recording", "{}")
+    let played = ask(mut engine, "sim.replay", "{\"recording\":${recording.encode()}}")
+    assert flag(played, "ok")
+}
+
+priv fn two_agents() -> Engine {
+    let engine = Engine.new()
+    let _ = ask(mut engine, "loom.register_agent", r#"{"agent":"ana"}"#)
+    let _ = ask(mut engine, "loom.register_agent", r#"{"agent":"bo"}"#)
+    engine
+}
+
+test "while an agent has a transaction open, nobody else can change the game or end it" {
+    let engine = two_agents()
+    let _ = ask(mut engine, "tx.begin", r#"{"label":"rework","agent":"ana"}"#)
+    let _ = ask(mut engine, "world.spawn", r#"{"name":"Mine","agent":"ana"}"#)
+    let others: Vec<(str, str)> = [
+        ("world.spawn", r#"{"name":"Yours","agent":"bo"}"#)
+        ("world.spawn", r#"{"name":"Nobody's"}"#)
+        ("sim.step", r#"{"ticks":1,"agent":"bo"}"#)
+        ("tx.rollback", r#"{"agent":"bo"}"#)
+        ("tx.commit", "{}")
+        ("tx.begin", r#"{"agent":"bo"}"#)
+        ("tx.batch", r#"{"agent":"bo","calls":[{"method":"world.spawn","params":{"name":"Yours"}}]}"#)
+    ]
+    for (method, params) in others {
+        let e = refusal(mut engine, method, params)
+        assert code(e) == -32005
+        assert text(e, "message").contains("'ana'")
+        assert text(e, "message").contains("'rework'")
+    }
+    let status = ask(mut engine, "engine.status", "{}")
+    assert text(status, "active_tx_agent") == "ana"
+    assert num(status, "entity_count") == 1.0
+    // Looking and coordinating stay possible.
+    let _ = ask(mut engine, "tx.diff", "{}")
+    let _ = ask(mut engine, "loom.heartbeat", r#"{"agent":"bo","ttl_ticks":60}"#)
+    let undone = ask(mut engine, "tx.rollback", r#"{"agent":"ana"}"#)
+    assert text(undone, "action") == "rolled_back"
+    let _ = ask(mut engine, "world.spawn", r#"{"name":"Yours","agent":"bo"}"#)
+}
+
+test "a transaction doesn't outlive its agent's registration, and one without a name keeps nobody out" {
+    let engine = two_agents()
+    let _ = ask(mut engine, "tx.begin", r#"{"agent":"ana"}"#)
+    let _ = ask(mut engine, "loom.unregister_agent", r#"{"agent":"ana"}"#)
+    let _ = ask(mut engine, "world.spawn", r#"{"name":"Yours","agent":"bo"}"#)
+    let _ = ask(mut engine, "tx.commit", r#"{"agent":"bo"}"#)
+    let _ = ask(mut engine, "tx.begin", "{}")
+    let _ = ask(mut engine, "world.spawn", r#"{"name":"Yours","agent":"bo"}"#)
+    let _ = ask(mut engine, "tx.commit", "{}")
+    assert num(ask(mut engine, "engine.status", "{}"), "entity_count") == 2.0
+}
+
+test "a connection that speaks for an agent signs its changes, and can't sign for another" {
+    let engine = Engine.new()
+    speak_as(mut engine, .Some("ana"))?
+    let _ = ask(mut engine, "loom.claim_lease", r#"{"agent":"ana","scope":"Global"}"#)
+    let _ = ask(mut engine, "world.spawn", r#"{"name":"Mine"}"#)
+    let _ = ask(mut engine, "tx.batch", r#"{"calls":[{"method":"world.spawn","params":{"name":"Also mine"}}]}"#)
+    let _ = ask(mut engine, "tx.begin", "{}")
+    assert text(ask(mut engine, "engine.status", "{}"), "active_tx_agent") == "ana"
+    let _ = ask(mut engine, "tx.commit", "{}")
+    let e = refusal(mut engine, "world.spawn", r#"{"name":"Forged","agent":"bo"}"#)
+    assert text(e, "message").contains("speaks for 'ana'")
+    // The list isn't narrowed to the caller's own.
+    speak_as(mut engine, .Some("bo"))?
+    assert text(ask(mut engine, "loom.list_leases", "{}"), "leases.0.agent") == "ana"
+    let denied = refusal(mut engine, "world.spawn", r#"{"name":"Not allowed"}"#)
+    assert code(denied) == -32010
+    speak_as(mut engine, .None)?
+    let _ = ask(mut engine, "world.spawn", r#"{"name":"Mine again","agent":"ana"}"#)
+    assert (try speak_as(mut engine, .Some(""))) is .Err(_)
+}

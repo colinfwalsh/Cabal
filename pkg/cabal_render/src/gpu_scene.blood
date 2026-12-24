@@ -1,0 +1,445 @@
+namespace cabal_render
+
+// Turns a `SoftScene` into flat arrays for a GPU driver. Placement, culling, lights and materials come
+// from the software renderer's own code, so both renderers draw the same scene; only the last step,
+// from triangles to pixels, differs. Nothing here touches a GPU, so it is tested on every machine.
+
+/// Most lights in one GPU picture. The driver's shader has the same number.
+pub const MAX_GPU_LIGHTS: u64 = 32
+/// Most procedural materials in one GPU picture.
+pub const MAX_GPU_RECIPES: u64 = 32
+/// Most animated `shader_id` textures in one GPU picture.
+pub const MAX_GPU_SHADER_TEXTURES: u64 = 32
+
+/// Pixels along one side of a baked material, which covers `GPU_RECIPE_METERS` and is mirrored beyond.
+pub const GPU_RECIPE_SIDE: u64 = 512
+pub const GPU_RECIPE_METERS: f64 = 2.0
+
+/// Rays towards each light in a pixel, up to four. 0 draws no shadows, and has to stay until it is
+/// known why tracing them locks up the GPU; see docs/specs/gpu-renderer.md.
+priv const GPU_SHADOW_RAYS: f64 = 0.0
+
+/// Pixels along one side of an entry of `GpuFrame.shader_textures`.
+pub const GPU_TEXTURE_SIDE: u64 = SHADER_TEX_SIDE
+
+pub const GPU_FRAME_FLOATS: u64 = 36
+pub const GPU_LIGHT_FLOATS: u64 = 16
+pub const GPU_INSTANCE_FLOATS: u64 = 48
+pub const GPU_INSTANCE_INTS: u64 = 2
+pub const GPU_DRAW_INTS: u64 = 6
+pub const GPU_DRAW_FLOATS: u64 = 8
+
+pub const GPU_DRAW_DOUBLE_SIDED: u32 = 1
+pub const GPU_DRAW_MIRRORED: u32 = 2
+
+/// Meshes that the driver keeps between frames.
+pub const MAX_GPU_MESH_SLOTS: u64 = 8192
+
+/// A mesh that the driver has to upload before it draws the frame that carries it.
+pub struct GpuMesh {
+    pub slot: u32
+    /// Position and normal of each vertex: six numbers.
+    pub vertices: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+/// Baked procedural materials, one layer after the other, replacing any earlier ones.
+pub struct GpuRecipes {
+    pub layers: u32
+    /// Red, green, blue and ambient occlusion; 65535 is 1.
+    pub color: Vec<u16>
+    /// Roughness and metallic; 65535 is 1.
+    pub surface: Vec<u16>
+}
+
+/// One frame. The structs at the top of `pkg/cabal_metal/src/shader_source.blood` name the numbers.
+pub struct GpuFrame {
+    pub width: u32
+    pub height: u32
+    pub frame: Vec<f32>
+    pub lights: Vec<f32>
+    pub instances: Vec<f32>
+    /// Mesh slot, and 1 when the instance casts shadows.
+    pub instance_ints: Vec<u32>
+    /// Instances in view, grouped by mesh.
+    pub visible: Vec<u32>
+    /// Mesh slot, first index, index count, first entry of `visible`, number of entries, flags.
+    pub draws: Vec<u32>
+    /// Base colour, roughness, emission, metallic.
+    pub draw_materials: Vec<f32>
+    /// The entity of each instance.
+    pub entity_ids: Vec<u64>
+    /// Shader textures of `GPU_TEXTURE_SIDE` squared RGBA pixels, one layer after the other.
+    pub shader_textures: Vec<u8>
+    pub new_meshes: Vec<GpuMesh>
+    pub new_recipes: Option<GpuRecipes>
+    pub triangles: u64
+    /// What was left out, for example lights beyond the limit.
+    pub warnings: Vec<str>
+}
+
+/// What the driver already holds. It belongs to one driver and one `MeshLibrary`; start a new one when
+/// either changes.
+pub struct GpuCache {
+    /// Slot of each mesh. Capsules get one per proportion, because their caps stay round.
+    priv mesh_slots: Map<str, u32>
+    priv surfaces: SurfaceCache
+    /// Layer of each entry of `surfaces.recipes`, or `NO_SURFACE_SLOT` for flat ones.
+    priv layers: Vec<u64>
+    priv baked_color: Vec<u16>
+    priv baked_surface: Vec<u16>
+}
+
+pub fn GpuCache.new() -> GpuCache {
+    GpuCache { mesh_slots: Map.new(), surfaces: new_surface_cache(), layers: [], baked_color: [], baked_surface: [] }
+}
+
+priv fn to_unorm16(v: f64) -> u16 {
+    (std.f64.clamp(v, 0.0, 1.0) * 65535.0 + 0.5).to_u16()
+}
+
+/// Samples a recipe over a square of `GPU_RECIPE_METERS`.
+priv fn bake_recipe(mut cache: GpuCache, recipe: materials.RecipeId) {
+    let step = GPU_RECIPE_METERS / GPU_RECIPE_SIDE.to_f64()
+    for y in 0..GPU_RECIPE_SIDE {
+        for x in 0..GPU_RECIPE_SIDE {
+            let s = recipe_sample(recipe, (x.to_f64() + 0.5) * step, (y.to_f64() + 0.5) * step)
+            cache.baked_color.push(to_unorm16(s.color.r))
+            cache.baked_color.push(to_unorm16(s.color.g))
+            cache.baked_color.push(to_unorm16(s.color.b))
+            cache.baked_color.push(to_unorm16(s.ao))
+            cache.baked_surface.push(to_unorm16(s.roughness))
+            cache.baked_surface.push(to_unorm16(s.metallic))
+        }
+    }
+}
+
+priv fn push_vec4(mut out: Vec<f32>, a: f64, b: f64, c: f64, d: f64) {
+    out.push(a.to_f32())
+    out.push(b.to_f32())
+    out.push(c.to_f32())
+    out.push(d.to_f32())
+}
+
+priv fn push_xyz(mut out: Vec<f32>, v: Vec3r, w: f64) {
+    push_vec4(mut out, v.x, v.y, v.z, w)
+}
+
+priv fn push_color(mut out: Vec<f32>, c: RgbColor, w: f64) {
+    push_vec4(mut out, c.r, c.g, c.b, w)
+}
+
+priv fn usable_or(x: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(x) && x > 0.0 { x } else { fallback }
+}
+
+/// The vertices of `mesh`, with a capsule's caps moved apart by `shaft`.
+priv fn gpu_mesh(mesh: SoftMesh, slot: u32, shaft: f64) -> GpuMesh {
+    let count = mesh.positions.len() / 3u64
+    let vertices: Vec<f32> = Vec.with_capacity(count * 6u64)
+    for v in 0..count {
+        let p = capsule_vertex(mesh, v, shaft)
+        let n = vec3_at(mesh.normals, v)
+        vertices.push(p.x.to_f32())
+        vertices.push(p.y.to_f32())
+        vertices.push(p.z.to_f32())
+        vertices.push(n.x.to_f32())
+        vertices.push(n.y.to_f32())
+        vertices.push(n.z.to_f32())
+    }
+    GpuMesh { slot, vertices, indices: mesh.indices.clone() }
+}
+
+/// Largest absolute entry, to scale a matrix of tiny or huge numbers into the range of `f32`.
+priv fn affine_peak(m: Affine3) -> f64 {
+    let a = std.f64.max(m.xx.abs(), std.f64.max(m.xy.abs(), m.xz.abs()))
+    let b = std.f64.max(m.yx.abs(), std.f64.max(m.yy.abs(), m.yz.abs()))
+    let c = std.f64.max(m.zx.abs(), std.f64.max(m.zy.abs(), m.zz.abs()))
+    std.f64.max(a, std.f64.max(b, c))
+}
+
+/// Material values that come from the instance instead of the mesh.
+priv struct GpuSurface {
+    mean: SurfaceSample
+    /// 0 when the mesh's own material counts, 1 when `mean` does.
+    mode: f64
+    /// Baked detail, or -1.
+    layer: f64
+    /// Shader texture, or -1.
+    texture: f64
+}
+
+priv fn push_instance(mut f: GpuFrame, item: DrawItem, mesh: SoftMesh, s: GpuSurface) {
+    let w = item.to_world
+    push_vec4(mut f.instances, w.xx, w.xy, w.xz, w.tx)
+    push_vec4(mut f.instances, w.yx, w.yy, w.yz, w.ty)
+    push_vec4(mut f.instances, w.zx, w.zy, w.zz, w.tz)
+    let n = item.normal_to_world
+    let k = 1.0 / std.f64.max(affine_peak(n), 1.0e-300)
+    let analytic = if mesh.shape == ShadowShape.Triangles { 0.0 } else { 1.0 }
+    push_vec4(mut f.instances, n.xx * k, n.xy * k, n.xz * k, item.roughness ?? -1.0)
+    push_vec4(mut f.instances, n.yx * k, n.yy * k, n.yz * k, item.metallic ?? -1.0)
+    push_vec4(mut f.instances, n.zx * k, n.zy * k, n.zz * k, analytic)
+    push_color(mut f.instances, item.tint, s.mode)
+    push_color(mut f.instances, item.emissive, s.layer)
+    push_color(mut f.instances, s.mean.color, s.mean.roughness)
+    let half = mesh.bounds_max.sub(mesh.bounds_min).scale(0.5)
+    half.y += item.shaft
+    push_xyz(mut f.instances, half, s.mean.metallic)
+    push_xyz(mut f.instances, mesh.center, s.mean.ao)
+    push_xyz(mut f.instances, item.unit_m, s.texture)
+}
+
+/// Describes `scene` for a GPU driver that holds what `cache` says it does.
+///
+/// Fails like `render_soft_scene`. Reference grids and per-entity visibility are only in the software
+/// renderer.
+pub fn build_gpu_frame(
+    mut cache: GpuCache,
+    scene: SoftScene,
+    library: MeshLibrary,
+    width: u32,
+    height: u32,
+    options: SoftRenderOptions,
+) -> GpuFrame fails { SoftRenderError } {
+    if width == 0u32 || height == 0u32 {
+        fail SoftRenderError.InvalidSize { width, height, max_side: MAX_SOFT_RENDER_SIDE }
+    }
+    // Capsules that change their shape leave slots behind. Starting over sends the meshes in use again.
+    if cache.mesh_slots.len() >= MAX_GPU_MESH_SLOTS { cache.mesh_slots = Map.new() }
+    let camera = camera_frame(scene.camera)?
+    let projection = new_projection(width, height, scene.camera.fov_y_deg, scene.camera.near, scene.camera.far)
+    let f = GpuFrame {
+        width
+        height
+        frame: []
+        lights: []
+        instances: Vec.with_capacity(scene.instances.len() * GPU_INSTANCE_FLOATS)
+        instance_ints: []
+        visible: []
+        draws: []
+        draw_materials: []
+        entity_ids: []
+        shader_textures: []
+        new_meshes: []
+        new_recipes: .None
+        triangles: 0
+        warnings: []
+    }
+
+    let light_count: u64 = 0
+    for i in 0..scene.lights.len() {
+        match prepare_light(scene.lights[i], camera) {
+            .Ok(light) => {
+                if light_count == MAX_GPU_LIGHTS {
+                    f.warnings.push("only the first $MAX_GPU_LIGHTS lights are drawn")
+                    break
+                }
+                light_count += 1u64
+                let kind = match light.kind {
+                    .Directional => 0.0
+                    .Point => 1.0
+                    .Spot => 2.0
+                }
+                push_xyz(mut f.lights, light.position, kind)
+                push_xyz(mut f.lights, light.axis, if std.f64.is_finite(light.range) { light.range } else { 0.0 })
+                push_color(mut f.lights, light.color, if light.cast_shadows { 1.0 } else { 0.0 })
+                push_vec4(mut f.lights, light.cos_inner, light.cos_outer, 0.0, 0.0)
+            }
+            .Err(reason) => f.warnings.push("light $i ignored: $reason")
+        }
+    }
+
+    // Shader textures move with time, so they are drawn anew each frame.
+    let textures = new_surface_cache()
+    let known_layers = cache.baked_surface.len()
+    let groups: Vec<(u64, u32, u64)> = []
+    let caster_count: u64 = 0
+    for inst in scene.instances {
+        if !inst.visible { continue }
+        let (mesh_index, source) = resolve_mesh_index(library, inst.mesh_asset)
+        let mesh: view SoftMesh = library.meshes[mesh_index]
+        if source == MeshSource.Unresolved {
+            f.warnings.push("missing mesh '${inst.mesh_asset}' drawn as a box for entity ${inst.entity_id}")
+        }
+        let recipe = recipe_slot(mut cache.surfaces, inst.material_slug)
+        while cache.layers.len() < cache.surfaces.recipes.len() {
+            let made = cache.surfaces.recipes[cache.layers.len()]
+            let layers = cache.baked_surface.len() / (GPU_RECIPE_SIDE * GPU_RECIPE_SIDE * 2u64)
+            if made.has_detail && options.procedural_materials && layers < MAX_GPU_RECIPES {
+                cache.layers.push(layers)
+                bake_recipe(mut cache, made.recipe)
+            } else {
+                cache.layers.push(NO_SURFACE_SLOT)
+            }
+        }
+        let texture = texture_slot(mut textures, inst.shader_id, scene.time_sec)
+        let .Some(item) = place_instance(inst, mesh_index, mesh, camera, 0, recipe, texture) else {
+            f.warnings.push("entity ${inst.entity_id} has an unusable transform")
+            continue
+        }
+
+        let key = "$mesh_index/${item.shaft.to_bits()}"
+        let slot: u32 = cache.mesh_slots.lookup(key) ?? cache.mesh_slots.len().to_u32()
+        if slot.to_u64() == cache.mesh_slots.len() {
+            cache.mesh_slots.insert(key, slot)
+            f.new_meshes.push(gpu_mesh(mesh, slot, item.shaft))
+        }
+
+        let s = GpuSurface {
+            mean: SurfaceSample { color: RgbColor {}, roughness: 0.0, metallic: 0.0, ao: 1.0 }
+            mode: 0.0
+            layer: -1.0
+            texture: if texture < MAX_GPU_SHADER_TEXTURES { texture.to_f64() } else { -1.0 }
+        }
+        if recipe != NO_SURFACE_SLOT {
+            s.mean = cache.surfaces.recipes[recipe].mean
+            s.mode = 1.0
+            if cache.layers[recipe] != NO_SURFACE_SLOT { s.layer = cache.layers[recipe].to_f64() }
+        }
+        let index = f.entity_ids.len()
+        push_instance(mut f, item, mesh, s)
+        f.instance_ints.push(slot)
+        f.instance_ints.push(if inst.cast_shadows { 1u32 } else { 0u32 })
+        if inst.cast_shadows { caster_count += 1u64 }
+        f.entity_ids.push(inst.entity_id)
+        if !sphere_outside_view(projection, affine_point(item.to_view, mesh.center), item.radius) {
+            // Slot and handedness decide the group; the index keeps the order stable.
+            let group = slot.to_u64() * 2u64 + (if item.mirrored { 1u64 } else { 0u64 })
+            groups.push((group, index.to_u32(), mesh_index))
+        }
+    }
+    groups.sort_by { a, b =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    }
+    push_draws(mut f, library, groups)
+
+    if cache.baked_surface.len() > known_layers {
+        f.new_recipes = .Some(GpuRecipes {
+            layers: (cache.baked_surface.len() / (GPU_RECIPE_SIDE * GPU_RECIPE_SIDE * 2u64)).to_u32()
+            color: cache.baked_color.clone()
+            surface: cache.baked_surface.clone()
+        })
+    }
+    for i in 0..std.num.min(textures.textures.len(), MAX_GPU_SHADER_TEXTURES) {
+        for k in 0..SHADER_TEX_SIDE * SHADER_TEX_SIDE * 4u64 { f.shader_textures.push(textures.textures[i].rgba[k]) }
+    }
+
+    let fx: view PostProcessConfig = options.post
+    let shadows = fx.shadows_enabled && caster_count > 0u64
+    let (solid, back) = match scene.background {
+        .Sky => (0.0f64, RgbColor {})
+        .Solid { color } => (1.0f64, color)
+    }
+    let mode = match options.view {
+        .Shaded => 0.0
+        .Unlit => 1.0
+        .Normals => 2.0
+        // The driver returns depth and entity numbers beside the picture.
+        .Depth | .EntityId => 1.0
+    }
+    push_xyz(mut f.frame, camera.right, projection.tan_x)
+    push_xyz(mut f.frame, camera.up, projection.tan_y)
+    push_xyz(mut f.frame, camera.forward, projection.near)
+    push_color(mut f.frame, scene.ambient, projection.far)
+    push_color(mut f.frame, back, solid)
+    push_vec4(mut f.frame, width.to_f64(), height.to_f64(), light_count.to_f64(), mode)
+    let bloom = if fx.bloom_enabled { usable_or(fx.bloom_intensity, 0.0) } else { 0.0 }
+    let vignette = if std.f64.is_finite(fx.vignette_strength) { std.f64.clamp(fx.vignette_strength, 0.0, 1.0) } else { 0.0 }
+    push_vec4(mut f.frame, usable_or(fx.exposure, 0.0), usable_or(fx.bloom_threshold, 0.0), bloom, vignette)
+    push_vec4(
+        mut f.frame,
+        if fx.aces_tonemap { 1.0 } else { 0.0 },
+        if fx.enabled && options.view == SoftViewMode.Shaded { 1.0 } else { 0.0 },
+        if shadows { 1.0 } else { 0.0 },
+        usable_or(fx.shadow_bias, 0.005),
+    )
+    push_vec4(mut f.frame, projection.tan_y / projection.half_h, 1.0 / GPU_RECIPE_METERS, GPU_SHADOW_RAYS, 0.0)
+    f
+}
+
+/// One draw for each material of each group of equal meshes.
+priv fn push_draws(mut f: GpuFrame, library: MeshLibrary, groups: [(u64, u32, u64)]) {
+    let start: u64 = 0
+    while start < groups.len() {
+        let (group, _, mesh_index) = groups[start]
+        let end = start
+        while end < groups.len() && groups[end].0 == group {
+            f.visible.push(groups[end].1)
+            end += 1u64
+        }
+        let mesh: view SoftMesh = library.meshes[mesh_index]
+        for sub in mesh.submeshes {
+            if sub.triangle_count == 0u64 { continue }
+            let flags = (if sub.double_sided { GPU_DRAW_DOUBLE_SIDED } else { 0u32 })
+                | (if group % 2u64 == 1u64 { GPU_DRAW_MIRRORED } else { 0u32 })
+            f.draws.push((group / 2u64).to_u32())
+            f.draws.push((sub.first_triangle * 3u64).to_u32())
+            f.draws.push((sub.triangle_count * 3u64).to_u32())
+            f.draws.push(start.to_u32())
+            f.draws.push((end - start).to_u32())
+            f.draws.push(flags)
+            push_vec4(mut f.draw_materials, sub.material.base_r, sub.material.base_g, sub.material.base_b, sub.material.roughness)
+            push_color(mut f.draw_materials, sub.emissive, sub.material.metallic)
+            f.triangles += sub.triangle_count * (end - start)
+        }
+        start = end
+    }
+}
+
+/// Position and size of an instance between two moments, `t` from 0 to 1.
+priv fn blend_instance(mut b: SoftInstance, a: SoftInstance, t: f64) {
+    b.position = lerp3(a.position, b.position, t)
+    b.scale = lerp3(a.scale, b.scale, t)
+    b.rotation = blend_rotation(a.rotation, b.rotation, t)
+}
+
+priv fn lerp3(a: Vec3r, b: Vec3r, t: f64) -> Vec3r {
+    a.add(b.sub(a).scale(t))
+}
+
+/// The shorter way round, normalized.
+priv fn blend_rotation(a: Quatr, b: Quatr, t: f64) -> Quatr {
+    let s = if a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0 { -1.0 } else { 1.0 }
+    Quatr {
+        x: mix(a.x * s, b.x, t)
+        y: mix(a.y * s, b.y, t)
+        z: mix(a.z * s, b.z, t)
+        w: mix(a.w * s, b.w, t)
+    }.normalize()
+}
+
+/// Farther than this in one step is a jump, not a movement, and is not smoothed.
+priv const MAX_BLEND_DISTANCE: f64 = 4.0
+
+/// The scene between two simulation steps: `before` at 0, `after` at 1. A window can then draw more
+/// often than the simulation steps. New entities, and those that jumped, appear where they are in
+/// `after`.
+pub fn SoftScene.between(before: SoftScene, after: SoftScene, t: f64) -> SoftScene {
+    let out = after.clone()
+    let k = std.f64.clamp(t, 0.0, 1.0)
+    if after.camera.position.sub(before.camera.position).length() < MAX_BLEND_DISTANCE {
+        out.camera.position = lerp3(before.camera.position, after.camera.position, k)
+        out.camera.rotation = blend_rotation(before.camera.rotation, after.camera.rotation, k)
+        out.camera.fov_y_deg = mix(before.camera.fov_y_deg, after.camera.fov_y_deg, k)
+    }
+    out.time_sec = mix(before.time_sec, after.time_sec, k)
+    // Most steps change no entity, and then both lists have the same order.
+    let places: Map<u64, u64> = Map.new()
+    let indexed = false
+    for i in 0..out.instances.len() {
+        let id = out.instances[i].entity_id
+        let at = i
+        if i >= before.instances.len() || before.instances[i].entity_id != id {
+            if !indexed {
+                for j in 0..before.instances.len() { places.insert(before.instances[j].entity_id, j) }
+                indexed = true
+            }
+            let .Some(found) = places.lookup(id) else { continue }
+            at = found
+        }
+        let jump = out.instances[i].position.sub(before.instances[at].position).length()
+        if jump < MAX_BLEND_DISTANCE { blend_instance(mut out.instances[i], before.instances[at], k) }
+    }
+    out
+}

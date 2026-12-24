@@ -1,0 +1,521 @@
+namespace cabal_ai
+
+// Local avoidance for crowds: optimal reciprocal collision avoidance (ORCA).
+// Every neighbour allows a half-plane of velocities under which the two agents,
+// each doing half of the work, do not touch for `ORCA_HORIZON` seconds. Walls
+// add half-planes that are never relaxed. A small linear program picks the
+// allowed velocity closest to the wanted one. See van den Berg, Guy, Lin and
+// Manocha, "Reciprocal n-Body Collision Avoidance" (2011).
+
+/// Most agents that callers should accept into one crowd. `step_crowd` handles
+/// more, but agents piled on one spot cost time in proportion to the square of
+/// their number.
+pub const CROWD_MAX_AGENTS: u64 = 4096
+/// Speeds above this are treated as this, in units per second.
+pub const CROWD_MAX_SPEED: f64 = 100.0
+/// Radii above this are treated as this.
+pub const CROWD_MAX_RADIUS: f64 = 50.0
+/// Longest time step that is simulated in one go; longer ones are divided.
+pub const CROWD_MAX_SUBSTEP: f64 = 0.1
+priv const CROWD_MAX_SUBSTEPS: u64 = 64
+priv const ORCA_HORIZON: f64 = 1.5
+priv const ORCA_NEIGHBOURS: u64 = 12
+priv const ORCA_EPSILON: f64 = 1e-9
+priv const MAX_BIN: f64 = 1e12
+/// Cells around an agent whose walls take part in the linear program.
+priv const WALL_WINDOW: i64 = 2
+
+@derive(Copy)
+priv struct Vec2 {
+    x: f64
+    z: f64
+}
+
+priv fn v2(x: f64, z: f64) -> Vec2 {
+    Vec2 { x, z }
+}
+
+priv fn det(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.z - a.z * b.x
+}
+
+priv fn dot2(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.z * b.z
+}
+
+/// `a + b * s`
+priv fn along(a: Vec2, b: Vec2, s: f64) -> Vec2 {
+    v2(a.x + b.x * s, a.z + b.z * s)
+}
+
+priv fn unit2(a: Vec2) -> Vec2 {
+    let len = std.f64.sqrt(dot2(a, a))
+    if len > 1e-12 { v2(a.x / len, a.z / len) } else { v2(1.0, 0.0) }
+}
+
+/// Velocities on the left of `dir` through `point` are allowed.
+@derive(Copy)
+priv struct HalfPlane {
+    point: Vec2
+    dir: Vec2
+}
+
+/// How far `v` is outside; at most 0 if it is allowed.
+priv fn violation(h: HalfPlane, v: Vec2) -> f64 {
+    det(h.dir, v2(h.point.x - v.x, h.point.z - v.z))
+}
+
+/// Best velocity on the edge of plane `n` that planes `0..n` and the speed
+/// limit allow. With `farthest`, `wanted` is a direction to go as far as possible.
+priv fn solve_on_edge(planes: Vec<HalfPlane>, n: u64, limit: f64, wanted: Vec2, farthest: bool) -> Option<Vec2> {
+    let edge = planes[n]
+    let mid = dot2(edge.point, edge.dir)
+    let disc = mid * mid + limit * limit - dot2(edge.point, edge.point)
+    if disc < 0.0 {
+        return .None
+    }
+    let half = std.f64.sqrt(disc)
+    let lo = -mid - half
+    let hi = -mid + half
+    for i in 0..n {
+        let denom = det(edge.dir, planes[i].dir)
+        let numer = det(planes[i].dir, along(edge.point, planes[i].point, -1.0))
+        if denom.abs() <= ORCA_EPSILON {
+            if numer < 0.0 {
+                return .None
+            }
+            continue
+        }
+        let t = numer / denom
+        if denom >= 0.0 {
+            hi = min_f64(hi, t)
+        } else {
+            lo = max_f64(lo, t)
+        }
+        if lo > hi {
+            return .None
+        }
+    }
+    let t = if farthest {
+        if dot2(wanted, edge.dir) > 0.0 { hi } else { lo }
+    } else {
+        max_f64(lo, min_f64(hi, dot2(edge.dir, along(wanted, edge.point, -1.0))))
+    }
+    .Some(along(edge.point, edge.dir, t))
+}
+
+/// Allowed velocity closest to `wanted`, and the index of the first plane that
+/// could not be met (`planes.len()` if all are).
+priv fn solve_planes(planes: Vec<HalfPlane>, limit: f64, wanted: Vec2, farthest: bool) -> (Vec2, u64) {
+    let len = std.f64.sqrt(dot2(wanted, wanted))
+    let v = if farthest {
+        v2(wanted.x * limit, wanted.z * limit)
+    } else if len > limit {
+        v2(wanted.x / len * limit, wanted.z / len * limit)
+    } else {
+        wanted
+    }
+    for i in 0..planes.len() {
+        if violation(planes[i], v) > 0.0 {
+            let .Some(better) = solve_on_edge(planes, i, limit, wanted, farthest) else {
+                return (v, i)
+            }
+            v = better
+        }
+    }
+    (v, planes.len())
+}
+
+/// For crowds too dense to meet every plane: from plane `first` on, breaks the
+/// planes after `fixed` as little as possible, all by the same amount.
+priv fn relax_planes(planes: Vec<HalfPlane>, fixed: u64, first: u64, limit: f64, from: Vec2) -> Vec2 {
+    let v = from
+    let worst: f64 = 0.0
+    for i in first..planes.len() {
+        if violation(planes[i], v) <= worst {
+            continue
+        }
+        let sub: Vec<HalfPlane> = []
+        for j in 0..fixed {
+            sub.push(planes[j])
+        }
+        for j in fixed..i {
+            let cross = det(planes[i].dir, planes[j].dir)
+            let point = planes[i].point
+            if cross.abs() <= ORCA_EPSILON {
+                if dot2(planes[i].dir, planes[j].dir) > 0.0 {
+                    continue
+                }
+                point = v2(
+                    0.5 * (planes[i].point.x + planes[j].point.x),
+                    0.5 * (planes[i].point.z + planes[j].point.z),
+                )
+            } else {
+                let t = det(planes[j].dir, along(planes[i].point, planes[j].point, -1.0)) / cross
+                point = along(planes[i].point, planes[i].dir, t)
+            }
+            sub.push(HalfPlane { point, dir: unit2(along(planes[j].dir, planes[i].dir, -1.0)) })
+        }
+        let (better, met) = solve_planes(sub, limit, v2(-planes[i].dir.z, planes[i].dir.x), true)
+        // A miss here is rounding only: the old velocity already satisfied `sub`.
+        if met == sub.len() {
+            v = better
+        }
+        worst = violation(planes[i], v)
+    }
+    v
+}
+
+@derive(Copy)
+priv struct Body {
+    pos: Vec2
+    vel: Vec2
+    radius: f64
+    speed: f64
+    id: u64
+    /// Bodies with broken numbers stand still and are ignored by the others.
+    sound: bool
+}
+
+/// The half-plane that `other` leaves to `me`. `invert` breaks the tie of two
+/// agents in the same place with the same velocity.
+priv fn plane_for_pair(me: Body, other: Body, horizon: f64, dt: f64, invert: bool) -> HalfPlane {
+    let gap = along(other.pos, me.pos, -1.0)
+    let rel = along(me.vel, other.vel, -1.0)
+    let reach = me.radius + other.radius
+    let dist_sq = dot2(gap, gap)
+    if dist_sq > reach * reach {
+        let w = along(rel, gap, -1.0 / horizon)
+        let toward = dot2(w, gap)
+        if !(toward < 0.0 && toward * toward > reach * reach * dot2(w, w)) {
+            // Nearest way out is past one side of the other agent.
+            let leg = std.f64.sqrt(dist_sq - reach * reach)
+            let dir = if det(gap, w) > 0.0 {
+                v2((gap.x * leg - gap.z * reach) / dist_sq, (gap.x * reach + gap.z * leg) / dist_sq)
+            } else {
+                v2(-(gap.x * leg + gap.z * reach) / dist_sq, -(gap.z * leg - gap.x * reach) / dist_sq)
+            }
+            let u = along(v2(-rel.x, -rel.z), dir, dot2(rel, dir))
+            return HalfPlane { point: along(me.vel, u, 0.5), dir }
+        }
+    }
+    // Slow down so as not to arrive within the horizon; agents that overlap
+    // already have one time step to part.
+    let time = if dist_sq > reach * reach { horizon } else { dt }
+    let w = along(rel, gap, -1.0 / time)
+    let len = std.f64.sqrt(dot2(w, w))
+    let away = if len > 1e-12 {
+        v2(w.x / len, w.z / len)
+    } else if invert {
+        v2(-1.0, 0.0)
+    } else {
+        v2(1.0, 0.0)
+    }
+    HalfPlane { point: along(me.vel, away, 0.5 * (reach / time - len)), dir: v2(away.z, -away.x) }
+}
+
+/// Half-planes that keep a point out of the blocked cells for one time step.
+priv fn push_wall_planes(nav: NavMesh, at: Vec2, reach: f64, dt: f64, mut planes: Vec<HalfPlane>) {
+    let cfg = nav.config
+    let cs = cfg.cell_size
+    let col = std.f64.floor((at.x - cfg.origin_x) / cs).to_i64()
+    let row = std.f64.floor((at.z - cfg.origin_z) / cs).to_i64()
+    if !is_open_at(nav.walkable, cfg, col, row) {
+        return
+    }
+    for dr in -WALL_WINDOW..=WALL_WINDOW {
+        for dc in -WALL_WINDOW..=WALL_WINDOW {
+            if (dc == 0 && dr == 0) || is_open_at(nav.walkable, cfg, col + dc, row + dr) {
+                continue
+            }
+            // A corner between two blocked cells is not exposed: the flat side
+            // of the nearer cell covers it.
+            let back_c: i64 = if dc > 0 { -1 } else if dc < 0 { 1 } else { 0 }
+            let back_r: i64 = if dr > 0 { -1 } else if dr < 0 { 1 } else { 0 }
+            if (back_c != 0 && !is_open_at(nav.walkable, cfg, col + dc + back_c, row + dr))
+                || (back_r != 0 && !is_open_at(nav.walkable, cfg, col + dc, row + dr + back_r))
+            {
+                continue
+            }
+            let x0 = cfg.origin_x + (col + dc).to_f64() * cs
+            let z0 = cfg.origin_z + (row + dr).to_f64() * cs
+            let near = v2(
+                max_f64(x0, min_f64(at.x, x0 + cs)),
+                max_f64(z0, min_f64(at.z, z0 + cs)),
+            )
+            let out = along(at, near, -1.0)
+            let gap = std.f64.sqrt(dot2(out, out))
+            if gap >= reach {
+                continue
+            }
+            let n = if gap > 1e-9 { unit2(out) } else { unit2(v2(back_c.to_f64(), back_r.to_f64())) }
+            planes.push(HalfPlane { point: v2(-n.x * gap / dt, -n.z * gap / dt), dir: v2(n.z, -n.x) })
+        }
+    }
+}
+
+/// Moves a point through the open cells and slides along what is in the way.
+/// It cannot pass a blocked cell at any speed. A point that starts inside a
+/// blocked cell can leave that cell.
+priv fn sweep_point(nav: NavMesh, from: Vec2, dx: f64, dz: f64) -> Vec2 {
+    let cfg = nav.config
+    let cs = cfg.cell_size
+    let at = from
+    let left = v2(dx, dz)
+    // Each hit removes one axis, so two hits end every move.
+    for _ in 0u64..3 {
+        if left.x == 0.0 && left.z == 0.0 {
+            break
+        }
+        let hit = trace_cells(cfg, at.x, at.z, at.x + left.x, at.z + left.z) { c, r =>
+            is_open_at(nav.walkable, cfg, c, r)
+        }
+        let .Some(h) = hit else {
+            at = along(at, left, 1.0)
+            break
+        }
+        // Stay a hair inside the last open cell, whatever the rounding.
+        let inset = cs * 1e-6
+        let x0 = cfg.origin_x + h.col.to_f64() * cs
+        let z0 = cfg.origin_z + h.row.to_f64() * cs
+        at = v2(
+            max_f64(x0 + inset, min_f64(at.x + left.x * h.t, x0 + cs - inset)),
+            max_f64(z0 + inset, min_f64(at.z + left.z * h.t, z0 + cs - inset)),
+        )
+        left = if h.along_x { v2(0.0, left.z * (1.0 - h.t)) } else { v2(left.x * (1.0 - h.t), 0.0) }
+    }
+    at
+}
+
+/// Agents sorted into square bins, for neighbour queries.
+priv struct CrowdBins {
+    size: f64
+    /// Body indices, bin by bin, ascending inside a bin.
+    order: Vec<u64>
+    /// Bin to its first position in `order`.
+    first: Map<(i64, i64), u64>
+    keys: Vec<(i64, i64)>
+}
+
+priv fn bin_of(size: f64, p: Vec2) -> (i64, i64) {
+    (bin_along(p.x / size), bin_along(p.z / size))
+}
+
+/// Bodies further out than `MAX_BIN` share the outermost bin, so that neighbouring bins always exist.
+priv fn bin_along(at: f64) -> i64 {
+    std.f64.floor(std.f64.clamp(at, -MAX_BIN, MAX_BIN)).to_i64()
+}
+
+priv fn compare_binned(ka: (i64, i64), a: u64, kb: (i64, i64), b: u64) -> Ordering {
+    let (ac, ar) = ka
+    let (bc, br) = kb
+    if ac != bc {
+        return ac.cmp(bc)
+    }
+    if ar != br {
+        return ar.cmp(br)
+    }
+    a.cmp(b)
+}
+
+priv fn build_bins(bodies: Vec<Body>, size: f64) -> CrowdBins {
+    let keys: Vec<(i64, i64)> = Vec.with_capacity(bodies.len())
+    let order: Vec<u64> = Vec.with_capacity(bodies.len())
+    for i in 0..bodies.len() {
+        keys.push(bin_of(size, bodies[i].pos))
+        if bodies[i].sound {
+            order.push(i)
+        }
+    }
+    order.sort_by { a, b => compare_binned(keys[a], a, keys[b], b) }
+    let first: Map<(i64, i64), u64> = Map.new()
+    for k in 0..order.len() {
+        if k == 0 || keys[order[k]] != keys[order[k - 1]] {
+            first.insert(keys[order[k]], k)
+        }
+    }
+    CrowdBins { size, order, first, keys }
+}
+
+@derive(Copy)
+priv struct Neighbour {
+    dist_sq: f64
+    index: u64
+}
+
+/// Up to `ORCA_NEIGHBOURS` nearest bodies within `range`, nearest first. Looks at
+/// rings of bins from the inside out and stops as soon as no nearer one can come.
+priv fn nearest_bodies(bins: CrowdBins, bodies: Vec<Body>, me: u64, range: f64) -> Vec<Neighbour> {
+    let found: Vec<Neighbour> = []
+    let (bc, br) = bins.keys[me]
+    let rings = std.f64.ceil(range / bins.size).to_i64()
+    for ring in 0i64..=rings {
+        let limit = if found.len() >= ORCA_NEIGHBOURS { found[found.len() - 1].dist_sq } else { range * range }
+        let inner = (ring - 1).to_f64() * bins.size
+        if ring > 0 && inner * inner > limit {
+            break
+        }
+        for dr in -ring..=ring {
+            let edge = dr == -ring || dr == ring
+            let dc = -ring
+            while dc <= ring {
+                if bins.first.lookup((bc + dc, br + dr)) is .Some(start) {
+                    let k = start
+                    while k < bins.order.len() && bins.keys[bins.order[k]] == (bc + dc, br + dr) {
+                        let j = bins.order[k]
+                        k += 1
+                        let d = along(bodies[j].pos, bodies[me].pos, -1.0)
+                        let dist_sq = dot2(d, d)
+                        if j != me && dist_sq < range * range {
+                            keep_nearest(mut found, Neighbour { dist_sq, index: j })
+                        }
+                    }
+                }
+                dc += if edge || ring == 0 { 1 } else { 2 * ring }
+            }
+        }
+    }
+    found
+}
+
+priv fn keep_nearest(mut found: Vec<Neighbour>, n: Neighbour) {
+    if found.len() >= ORCA_NEIGHBOURS {
+        if n.dist_sq >= found[found.len() - 1].dist_sq {
+            return
+        }
+        found.truncate(ORCA_NEIGHBOURS - 1)
+    }
+    found.push(n)
+    let i = found.len() - 1
+    while i > 0
+        && (found[i].dist_sq < found[i - 1].dist_sq
+            || (found[i].dist_sq == found[i - 1].dist_sq && found[i].index < found[i - 1].index))
+    {
+        found.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Moves on to the next waypoint as soon as the agent can walk straight to it,
+/// or once the current one is as good as reached.
+priv fn advance_waypoint(nav: NavMesh, mut agent: CrowdAgent, radius: f64) {
+    let near = max_f64(nav.config.cell_size * 0.6, radius * 2.0)
+    let reached = max_f64(nav.config.cell_size * 0.15, radius * 0.25)
+    while agent.waypoint_idx < agent.path.len() && agent.waypoint_idx + 1 < agent.path.len() {
+        let d = agent.position.distance_xz(agent.path[agent.waypoint_idx])
+        let clear = d <= near && is_segment_walkable(nav, agent.position, agent.path[agent.waypoint_idx + 1])
+        if !(d <= reached || clear) {
+            break
+        }
+        agent.waypoint_idx += 1
+    }
+}
+
+/// Velocity that would bring the agent straight to its current target.
+priv fn wanted_velocity(agent: CrowdAgent, speed: f64, dt: f64) -> Vec2 {
+    let target = if agent.waypoint_idx < agent.path.len() {
+        agent.path[agent.waypoint_idx]
+    } else {
+        agent.goal
+    }
+    let to = v2(target.x - agent.position.x, target.z - agent.position.z)
+    let dist = std.f64.sqrt(dot2(to, to))
+    if !dist.is_finite() || dist <= 1e-6 {
+        return v2(0.0, 0.0)
+    }
+    let s = min_f64(speed, dist / dt) / dist
+    v2(to.x * s, to.z * s)
+}
+
+/// Advances crowd agents along their paths by `dt` seconds.
+///
+/// Agents avoid one another with ORCA and never enter a blocked cell, however
+/// long the step or high the speed. Off-mesh links are not traversed: an agent
+/// stops at the entrance until its position is set by the caller.
+pub fn step_crowd(nav: NavMesh, mut agents: Vec<CrowdAgent>, dt: f64) -> Vec<CrowdAgent> {
+    if !dt.is_finite() || dt <= 0.0 || agents.is_empty() {
+        return agents.clone()
+    }
+    let parts = std.f64.ceil(dt / CROWD_MAX_SUBSTEP).to_u64()
+    if parts > CROWD_MAX_SUBSTEPS {
+        parts = CROWD_MAX_SUBSTEPS
+    } else if parts == 0 {
+        parts = 1
+    }
+    for _ in 0..parts {
+        step_crowd_once(nav, mut agents, dt / parts.to_f64())
+    }
+    agents.clone()
+}
+
+priv fn step_crowd_once(nav: NavMesh, mut agents: Vec<CrowdAgent>, dt: f64) {
+    let n = agents.len()
+    let bodies: Vec<Body> = Vec.with_capacity(n)
+    let top_speed: f64 = 0.0
+    let top_radius: f64 = 0.0
+    for i in 0..n {
+        let a = agents[i]
+        let radius = or_default(a.radius, 0.05, CROWD_MAX_RADIUS, if a.radius > CROWD_MAX_RADIUS { CROWD_MAX_RADIUS } else { 0.05 })
+        let speed = if a.max_speed > 0.0 { min_f64(a.max_speed, CROWD_MAX_SPEED) } else { 0.0 }
+        let vel = v2(a.velocity.x, a.velocity.z)
+        let fast = dot2(vel, vel)
+        if !fast.is_finite() {
+            vel = v2(0.0, 0.0)
+        } else if fast > CROWD_MAX_SPEED * CROWD_MAX_SPEED {
+            let s = CROWD_MAX_SPEED / std.f64.sqrt(fast)
+            vel = v2(vel.x * s, vel.z * s)
+        }
+        top_speed = max_f64(top_speed, max_f64(speed, std.f64.sqrt(dot2(vel, vel))))
+        top_radius = max_f64(top_radius, radius)
+        bodies.push(Body {
+            pos: v2(a.position.x, a.position.z),
+            vel,
+            radius,
+            speed,
+            id: a.entity_id,
+            sound: a.position.is_finite(),
+        })
+    }
+    let horizon = max_f64(ORCA_HORIZON, dt)
+    let widest = 2.0 * top_radius + 2.0 * top_speed * horizon
+    let bins = build_bins(bodies, max_f64(widest / 3.0, 0.25))
+
+    let chosen: Vec<Vec2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let me = bodies[i]
+        if !me.sound {
+            chosen.push(v2(0.0, 0.0))
+            continue
+        }
+        advance_waypoint(nav, mut agents[i], me.radius)
+        let wanted = wanted_velocity(agents[i], me.speed, dt)
+        let planes: Vec<HalfPlane> = []
+        push_wall_planes(nav, me.pos, me.speed * dt, dt, mut planes)
+        let fixed = planes.len()
+        let range = me.radius + top_radius + (me.speed + top_speed) * horizon
+        for nb in nearest_bodies(bins, bodies, i, range) {
+            let other = bodies[nb.index]
+            let invert = me.id < other.id || (me.id == other.id && i < nb.index)
+            planes.push(plane_for_pair(me, other, horizon, dt, invert))
+        }
+        if planes.len() > fixed {
+            // Agents that meet exactly head-on would brake for each other for
+            // ever. A slight turn to the same side for all lets them pass.
+            wanted = v2(wanted.x - wanted.z * 0.05, wanted.z + wanted.x * 0.05)
+        }
+        let (v, met) = solve_planes(planes, me.speed, wanted, false)
+        chosen.push(if met < planes.len() { relax_planes(planes, fixed, met, me.speed, v) } else { v })
+    }
+
+    for i in 0..n {
+        if !bodies[i].sound {
+            agents[i].velocity = Vec3a.ZERO
+            continue
+        }
+        let from = bodies[i].pos
+        let at = sweep_point(nav, from, chosen[i].x * dt, chosen[i].z * dt)
+        agents[i].position = Vec3a { x: at.x, y: agents[i].position.y, z: at.z }
+        agents[i].velocity = Vec3a { x: (at.x - from.x) / dt, y: 0.0, z: (at.z - from.z) / dt }
+        advance_waypoint(nav, mut agents[i], bodies[i].radius)
+    }
+}

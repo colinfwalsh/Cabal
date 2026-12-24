@@ -1,0 +1,330 @@
+namespace cabal_runtime
+
+// The `ai.*` methods: navigation, crowds, behavior trees, blackboards and the event graph.
+
+@derive(Eq, std.Json)
+pub struct AttachTreeResult {
+    pub ok: bool
+    pub entity_u64: u64
+    pub tree_name: str
+}
+
+/// Why a behavior tree can't run, in one sentence.
+priv fn tree_problem(e: cabal_ai.BtValidationError) -> str {
+    match e {
+        .EmptyTree => "the tree has no nodes",
+        .TooManyNodes { count, max } => "the tree has ${count} nodes; at most ${max} are allowed",
+        .DuplicateNodeId { node_id, name } => "node id ${node_id} (${name}) is used twice",
+        .MissingRoot { root } => "root ${root} is not one of the nodes",
+        .MissingChild { node_id, name, child } => "node ${node_id} (${name}) has child ${child}, which doesn't exist",
+        .Cycle { node_id, name, child } => "node ${node_id} (${name}) has child ${child}, which is itself or one of its ancestors",
+        .SharedChild { node_id, name, first_parent, second_parent } => "node ${node_id} (${name}) is a child of both ${first_parent} and ${second_parent}; give each its own copy",
+        .TooDeep { node_id, name, depth, max } => "node ${node_id} (${name}) is ${depth} levels deep; at most ${max} are allowed",
+        .InvalidParameter { node_id, name, detail } => "node ${node_id} (${name}): ${detail}",
+    }
+}
+
+priv fn nav_problem(e: cabal_ai.NavError) -> str {
+    match e {
+        .InvalidConfig { detail } => detail.clone(),
+        .GridTooLarge { cols, rows, max_cells } => "${cols} by ${rows} cells; at most ${max_cells} are allowed",
+        .TooManyObstacles { count, max } => "${count} obstacles; at most ${max} are allowed",
+        .InvalidObstacle { index, detail } => "obstacles[${index}]: ${detail}",
+        .TooManyLinks { count, max } => "${count} links; at most ${max} are allowed",
+        .InvalidLink { index, detail } => "links[${index}]: ${detail}",
+        .TooManyClearanceEntries { max } => "obstacles cover too many cells between them (more than ${max}); use larger cells or fewer obstacles",
+    }
+}
+
+priv fn tree_index(engine: Engine, name: str) -> Option<u64> {
+    for i in 0u64..engine.trees.len() {
+        if engine.trees[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds a behavior tree, or replaces the one with its name. A replaced tree starts over on every
+/// entity that runs it.
+fn put_tree(mut engine: Engine, move tree: cabal_ai.BehaviorTree) fails { jsonrpc.RpcError } {
+    if tree.name.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("invalid_behavior_tree: the tree needs a name")
+    }
+    if (try cabal_ai.validate_tree(tree)) is .Err(why) {
+        fail jsonrpc.RpcError.invalid_params("invalid_behavior_tree: ${tree.name}: ${tree_problem(why)}")
+    }
+    for node in tree.nodes {
+        if node.kind is .Action { name, arg_json } {
+            // Any other name is an action of the host game, which finds it in the event log.
+            if !is_game_action(name) {
+                continue
+            }
+            let .Some(action) = tree_action(name, arg_json) else {
+                fail jsonrpc.RpcError.invalid_params("invalid_behavior_tree: ${tree.name}: node ${node.id}: arg_json doesn't fit the action ${name}")
+            }
+            if action_problem(action) is .Some(problem) {
+                fail jsonrpc.RpcError.invalid_params("invalid_behavior_tree: ${tree.name}: node ${node.id}: ${problem}")
+            }
+        }
+    }
+    match tree_index(engine, tree.name) {
+        .Some(at) => {
+            let _ = cabal_ai.forget_tree(mut engine.bt_runtime, tree.name)
+            engine.trees[at] = tree
+        },
+        .None => {
+            if engine.trees.len() >= GAME_MAX_TREES {
+                fail limit_exceeded("behavior trees", GAME_MAX_TREES)
+            }
+            engine.trees.push(tree)
+        },
+    }
+}
+
+/// Bakes the walkable grid and remembers the request, so that a saved game can bake it again.
+fn bake_nav(mut engine: Engine, params: AiBakeNavMeshParams) -> AiBakeNavMeshResult fails { jsonrpc.RpcError } {
+    let obstacles: Vec<cabal_ai.ObstacleAabb> = match params.obstacles {
+        .Some(given) => given.clone(),
+        .None => extract_nav_obstacles(engine),
+    }
+    let links: Vec<cabal_ai.OffMeshLink> = params.links.clone() ?? []
+    let obstacle_count = obstacles.len()
+    let nav = try {
+        cabal_ai.bake_navmesh_checked(params.config, obstacles, links)?
+    } catch {
+        e => fail jsonrpc.RpcError.invalid_params("invalid_navmesh: ${nav_problem(e)}"),
+    }
+    let walkable_cells: u64 = 0
+    for open in nav.walkable {
+        if open {
+            walkable_cells += 1
+        }
+    }
+    let result = AiBakeNavMeshResult {
+        ok: true
+        cols: nav.config.cols
+        rows: nav.config.rows
+        walkable_cells
+        blocked_cells: nav.walkable.len() - walkable_cells
+        obstacle_count
+        edge_count: nav.edges.len()
+    }
+    // The obstacles are part of what was baked: the world may have changed by the time it is loaded.
+    engine.game.nav_request = std.json.encode(AiBakeNavMeshParams {
+        config: params.config
+        obstacles: .Some(obstacles)
+        links: .Some(links)
+    })
+    engine.navmesh = .Some(nav)
+    result
+}
+
+priv fn no_navmesh() -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(-32030i32, "navmesh_not_baked: call ai.bake_navmesh first")
+}
+
+priv fn no_tree(engine: Engine, name: str) -> jsonrpc.RpcError {
+    let names: Vec<str> = []
+    for t in engine.trees {
+        names.push(t.name.clone())
+    }
+    let near = closest_name(name, names)
+    let hint = if near.is_empty() { "" } else { "; did you mean ${near}?" }
+    jsonrpc.RpcError.new(-32031i32, "behavior_tree_not_found: ${name}${hint}")
+}
+
+priv fn finite_place(v: cabal_ai.Vec3a, what: str) fails { jsonrpc.RpcError } {
+    if !finite3(v) {
+        fail jsonrpc.RpcError.invalid_params("${what} must be finite")
+    }
+}
+
+priv fn add_crowd_agent(mut engine: Engine, p: AiAddCrowdAgentParams) -> AiAddCrowdAgentResult fails { jsonrpc.RpcError } {
+    finite_place(p.position, "position")?
+    finite_place(p.goal, "goal")?
+    // Without a navmesh the agent walks straight to its goal.
+    let path_found = false
+    let path: Vec<cabal_ai.Vec3a> = [p.goal]
+    if engine.navmesh is .Some(nav) {
+        let found = cabal_ai.find_path(nav, p.position, p.goal)
+        path_found = found.found
+        path = found.waypoints
+    }
+    let agent = cabal_ai.CrowdAgent {
+        entity_id: p.entity_id
+        position: p.position
+        velocity: cabal_ai.Vec3a.ZERO
+        goal: p.goal
+        max_speed: p.max_speed
+        radius: p.radius
+        path
+        waypoint_idx: 0
+    }
+    let known: Option<u64> = for i in 0u64..engine.crowd.len() {
+        if engine.crowd[i].entity_id == p.entity_id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    match known {
+        .Some(i) => {
+            engine.crowd[i] = agent.clone()
+        },
+        .None => {
+            if engine.crowd.len() >= cabal_ai.CROWD_MAX_AGENTS {
+                fail limit_exceeded("crowd agents", cabal_ai.CROWD_MAX_AGENTS)
+            }
+            engine.crowd.push(agent.clone())
+        },
+    }
+    AiAddCrowdAgentResult { ok: true, agent, path_found, crowd_count: engine.crowd.len() }
+}
+
+priv fn set_board_value(mut engine: Engine, p: AiSetBbParams) -> AiSetBbResult fails { jsonrpc.RpcError } {
+    let value: cabal_ai.BbValue = if p.num_val is .Some(v) {
+        .Num { v }
+    } else if p.bool_val is .Some(v) {
+        .Bool { v }
+    } else if p.text_val is .Some(v) {
+        .Text { v: v.clone() }
+    } else {
+        fail jsonrpc.RpcError.invalid_params("ai.set_bb needs one of num_val, bool_val or text_val")
+    }
+    let len: u64 = 0
+    match p.entity_id {
+        .Some(raw) => {
+            let id = living_entity(engine, raw)?
+            let board = board_of(mut engine, id)
+            board.set_value(p.key, value)
+            len = board.len()
+            let _ = engine.game.boards.insert(raw, move board)
+        },
+        .None => {
+            engine.blackboard.set_value(p.key, value)
+            len = engine.blackboard.len()
+        },
+    }
+    AiSetBbResult { ok: true, key: p.key.clone(), blackboard_len: len }
+}
+
+priv fn add_event_rule(mut engine: Engine, move rule: cabal_ai.EventRule) -> AiAddEventRuleResult fails { jsonrpc.RpcError } {
+    if rule.id.is_empty() || rule.trigger_topic.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("an event rule needs an id and a trigger_topic")
+    }
+    let rule_id = rule.id.clone()
+    let known: Option<u64> = for i in 0u64..engine.event_graph.rules.len() {
+        if engine.event_graph.rules[i].id == rule_id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    match known {
+        .Some(i) => {
+            engine.event_graph.rules[i] = rule
+        },
+        .None => {
+            if engine.event_graph.rules.len() >= GAME_MAX_RULES {
+                fail limit_exceeded("event rules", GAME_MAX_RULES)
+            }
+            engine.event_graph.rules.push(rule)
+        },
+    }
+    AiAddEventRuleResult { ok: true, rule_id, rule_count: engine.event_graph.rules.len() }
+}
+
+fn dispatch_ai(mut engine: Engine, method: str, params: Option<str>) -> str fails { jsonrpc.RpcError } {
+    match method {
+        "ai.bake_navmesh" => {
+            let p = decode_req_params<AiBakeNavMeshParams>(params)?
+            std.json.encode(bake_nav(mut engine, p)?)
+        },
+        "ai.find_path" => {
+            let p = decode_req_params<AiFindPathParams>(params)?
+            finite_place(p.start, "start")?
+            finite_place(p.goal, "goal")?
+            let .Some(nav) = engine.navmesh else {
+                fail no_navmesh()
+            }
+            std.json.encode(cabal_ai.find_path(nav, p.start, p.goal))
+        },
+        "ai.add_crowd_agent" => {
+            let p = decode_req_params<AiAddCrowdAgentParams>(params)?
+            std.json.encode(add_crowd_agent(mut engine, p)?)
+        },
+        "ai.step_crowd" => {
+            let p = decode_opt_params<AiStepCrowdParams>(params, AiStepCrowdParams {})?
+            if engine.navmesh is .None {
+                fail no_navmesh()
+            }
+            let dt = p.dt ?? engine.fixed_dt
+            run_crowd(mut engine, dt)
+            std.json.encode(AiStepCrowdResult { count: engine.crowd.len(), agents: engine.crowd.clone() })
+        },
+        "ai.register_bt" => {
+            let p = decode_req_params<AiRegisterBtParams>(params)?
+            let name = p.tree.name.clone()
+            put_tree(mut engine, move p.tree)?
+            std.json.encode(AiRegisterBtResult { ok: true, name, tree_count: engine.trees.len() })
+        },
+        "ai.attach_bt" => {
+            let p = decode_req_params<AiAttachBtParams>(params)?
+            let id = living_entity(engine, p.entity_id)?
+            if tree_index(engine, p.tree_name) is .None {
+                fail no_tree(engine, p.tree_name)
+            }
+            try {
+                cabal_core.set_data(mut engine.world, id, TREE_DATA_KEY, std.json.Value.Str { value: p.tree_name.clone() })?
+            } catch {
+                e => fail core_err_to_rpc(e),
+            }
+            let _ = cabal_ai.forget_tree_instance(mut engine.bt_runtime, p.tree_name, "${p.entity_id}")
+            std.json.encode(AttachTreeResult { ok: true, entity_u64: p.entity_id, tree_name: p.tree_name })
+        },
+        "ai.detach_bt" => {
+            let p = decode_req_params<AiDetachBtParams>(params)?
+            let id = living_entity(engine, p.entity_id)?
+            let name = ""
+            if cabal_core.get_data(engine.world, id, TREE_DATA_KEY) is .Some(v) {
+                name = v.as_str() ?? ""
+            }
+            let _ = try cabal_core.remove_data(mut engine.world, id, TREE_DATA_KEY)
+            let _ = cabal_ai.forget_tree_instance(mut engine.bt_runtime, name, "${p.entity_id}")
+            std.json.encode(AttachTreeResult { ok: !name.is_empty(), entity_u64: p.entity_id, tree_name: name })
+        },
+        "ai.set_bb" => {
+            let p = decode_req_params<AiSetBbParams>(params)?
+            std.json.encode(set_board_value(mut engine, p)?)
+        },
+        "ai.get_bb" => {
+            let p = decode_req_params<AiGetBbParams>(params)?
+            let value: Option<cabal_ai.BbValue> = match p.entity_id {
+                .Some(raw) => {
+                    let id = living_entity(engine, raw)?
+                    board_of(mut engine, id).get_value(p.key)
+                },
+                .None => engine.blackboard.get_value(p.key),
+            }
+            std.json.encode(AiGetBbResult { key: p.key, found: value.is_some(), value })
+        },
+        "ai.tick_bt" => {
+            let p = decode_req_params<AiTickBtParams>(params)?
+            let .Some(at) = tree_index(engine, p.tree_name) else {
+                fail no_tree(engine, p.tree_name)
+            }
+            std.json.encode(cabal_ai.tick_tree(engine.trees[at], mut engine.bt_runtime, mut engine.blackboard))
+        },
+        "ai.add_event_rule" => {
+            let p = decode_req_params<AiAddEventRuleParams>(params)?
+            std.json.encode(add_event_rule(mut engine, move p.rule)?)
+        },
+        "ai.eval_event" => {
+            let p = decode_req_params<AiEvalEventParams>(params)?
+            let actions = cabal_ai.evaluate_event(engine.event_graph, p.topic, mut engine.blackboard)
+            std.json.encode(AiEvalEventResult { topic: p.topic, count: actions.len(), triggered_actions: actions })
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}

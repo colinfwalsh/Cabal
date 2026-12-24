@@ -48,6 +48,11 @@ pub struct ScopeMembrane {
     pub watch_set: Vec<ScopeRegion> = []
     pub capabilities: Vec<str> = []
     pub throughput_rate: u64 = 100
+    /// Latest tick at which the agent claimed, renewed, or sent a heartbeat.
+    pub last_seen_tick: u64 = 0
+    /// TTL reused for leases granted implicitly (work hand-offs, `enqueue_work`).
+    /// `.None` means such leases never expire.
+    pub lease_ttl_ticks: Option<u64> = .None
 }
 
 /// Receipt proving an exclusive write lease granted at a given epoch.
@@ -55,8 +60,177 @@ pub struct ScopeMembrane {
 pub struct LeaseReceipt {
     pub agent: str
     pub scope: ScopeRegion
+    /// Epoch of the grant. This is the fencing token for `check_write_fenced`,
+    /// `renew_lease`, and any store that must refuse a stale holder.
     pub epoch: u64
+    /// First tick at which the lease is no longer active; `.None` never expires.
+    pub expires_tick: Option<u64> = .None
 }
+
+/// World-space axis-aligned box, half-open like `ScopeRegion.SpatialBox`.
+@derive(Copy, Eq, std.Json)
+pub struct WorldBox {
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+}
+
+/// Half-open simulation tick interval `[start, end)`.
+@derive(Copy, Eq, std.Json)
+pub struct TickRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// What a lease or a write touches once the world is taken into account.
+///
+/// `scope` is the *claim*. Every other field is a *fact* the caller resolved
+/// from the live world: Loom has no scene graph, so without these facts an
+/// `EntitySubtree` and the `SpatialBox` it stands in look unrelated. Two
+/// footprints overlap when the claim of one touches the claim or the facts of
+/// the other, so two different entities whose boxes merely overlap do not
+/// conflict, while a `SpatialBox` lease does conflict with an entity inside it.
+///
+/// Compute the facts at the moment of the call and set `resolved = true`
+/// (`entity_footprint` and `spatial_footprint` do). A footprint with
+/// `resolved = false` is compared conservatively against the facts stored with
+/// existing leases, which may be stale.
+@derive(Eq, std.Json)
+pub struct LeaseFootprint {
+    pub scope: ScopeRegion
+    /// `true` when the facts below describe the current world completely.
+    pub resolved: bool = false
+    /// Every entity the write changes: target and descendants, or for a
+    /// `SpatialBox` claim every entity whose bounds intersect the box.
+    pub entity_ids: Vec<u64> = []
+    /// Strict ancestors of all `entity_ids`.
+    pub ancestor_ids: Vec<u64> = []
+    /// World bounds of the entities. For a move, both the old and new bounds.
+    pub bounds: Vec<WorldBox> = []
+    /// Asset or namespace paths that hold the target.
+    pub paths: Vec<str> = []
+    /// Subsystems whose state the write changes.
+    pub subsystems: Vec<str> = []
+    /// Component facet; empty means every component.
+    pub components: Vec<str> = []
+    /// Time facet; `.None` means every tick.
+    pub ticks: Option<TickRange> = .None
+}
+
+/// An active lease: who holds what, under which fencing token, until when.
+@derive(Eq, std.Json)
+pub struct LeaseRecord {
+    pub agent: str
+    pub footprint: LeaseFootprint
+    /// Epoch of the grant, unique per grant and never reused.
+    pub fence: u64
+    pub granted_tick: u64 = 0
+    pub expires_tick: Option<u64> = .None
+}
+
+/// A `WorkItem` that lost its owner (unregistered agent or expired lease) and
+/// waits for the next bidder.
+@derive(Eq, std.Json)
+pub struct UnassignedWork {
+    pub item: WorkItem
+    pub footprint: LeaseFootprint
+    pub previous_agent: str
+    pub since_tick: u64 = 0
+}
+
+/// Why `check_write` allowed a write.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WriteBasis {
+    /// Covered by an active lease of the writing agent.
+    OwnLease
+    /// Registered agent, and no active lease overlaps the target.
+    Unclaimed
+    /// Anonymous caller, and no active lease overlaps the target.
+    Anonymous
+}
+
+/// Proof that a write was authorised, with the fencing token when leased.
+@derive(Eq, std.Json)
+pub struct WriteGrant {
+    pub agent: str
+    pub basis: WriteBasis
+    pub fence: Option<u64> = .None
+}
+
+/// Typed reason why `check_write` or `check_write_fenced` refused a write.
+@derive(Eq, std.Json)
+pub enum WriteDenied {
+    /// The caller named an agent that is not registered.
+    UnknownAgent { agent: str }
+    /// Another agent holds an active lease that overlaps the target.
+    LeaseHeld {
+        holder: str
+        lease: ScopeRegion
+        requested: ScopeRegion
+        fence: u64
+        expires_tick: Option<u64>
+    }
+    /// The presented token belongs to a lease that expired, was released, or
+    /// was handed to someone else. Re-read the world and claim again.
+    StaleFence { agent: str, presented: u64 }
+    /// The token is current but its lease does not cover the target.
+    OutsideLease { agent: str, lease: ScopeRegion, requested: ScopeRegion }
+    /// The footprint is malformed (non-finite box, path above the root, ...).
+    InvalidFootprint { detail: str }
+}
+
+/// Typed failures of `renew_lease` and `heartbeat`.
+@derive(Eq, std.Json)
+pub enum LeaseRenewError {
+    UnknownAgent { agent: str }
+    /// Not held: never claimed, released, expired, or handed off.
+    NotHeld { agent: str, scope: ScopeRegion }
+    StaleFence { agent: str, presented: u64, current: u64 }
+    InvalidTtl { ttl_ticks: u64, max_ticks: u64 }
+}
+
+/// Result of `heartbeat`.
+@derive(Eq, std.Json)
+pub struct HeartbeatReceipt {
+    pub agent: str
+    pub tick: u64
+    /// Leases extended by this heartbeat.
+    pub renewed: u64
+    /// Regions of this agent that had already expired and must be re-claimed.
+    pub lost: Vec<ScopeRegion> = []
+}
+
+// Limits. Numbers that arrive over JSON-RPC are checked against these; each is
+// far above legitimate use and low enough that no counter can overflow.
+
+/// Registered agents per mesh.
+pub const LOOM_MAX_AGENTS: u64 = 4096
+/// Bytes in an agent name.
+pub const LOOM_MAX_AGENT_NAME_BYTES: u64 = 256
+/// Active leases per agent.
+pub const LOOM_MAX_LEASES_PER_AGENT: u64 = 1024
+/// Watch regions per agent; further `add_watch` calls are ignored.
+pub const LOOM_MAX_WATCHES_PER_AGENT: u64 = 2048
+/// Longest lease TTL in ticks (about 19 days at 60 Hz).
+pub const LOOM_MAX_LEASE_TTL_TICKS: u64 = 100_000_000
+/// Pending envelopes per inbox; the oldest is dropped and counted.
+pub const LOOM_MAX_INBOX_MESSAGES: u64 = 512
+/// Pending `ConflictPulse` envelopes per inbox, so that repeated conflicts
+/// cannot evict hand-offs and directives.
+pub const LOOM_MAX_INBOX_CONFLICTS: u64 = 32
+/// Stored `BoundaryCapsule`s per mesh; the oldest is pruned and counted.
+pub const LOOM_MAX_CAPSULES: u64 = 1024
+/// Highest capsule version a producer may start from.
+pub const LOOM_MAX_INITIAL_CAPSULE_VERSION: u64 = 1_000_000_000
+/// Weight of one `WorkItem`.
+pub const LOOM_MAX_ITEM_WEIGHT: u64 = 1_000_000_000_000
+/// Queued `WorkItem`s per agent.
+pub const LOOM_MAX_ITEMS_PER_AGENT: u64 = 2048
+/// Throughput rate; larger values are clamped.
+pub const LOOM_MAX_THROUGHPUT_RATE: u64 = 1_000_000_000
 
 /// Typed envelope category in the Cabal Loom protocol.
 @derive(Copy, Eq, std.Json)
@@ -125,6 +299,7 @@ pub struct ConflictDetail {
     pub requested: ScopeRegion
     pub conflicting_lease: ScopeRegion
     pub remediation: str
+    pub expires_tick: Option<u64> = .None
 }
 
 /// Structured payload carried by `MessageKind.LeaseEvent` envelopes.
@@ -163,6 +338,8 @@ pub enum LoomError {
 pub struct AgentInbox {
     pub agent: str
     pub messages: Vec<Envelope> = []
+    /// Envelopes dropped from this inbox because it was full.
+    pub dropped: u64 = 0
 }
 
 /// Per-agent unclaimed work frontier.
@@ -196,6 +373,11 @@ pub struct LoomSnapshot {
     pub frontiers: Vec<AgentFrontier>
     pub capsules: Vec<BoundaryCapsule>
     pub pressures: Vec<AgentPressureSummary>
+    pub leases: Vec<LeaseRecord> = []
+    pub unassigned: Vec<UnassignedWork> = []
+    pub dropped_messages: u64 = 0
+    pub pruned_capsules: u64 = 0
+    pub clock_tick: u64 = 0
 }
 
 /// Central Cabal Loom coordination mesh holding membranes, leases, inboxes,
@@ -210,6 +392,17 @@ pub struct LoomMesh {
     pub inboxes: Vec<AgentInbox> = []
     pub capsules: Vec<BoundaryCapsule> = []
     pub frontiers: Vec<AgentFrontier> = []
+    /// One record per region in the membranes' `own_set`s.
+    pub leases: Vec<LeaseRecord> = []
+    /// Work whose owner left or whose lease expired; the next bidder gets it.
+    pub unassigned: Vec<UnassignedWork> = []
+    /// Highest tick seen by any call that takes `now_tick`. Never goes back, so
+    /// an expired lease cannot be revived by a caller with an old tick.
+    pub clock_tick: u64 = 0
+    /// Envelopes dropped from full inboxes, across all agents.
+    pub dropped_messages: u64 = 0
+    /// Capsules removed by the `LOOM_MAX_CAPSULES` limit or by unregistering.
+    pub pruned_capsules: u64 = 0
 }
 
 /// Construct an empty `LoomMesh` at epoch 1.

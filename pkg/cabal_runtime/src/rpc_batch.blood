@@ -1,0 +1,201 @@
+namespace cabal_runtime
+
+// `tx.batch`: several calls that all happen or none do. A caller that has to send twenty edits one
+// by one can be left with half a level when the twelfth is refused.
+
+pub const BATCH_MAX_CALLS: u64 = 1_000
+
+@derive(Eq, std.Json)
+pub struct BatchCall {
+    pub method: str
+    pub params: std.json.Value = std.json.Value.Null
+}
+
+@derive(Eq, std.Json)
+pub struct BatchParams {
+    pub calls: Vec<BatchCall>
+    pub agent: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct BatchResult {
+    pub ok: bool
+    /// One per call, in order.
+    pub results: Vec<std.json.Value>
+    pub tick: u64
+    pub world_hash: str
+}
+
+/// What the error's `data` says about the call that stopped a batch.
+@derive(Eq, std.Json)
+pub struct BatchFailure {
+    pub failed_call: u64
+    pub method: str
+    pub code: i32
+    pub message: str
+    pub data: std.json.Value = std.json.Value.Null
+}
+
+/// Calls that keep state outside a batch's reach, so it couldn't undo them.
+priv fn fits_batch(method: str) -> bool {
+    if method.starts_with("tx.") || method.starts_with("project.") {
+        return false
+    }
+    method != "sim.start_recording" && method != "sim.stop_recording" && method != "sim.replay"
+}
+
+priv fn method_takes(engine: Engine, method: str, param: str) -> bool {
+    let .Some(api) = engine.api else {
+        return false
+    }
+    let .Some(kind) = api.params.get_view(method) else {
+        return false
+    }
+    match kind {
+        .Object { fields } => fields.any { f => f.name == param },
+        _ => false,
+    }
+}
+
+/// The value at a path such as `entities.0.name`.
+priv fn value_at(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let here = v.clone()
+    for step in path.split(".") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        let next: Option<std.json.Value> = match index {
+            .Some(i) => match here.at_view(i) {
+                .Some(x) => .Some(x.to_owned()),
+                .None => .None,
+            },
+            .None => match here.get_view(step) {
+                .Some(x) => .Some(x.to_owned()),
+                .None => .None,
+            },
+        }
+        let .Some(found) = next else {
+            return .None
+        }
+        here = found
+    }
+    .Some(here)
+}
+
+/// Writes `v` as JSON with `"$2.entity_u64"` replaced by that field of the third call's result, so
+/// that a call can use an entity made earlier in the batch.
+priv fn push_filled(mut out: str, v: std.json.Value, results: Vec<std.json.Value>) fails { jsonrpc.RpcError } {
+    match v {
+        .Str { value } => out.push(referred(value, results)?.encode()),
+        .List { items } => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                push_filled(mut out, items[i], results)?
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0u64..keys.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(std.json.encode(keys[i]))
+                out.push(":")
+                push_filled(mut out, values[i], results)?
+            }
+            out.push("}")
+        },
+        _ => out.push(v.encode()),
+    }
+}
+
+priv fn referred(value: str, results: Vec<std.json.Value>) -> std.json.Value fails { jsonrpc.RpcError } {
+    let plain = std.json.Value.Str { value: value.clone() }
+    if !value.starts_with("$") {
+        return plain
+    }
+    let .Ok(pair) = try value.split_once(".") else {
+        return plain
+    }
+    let index: Option<u64> = try std.num.parse_u64(substring(pair.before, 1, pair.before.len()))
+    let .Some(i) = index else {
+        return plain
+    }
+    if i >= results.len() {
+        fail jsonrpc.RpcError.invalid_params("${value} refers to a call that hasn't run yet; only earlier calls have results")
+    }
+    let .Some(found) = value_at(results[i], pair.after) else {
+        fail jsonrpc.RpcError.invalid_params("${value}: the result of call ${i} has no `${pair.after}`")
+    }
+    found
+}
+
+priv fn run_batch_call(
+    mut engine: Engine,
+    call: BatchCall,
+    agent: Option<str>,
+    results: Vec<std.json.Value>,
+) -> std.json.Value fails { jsonrpc.RpcError } {
+    if !fits_batch(call.method) {
+        fail jsonrpc.RpcError.invalid_params("${call.method} can't be part of a batch, because a batch couldn't undo it")
+    }
+    let params = ""
+    if call.params.is_null() {
+        params.push("{}")
+    } else {
+        push_filled(mut params, call.params, results)?
+    }
+    if agent is .Some(name) {
+        if call.params.get_view("agent") is .None && params.starts_with("{") && method_takes(engine, call.method, "agent") {
+            let rest = substring(params, 1, params.len())
+            params = "{\"agent\":${std.json.encode(name)}${if rest == "}" { "" } else { "," }}${rest}"
+        }
+    }
+    let raw = dispatch_method(mut engine, call.method, .Some(params))?
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("${call.method} gave a result that is not JSON"),
+    }
+}
+
+fn run_batch(mut engine: Engine, given: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let p = try {
+        std.json.decode<BatchParams>(given.encode())?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("tx.batch: `calls` must be a list of {method, params}"),
+    }
+    if p.calls.len() > BATCH_MAX_CALLS {
+        fail jsonrpc.RpcError.new(-32008i32, "limit_exceeded: a batch holds at most ${BATCH_MAX_CALLS} calls")
+    }
+    sync_ecs_to_physics(mut engine)
+    let before = capture_state(engine)
+    let recorded = match engine.recording {
+        .Some(rec) => rec.calls.len(),
+        .None => 0,
+    }
+    let results: Vec<std.json.Value> = []
+    for i in 0u64..p.calls.len() {
+        match (try run_batch_call(mut engine, p.calls[i], p.agent, results)) {
+            .Ok(result) => results.push(result),
+            .Err(e) => {
+                let _ = restore_state(mut engine, move before)
+                forget_calls_after(mut engine, recorded)
+                let detail: Option<std.json.Value> = match e.data {
+                    .Some(raw) => try std.json.Value.parse(raw),
+                    .None => .None,
+                }
+                fail jsonrpc.RpcError.with_data(e.code, "calls[${i}] ${e.message}; nothing was changed", BatchFailure {
+                    failed_call: i
+                    method: p.calls[i].method.clone()
+                    code: e.code
+                    message: e.message.clone()
+                    data: detail ?? std.json.Value.Null
+                })
+            },
+        }
+    }
+    std.json.encode(BatchResult { ok: true, results, tick: engine.world.tick, world_hash: cabal_core.snapshot_hash(engine.world) })
+}

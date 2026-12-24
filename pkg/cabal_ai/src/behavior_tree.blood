@@ -282,11 +282,15 @@ pub struct BtTickResult {
     pub visited_nodes: Vec<u32>
     pub emitted_events: Vec<str>
     pub emitted_actions: Vec<str>
+    /// Ticks this instance has run, this one included.
     pub tick: u64
+    /// `true` if the tick was stopped by `BT_MAX_DEPTH` or `BT_MAX_VISITS_PER_TICK`.
+    /// A tree accepted by `validate_tree` never sets it.
+    pub budget_exceeded: bool = false
 }
 
 /// Per-node runtime memory persisted across Behavior Tree ticks.
-@derive(Copy, Eq, std.Json)
+@derive(Eq, std.Json)
 pub struct BtNodeState {
     pub node_id: u32
     pub active_child: u32 = 0
@@ -295,42 +299,93 @@ pub struct BtNodeState {
     pub cooldown_until_tick: u64 = 0
     pub has_cooldown: bool = false
     pub is_running: bool = false
+    /// Parallel only: the last status of each child, by child index, while the
+    /// node is running. A child that has finished is not run again.
+    pub child_results: Vec<BtStatus> = []
 }
 
-/// Persistent execution state for a Behavior Tree instance.
+/// Memory of one running copy of one tree.
+@derive(Eq, std.Json)
+pub struct BtInstance {
+    pub tree: str
+    pub instance: str = ""
+    /// Ticks of this instance only; cooldowns count in these.
+    pub tick_count: u64 = 0
+    /// `BtRuntime.tick_count` at the latest tick of this instance.
+    pub last_tick: u64 = 0
+    pub node_states: Vec<BtNodeState> = []
+}
+
+/// Persistent execution state of every running tree instance, keyed by
+/// `(tree name, instance)` and kept sorted by that key.
 @derive(Eq, std.Json)
 pub struct BtRuntime {
+    /// Ticks of all instances together.
     pub tick_count: u64 = 0
-    pub node_states: Vec<BtNodeState>
+    pub instances: Vec<BtInstance> = []
 }
 
 pub fn BtRuntime.new() -> BtRuntime {
-    BtRuntime {
-        tick_count: 0,
-        node_states: [],
-    }
+    BtRuntime { tick_count: 0, instances: [] }
 }
 
-priv const BT_MAX_DEPTH: u64 = 64
+/// Deepest nesting of nodes that is evaluated.
+pub const BT_MAX_DEPTH: u64 = 64
+/// Most nodes in one tree.
+pub const BT_MAX_NODES: u64 = 4096
+/// Most node visits in one tick. A valid tree visits each node at most once.
+pub const BT_MAX_VISITS_PER_TICK: u64 = 4096
+/// Most `(tree, instance)` pairs one `BtRuntime` remembers.
+pub const BT_MAX_INSTANCES: u64 = 65536
 
-priv fn find_node_index(tree: BehaviorTree, node_id: u32) -> Option<u64> {
+@derive(Copy, Eq, Show, std.Json)
+pub enum BtTickError {
+    TooManyInstances { count: u64, max: u64 }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    a.checked_add(b) ?? std.u64.MAX
+}
+
+/// Node id to position in `tree.nodes`. The first of two equal ids wins.
+priv fn index_nodes(tree: BehaviorTree) -> Map<u32, u64> {
+    let index: Map<u32, u64> = Map.new()
     for i in 0..tree.nodes.len() {
-        if tree.nodes[i].id == node_id {
-            return .Some(i)
+        let id = tree.nodes[i].id
+        if !index.contains(id) {
+            index.insert(id, i)
         }
     }
-    .None
+    index
 }
 
-priv fn ensure_node_state(mut rt: BtRuntime, node_id: u32) -> u64 {
-    for i in 0..rt.node_states.len() {
-        if rt.node_states[i].node_id == node_id {
+priv fn ensure_node_state(mut inst: BtInstance, node_id: u32) -> u64 {
+    for i in 0..inst.node_states.len() {
+        if inst.node_states[i].node_id == node_id {
             return i
         }
     }
-    let idx: u64 = rt.node_states.len()
-    rt.node_states.push(BtNodeState { node_id })
-    idx
+    inst.node_states.push(BtNodeState { node_id })
+    inst.node_states.len() - 1
+}
+
+/// Position of the instance, or the position where it belongs.
+priv fn search_instance(rt: BtRuntime, tree: str, instance: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi: u64 = rt.instances.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = rt.instances[mid].tree.cmp(tree)
+        if ord is Ordering.Equal {
+            ord = rt.instances[mid].instance.cmp(instance)
+        }
+        match ord {
+            Ordering.Equal => { return (mid, true) }
+            Ordering.Less => { lo = mid + 1 }
+            Ordering.Greater => { hi = mid }
+        }
+    }
+    (lo, false)
 }
 
 priv fn move_to_distance(bb: Blackboard, target_key: str) -> Option<f64> {
@@ -375,163 +430,206 @@ priv fn move_to_distance(bb: Blackboard, target_key: str) -> Option<f64> {
     .None
 }
 
-priv fn eval_bt_node(
-    tree: BehaviorTree,
-    node_id: u32,
-    depth: u64,
-    mut rt: BtRuntime,
-    mut bb: Blackboard,
-    mut visited: Vec<u32>,
-    mut events: Vec<str>,
-    mut actions: Vec<str>,
-) -> BtStatus {
-    if depth >= BT_MAX_DEPTH {
-        return BtStatus.Failure
-    }
-    let .Some(node_idx) = find_node_index(tree, node_id) else {
-        return BtStatus.Failure
-    }
-    visited.push(node_id)
+/// What one tick has done so far.
+priv struct BtTrace {
+    visited: Vec<u32>
+    events: Vec<str>
+    actions: Vec<str>
+    stopped: bool
+}
 
-    match tree.nodes[node_idx].kind {
-        BtNodeKind.Sequence { children } => {
-            if children.is_empty() {
-                return BtStatus.Success
-            }
-            let st_idx: u64 = ensure_node_state(mut rt, node_id)
-            let start_i: u64 = if rt.node_states[st_idx].is_running {
-                rt.node_states[st_idx].active_child.to_u64()
-            } else {
-                0
-            }
-            for i in start_i..children.len() {
-                let child_id: u32 = children[i]
-                let st = eval_bt_node(
-                    tree,
-                    child_id,
-                    depth + 1,
-                    mut rt,
-                    mut bb,
-                    mut visited,
-                    mut events,
-                    mut actions,
-                )
-                match st {
-                    BtStatus.Running => {
-                        let s_idx: u64 = ensure_node_state(mut rt, node_id)
-                        rt.node_states[s_idx].active_child = i.to_u32()
-                        rt.node_states[s_idx].is_running = true
-                        return BtStatus.Running
-                    }
-                    BtStatus.Failure => {
-                        let s_idx: u64 = ensure_node_state(mut rt, node_id)
-                        rt.node_states[s_idx].active_child = 0
-                        rt.node_states[s_idx].is_running = false
-                        return BtStatus.Failure
-                    }
-                    BtStatus.Success => {}
-                }
-            }
-            let s_idx: u64 = ensure_node_state(mut rt, node_id)
-            rt.node_states[s_idx].active_child = 0
-            rt.node_states[s_idx].is_running = false
-            BtStatus.Success
+/// Forgets the progress of `node_id` and everything below it. Cooldowns stay:
+/// they measure time since a success, not progress.
+priv fn halt_subtree(tree: BehaviorTree, index: Map<u32, u64>, node_id: u32, mut inst: BtInstance) {
+    let seen: Set<u32> = Set.new()
+    let todo: Vec<u32> = [node_id]
+    while (try todo.pop()) is .Ok(id) {
+        if !seen.insert(id) {
+            continue
         }
+        for st in mut inst.node_states {
+            if st.node_id == id {
+                st.active_child = 0
+                st.wait_elapsed = 0
+                st.repeat_count = 0
+                st.is_running = false
+                st.child_results = []
+            }
+        }
+        if index.lookup(id) is .Some(at) {
+            for child in bt_children(tree.nodes[at].kind) {
+                todo.push(child)
+            }
+        }
+    }
+}
 
-        BtNodeKind.Selector { children } => {
-            if children.is_empty() {
+/// Child ids of a node, in evaluation order.
+priv fn bt_children(kind: BtNodeKind) -> Vec<u32> {
+    match kind {
+        .Sequence { children } => children.clone(),
+        .Selector { children } => children.clone(),
+        .Parallel { children, .. } => children.clone(),
+        .Inverter { child } => [child],
+        .Repeater { child, .. } => [child],
+        .Cooldown { child, .. } => [child],
+        _ => [],
+    }
+}
+
+/// Runs children in order from the one that was running. The first child that
+/// returns `stop_on` ends the node with that status.
+priv fn eval_ordered(
+    tree: BehaviorTree,
+    index: Map<u32, u64>,
+    node_id: u32,
+    children: Vec<u32>,
+    stop_on: BtStatus,
+    exhausted: BtStatus,
+    depth: u64,
+    mut inst: BtInstance,
+    mut bb: Blackboard,
+    mut trace: BtTrace,
+) -> BtStatus {
+    let st = ensure_node_state(mut inst, node_id)
+    let start: u64 = if inst.node_states[st].is_running {
+        inst.node_states[st].active_child.to_u64()
+    } else {
+        0
+    }
+    // A tree that was replaced under the same name can have fewer children now.
+    if start >= children.len() {
+        start = 0
+    }
+    inst.node_states[st].active_child = 0
+    inst.node_states[st].is_running = false
+    for i in start..children.len() {
+        let got = eval_bt_node(tree, index, children[i], depth + 1, mut inst, mut bb, mut trace)
+        if trace.stopped {
+            return BtStatus.Failure
+        }
+        if got == BtStatus.Running {
+            inst.node_states[st].active_child = i.to_u32()
+            inst.node_states[st].is_running = true
+            return got
+        }
+        if got == stop_on {
+            return got
+        }
+    }
+    exhausted
+}
+
+priv fn eval_parallel(
+    tree: BehaviorTree,
+    index: Map<u32, u64>,
+    node_id: u32,
+    children: Vec<u32>,
+    success_threshold: u32,
+    depth: u64,
+    mut inst: BtInstance,
+    mut bb: Blackboard,
+    mut trace: BtTrace,
+) -> BtStatus {
+    let needed: u64 = if success_threshold == 0 { children.len() } else { success_threshold.to_u64() }
+    let st = ensure_node_state(mut inst, node_id)
+    let results = std.mem.take(mut inst.node_states[st].child_results)
+    if !inst.node_states[st].is_running || results.len() != children.len() {
+        results = []
+        for _ in 0..children.len() {
+            results.push(BtStatus.Running)
+        }
+    }
+    let successes: u64 = 0
+    let running: u64 = 0
+    for i in 0..children.len() {
+        if results[i] == BtStatus.Running {
+            results[i] = eval_bt_node(tree, index, children[i], depth + 1, mut inst, mut bb, mut trace)
+            if trace.stopped {
+                inst.node_states[st].is_running = false
                 return BtStatus.Failure
             }
-            let st_idx: u64 = ensure_node_state(mut rt, node_id)
-            let start_i: u64 = if rt.node_states[st_idx].is_running {
-                rt.node_states[st_idx].active_child.to_u64()
-            } else {
-                0
-            }
-            for i in start_i..children.len() {
-                let child_id: u32 = children[i]
-                let st = eval_bt_node(
-                    tree,
-                    child_id,
-                    depth + 1,
-                    mut rt,
-                    mut bb,
-                    mut visited,
-                    mut events,
-                    mut actions,
-                )
-                match st {
-                    BtStatus.Running => {
-                        let s_idx: u64 = ensure_node_state(mut rt, node_id)
-                        rt.node_states[s_idx].active_child = i.to_u32()
-                        rt.node_states[s_idx].is_running = true
-                        return BtStatus.Running
-                    }
-                    BtStatus.Success => {
-                        let s_idx: u64 = ensure_node_state(mut rt, node_id)
-                        rt.node_states[s_idx].active_child = 0
-                        rt.node_states[s_idx].is_running = false
-                        return BtStatus.Success
-                    }
-                    BtStatus.Failure => {}
-                }
-            }
-            let s_idx: u64 = ensure_node_state(mut rt, node_id)
-            rt.node_states[s_idx].active_child = 0
-            rt.node_states[s_idx].is_running = false
-            BtStatus.Failure
         }
+        match results[i] {
+            BtStatus.Success => { successes += 1 }
+            BtStatus.Running => { running += 1 }
+            BtStatus.Failure => {}
+        }
+    }
+    if successes < needed && successes + running >= needed {
+        inst.node_states[st].child_results = move results
+        inst.node_states[st].is_running = true
+        return BtStatus.Running
+    }
+    // Decided: children that were still running start afresh next time.
+    inst.node_states[st].is_running = false
+    for i in 0..children.len() {
+        if results[i] == BtStatus.Running {
+            halt_subtree(tree, index, children[i], mut inst)
+        }
+    }
+    if successes >= needed { BtStatus.Success } else { BtStatus.Failure }
+}
 
-        BtNodeKind.Parallel { children, success_threshold } => {
-            if children.is_empty() {
-                return if success_threshold == 0 { BtStatus.Success } else { BtStatus.Failure }
-            }
-            let req: u32 = if success_threshold == 0 {
-                children.len().to_u32()
-            } else {
-                success_threshold
-            }
-            let successes: u32 = 0
-            let running: u32 = 0
-            for i in 0..children.len() {
-                let child_id: u32 = children[i]
-                let st = eval_bt_node(
-                    tree,
-                    child_id,
-                    depth + 1,
-                    mut rt,
-                    mut bb,
-                    mut visited,
-                    mut events,
-                    mut actions,
-                )
-                match st {
-                    BtStatus.Success => { successes += 1 }
-                    BtStatus.Running => { running += 1 }
-                    BtStatus.Failure => {}
-                }
-            }
-            if successes >= req {
-                BtStatus.Success
-            } else if successes + running < req {
-                BtStatus.Failure
-            } else {
-                BtStatus.Running
-            }
-        }
+priv fn eval_bt_node(
+    tree: BehaviorTree,
+    index: Map<u32, u64>,
+    node_id: u32,
+    depth: u64,
+    mut inst: BtInstance,
+    mut bb: Blackboard,
+    mut trace: BtTrace,
+) -> BtStatus {
+    if depth >= BT_MAX_DEPTH || trace.visited.len() >= BT_MAX_VISITS_PER_TICK {
+        trace.stopped = true
+        return BtStatus.Failure
+    }
+    let .Some(node_idx) = index.lookup(node_id) else {
+        return BtStatus.Failure
+    }
+    trace.visited.push(node_id)
+
+    match tree.nodes[node_idx].kind {
+        BtNodeKind.Sequence { children } => eval_ordered(
+            tree,
+            index,
+            node_id,
+            children,
+            BtStatus.Failure,
+            BtStatus.Success,
+            depth,
+            mut inst,
+            mut bb,
+            mut trace,
+        )
+
+        BtNodeKind.Selector { children } => eval_ordered(
+            tree,
+            index,
+            node_id,
+            children,
+            BtStatus.Success,
+            BtStatus.Failure,
+            depth,
+            mut inst,
+            mut bb,
+            mut trace,
+        )
+
+        BtNodeKind.Parallel { children, success_threshold } => eval_parallel(
+            tree,
+            index,
+            node_id,
+            children,
+            success_threshold,
+            depth,
+            mut inst,
+            mut bb,
+            mut trace,
+        )
 
         BtNodeKind.Inverter { child } => {
-            let st = eval_bt_node(
-                tree,
-                child,
-                depth + 1,
-                mut rt,
-                mut bb,
-                mut visited,
-                mut events,
-                mut actions,
-            )
-            match st {
+            match eval_bt_node(tree, index, child, depth + 1, mut inst, mut bb, mut trace) {
                 BtStatus.Success => BtStatus.Failure
                 BtStatus.Failure => BtStatus.Success
                 BtStatus.Running => BtStatus.Running
@@ -542,35 +640,27 @@ priv fn eval_bt_node(
             if max_repeats == 0 {
                 return BtStatus.Success
             }
-            let st = eval_bt_node(
-                tree,
-                child,
-                depth + 1,
-                mut rt,
-                mut bb,
-                mut visited,
-                mut events,
-                mut actions,
-            )
-            let s_idx: u64 = ensure_node_state(mut rt, node_id)
+            let st = eval_bt_node(tree, index, child, depth + 1, mut inst, mut bb, mut trace)
+            let s_idx: u64 = ensure_node_state(mut inst, node_id)
             match st {
                 BtStatus.Running => {
-                    rt.node_states[s_idx].is_running = true
+                    inst.node_states[s_idx].is_running = true
                     BtStatus.Running
                 }
                 BtStatus.Failure => {
-                    rt.node_states[s_idx].repeat_count = 0
-                    rt.node_states[s_idx].is_running = false
+                    inst.node_states[s_idx].repeat_count = 0
+                    inst.node_states[s_idx].is_running = false
                     BtStatus.Failure
                 }
                 BtStatus.Success => {
-                    rt.node_states[s_idx].repeat_count += 1
-                    if rt.node_states[s_idx].repeat_count >= max_repeats {
-                        rt.node_states[s_idx].repeat_count = 0
-                        rt.node_states[s_idx].is_running = false
+                    let done = sat_add_u64(inst.node_states[s_idx].repeat_count.to_u64(), 1)
+                    if done >= max_repeats.to_u64() {
+                        inst.node_states[s_idx].repeat_count = 0
+                        inst.node_states[s_idx].is_running = false
                         BtStatus.Success
                     } else {
-                        rt.node_states[s_idx].is_running = true
+                        inst.node_states[s_idx].repeat_count = done.to_u32()
+                        inst.node_states[s_idx].is_running = true
                         BtStatus.Running
                     }
                 }
@@ -578,25 +668,16 @@ priv fn eval_bt_node(
         }
 
         BtNodeKind.Cooldown { child, cooldown_ticks } => {
-            let st_idx: u64 = ensure_node_state(mut rt, node_id)
-            if rt.node_states[st_idx].has_cooldown &&
-                rt.tick_count < rt.node_states[st_idx].cooldown_until_tick {
+            let s_idx: u64 = ensure_node_state(mut inst, node_id)
+            if inst.node_states[s_idx].has_cooldown
+                && inst.tick_count < inst.node_states[s_idx].cooldown_until_tick
+            {
                 return BtStatus.Failure
             }
-            let st = eval_bt_node(
-                tree,
-                child,
-                depth + 1,
-                mut rt,
-                mut bb,
-                mut visited,
-                mut events,
-                mut actions,
-            )
+            let st = eval_bt_node(tree, index, child, depth + 1, mut inst, mut bb, mut trace)
             if st is BtStatus.Success {
-                let s_idx: u64 = ensure_node_state(mut rt, node_id)
-                rt.node_states[s_idx].has_cooldown = true
-                rt.node_states[s_idx].cooldown_until_tick = rt.tick_count + cooldown_ticks
+                inst.node_states[s_idx].has_cooldown = true
+                inst.node_states[s_idx].cooldown_until_tick = sat_add_u64(inst.tick_count, cooldown_ticks)
             }
             st
         }
@@ -618,14 +699,15 @@ priv fn eval_bt_node(
             if ticks == 0 {
                 return BtStatus.Success
             }
-            let s_idx: u64 = ensure_node_state(mut rt, node_id)
-            rt.node_states[s_idx].wait_elapsed += 1
-            if rt.node_states[s_idx].wait_elapsed >= ticks {
-                rt.node_states[s_idx].wait_elapsed = 0
-                rt.node_states[s_idx].is_running = false
+            let s_idx: u64 = ensure_node_state(mut inst, node_id)
+            let waited = sat_add_u64(inst.node_states[s_idx].wait_elapsed, 1)
+            if waited >= ticks {
+                inst.node_states[s_idx].wait_elapsed = 0
+                inst.node_states[s_idx].is_running = false
                 BtStatus.Success
             } else {
-                rt.node_states[s_idx].is_running = true
+                inst.node_states[s_idx].wait_elapsed = waited
+                inst.node_states[s_idx].is_running = true
                 BtStatus.Running
             }
         }
@@ -636,57 +718,125 @@ priv fn eval_bt_node(
             } else {
                 0.0
             }
-            let s_idx: u64 = ensure_node_state(mut rt, node_id)
+            let s_idx: u64 = ensure_node_state(mut inst, node_id)
             if move_to_distance(bb, target_key) is .Some(dist) && dist <= threshold {
-                rt.node_states[s_idx].is_running = false
+                inst.node_states[s_idx].is_running = false
                 return BtStatus.Success
             }
-            actions.push("move_to:${target_key}")
-            rt.node_states[s_idx].is_running = true
+            trace.actions.push("move_to:${target_key}")
+            inst.node_states[s_idx].is_running = true
             BtStatus.Running
         }
 
         BtNodeKind.EmitEvent { topic, payload } => {
             if payload.is_empty() {
-                events.push(topic.clone())
+                trace.events.push(topic.clone())
             } else {
-                events.push("${topic}:${payload}")
+                trace.events.push("${topic}:${payload}")
             }
             BtStatus.Success
         }
 
         BtNodeKind.Action { name, arg_json } => {
             if arg_json.is_empty() {
-                actions.push(name.clone())
+                trace.actions.push(name.clone())
             } else {
-                actions.push("${name}:${arg_json}")
+                trace.actions.push("${name}:${arg_json}")
             }
             BtStatus.Success
         }
     }
 }
 
-/// Executes one deterministic tick of `tree`, updating `rt` and `bb` in place and returning the trace.
-pub fn tick_tree(tree: BehaviorTree, mut rt: BtRuntime, mut bb: Blackboard) -> BtTickResult {
-    rt.tick_count += 1
-    let visited: Vec<u32> = []
-    let events: Vec<str> = []
-    let actions: Vec<str> = []
-    let status = eval_bt_node(
-        tree,
-        tree.root,
-        0,
-        mut rt,
-        mut bb,
-        mut visited,
-        mut events,
-        mut actions,
-    )
-    BtTickResult {
-        status,
-        visited_nodes: move visited,
-        emitted_events: move events,
-        emitted_actions: move actions,
-        tick: rt.tick_count,
+priv fn insert_instance(mut rt: BtRuntime, at: u64, tree: str, instance: str) {
+    rt.instances.push(BtInstance { tree: tree.clone(), instance: instance.clone() })
+    let i = rt.instances.len() - 1
+    while i > at {
+        rt.instances.swap(i, i - 1)
+        i -= 1
     }
+}
+
+/// Runs one tick of the instance at `at`.
+priv fn tick_instance_at(
+    tree: BehaviorTree,
+    at: u64,
+    mut rt: BtRuntime,
+    mut bb: Blackboard,
+) -> BtTickResult {
+    rt.tick_count = sat_add_u64(rt.tick_count, 1)
+    rt.instances[at].last_tick = rt.tick_count
+    let ticks = sat_add_u64(rt.instances[at].tick_count, 1)
+    rt.instances[at].tick_count = ticks
+    let trace = BtTrace { visited: [], events: [], actions: [], stopped: false }
+    let index = index_nodes(tree)
+    let status = eval_bt_node(tree, index, tree.root, 0, mut rt.instances[at], mut bb, mut trace)
+    BtTickResult {
+        status: if trace.stopped { BtStatus.Failure } else { status },
+        visited_nodes: trace.visited.clone(),
+        emitted_events: trace.events.clone(),
+        emitted_actions: trace.actions.clone(),
+        tick: ticks,
+        budget_exceeded: trace.stopped,
+    }
+}
+
+/// Executes one deterministic tick of the copy of `tree` that belongs to
+/// `instance` (an entity id, usually). Copies share nothing but the blackboard
+/// that the caller passes in.
+pub fn tick_tree_instance(
+    tree: BehaviorTree,
+    instance: str,
+    mut rt: BtRuntime,
+    mut bb: Blackboard,
+) -> BtTickResult fails { BtTickError } {
+    let (at, found) = search_instance(rt, tree.name, instance)
+    if !found {
+        if rt.instances.len() >= BT_MAX_INSTANCES {
+            fail BtTickError.TooManyInstances { count: rt.instances.len(), max: BT_MAX_INSTANCES }
+        }
+        insert_instance(mut rt, at, tree.name, instance)
+    }
+    tick_instance_at(tree, at, mut rt, mut bb)
+}
+
+/// Executes one deterministic tick of the unnamed instance of `tree`. Trees with
+/// different names keep separate state; use `tick_tree_instance` to run the same
+/// tree for several entities. A full runtime forgets its longest idle instance.
+pub fn tick_tree(tree: BehaviorTree, mut rt: BtRuntime, mut bb: Blackboard) -> BtTickResult {
+    let (at, found) = search_instance(rt, tree.name, "")
+    if !found && rt.instances.len() >= BT_MAX_INSTANCES {
+        let idle: u64 = 0
+        for i in 1..rt.instances.len() {
+            if rt.instances[i].last_tick < rt.instances[idle].last_tick {
+                idle = i
+            }
+        }
+        let _ = rt.instances.try_remove(idle)
+        if idle < at {
+            at -= 1
+        }
+    }
+    if !found {
+        insert_instance(mut rt, at, tree.name, "")
+    }
+    tick_instance_at(tree, at, mut rt, mut bb)
+}
+
+/// Forgets one instance, for example when its entity despawns. Returns whether
+/// it existed.
+pub fn forget_tree_instance(mut rt: BtRuntime, tree_name: str, instance: str) -> bool {
+    let (at, found) = search_instance(rt, tree_name, instance)
+    if found {
+        let _ = rt.instances.try_remove(at)
+    }
+    found
+}
+
+/// Forgets every instance of a tree. Call it when a tree is replaced or removed:
+/// saved progress refers to the nodes of the old version.
+pub fn forget_tree(mut rt: BtRuntime, tree_name: str) -> u64 {
+    let before = rt.instances.len()
+    rt.instances.retain { inst => inst.tree != tree_name }
+    before - rt.instances.len()
 }

@@ -1,0 +1,354 @@
+namespace cabal_host
+
+// The tools offered over MCP. There are few of them on purpose: every definition costs the model
+// context in each conversation, and a long list makes it choose badly. They cover the usual loop of
+// building, playing, looking and checking; `call_engine` reaches everything else.
+
+@derive(Copy, Eq, Show)
+priv enum ToolEffect {
+    Reads,
+    Changes,
+    /// Can lose work.
+    Destroys,
+}
+
+@derive(Eq, Show)
+priv struct Tool {
+    name: str
+    title: str
+    effect: ToolEffect
+    /// The engine method this is a name for, with its parameters; `""` when it's more than that.
+    method: str
+    /// Parameters in the engine's notation, when `method` is empty.
+    params: str
+    description: str
+    needs_project: bool = false
+}
+
+priv fn alias(name: str, title: str, effect: ToolEffect, method: str, description: str) -> Tool {
+    Tool {
+        name: name.clone()
+        title: title.clone()
+        effect
+        method: method.clone()
+        params: ""
+        description: description.clone()
+        needs_project: method.starts_with("project.")
+    }
+}
+
+priv fn composed(name: str, title: str, effect: ToolEffect, params: str, description: str) -> Tool {
+    Tool { name: name.clone(), title: title.clone(), effect, method: "", params: params.clone(), description: description.clone() }
+}
+
+priv fn all_tools() -> Vec<Tool> {
+    [
+        composed("describe_engine", "Describe the engine", .Reads, "{ category?: str, method?: str }", "Look up what the engine can do. Without arguments: every method by category. With `category` or `method`: parameters and the types they use. Use it before call_engine")
+        composed("call_engine", "Call an engine method", .Changes, "{ method: str, params?: json }", "Run any engine method by name, such as `physics.raycast` or `loom.claim_lease`")
+        alias("batch_edit", "Make several changes at once", .Changes, "tx.batch", "Run several engine methods that all happen or none do. A string such as `$0.entity_u64` in params stands for that field of an earlier call's result")
+
+        alias("find_entities", "Find entities", .Reads, "world.query", "Find entities by name, tag, layer, component, custom data key or distance. Without filters it lists all")
+        alias("inspect_entity", "Inspect an entity", .Reads, "world.inspect_entity", "Everything about one entity: components, custom data, world position and bounds")
+        composed(
+            "spawn_entities",
+            "Create entities",
+            .Changes,
+            "{ entities: Vec<{ name: str, tag?: str, layer?: u32, position?: Vec3Data, parent_id?: u64, parent_index?: u64, components?: ComponentSet, data?: json }>, agent?: str }",
+            "Create entities with their components; all are made or none. `parent_index` attaches one to an earlier entity of the same list. Y is up, units are metres. A rigid_body makes something fall and move, a collider makes it solid; walls and floors need only a collider",
+        )
+        composed(
+            "update_entity",
+            "Change an entity",
+            .Changes,
+            "{ entity_id: u64, components?: json, remove_components?: Vec<ComponentName>, data?: json, agent?: str }",
+            "Change an entity: `components` maps component names to the fields to change (the rest stay), `data` maps keys to custom values. All of it happens or none",
+        )
+        composed("remove_entities", "Remove entities", .Destroys, "{ entity_ids: Vec<u64>, agent?: str }", "Remove entities and everything attached to them; all go or none")
+        composed("add_rules", "Add gameplay rules", .Changes, "{ rules: Vec<GameRule>, agent?: str }", "Add or replace gameplay rules: when something happens and the checks hold, do the actions. Selectors are `self`, `other`, `id:N`, `name:X` and `tag:X`")
+
+        composed("play", "Play the game", .Changes, "{ ticks?: u64[1..36000], inputs?: Vec<{ name: str, value: f64 }>, agent?: str }", "Hold the given controls and run the game for some ticks (60 per second, 60 by default). Returns what happened, problems included. The same calls always give the same game")
+        alias("expect", "Check what happens", .Changes, "sim.expect", "Run the game until checks hold and report on each one. `eventually`: each at some time; `together`: all on one tick; `always`: on every tick. `inputs` plays controls on the way; `rewind` puts the game back afterwards. Use this to prove that something works, instead of judging a screenshot")
+        alias("get_events", "Read the event log", .Reads, "sim.events", "Touches, triggers, inputs, rule actions and problems, oldest first")
+        alias("screenshot", "Look at the game", .Reads, "render.screenshot", "See the scene as a picture, with a list of the entities in it, where they are on screen, and why others can't be seen. `focus` frames one entity; `from` looks from anywhere")
+
+        alias("list_files", "List project files", .Reads, "project.list_files", "Files in the project folder, such as those ending in `.glb` or `.json`")
+        alias("save_game", "Save the game", .Changes, "project.save_game", "Write the whole game to a `.json` file in the project")
+        alias("load_game", "Load a game", .Destroys, "project.load_game", "Replace the running game with one from a file; a bad file changes nothing")
+        alias("import_mesh", "Import a 3D model", .Changes, "project.import_mesh", "Import a `.glb` file from the project; then use its name as `mesh_asset`")
+        alias("run_tests", "Run the game's tests", .Reads, "project.run_tests", "Run `.test.json` files. Each test loads a game in an engine of its own and checks what happens. `describe_engine` with method `project.run_tests` explains the format")
+    ]
+}
+
+/// The tools with their parameters worked out.
+pub struct ToolSet {
+    tools: Vec<Tool>
+    catalog: cabal_runtime.ApiCatalog
+}
+
+pub fn ToolSet.build(with_project: bool) -> ToolSet fails { cabal_runtime.ApiNotationError } {
+    let known: Map<str, str> = Map.new()
+    for m in cabal_runtime.api_methods() {
+        let _ = known.insert(m.name.clone(), m.params.clone())
+    }
+    let tools = all_tools()
+    tools.retain { t => with_project || !t.needs_project }
+    let specs: Vec<cabal_runtime.ApiMethod> = []
+    for t in tools {
+        let params = if t.method.is_empty() { t.params.clone() } else { known.get(t.method) ?? "{}" }
+        specs.push(cabal_runtime.ApiMethod { name: t.name.clone(), access: .Read, subsystem: "", description: "", params })
+    }
+    ToolSet { tools, catalog: cabal_runtime.ApiCatalog.of(specs)? }
+}
+
+/// The `tools` array of `tools/list`.
+fn ToolSet.list_json(set: ToolSet) -> str {
+    let items: Vec<str> = []
+    for t in set.tools {
+        let schema = set.catalog.input_schema(t.name) ?? "{\"type\":\"object\"}"
+        let reads = t.effect is .Reads
+        let destroys = t.effect is .Destroys
+        items.push("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${schema},\"annotations\":{\"readOnlyHint\":${reads},\"destructiveHint\":${destroys},\"openWorldHint\":false}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+fn ToolSet.find(set: ToolSet, name: str) -> Option<u64> {
+    for i in 0u64..set.tools.len() {
+        if set.tools[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn text_content(text: str) -> str {
+    "{\"type\":\"text\",\"text\":${std.json.encode(text)}}"
+}
+
+priv struct ToolAnswer {
+    content: str
+    failed: bool = false
+}
+
+/// What a tool's error says to the model, with the engine's details.
+priv fn failure(e: jsonrpc.RpcError) -> ToolAnswer {
+    let details = match e.data {
+        .Some(raw) => ",\"details\":${raw}",
+        .None => "",
+    }
+    ToolAnswer { content: text_content("{\"error\":${std.json.encode(e.message)},\"code\":${e.code}${details}}"), failed: true }
+}
+
+/// Runs a tool. Whatever goes wrong comes back as a failed answer that the model can act on.
+fn ToolSet.run(set: ToolSet, mut host: Host, index: u64, args: str) -> ToolAnswer needs { std.sys.Fs } {
+    let name = set.tools[index].name.clone()
+    let given = match (try set.catalog.check_call(name, .Some(args.clone()))) {
+        .Ok(v) => v,
+        .Err(cabal_runtime.ParamProblemError.Rejected { problem }) => return failure(jsonrpc.RpcError.with_data(-32602i32, problem.sentence(), problem)),
+    }
+    let outcome = if name == "screenshot" {
+        try screenshot_content(mut host, given)
+    } else if set.tools[index].method.is_empty() {
+        try run_composed(mut host, name, given)
+    } else {
+        try host.call(set.tools[index].method, given.encode())
+    }
+    match outcome {
+        .Err(e) => failure(e),
+        .Ok(result) => ToolAnswer { content: if name == "screenshot" { result.clone() } else { text_content(result) } },
+    }
+}
+
+priv fn screenshot_content(mut host: Host, given: std.json.Value) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let raw = host.call("render.screenshot", given.encode())?
+    let shot = checked_value(raw)?
+    let picture = match shot.get_view("png_base64") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let facts = std.json.object()
+    push_facts(mut facts, shot)
+    let words = text_content(facts.finish().encode())
+    if picture.is_empty() {
+        return words
+    }
+    "{\"type\":\"image\",\"data\":${std.json.encode(picture)},\"mimeType\":\"image/png\"},${words}"
+}
+
+/// The items of a list parameter; none when it was left out.
+priv fn items_of(given: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    if given.get_view(key) is .Some(list) {
+        for i in 0u64..list.len() {
+            if list.at_view(i) is .Some(item) {
+                found.push(item.to_owned())
+            }
+        }
+    }
+    found
+}
+
+priv fn id_of(given: std.json.Value, key: str) -> u64 {
+    match given.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+/// `,"agent":"name"` when the caller named itself.
+priv fn signature(given: std.json.Value) -> str {
+    match given.get_view("agent") {
+        .Some(v) => ",\"agent\":${v.encode()}",
+        .None => "",
+    }
+}
+
+priv fn call_text(method: str, params: str) -> str {
+    "{\"method\":\"${method}\",\"params\":${params}}"
+}
+
+priv fn run_calls(mut host: Host, calls: Vec<str>, given: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    checked_value(host.call("tx.batch", "{\"calls\":[${std.text.join(calls, ",")}]${signature(given)}}")?)?
+}
+
+priv fn run_composed(mut host: Host, name: str, given: std.json.Value) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    match name {
+        "describe_engine" => {
+            if given.len() > 0 {
+                return host.call("engine.describe", given.encode())?
+            }
+            method_index()
+        },
+        "call_engine" => {
+            let method = match given.get_view("method") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let params = match given.get_view("params") {
+                .Some(v) => v.encode(),
+                .None => "{}",
+            }
+            host.call(method, params)?
+        },
+        "spawn_entities" => spawn_entities(mut host, given)?,
+        "update_entity" => update_entity(mut host, given)?,
+        "remove_entities" => {
+            let calls: Vec<str> = []
+            for id in items_of(given, "entity_ids") {
+                calls.push(call_text("world.despawn", "{\"entity_id\":${id.encode()}}"))
+            }
+            let _ = run_calls(mut host, calls, given)?
+            "{\"ok\":true,\"removed\":${calls.len()},\"entities_left\":${cabal_core.entity_count(host.engine.world)}}"
+        },
+        "add_rules" => {
+            let calls: Vec<str> = []
+            let ids: Vec<str> = []
+            for rule in items_of(given, "rules") {
+                if rule.get_view("id") is .Some(id) {
+                    ids.push(id.encode())
+                }
+                calls.push(call_text("logic.add_rule", "{\"rule\":${rule.encode()}}"))
+            }
+            let _ = run_calls(mut host, calls, given)?
+            "{\"ok\":true,\"rules\":[${std.text.join(ids, ",")}]}"
+        },
+        "play" => play(mut host, given)?,
+        _ => fail jsonrpc.RpcError.method_not_found_name(name),
+    }
+}
+
+/// Method names by category: small enough to read whole.
+priv fn method_index() -> str {
+    let categories: Vec<str> = []
+    let names: Vec<Vec<str>> = []
+    for m in cabal_runtime.api_methods() {
+        let category = m.category()
+        if categories.is_empty() || categories[categories.len() - 1] != category {
+            categories.push(category)
+            names.push([])
+        }
+        names[names.len() - 1].push(m.name.clone())
+    }
+    let parts: Vec<str> = []
+    for i in 0u64..categories.len() {
+        parts.push("${std.json.encode(categories[i])}:${std.json.encode(names[i])}")
+    }
+    "{\"engine\":\"Cabal ${cabal_runtime.version()}\",\"next\":\"describe_engine with a category or a method shows parameters\",\"methods\":{${std.text.join(parts, ",")}}}"
+}
+
+priv fn spawn_entities(mut host: Host, given: std.json.Value) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let calls: Vec<str> = []
+    let made = items_of(given, "entities")
+    for i in 0u64..made.len() {
+        let params = std.json.object()
+        if made[i] is .Object { keys, values } {
+            for k in 0u64..keys.len() {
+                if keys[k] == "parent_index" {
+                    let parent = values[k].as_u64() ?? 0
+                    if parent >= i || made[i].get_view("parent_id") is .Some(_) {
+                        fail jsonrpc.RpcError.invalid_params("entities[${i}].parent_index must be the index of an earlier entity, without parent_id")
+                    }
+                    let reference = "$"
+                    reference.push("${parent}.entity_u64")
+                    params.push("parent_id", std.json.Value.Str { value: reference })
+                } else {
+                    params.push(keys[k].clone(), values[k].clone())
+                }
+            }
+        }
+        calls.push(call_text("world.spawn", params.finish().encode()))
+    }
+    let answer = run_calls(mut host, calls, given)?
+    let results = items_of(answer, "results")
+    let rows: Vec<str> = []
+    for i in 0u64..results.len() {
+        let name = match made[i].get_view("name") {
+            .Some(n) => n.encode(),
+            .None => "\"\"",
+        }
+        rows.push("{\"entity_id\":${id_of(results[i], "entity_u64")},\"name\":${name}}")
+    }
+    "{\"ok\":true,\"entities\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn update_entity(mut host: Host, given: std.json.Value) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let id = id_of(given, "entity_id")
+    let calls: Vec<str> = []
+    if given.get_view("components") is .Some(set) {
+        let .Object { keys, values } = set else {
+            fail jsonrpc.RpcError.invalid_params("update_entity: `components` must map component names to their fields")
+        }
+        for i in 0u64..keys.len() {
+            calls.push(call_text("world.set_component", "{\"entity_id\":${id},\"component\":${std.json.encode(keys[i])},\"value\":${values[i].encode()}}"))
+        }
+    }
+    for component in items_of(given, "remove_components") {
+        calls.push(call_text("world.remove_component", "{\"entity_id\":${id},\"component\":${component.encode()}}"))
+    }
+    if given.get_view("data") is .Some(data) {
+        let .Object { keys, values } = data else {
+            fail jsonrpc.RpcError.invalid_params("update_entity: `data` must map keys to values")
+        }
+        for i in 0u64..keys.len() {
+            calls.push(call_text("world.set_data", "{\"entity_id\":${id},\"key\":${std.json.encode(keys[i])},\"value\":${values[i].encode()}}"))
+        }
+    }
+    if calls.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("update_entity: nothing to change; give components, remove_components or data")
+    }
+    let _ = run_calls(mut host, calls, given)?
+    host.call("world.inspect_entity", "{\"entity_id\":${id}}")?
+}
+
+priv fn play(mut host: Host, given: std.json.Value) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let calls: Vec<str> = []
+    for control in items_of(given, "inputs") {
+        calls.push(call_text("sim.set_input", control.encode()))
+    }
+    let ticks = if given.get_view("ticks") is .None { 60 } else { id_of(given, "ticks") }
+    calls.push(call_text("sim.step", "{\"ticks\":${ticks}}"))
+    let before = host.engine.game.next_seq - 1
+    let _ = run_calls(mut host, calls, given)?
+    let events = host.call("sim.events", "{\"after_seq\":${before},\"limit\":200}")?
+    "{\"tick\":${host.engine.world.tick},\"ticks_run\":${ticks},\"entities\":${cabal_core.entity_count(host.engine.world)},\"log\":${events}}"
+}

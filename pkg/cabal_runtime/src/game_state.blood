@@ -1,0 +1,425 @@
+namespace cabal_runtime
+
+// What a running game remembers besides its entities: the event log, held inputs, rules, and the
+// blackboard of each entity. Also the two things rules and `sim.expect` share: selectors, which name
+// entities, and checks, which ask something about them.
+
+/// Most events kept for `sim.events`. Older ones are dropped.
+pub const GAME_MAX_LOG: u64 = 4096
+pub const GAME_MAX_RULES: u64 = 1024
+pub const GAME_MAX_TREES: u64 = 1024
+pub const GAME_MAX_INPUTS: u64 = 256
+/// Topics handled in one tick. More than this means rules that set each other off without end.
+pub const GAME_MAX_TOPICS_PER_TICK: u64 = 1024
+pub const GAME_MAX_PROBLEMS: u64 = 256
+/// The custom data key that names an entity's behavior tree.
+pub const TREE_DATA_KEY: str = "behavior_tree"
+
+/// One thing that happened, numbered so a client can ask for what is new.
+@derive(Eq, Show, std.Json)
+pub struct GameEvent {
+    pub seq: u64
+    pub tick: u64
+    /// `touch_began`, `touch_ended`, `trigger_entered`, `trigger_left`, `input`, `topic`, `action` or
+    /// `problem`.
+    pub kind: str
+    pub entity_a: Option<u64> = .None
+    pub entity_b: Option<u64> = .None
+    /// The topic, input name, action or problem.
+    pub text: str = ""
+    /// What came with a topic.
+    pub payload: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RaisedTopic {
+    pub topic: str
+    pub payload: str = ""
+    pub source: Option<u64> = .None
+    /// Set when the event graph raised it, which has then already followed its own rules.
+    pub from_graph: bool = false
+}
+
+pub struct GameState {
+    pub boards: Map<u64, cabal_ai.Blackboard>
+    pub inputs: Map<str, f64>
+    /// `inputs` as they were on the tick before, which tells a press from a hold.
+    pub last_inputs: Map<str, f64>
+    pub rules: Vec<GameRule>
+    /// When each rule last ran, by `rule` or `rule/entity`.
+    pub fired: Map<str, u64>
+    pub log: Vec<GameEvent>
+    pub next_seq: u64
+    /// The first number given out in the current tick.
+    pub tick_seq: u64
+    /// Topics waiting for the end of the tick.
+    pub raised: Vec<RaisedTopic>
+    /// What went wrong while the game ran, and how often.
+    pub problems: Map<str, u64>
+    /// The `ai.bake_navmesh` parameters behind the current navmesh.
+    pub nav_request: str
+}
+
+pub fn GameState.new() -> GameState {
+    GameState {
+        boards: Map.new()
+        inputs: Map.new()
+        last_inputs: Map.new()
+        rules: []
+        fired: Map.new()
+        log: []
+        next_seq: 1
+        tick_seq: 1
+        raised: []
+        problems: Map.new()
+        nav_request: ""
+    }
+}
+
+fn GameState.note(mut game: GameState, tick: u64, kind: str, a: Option<u64>, b: Option<u64>, text: str) {
+    if game.log.len() >= GAME_MAX_LOG * 2 {
+        let recent = game.log.view_of()[GAME_MAX_LOG..].to_vec()
+        game.log = recent
+    }
+    game.log.push(GameEvent { seq: game.next_seq, tick, kind: kind.clone(), entity_a: a, entity_b: b, text: text.clone() })
+    game.next_seq += 1
+}
+
+/// Logs a problem the first time and only counts it after that, so one broken rule can't fill the log.
+fn GameState.note_problem(mut game: GameState, tick: u64, about: Option<u64>, text: str) {
+    if game.problems.lookup(text) is .Some(times) {
+        let _ = game.problems.insert(text.clone(), times.saturating_add(1))
+        return
+    }
+    if game.problems.len() < GAME_MAX_PROBLEMS {
+        let _ = game.problems.insert(text.clone(), 1)
+        game.note(tick, "problem", about, .None, text)
+    }
+}
+
+fn GameState.raise(mut game: GameState, topic: str, source: Option<u64>, payload: str) {
+    game.raised.push(RaisedTopic { topic: topic.clone(), source, payload: payload.clone() })
+}
+
+fn GameState.input(game: GameState, name: str) -> f64 {
+    game.inputs.get(name) ?? 0.0
+}
+
+// --- Selectors ---
+
+priv fn entity_number(text: str) -> Option<u64> {
+    let raw: Option<u64> = try std.num.parse_u64(text)
+    raw
+}
+
+/// Why `text` can't select entities, or `.None` when it can.
+pub fn selector_problem(text: str) -> Option<str> {
+    if text == "self" || text == "other" {
+        return .None
+    }
+    let .Ok(pair) = (try text.split_once(":")) else {
+        return .Some("\"${text}\" doesn't select entities; use self, other, id:7, name:Player or tag:coin")
+    }
+    match pair.before {
+        "id" => if entity_number(pair.after) is .None {
+            return .Some("\"${text}\": an entity ID is a whole number")
+        },
+        "name" => {},
+        "tag" => {},
+        _ => return .Some("\"${text}\": use id:, name: or tag:"),
+    }
+    if pair.after.is_empty() {
+        return .Some("\"${text}\" names nothing after the colon")
+    }
+    .None
+}
+
+/// The living entities `selector` stands for, in a fixed order.
+fn select_entities(
+    w: cabal_core.World,
+    selector: str,
+    me: Option<cabal_core.EntityId>,
+    other: Option<cabal_core.EntityId>,
+) -> Vec<cabal_core.EntityId> {
+    let one: Option<cabal_core.EntityId> = .None
+    if selector == "self" {
+        one = me
+    } else if selector == "other" {
+        one = other
+    } else if (try selector.split_once(":")) is .Ok(pair) {
+        match pair.before {
+            "tag" => return cabal_core.query_by_tag(w, pair.after),
+            "name" => return cabal_core.query_by_name(w, pair.after),
+            "id" => if entity_number(pair.after) is .Some(raw) {
+                one = .Some(cabal_core.EntityId.from_u64(raw))
+            },
+            _ => {},
+        }
+    }
+    if one is .Some(id) {
+        if cabal_core.is_alive(w, id) {
+            return [id]
+        }
+    }
+    []
+}
+
+/// Whether `selector` includes `id`.
+fn selects(w: cabal_core.World, selector: str, id: cabal_core.EntityId) -> bool {
+    let .Ok(pair) = (try selector.split_once(":")) else {
+        return false
+    }
+    if pair.before == "id" {
+        return pair.after == "${id.to_u64()}"
+    }
+    let .Some(name) = cabal_core.get_name(w, id) else {
+        return false
+    }
+    (pair.before == "tag" && name.tag == pair.after) || (pair.before == "name" && name.name == pair.after)
+}
+
+/// Where `id` is in the world.
+fn place_of(w: cabal_core.World, id: cabal_core.EntityId) -> cabal_core.Vec3Data {
+    cabal_core.compute_world_transform(w, id).position
+}
+
+// --- Checks ---
+
+/// One question about the game. Which fields count depends on `check`; the parameter notation
+/// `GameCheck` in `api_methods.blood` lists them.
+@derive(Eq, std.Json)
+pub struct GameCheck {
+    pub check: str
+    pub of: str = "self"
+    pub to: str = ""
+    pub at: Option<cabal_core.Vec3Data> = .None
+    pub within: f64 = 1.0
+    pub axis: str = "y"
+    pub name: str = ""
+    pub key: str = ""
+    pub topic: str = ""
+    pub op: str = "=="
+    pub value: Option<std.json.Value> = .None
+    /// Turns the answer around.
+    pub negate: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckAnswer {
+    pub holds: bool
+    /// What was found, in words.
+    pub actual: str
+}
+
+/// What is wrong with a check that the notation can't say, such as a bad selector.
+fn check_problem(c: GameCheck) -> Option<str> {
+    let selectors: Vec<str> = []
+    if c.check != "input" && c.check != "event" && c.check != "tick" {
+        selectors.push(c.of.clone())
+    }
+    if c.check == "touching" || (c.check == "near" && !c.to.is_empty()) {
+        selectors.push(c.to.clone())
+    }
+    for s in selectors {
+        if selector_problem(s) is .Some(problem) {
+            return .Some("check ${c.check}: ${problem}")
+        }
+    }
+    if c.check == "near" && c.to.is_empty() && c.at is .None {
+        return .Some("check near: say near what, with `to` or `at`")
+    }
+    .None
+}
+
+fn compare_numbers(a: f64, op: str, b: f64) -> bool {
+    match op {
+        "==" => a == b,
+        "!=" => a != b,
+        "<" => a < b,
+        "<=" => a <= b,
+        ">" => a > b,
+        ">=" => a >= b,
+        _ => false,
+    }
+}
+
+priv fn compare_values(a: std.json.Value, op: str, b: std.json.Value) -> bool {
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
+        return compare_numbers(x, op, y)
+    }
+    if op == "==" {
+        return a == b
+    }
+    if op == "!=" {
+        return a != b
+    }
+    if a is .Str { value: x } {
+        if b is .Str { value: y } {
+            let order = x.cmp(y)
+            return match op {
+                "<" => order is .Less,
+                "<=" => !(order is .Greater),
+                ">" => order is .Greater,
+                ">=" => !(order is .Less),
+                _ => false,
+            }
+        }
+    }
+    false
+}
+
+priv fn wanted_number(c: GameCheck) -> f64 {
+    match c.value {
+        .Some(v) => v.as_f64() ?? 0.0,
+        .None => 1.0,
+    }
+}
+
+fn board_json(value: cabal_ai.BbValue) -> std.json.Value {
+    match value {
+        .Num { v } => std.json.Value.from_f64(v),
+        .Bool { v } => std.json.Value.Bool { value: v },
+        .Text { v } => std.json.Value.Str { value: v.clone() },
+    }
+}
+
+fn is_touching(engine: Engine, a: cabal_core.EntityId, b: cabal_core.EntityId) -> bool {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    engine.physics.touching.any { t => (t.entity_a == x && t.entity_b == y) || (t.entity_a == y && t.entity_b == x) }
+}
+
+/// The answer for one entity, before `negate`.
+priv fn answer_for(
+    engine: Engine,
+    c: GameCheck,
+    id: cabal_core.EntityId,
+    me: Option<cabal_core.EntityId>,
+    other: Option<cabal_core.EntityId>,
+) -> CheckAnswer {
+    let raw = id.to_u64()
+    match c.check {
+        "exists" => CheckAnswer { holds: true, actual: "entity ${raw} exists" },
+        "near" => {
+            let here = place_of(engine.world, id)
+            let nearest = std.f64.INFINITY
+            if c.at is .Some(p) {
+                nearest = here.sub(p).length()
+            }
+            if !c.to.is_empty() {
+                for o in select_entities(engine.world, c.to, me, other) {
+                    if o != id {
+                        nearest = std.f64.min(nearest, here.sub(place_of(engine.world, o)).length())
+                    }
+                }
+            }
+            if !std.f64.is_finite(nearest) {
+                return CheckAnswer { holds: false, actual: "nothing matches ${c.to}" }
+            }
+            CheckAnswer { holds: nearest <= c.within, actual: "entity ${raw} is ${nearest} away" }
+        },
+        "touching" => {
+            for o in select_entities(engine.world, c.to, me, other) {
+                if o != id && is_touching(engine, id, o) {
+                    return CheckAnswer { holds: true, actual: "entity ${raw} touches entity ${o.to_u64()}" }
+                }
+            }
+            CheckAnswer { holds: false, actual: "entity ${raw} doesn't touch ${c.to}" }
+        },
+        "position" => {
+            let p = place_of(engine.world, id)
+            let along = match c.axis {
+                "x" => p.x,
+                "y" => p.y,
+                _ => p.z,
+            }
+            CheckAnswer { holds: compare_numbers(along, c.op, wanted_number(c)), actual: "entity ${raw} has ${c.axis} = ${along}" }
+        },
+        "speed" => {
+            let speed = match cabal_core.get_rigid_body(engine.world, id) {
+                .Some(rb) => rb.linear_vel.length(),
+                .None => 0.0,
+            }
+            CheckAnswer { holds: compare_numbers(speed, c.op, wanted_number(c)), actual: "entity ${raw} moves at ${speed}" }
+        },
+        "grounded" => {
+            let grounded = match cabal_physics.get_body(engine.physics, raw) {
+                .Some(b) => b.grounded,
+                .None => false,
+            }
+            CheckAnswer { holds: grounded, actual: "entity ${raw} is ${if grounded { "" } else { "not " }}on the ground" }
+        },
+        "data" => {
+            let wanted = c.value.clone() ?? std.json.Value.Bool { value: true }
+            match cabal_core.get_data(engine.world, id, c.key) {
+                .Some(found) => CheckAnswer {
+                    holds: compare_values(found, c.op, wanted)
+                    actual: "entity ${raw} has ${c.key} = ${found.encode()}"
+                },
+                .None => CheckAnswer { holds: false, actual: "entity ${raw} has no ${c.key}" },
+            }
+        },
+        "board" => {
+            let wanted = c.value.clone() ?? std.json.Value.Bool { value: true }
+            if engine.game.boards.get_view(raw) is .Some(board) {
+                if board.get_value(c.key) is .Some(found) {
+                    let shown = board_json(found)
+                    return CheckAnswer {
+                        holds: compare_values(shown, c.op, wanted)
+                        actual: "entity ${raw} has ${c.key} = ${shown.encode()} on its blackboard"
+                    }
+                }
+            }
+            CheckAnswer { holds: false, actual: "entity ${raw} has no ${c.key} on its blackboard" }
+        },
+        _ => CheckAnswer { holds: false, actual: "unknown check ${c.check}" },
+    }
+}
+
+/// Asks `c`. A selector that matches several entities holds as soon as one of them does.
+/// `since_seq` is where `event` starts looking in the log.
+fn evaluate_check(
+    engine: Engine,
+    c: GameCheck,
+    me: Option<cabal_core.EntityId>,
+    other: Option<cabal_core.EntityId>,
+    since_seq: u64,
+) -> CheckAnswer {
+    let answer = CheckAnswer { holds: false, actual: "no entity matches ${c.of}" }
+    match c.check {
+        "tick" => {
+            let now = engine.world.tick.to_f64()
+            answer = CheckAnswer { holds: compare_numbers(now, c.op, wanted_number(c)), actual: "tick ${engine.world.tick}" }
+        },
+        "input" => {
+            let held = engine.game.input(c.name)
+            answer = CheckAnswer { holds: compare_numbers(held, c.op, wanted_number(c)), actual: "input ${c.name} = ${held}" }
+        },
+        "event" => {
+            answer.actual = "${c.topic} was not raised"
+            let i = engine.game.log.len()
+            while i > 0 && engine.game.log[i - 1].seq >= since_seq {
+                i -= 1
+                if engine.game.log[i].kind == "topic" && engine.game.log[i].text == c.topic {
+                    answer = CheckAnswer { holds: true, actual: "${c.topic} was raised on tick ${engine.game.log[i].tick}" }
+                }
+            }
+        },
+        "count" => {
+            let found = select_entities(engine.world, c.of, me, other).len()
+            answer = CheckAnswer { holds: compare_numbers(found.to_f64(), c.op, wanted_number(c)), actual: "${found} match ${c.of}" }
+        },
+        _ => {
+            for id in select_entities(engine.world, c.of, me, other) {
+                answer = answer_for(engine, c, id, me, other)
+                if answer.holds {
+                    break
+                }
+            }
+        },
+    }
+    if c.negate {
+        answer.holds = !answer.holds
+    }
+    answer
+}

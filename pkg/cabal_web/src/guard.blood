@@ -1,0 +1,159 @@
+namespace cabal_web
+
+// What a server on this computer checks before it answers, and the headers it answers with.
+
+/// Why the guard refused a request: the HTTP status to answer and what was wrong.
+@derive(std.Eq, std.Show)
+priv struct GuardRefusal {
+    status: u16
+    reason: str
+}
+
+/// The body of a refusal.
+@derive(std.Json)
+pub struct GuardErrorRes {
+    pub ok: bool
+    pub error: str
+}
+
+/// The headers the guard decides on, already read from the request.
+priv struct GuardInput {
+    is_post: bool = false
+    host: Option<str> = .None
+    origin: Option<str> = .None
+    fetch_site: Option<str> = .None
+    content_type: Option<str> = .None
+}
+
+/// Returns the canonical loopback name when `authority` is `localhost`, `127.0.0.1` or `[::1]`
+/// with exactly this server's `port`. The port may be left out only when it is 80, the HTTP default.
+priv fn loopback_name(authority: str, port: u16) -> Option<str> {
+    let names: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
+    for name in names {
+        if authority.eq_ignore_ascii_case("${name}:${port}") {
+            return .Some(name.clone())
+        }
+        if port == 80u16 && authority.eq_ignore_ascii_case(name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `value` is the `application/json` media type, with or without parameters.
+priv fn is_json_media_type(value: str) -> bool {
+    let end = value.find(";") ?? value.len()
+    value[0u64..end].trim().eq_ignore_ascii_case("application/json")
+}
+
+/// Decides whether a request may reach the app. Every route needs a loopback `Host`, which stops
+/// DNS rebinding. `Origin` and `Sec-Fetch-Site` stop other websites, and requiring a JSON body on
+/// `POST` stops the cross-origin form and `text/plain` posts that browsers send without a preflight.
+priv fn guard_refusal(input: GuardInput, port: u16) -> Option<GuardRefusal> {
+    let host = input.host ?? ""
+    let .Some(host_name) = loopback_name(host, port) else {
+        let got = if host.is_empty() { "a missing Host header" } else { "Host '${host}'" }
+        return .Some(GuardRefusal {
+            status: 403u16,
+            reason: "${got} is not allowed: use localhost:${port}, 127.0.0.1:${port} or [::1]:${port}",
+        })
+    }
+    if input.origin is .Some(origin) {
+        let authority = std.text.strip_prefix(origin, "http://") ?? ""
+        let same_host = match loopback_name(authority, port) {
+            .Some(origin_name) => origin_name == host_name,
+            .None => false,
+        }
+        if !same_host {
+            return .Some(GuardRefusal {
+                status: 403u16,
+                reason: "Origin '${origin}' is not allowed: requests must come from http://${host}",
+            })
+        }
+    }
+    if input.fetch_site is .Some(site) {
+        if site.eq_ignore_ascii_case("cross-site") {
+            return .Some(GuardRefusal {
+                status: 403u16,
+                reason: "cross-site requests are not allowed (Sec-Fetch-Site: cross-site)",
+            })
+        }
+    }
+    if input.is_post {
+        let content_type = input.content_type ?? ""
+        if !is_json_media_type(content_type) {
+            let got = if content_type.is_empty() { "a missing Content-Type" } else { "Content-Type '${content_type}'" }
+            return .Some(GuardRefusal {
+                status: 415u16,
+                reason: "${got} is not supported: POST bodies must be application/json",
+            })
+        }
+    }
+    .None
+}
+
+/// Runs [[guard_refusal]] on `req` and builds the JSON refusal, or returns `.None` to let it through.
+pub fn guard_response(req: http.Request, port: u16) -> Option<http.Response> {
+    let input = GuardInput {
+        is_post: req.method() is http.Method.Post,
+        host: req.header("host"),
+        origin: req.header("origin"),
+        fetch_site: req.header("sec-fetch-site"),
+        content_type: req.header("content-type"),
+    }
+    let .Some(refusal) = guard_refusal(input, port) else {
+        return .None
+    }
+    let payload = GuardErrorRes { ok: false, error: refusal.reason.clone() }
+    .Some(http.Response.json(refusal.status, payload).with_header("Cache-Control", "no-store"))
+}
+
+/// CSP source for the one inline block of `page` between `open` and `close`: its SHA-256 hash, or
+/// `'none'` when the page has no such block.
+priv fn inline_block_source(page: str, open: str, close: str) -> str {
+    let none = "'none'"
+    let .Ok(open_at) = try page.find(open) else { return none.clone() }
+    let start = open_at + open.len()
+    let .Ok(end) = try std.text.find_from(page, close, start) else { return none.clone() }
+    let digest = std.crypto.sha256(std.bytes.of_str(page[start..end]))
+    "'sha256-${std.enc.base64_str(digest, std.enc.Base64.Standard)}'"
+}
+
+/// Content-Security-Policy that lets `page` run its own inline script and style, by hash, and load
+/// only from its own origin.
+pub fn content_security_policy(page: str) -> str {
+    let script = inline_block_source(page, "<script>", "</script>")
+    let style = inline_block_source(page, "<style>", "</style>")
+    "default-src 'none'; script-src ${script}; style-src ${style}; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
+/// The security headers of every response, given the page's [[content_security_policy]].
+pub fn security_headers(csp: str) -> Vec<(str, str)> {
+    [
+        ("Content-Security-Policy", csp.clone())
+        ("X-Content-Type-Options", "nosniff")
+        ("X-Frame-Options", "DENY")
+        ("Referrer-Policy", "no-referrer")
+        ("Cross-Origin-Resource-Policy", "same-origin")
+    ]
+}
+
+/// Sets [[security_headers]] on a response head just before it is sent. A head that cannot carry
+/// them is replaced by a bare 500, so nothing leaves without the headers it should have.
+priv fn secure_head(mut head: http.ResponseHead, csp: str) {
+    for (name, value) in security_headers(csp) {
+        match (try http.ResponseHead.with_header(move head, name, value)) {
+            .Ok(next) => { head = move next },
+            .Err(_) => { head = http.ResponseHead.new(500u16) },
+        }
+    }
+}
+
+/// Sets [[security_headers]] on `resp`.
+pub fn secure_response(move resp: http.Response, csp: str) -> http.Response {
+    let out = move resp
+    for (name, value) in security_headers(csp) {
+        out = (move out).with_header(name, value)
+    }
+    out
+}

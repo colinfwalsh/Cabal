@@ -1,7 +1,7 @@
 namespace cabal_core
 
 /// Local or world TRS transform component.
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct TransformComp {
     pub position: Vec3Data = Vec3Data { x: 0.0, y: 0.0, z: 0.0 }
     pub rotation: QuatData = QuatData { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
@@ -35,31 +35,25 @@ pub fn TransformComp.to_math_transform(t: TransformComp) -> math.Transform {
 }
 
 /// Composes a parent transform with a child local transform in right-handed TRS space.
+/// Uses 64-bit math throughout so that repeated physics write-back does not lose precision.
 pub fn TransformComp.compose(parent: TransformComp, child: TransformComp) -> TransformComp {
-    let p_rot: math.Quat = parent.rotation.to_math().normalize_or_identity()
-    let c_rot: math.Quat = child.rotation.to_math().normalize_or_identity()
-    let w_rot: math.Quat = p_rot.mul(c_rot).normalize_or_identity()
-
-    let scaled_local: math.Vec3 = math.Vec3.new(
-        (child.position.x * parent.scale.x).to_f32(),
-        (child.position.y * parent.scale.y).to_f32(),
-        (child.position.z * parent.scale.z).to_f32(),
-    )
-    let rotated_offset: math.Vec3 = p_rot.mul_vec3(scaled_local)
-    let w_pos: Vec3Data = Vec3Data {
-        x: parent.position.x + rotated_offset.x.to_f64(),
-        y: parent.position.y + rotated_offset.y.to_f64(),
-        z: parent.position.z + rotated_offset.z.to_f64(),
-    }
-    let w_scale: Vec3Data = Vec3Data {
-        x: parent.scale.x * child.scale.x,
-        y: parent.scale.y * child.scale.y,
-        z: parent.scale.z * child.scale.z,
-    }
+    let p_rot = parent.rotation.normalized()
+    let offset = p_rot.rotate(child.position.mul_elem(parent.scale))
     TransformComp {
-        position: w_pos,
-        rotation: QuatData.from_math(w_rot),
-        scale: w_scale,
+        position: parent.position.add(offset),
+        rotation: p_rot.mul(child.rotation.normalized()).normalized(),
+        scale: parent.scale.mul_elem(child.scale),
+    }
+}
+
+/// Expresses the world-space transform `world` in the local space of `parent`.
+/// This is the inverse of `compose` for any parent without a zero scale axis.
+pub fn TransformComp.to_local(parent: TransformComp, world: TransformComp) -> TransformComp {
+    let inv_rot = parent.rotation.normalized().conjugate()
+    TransformComp {
+        position: inv_rot.rotate(world.position.sub(parent.position)).div_elem(parent.scale),
+        rotation: inv_rot.mul(world.rotation.normalized()).normalized(),
+        scale: world.scale.div_elem(parent.scale),
     }
 }
 
@@ -112,12 +106,13 @@ pub struct LightComp {
     pub kind: LightKind = .Point
     pub color: ColorRgba = ColorRgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
     pub intensity: f64 = 1.0
-    pub range: f64 = 10.0
+    pub range: f64 = 25.0
+    /// Angle across the whole cone of a spot light, which shines along its local -Y.
     pub spot_angle_deg: f64 = 45.0
 }
 
 /// Deterministic 3D rigid body physics state and material parameters.
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct RigidBodyComp {
     pub mass: f64 = 1.0
     pub linear_vel: Vec3Data = Vec3Data { x: 0.0, y: 0.0, z: 0.0 }
@@ -127,6 +122,12 @@ pub struct RigidBodyComp {
     pub linear_damping: f64 = 0.01
     pub restitution: f64 = 0.2
     pub friction: f64 = 0.5
+    pub angular_damping: f64 = 0.05
+    pub gravity_scale: f64 = 1.0
+    /// Keeps the body upright: contacts and joints never change its orientation.
+    pub fixed_rotation: bool = false
+    /// Sweeps the body between ticks so that it cannot tunnel through thin geometry.
+    pub ccd: bool = false
 }
 
 /// 3D collider geometry shape.
@@ -138,24 +139,75 @@ pub enum ColliderShape {
     Capsule { radius: f64, half_height: f64 },
 }
 
-/// 3D collider attachment with trigger flag.
+/// Collision mask that matches every collision group.
+pub const ALL_COLLISION_GROUPS: u32 = 0xFFFF_FFFFu32
+
+/// 3D collider attachment with trigger flag and collision filtering.
+/// Two colliders interact when each one's `mask` contains a bit of the other's `group`.
 @derive(Copy, Eq, Show, std.Json)
 pub struct ColliderComp {
     pub shape: ColliderShape = ColliderShape.Box {
         half_extents: Vec3Data { x: 0.5, y: 0.5, z: 0.5 },
     }
     pub is_trigger: bool = false
+    /// Offset of the collider's centre from the entity's origin, in local space.
+    pub offset: Vec3Data = Vec3Data { x: 0.0, y: 0.0, z: 0.0 }
+    pub group: u32 = 1
+    pub mask: u32 = 0xFFFF_FFFFu32
+}
+
+/// Constraint types that a `JointComp` can apply between two bodies.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum JointKind {
+    /// Locks all relative motion.
+    Fixed,
+    /// Shares one anchor point and leaves rotation free.
+    Ball,
+    /// Shares one anchor point and rotates only about `axis`.
+    Hinge,
+    /// Translates only along `axis`, without relative rotation.
+    Slider,
+    /// Keeps the anchors `rest_length` apart, or within the limits when they are enabled.
+    Distance,
+}
+
+/// Physics joint. Attach it to its own entity, so that one body can take part in many joints.
+/// Anchors and `axis` are in the local space of the body that they belong to (`axis` is in `body_a`).
+@derive(Copy, Eq, std.Json)
+pub struct JointComp {
+    pub body_a: EntityId
+    /// The second body, or none to attach `body_a` to the world.
+    pub body_b: Option<EntityId> = .None
+    pub kind: JointKind = .Ball
+    pub anchor_a: Vec3Data = Vec3Data { x: 0.0, y: 0.0, z: 0.0 }
+    pub anchor_b: Vec3Data = Vec3Data { x: 0.0, y: 0.0, z: 0.0 }
+    pub axis: Vec3Data = Vec3Data { x: 0.0, y: 1.0, z: 0.0 }
+    /// Rotation of `body_b` relative to `body_a` at which a fixed, hinge or slider joint is at rest.
+    /// When none, the simulation captures the current pose the first time that it runs the joint.
+    pub reference: Option<QuatData> = .None
+    pub rest_length: f64 = 0.0
+    pub limits_enabled: bool = false
+    /// Radians for a hinge, metres for a slider or distance joint.
+    pub lower_limit: f64 = 0.0
+    pub upper_limit: f64 = 0.0
+    pub motor_enabled: bool = false
+    /// Radians per second for a hinge, metres per second for a slider.
+    pub motor_speed: f64 = 0.0
+    /// Newton-metres for a hinge, newtons for a slider.
+    pub motor_max_force: f64 = 0.0
+    /// Lets the two joined bodies collide with each other.
+    pub collide_connected: bool = false
 }
 
 /// 3D spatial or non-spatial audio source parameters.
 @derive(Eq, std.Json)
 pub struct AudioSourceComp {
     pub clip_asset: str = ""
-    pub volume: f64 = 1.0
+    pub volume: f64 = 0.8
     pub pitch: f64 = 1.0
-    pub max_distance: f64 = 50.0
+    pub max_distance: f64 = 30.0
     pub spatial: bool = true
-    pub playing: bool = false
+    pub playing: bool = true
     pub looping: bool = false
 }
 
@@ -225,7 +277,39 @@ priv fn canon_rigid_body(r: RigidBodyComp) -> RigidBodyComp {
         linear_damping: norm_zero(r.linear_damping),
         restitution: norm_zero(r.restitution),
         friction: norm_zero(r.friction),
+        angular_damping: norm_zero(r.angular_damping),
+        gravity_scale: norm_zero(r.gravity_scale),
+        fixed_rotation: r.fixed_rotation,
+        ccd: r.ccd,
     }
+}
+
+priv fn canon_joint(j: JointComp) -> JointComp {
+    JointComp {
+        anchor_a: canon_vec3(j.anchor_a),
+        anchor_b: canon_vec3(j.anchor_b),
+        axis: canon_vec3(j.axis),
+        reference: if j.reference is .Some(q) { .Some(canon_quat(q)) } else { .None },
+        rest_length: norm_zero(j.rest_length),
+        lower_limit: norm_zero(j.lower_limit),
+        upper_limit: norm_zero(j.upper_limit),
+        motor_speed: norm_zero(j.motor_speed),
+        motor_max_force: norm_zero(j.motor_max_force),
+        ..j
+    }
+}
+
+/// Rebuilds custom data in ascending key order, so that equal data always encodes to equal JSON.
+priv fn canon_data(data: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let keys: Vec<str> = data.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    let out: Map<str, std.json.Value> = Map.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        if data.lookup(keys[i]) is .Some(value) {
+            out.insert(keys[i].clone(), move value)
+        }
+    }
+    out
 }
 
 priv fn canon_collider(c: ColliderComp) -> ColliderComp {
@@ -241,7 +325,13 @@ priv fn canon_collider(c: ColliderComp) -> ColliderComp {
             half_height: norm_zero(half_height),
         },
     }
-    ColliderComp { shape, is_trigger: c.is_trigger }
+    ColliderComp {
+        shape,
+        is_trigger: c.is_trigger,
+        offset: canon_vec3(c.offset),
+        group: c.group,
+        mask: c.mask,
+    }
 }
 
 priv fn canon_audio_source(a: AudioSourceComp) -> AudioSourceComp {

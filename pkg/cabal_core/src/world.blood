@@ -22,6 +22,8 @@ pub struct World {
     priv audio_sources: Map<EntityId, AudioSourceComp> = Map.new()
     priv animators: Map<EntityId, AnimatorComp> = Map.new()
     priv agent_notes: Map<EntityId, AgentNoteComp> = Map.new()
+    priv joints: Map<EntityId, JointComp> = Map.new()
+    priv custom_data: Map<EntityId, Map<str, std.json.Value>> = Map.new()
     priv prefabs: Map<str, Prefab> = Map.new()
 }
 
@@ -34,14 +36,9 @@ pub fn advance_tick(mut w: World) -> u64 {
     w.tick
 }
 
+/// Number of alive entities. Every dead slot is on the free list, so this needs no scan.
 pub fn entity_count(w: World) -> u64 {
-    let count: u64 = 0
-    for i in 0..w.slots.len() {
-        if w.slots[i].alive {
-            count += 1
-        }
-    }
-    count
+    w.slots.len() - w.free_list.len()
 }
 
 /// Returns `true` if `id` refers to a currently alive entity with matching generation.
@@ -84,6 +81,26 @@ pub fn spawn(mut w: World, name: str) -> EntityId {
     w.names.insert(id, NameComp { name: name.clone(), tag: "", layer: 0 })
     w.hierarchies.insert(id, HierarchyComp { parent: .None, children: [] })
     id
+}
+
+/// How many entity slots have ever been used. Read it before `spawn` to be able to `cancel_spawn`.
+pub fn slot_count(w: World) -> u64 {
+    w.slots.len()
+}
+
+/// Takes back the latest `spawn` as if it had never happened, so that the next entity gets the same ID.
+/// `slots_before` is what `slot_count` returned before it.
+pub fn cancel_spawn(mut w: World, id: EntityId, slots_before: u64) {
+    if (try despawn(mut w, id)).is_err() {
+        return
+    }
+    let slot = id.index.to_u64()
+    if slot >= slots_before {
+        let _ = try w.free_list.pop()
+        w.slots.truncate(slots_before)
+    } else {
+        w.slots[slot] = EntitySlot { generation: id.generation, alive: false }
+    }
 }
 
 priv fn detach_child_from_parent(mut w: World, parent_id: EntityId, child_id: EntityId) {
@@ -140,6 +157,8 @@ pub fn despawn(mut w: World, id: EntityId) fails { CoreError } {
         let _ = w.audio_sources.remove(dead)
         let _ = w.animators.remove(dead)
         let _ = w.agent_notes.remove(dead)
+        let _ = w.joints.remove(dead)
+        let _ = w.custom_data.remove(dead)
 
         let slot_idx: u64 = dead.index.to_u64()
         let next_gen: u32 = next_generation(w.slots[slot_idx].generation)
@@ -215,6 +234,9 @@ pub fn set_parent(mut w: World, child: EntityId, parent: Option<EntityId>) fails
 
 pub fn set_transform(mut w: World, id: EntityId, move comp: TransformComp) fails { CoreError } {
     ensure_alive(w, id)?
+    if !comp.position.is_finite() || !comp.rotation.is_finite() || !comp.scale.is_finite() {
+        fail CoreError.NotFinite { id }
+    }
     w.transforms.insert(id, move comp)
 }
 
@@ -366,6 +388,142 @@ pub fn get_agent_note(w: World, id: EntityId) -> Option<AgentNoteComp> {
 pub fn remove_agent_note(mut w: World, id: EntityId) -> Option<AgentNoteComp> fails { CoreError } {
     ensure_alive(w, id)?
     w.agent_notes.remove(id)
+}
+
+pub fn set_joint(mut w: World, id: EntityId, comp: JointComp) fails { CoreError } {
+    ensure_alive(w, id)?
+    ensure_alive(w, comp.body_a)?
+    if comp.body_b is .Some(b) {
+        ensure_alive(w, b)?
+    }
+    w.joints.insert(id, comp)
+}
+
+pub fn get_joint(w: World, id: EntityId) -> Option<JointComp> {
+    if !is_alive(w, id) { return .None }
+    w.joints.lookup(id)
+}
+
+pub fn remove_joint(mut w: World, id: EntityId) -> Option<JointComp> fails { CoreError } {
+    ensure_alive(w, id)?
+    w.joints.remove(id)
+}
+
+/// Entities that carry a `JointComp`, in deterministic order.
+pub fn list_joints(w: World) -> Vec<EntityId> {
+    let out: Vec<EntityId> = w.joints.keys()
+    out.sort_by { a, b => a.to_u64().cmp(b.to_u64()) }
+    out
+}
+
+// --- Custom Gameplay Data ---
+
+/// Stores a named JSON value on an entity. Games use this for state that has no built-in component,
+/// such as health or inventory. It takes part in snapshots, rollback, diffs, hashes, and prefabs.
+pub fn set_data(mut w: World, id: EntityId, key: str, move value: std.json.Value) fails { CoreError } {
+    ensure_alive(w, id)?
+    let fields: Map<str, std.json.Value> = w.custom_data.remove(id) ?? Map.new()
+    fields.insert(key.clone(), move value)
+    w.custom_data.insert(id, move fields)
+}
+
+pub fn get_data(w: World, id: EntityId, key: str) -> Option<std.json.Value> {
+    if !is_alive(w, id) { return .None }
+    match w.custom_data.get_view(id) {
+        .Some(fields) => fields.lookup(key),
+        .None => .None,
+    }
+}
+
+/// All custom data on an entity, in ascending key order.
+pub fn get_all_data(w: World, id: EntityId) -> Option<Map<str, std.json.Value>> {
+    if !is_alive(w, id) { return .None }
+    match w.custom_data.get_view(id) {
+        .Some(fields) => .Some(canon_data(fields)),
+        .None => .None,
+    }
+}
+
+pub fn remove_data(mut w: World, id: EntityId, key: str) -> Option<std.json.Value> fails { CoreError } {
+    ensure_alive(w, id)?
+    let .Some(fields) = w.custom_data.remove(id) else {
+        return .None
+    }
+    let removed: Option<std.json.Value> = fields.remove(key)
+    if !fields.is_empty() {
+        w.custom_data.insert(id, move fields)
+    }
+    removed
+}
+
+/// Alive entities that carry the custom data `key`, in deterministic order.
+pub fn query_by_data(w: World, key: str) -> Vec<EntityId> {
+    let out: Vec<EntityId> = []
+    w.custom_data.for_each { id, fields =>
+        if fields.contains(key) {
+            out.push(id)
+        }
+    }
+    out.sort_by { a, b => a.to_u64().cmp(b.to_u64()) }
+    out
+}
+
+/// Entities whose animator is playing, in ID order.
+pub fn query_playing_animators(w: World) -> Vec<EntityId> {
+    let out: Vec<EntityId> = []
+    w.animators.for_each { id, anim =>
+        if anim.playing {
+            out.push(id)
+        }
+    }
+    out.sort_by { a, b => a.to_u64().cmp(b.to_u64()) }
+    out
+}
+
+// --- Generic Component Access ---
+
+/// Names of the components present on an entity, matching the field names in `EntitySnapshot`.
+pub fn list_components(w: World, id: EntityId) -> Vec<str> {
+    let out: Vec<str> = []
+    if !is_alive(w, id) { return out }
+    if w.transforms.contains(id) { out.push("transform") }
+    if w.names.contains(id) { out.push("name") }
+    if w.hierarchies.contains(id) { out.push("hierarchy") }
+    if w.mesh_renderers.contains(id) { out.push("mesh_renderer") }
+    if w.cameras.contains(id) { out.push("camera") }
+    if w.lights.contains(id) { out.push("light") }
+    if w.rigid_bodies.contains(id) { out.push("rigid_body") }
+    if w.colliders.contains(id) { out.push("collider") }
+    if w.audio_sources.contains(id) { out.push("audio_source") }
+    if w.animators.contains(id) { out.push("animator") }
+    if w.agent_notes.contains(id) { out.push("agent_note") }
+    if w.joints.contains(id) { out.push("joint") }
+    if w.custom_data.contains(id) { out.push("data") }
+    out
+}
+
+/// Removes one component by name. Fails when the entity does not have it, or when no removable
+/// component has that name. The scene-graph link is changed with `set_parent` instead.
+pub fn remove_component(mut w: World, id: EntityId, component: str) fails { CoreError } {
+    ensure_alive(w, id)?
+    let removed: bool = match component {
+        "transform" => w.transforms.remove(id) is .Some(_),
+        "name" => w.names.remove(id) is .Some(_),
+        "mesh_renderer" => w.mesh_renderers.remove(id) is .Some(_),
+        "camera" => w.cameras.remove(id) is .Some(_),
+        "light" => w.lights.remove(id) is .Some(_),
+        "rigid_body" => w.rigid_bodies.remove(id) is .Some(_),
+        "collider" => w.colliders.remove(id) is .Some(_),
+        "audio_source" => w.audio_sources.remove(id) is .Some(_),
+        "animator" => w.animators.remove(id) is .Some(_),
+        "agent_note" => w.agent_notes.remove(id) is .Some(_),
+        "joint" => w.joints.remove(id) is .Some(_),
+        "data" => w.custom_data.remove(id) is .Some(_),
+        _ => fail CoreError.UnknownComponent { component: component.clone() },
+    }
+    if !removed {
+        fail CoreError.ComponentNotFound { id, component: component.clone() }
+    }
 }
 
 // --- Scene Graph Transforms & Spatial Queries ---

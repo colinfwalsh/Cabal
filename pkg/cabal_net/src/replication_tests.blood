@@ -1,0 +1,306 @@
+namespace cabal_net
+
+priv fn thing(id: u64, x: f64, state: str) -> ReplicatedEntity {
+    ReplicatedEntity { entity_id: id, x, state_hash: state.clone(), payload_json: "{\"state\":\"$state\"}" }
+}
+
+priv fn shown(client: ReplicationClient) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for id in client.entities.keys_view() {
+        if client.entities.get_view(id) is .Some(e) {
+            out.push((id, e.payload_json.clone()))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+test "an update that is lost is sent again until it is acknowledged" {
+    let server = ReplicationServer.new(5)
+    let client = ReplicationClient.new(7)
+    let who: Vec<ClientInterest> = [ClientInterest { peer_id: 7 }]
+    let world: Vec<ReplicatedEntity> = [thing(1, 0.0, "a")]
+
+    let lost = build_replication_updates(mut server, 1, who, world)?
+    assert lost.len() == 1
+    assert lost[0].updates[0].payload_json == "{\"state\":\"a\"}"
+    // Not sent twice while the acknowledgement may still be under way.
+    assert build_replication_updates(mut server, 5, who, world)?.is_empty()
+    let again = build_replication_updates(mut server, 6, who, world)?
+    assert again.len() == 1
+    assert again[0].seq > lost[0].seq
+    assert replication_unconfirmed(server, 7)? == 2
+
+    apply_replication_update(mut client, again[0])?
+    assert acknowledge_replication(mut server, replication_ack(client))? == 1
+    assert replication_unconfirmed(server, 7)? == 0
+    assert build_replication_updates(mut server, 1000, who, world)?.is_empty()
+    assert shown(client) == [(1u64, "{\"state\":\"a\"}")]
+}
+
+test "an acknowledgement that takes longer than the resend time still counts" {
+    let server = ReplicationServer.new(1)
+    let client = ReplicationClient.new(7)
+    let who: Vec<ClientInterest> = [ClientInterest { peer_id: 7 }]
+    let world: Vec<ReplicatedEntity> = [thing(1, 0.0, "a")]
+    let first = build_replication_updates(mut server, 1, who, world)?
+    for t in 2u64..20 {
+        assert build_replication_updates(mut server, t, who, world)?.len() == 1
+    }
+    apply_replication_update(mut client, first[0])?
+    assert acknowledge_replication(mut server, replication_ack(client))? == 1
+    assert build_replication_updates(mut server, 20, who, world)?.is_empty()
+}
+
+test "an acknowledgement of an older state does not confirm the present one" {
+    let server = ReplicationServer.new(5)
+    let client = ReplicationClient.new(7)
+    let who: Vec<ClientInterest> = [ClientInterest { peer_id: 7 }]
+    let a = build_replication_updates(mut server, 1, who, [thing(1, 0.0, "a")])?
+    let b = build_replication_updates(mut server, 2, who, [thing(1, 0.0, "b")])?
+    let c = build_replication_updates(mut server, 3, who, [thing(1, 0.0, "a")])?
+    assert c.len() == 1
+
+    // The client has got "a" and "b", and "a" again is lost.
+    apply_replication_update(mut client, b[0])?
+    apply_replication_update(mut client, a[0])?
+    assert shown(client) == [(1u64, "{\"state\":\"b\"}")]
+    assert acknowledge_replication(mut server, replication_ack(client))? == 0
+    let again = build_replication_updates(mut server, 8, who, [thing(1, 0.0, "a")])?
+    apply_replication_update(mut client, again[0])?
+    assert shown(client) == [(1u64, "{\"state\":\"a\"}")]
+    assert acknowledge_replication(mut server, replication_ack(client))? == 1
+}
+
+test "removed entities and those out of range are despawned until that is acknowledged" {
+    let server = ReplicationServer.new(5)
+    let client = ReplicationClient.new(7)
+    let who: Vec<ClientInterest> = [ClientInterest { peer_id: 7, radius: 10.0 }]
+    let u = build_replication_updates(mut server, 1, who, [thing(1, 0.0, "a"), thing(2, 0.0, "a"), thing(3, 0.0, "a"), thing(4, 50.0, "a")])?
+    assert u[0].updates.len() == 3
+    apply_replication_update(mut client, u[0])?
+    acknowledge_replication(mut server, replication_ack(client))?
+
+    let world: Vec<ReplicatedEntity> = [thing(2, 11.0, "a"), thing(3, 0.0, "a")]
+    assert build_replication_updates(mut server, 2, who, world)?[0].despawns == [1u64, 2u64]
+    let again = build_replication_updates(mut server, 7, who, world)?
+    assert again[0].despawns == [1u64, 2u64]
+    let receipt = apply_replication_update(mut client, again[0])?
+    assert receipt.despawned == [1u64, 2u64]
+    // The first update arrives once more and does not bring them back.
+    assert apply_replication_update(mut client, u[0])?.updated.is_empty()
+    assert shown(client) == [(3u64, "{\"state\":\"a\"}")]
+    acknowledge_replication(mut server, replication_ack(client))?
+    assert server.peers[0].records.len() == 1
+    assert build_replication_updates(mut server, 50, who, world)?.is_empty()
+}
+
+test "a peer that joins again starts over and old acknowledgements do not count" {
+    let server = ReplicationServer.new(5)
+    let client = ReplicationClient.new(7)
+    let who: Vec<ClientInterest> = [ClientInterest { peer_id: 7 }]
+    apply_replication_update(mut client, build_replication_updates(mut server, 1, who, [thing(1, 0.0, "a")])?[0])?
+    let old_ack = replication_ack(client)
+    assert forget_replication_peer(mut server, 7)
+    assert !forget_replication_peer(mut server, 7)
+    assert (try acknowledge_replication(mut server, old_ack)) is .Err(ReplicationError.UnknownPeer { peer_id: 7 })
+
+    let u = build_replication_updates(mut server, 2, who, [thing(2, 0.0, "b")])?
+    assert u[0].seq == 1
+    assert acknowledge_replication(mut server, old_ack)? == 0
+    apply_replication_update(mut client, u[0])?
+    assert shown(client) == [(2u64, "{\"state\":\"b\"}")]
+}
+
+test "a peer that joins again with nothing in range still drops what it showed" {
+    let server = ReplicationServer.new(5)
+    let client = ReplicationClient.new(7)
+    let who: Vec<ClientInterest> = [ClientInterest { peer_id: 7 }]
+    apply_replication_update(mut client, build_replication_updates(mut server, 1, who, [thing(1, 0.0, "a")])?[0])?
+    forget_replication_peer(mut server, 7)
+    assert build_replication_updates(mut server, 2, who, [])?.len() == 1
+    assert build_replication_updates(mut server, 3, who, [])?.is_empty()
+    let again = build_replication_updates(mut server, 7, who, [])?
+    apply_replication_update(mut client, again[0])?
+    assert client.entities.len() == 0
+    acknowledge_replication(mut server, replication_ack(client))?
+    assert build_replication_updates(mut server, 99, who, [])?.is_empty()
+}
+
+test "what does not fit into an update follows in the next one" {
+    let server = ReplicationServer.new(5)
+    let who: Vec<ClientInterest> = [ClientInterest { peer_id: 7, max_entities_per_tick: 2 }]
+    let world: Vec<ReplicatedEntity> = [thing(1, 3.0, "a"), thing(2, 2.0, "a"), thing(3, 1.0, "a")]
+    let first = build_replication_updates(mut server, 1, who, world)?
+    assert first[0].updates.len() == 2
+    assert first[0].updates[0].entity_id == 3
+    assert replication_unconfirmed(server, 7)? == 4
+    let second = build_replication_updates(mut server, 2, who, world)?
+    assert second[0].updates.len() == 1
+    assert second[0].updates[0].entity_id == 1
+
+    // Large payloads count by size.
+    let big: Vec<ReplicatedEntity> = []
+    for id in 10u64..20 {
+        big.push(ReplicatedEntity { entity_id: id, state_hash: "h", payload_json: "x".repeat(REPLICATION_MAX_PAYLOAD_BYTES) })
+    }
+    let wide: Vec<ClientInterest> = [ClientInterest { peer_id: 8 }]
+    assert build_replication_updates(mut server, 1, wide, big)?[0].updates.len() == 3
+}
+
+test "replication refuses ambiguous and oversized input without changing anything" {
+    let server = ReplicationServer.new(5)
+    let before = server.clone()
+    let who: Vec<ClientInterest> = [ClientInterest { peer_id: 7 }]
+    let twice: Vec<ClientInterest> = [ClientInterest { peer_id: 7 }, ClientInterest { peer_id: 7 }]
+    assert (try build_replication_updates(mut server, 1, who, [thing(1, 0.0, "a"), thing(1, 0.0, "b")])) is .Err(ReplicationError.DuplicateEntity { entity_id: 1 })
+    assert (try build_replication_updates(mut server, 1, twice, [])) is .Err(ReplicationError.DuplicatePeer { peer_id: 7 })
+    let huge = ReplicatedEntity { entity_id: 3, payload_json: "x".repeat(REPLICATION_MAX_PAYLOAD_BYTES + 1) }
+    assert (try build_replication_updates(mut server, 1, who, [huge])) is .Err(ReplicationError.PayloadTooLarge { entity_id: 3, .. })
+    let crowd: Vec<ClientInterest> = []
+    for i in 0u32..=1024 {
+        crowd.push(ClientInterest { peer_id: i })
+    }
+    assert (try build_replication_updates(mut server, 1, crowd, [])) is .Err(ReplicationError.TooManyPeers { .. })
+    assert server == before
+
+    let client = ReplicationClient.new(7)
+    assert (try apply_replication_update(mut client, ReplicationUpdate { peer_id: 8, seq: 1 })) is .Err(ReplicationError.WrongPeer { expected: 7, actual: 8 })
+}
+
+test "despawn memory of the client is bounded and old updates are ignored" {
+    let client = ReplicationClient.new(7)
+    let old = ReplicationUpdate { peer_id: 7, stream: 1, seq: 1, updates: [EntityUpdate { entity_id: 1, state_hash: "a" }] }
+    for s in 2u64..=5000 {
+        apply_replication_update(mut client, ReplicationUpdate { peer_id: 7, stream: 1, seq: s, despawns: [s] })?
+    }
+    assert client.despawned.len() <= REPLICATION_SEQ_WINDOW
+    let receipt = apply_replication_update(mut client, old)?
+    assert receipt.ignored
+    assert client.entities.len() == 0
+    assert !replication_ack(client).seqs.contains(1)
+}
+
+/// Everything a client must show in the end, straight from the definition.
+priv fn in_sight(c: ClientInterest, world: Vec<ReplicatedEntity>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for i in 0..world.len() {
+        let dx = world[i].x - c.focus_x
+        if dx * dx <= c.radius * c.radius {
+            out.push((world[i].entity_id, world[i].payload_json.clone()))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Lets a random world change under loss, reordering and repetition, then holds it
+/// still. Returns what went wrong.
+priv fn replication_problem(mut t: std.Tape) -> str fails { ReplicationError, std.json.Bad, std.Malformed } {
+    let down = SimNetChannel.new(NetSimConfig {
+        latency_ticks: t.uint_span(0, 5),
+        jitter_ticks: t.uint_span(0, 8),
+        drop_rate_bp: t.uint_span(0, 6000).to_u32(),
+        seed: t.uint_span(1, 1000000),
+    })
+    let up = SimNetChannel.new(NetSimConfig {
+        latency_ticks: t.uint_span(0, 5),
+        jitter_ticks: t.uint_span(0, 8),
+        drop_rate_bp: t.uint_span(0, 6000).to_u32(),
+        seed: t.uint_span(1, 1000000),
+    })
+    let server = ReplicationServer.new(t.uint_span(0, 12))
+    let who: Vec<ClientInterest> = []
+    let clients: Vec<ReplicationClient> = []
+    for id in 0u32..(1 + t.pick(3)).to_u32() {
+        who.push(ClientInterest {
+            peer_id: id,
+            focus_x: t.uint_span(0, 20).to_f64(),
+            radius: t.uint_span(1, 12).to_f64(),
+            max_entities_per_tick: t.uint_span(1, 5).to_u32(),
+        })
+        clients.push(ReplicationClient.new(id))
+    }
+    let world: Vec<ReplicatedEntity> = []
+    let busy = t.uint_span(1, 60)
+    for tick in 1u64..=(busy + 1500) {
+        if tick <= busy {
+            for _ in 0..t.pick(4) {
+                let id = 1 + t.pick(9)
+                world.retain { e => e.entity_id != id }
+                if t.pick(3) > 0 {
+                    // Few states, so that entities often return to an earlier one.
+                    world.push(thing(id, t.uint_span(0, 20).to_f64(), "s${t.pick(3)}"))
+                }
+            }
+            if t.pick(8) == 0 {
+                who[t.pick(who.len())].focus_x = t.uint_span(0, 20).to_f64()
+            }
+            if t.pick(20) == 0 {
+                forget_replication_peer(mut server, t.pick(who.len()).to_u32())
+            }
+        }
+        let updates = build_replication_updates(mut server, tick, who, world)?
+        for u in updates {
+            if u.updates.len() > who[u.peer_id.to_u64()].max_entities_per_tick.to_u64() {
+                return "more entities than allowed"
+            }
+            let bytes: Vec<u8> = std.bytes.of_str(std.json.encode(u))
+            if t.pick(5) == 0 {
+                send_packet(mut down, 1000, u.peer_id, tick, bytes.clone())
+            }
+            send_packet(mut down, 1000, u.peer_id, tick, move bytes)
+        }
+        for pkt in move poll_delivered(mut down, tick) {
+            let update: ReplicationUpdate = std.json.decode(std.text.from_utf8_slice(pkt.payload)?)?
+            let c = pkt.to_peer.to_u64()
+            apply_replication_update(mut clients[c], update)?
+            send_packet(mut up, pkt.to_peer, 1000, tick, std.bytes.of_str(std.json.encode(replication_ack(clients[c]))))
+        }
+        for pkt in move poll_delivered(mut up, tick) {
+            let ack: ReplicationAck = std.json.decode(std.text.from_utf8_slice(pkt.payload)?)?
+            // The peer may have been forgotten while this was under way.
+            if find_replication_peer(server, ack.peer_id) is .Some(_) {
+                acknowledge_replication(mut server, ack)?
+            }
+        }
+        // What the server takes for confirmed must be what the client shows.
+        let all_confirmed = true
+        for c in 0..clients.len() {
+            for i in 0..server.peers.len() {
+                if server.peers[i].peer_id != clients[c].peer_id || server.peers[i].stream != clients[c].stream {
+                    continue
+                }
+                for r in server.peers[i].records {
+                    if r.acked && r.sent_hash is .Some(h) {
+                        if clients[c].entities.get_view(r.entity_id) is .Some(e) {
+                            if e.state_hash != h {
+                                return "confirmed a state that the client does not have"
+                            }
+                        } else {
+                            return "confirmed an entity that the client does not have"
+                        }
+                    }
+                }
+            }
+            all_confirmed = all_confirmed && replication_unconfirmed(server, clients[c].peer_id)? == 0
+        }
+        if tick > busy && all_confirmed {
+            for c in 0..clients.len() {
+                if shown(clients[c]) != in_sight(who[c], world) {
+                    return "confirmed, but the client shows something else"
+                }
+            }
+            return if build_replication_updates(mut server, tick + 1000, who, world)?.is_empty() { "" } else { "not quiet" }
+        }
+    }
+    "did not converge"
+}
+
+test "every client ends with exactly the entities in its range" {
+    verify.property(verify.TrialOptions { trials: 400, name: "replication_converges" }) { mut t =>
+        let problem: Option<str> = try replication_problem(mut t)
+        assert (problem ?? "error") == ""
+        true
+    }
+}

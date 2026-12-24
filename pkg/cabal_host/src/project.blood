@@ -1,0 +1,235 @@
+namespace cabal_host
+
+// Files of a game project. Every path an agent gives is confined to one folder: no absolute paths,
+// no `..`, no hidden names (so not `.git`), and no symbolic link that leads out.
+
+pub const MAX_GAME_FILE_BYTES: u64 = 256 * 1024 * 1024
+pub const MAX_MESH_FILE_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_LISTED_FILES: u64 = 5_000
+priv const MAX_FOLDER_DEPTH: u64 = 16
+
+pub struct Project {
+    /// Absolute, with symbolic links resolved.
+    pub root: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectFile {
+    pub path: str
+    pub bytes: u64
+}
+
+fn path_refused(path: str, why: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(-32061i32, "path_refused: '${path}' ${why}")
+}
+
+fn file_error(path: str, why: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(-32063i32, "file_error: '${path}' ${why}")
+}
+
+fn io_problem(path: str, kind: std.sys.IoKind) -> jsonrpc.RpcError {
+    if kind is .NotFound {
+        return jsonrpc.RpcError.new(-32062i32, "file_not_found: '${path}'")
+    }
+    file_error(path, "can't be used: ${kind.message()}")
+}
+
+pub fn Project.open(dir: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(dir)?
+    // Fails for anything but a folder.
+    let _ = std.sys.Fs.list(root)?
+    Project { root }
+}
+
+priv fn Project.holds(p: Project, resolved: str) -> bool {
+    resolved == p.root || p.root == "/" || resolved.starts_with("${p.root}/")
+}
+
+/// Refuses paths that are wrong whatever is on the disk.
+priv fn check_path_text(path: str, ending: str) fails { jsonrpc.RpcError } {
+    if path.is_empty() {
+        fail path_refused(path, "is empty")
+    }
+    if path.starts_with("/") {
+        fail path_refused(path, "is absolute; give a path below the project folder")
+    }
+    if std.text.contains(path, "\\") || std.text.contains(path, "\0") {
+        fail path_refused(path, "has a character that paths can't have; separate folders with /")
+    }
+    for name in path.split("/") {
+        if name.is_empty() {
+            fail path_refused(path, "has an empty folder name")
+        }
+        if name.starts_with(".") {
+            fail path_refused(path, "has `${name}` in it; `..`, `.` and hidden names are not allowed")
+        }
+    }
+    if !path.ends_with(ending) || path.len() == ending.len() {
+        fail path_refused(path, "must end in ${ending}")
+    }
+}
+
+/// The real place of an existing file or folder in the project.
+priv fn Project.find(p: Project, path: str) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let resolved = try {
+        std.path.resolve(std.path.join(p.root, path))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+    }
+    if !p.holds(resolved) {
+        fail path_refused(path, "leads out of the project folder")
+    }
+    resolved
+}
+
+fn Project.read(p: Project, path: str, ending: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    check_path_text(path, ending)?
+    let place = p.find(path)?
+    try {
+        std.sys.Fs.read_regular_bounded(place, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid {
+                fail file_error(path, "is not a regular file of at most ${max_bytes} bytes")
+            }
+            fail io_problem(path, kind)
+        },
+    }
+}
+
+fn Project.read_text(p: Project, path: str, ending: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let bytes = p.read(path, ending, max_bytes)?
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?.clone()
+    } catch {
+        std.Malformed { .. } => fail file_error(path, "is not UTF-8 text"),
+    }
+}
+
+/// Where a file may be written, with its folders made. An existing file that isn't of the kind that
+/// `is_ours` recognizes is somebody else's and isn't replaced.
+priv fn Project.place_for(
+    p: Project,
+    path: str,
+    ending: str,
+    is_ours: [u8] -> bool,
+) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    check_path_text(path, ending)?
+    // Resolve the folders one at a time, so that none is made on the far side of a link.
+    let folder = p.root.clone()
+    let names: Vec<str> = []
+    for name in path.split("/") {
+        names.push(name.clone())
+    }
+    for i in 0u64..names.len() - 1 {
+        let next = std.path.join(folder, names[i])
+        folder = try {
+            if !std.sys.Fs.exists(next)? {
+                std.sys.Fs.make_dir_all(next)?
+            }
+            std.path.resolve(next)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+        }
+        if !p.holds(folder) {
+            fail path_refused(path, "leads out of the project folder")
+        }
+    }
+    let place = std.path.join(folder, names[names.len() - 1])
+    let taken = try {
+        std.sys.Fs.exists(place)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+    }
+    if taken {
+        let old = p.read(path, ending, MAX_GAME_FILE_BYTES)?
+        if !is_ours(old.view_of()) {
+            fail file_error(path, "exists and isn't a file that Cabal wrote; choose another name")
+        }
+    }
+    place
+}
+
+fn Project.write_json(p: Project, path: str, format: str, text: str) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let place = p.place_for(path, ".json") { old => json_format(old) == format }?
+    write_whole(path, place, std.bytes.of_str(text).view_of())?
+}
+
+fn Project.write_png(p: Project, path: str, png: [u8]) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let place = p.place_for(path, ".png") { old => is_png(old) }?
+    write_whole(path, place, png)?
+}
+
+priv fn write_whole(path: str, place: str, bytes: [u8]) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    try {
+        std.sys.Fs.write_atomic(place, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+    }
+}
+
+/// The `format` field of a JSON file, or `""`.
+priv fn json_format(bytes: [u8]) -> str {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(bytes)
+    let .Some(v) = parsed else {
+        return ""
+    }
+    match v.get_view("format") {
+        .Some(f) => f.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn is_png(bytes: [u8]) -> bool {
+    bytes.len >= 8 && bytes[0] == 137u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+}
+
+/// Files below a folder whose names end in `ending`, sorted by path. Links and hidden names are
+/// left out.
+pub fn Project.list_files(p: Project, folder: str, ending: str) -> Vec<ProjectFile> needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let files: Vec<ProjectFile> = []
+    let start = if folder == "." { "" } else { folder.clone() }
+    if start.ends_with("/") {
+        start = match (try start.rsplit_once("/")) {
+            .Ok(pair) => pair.before.clone(),
+            .Err(_) => "",
+        }
+    }
+    if !start.is_empty() {
+        check_path_text(start, "")?
+    }
+    p.walk(start, ending, 0, mut files)?
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    files
+}
+
+priv fn Project.walk(p: Project, folder: str, ending: str, depth: u64, mut files: Vec<ProjectFile>) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let place = if folder.is_empty() { p.root.clone() } else { p.find(folder)? }
+    let entries = try {
+        std.sys.Fs.list(place)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(folder, kind),
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let path = std.path.join(folder, entry.name)
+        match entry.kind {
+            .Dir => if depth < MAX_FOLDER_DEPTH {
+                p.walk(path, ending, depth + 1, mut files)?
+            },
+            .File => if entry.name.ends_with(ending) {
+                if files.len() >= MAX_LISTED_FILES {
+                    fail jsonrpc.RpcError.new(-32008i32, "limit_exceeded: more than ${MAX_LISTED_FILES} files; name a folder or an ending")
+                }
+                let size: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(place, entry.name))
+                files.push(ProjectFile { path, bytes: match size {
+                    .Some(s) => s.len,
+                    .None => 0,
+                } })
+            },
+            _ => {},
+        }
+    }
+}

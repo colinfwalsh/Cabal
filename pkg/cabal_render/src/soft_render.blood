@@ -1,0 +1,1007 @@
+namespace cabal_render
+
+/// Coordinates and scales beyond this are treated as invalid, so no arithmetic can overflow.
+priv const MAX_COORDINATE: f64 = 1.0e12
+
+/// Screen tile side, in pixels. Shadow casters are gathered once per tile and light.
+priv const TILE_SIDE: u64 = 8
+
+/// A rendered frame. All buffers are row-major from the top-left pixel.
+pub struct SoftFrame {
+    pub width: u32
+    pub height: u32
+    /// RGBA8 pixels, always opaque.
+    pub rgba: Vec<u8>
+    /// Distance along the camera's forward axis; `+inf` where nothing is drawn.
+    pub depth: Vec<f32>
+    /// Entity in front at each pixel, or `NO_ENTITY`.
+    pub entity_ids: Vec<u64>
+    pub report: SoftFrameReport
+}
+
+/// Encodes the frame as an 8-bit RGBA PNG.
+pub fn SoftFrame.png_bytes(frame: SoftFrame) -> Vec<u8> fails { SoftRenderError } {
+    try { encode_rgba_to_png(frame.width, frame.height, frame.rgba)? } catch {
+        e => fail SoftRenderError.EncodeFailed { detail: std.text.show(e) }
+    }
+}
+
+/// Lowercase hex BLAKE3 digest of the RGBA bytes. Equal scenes and options give equal hashes.
+pub fn SoftFrame.pixel_hash(frame: SoftFrame) -> str {
+    bytes_to_hex(std.hash.blake3(frame.rgba.view_of()))
+}
+
+/// Entity in front at pixel `(x, y)`, counted from the top left, or `.None` for background and for
+/// coordinates outside the image.
+pub fn SoftFrame.pick(frame: SoftFrame, x: u32, y: u32) -> Option<u64> {
+    if x >= frame.width || y >= frame.height { return .None }
+    let id = frame.entity_ids[y.to_u64() * frame.width.to_u64() + x.to_u64()]
+    if id == NO_ENTITY { .None } else { .Some(id) }
+}
+
+/// Distance along the camera's forward axis at pixel `(x, y)`, or `.None` where nothing is drawn.
+pub fn SoftFrame.depth_at(frame: SoftFrame, x: u32, y: u32) -> Option<f64> {
+    if frame.pick(x, y).is_none() { return .None }
+    .Some(frame.depth[y.to_u64() * frame.width.to_u64() + x.to_u64()].to_f64())
+}
+
+/// Orthonormal camera axes in world space.
+priv struct CameraFrame {
+    origin: Vec3r
+    right: Vec3r
+    up: Vec3r
+    forward: Vec3r
+}
+
+/// One valid, visible instance. Positions are world space relative to the camera origin, which keeps
+/// full precision far from the world origin.
+priv struct DrawItem {
+    /// Position in the entity report.
+    entity: u64
+    mesh: u64
+    to_world: Affine3
+    to_view: Affine3
+    normal_to_world: Affine3
+    /// Metres per local unit along each local axis.
+    unit_m: Vec3r
+    shaft: f64
+    mirrored: bool
+    center: Vec3r
+    radius: f64
+    tint: RgbColor
+    roughness: Option<f64>
+    metallic: Option<f64>
+    emissive: RgbColor
+    recipe: u64
+    texture: u64
+}
+
+/// Light with its direction normalized and its cone precomputed.
+priv struct PreparedLight {
+    kind: SoftLightKind
+    position: Vec3r
+    /// Unit direction toward the light (directional) or along the beam (spot).
+    axis: Vec3r
+    color: RgbColor
+    range: f64
+    cos_inner: f64
+    cos_outer: f64
+    cast_shadows: bool
+}
+
+/// Running visibility totals of one entity.
+priv struct EntityTally {
+    entity_id: u64
+    /// First instance of the entity in the scene.
+    instance: u64
+    silhouette: u64
+    visible: u64
+    min_x: u64
+    min_y: u64
+    max_x: u64
+    max_y: u64
+    depth_sum: f64
+    saw_front: bool
+    saw_back: bool
+    saw_edge_on: bool
+    any_shown: bool
+    any_invalid: bool
+}
+
+/// Everything the shading pass reads.
+priv struct PreparedFrame {
+    projection: Projection
+    camera: CameraFrame
+    items: Vec<DrawItem>
+    casters: Vec<ShadowCaster>
+    lights: Vec<PreparedLight>
+    surfaces: SurfaceCache
+    target: RasterTarget
+}
+
+priv fn is_usable_vec3(v: Vec3r) -> bool {
+    v.x.abs() <= MAX_COORDINATE && v.y.abs() <= MAX_COORDINATE && v.z.abs() <= MAX_COORDINATE
+}
+
+priv fn is_usable_color(c: RgbColor) -> bool {
+    std.f64.is_finite(c.r) && std.f64.is_finite(c.g) && std.f64.is_finite(c.b)
+}
+
+priv fn is_finite_quat(q: Quatr) -> bool {
+    std.f64.is_finite(q.x) && std.f64.is_finite(q.y) && std.f64.is_finite(q.z) && std.f64.is_finite(q.w)
+}
+
+priv fn camera_frame(cam: SoftCamera) -> CameraFrame fails { SoftRenderError } {
+    if !is_usable_vec3(cam.position) || !is_finite_quat(cam.rotation) {
+        fail SoftRenderError.InvalidCamera { detail: "camera position or rotation is not finite" }
+    }
+    if !(cam.fov_y_deg >= 1.0 && cam.fov_y_deg <= 179.0) {
+        fail SoftRenderError.InvalidCamera { detail: "fov_y_deg ${cam.fov_y_deg} is outside 1..=179" }
+    }
+    if !(cam.near >= 1.0e-6) || !(cam.far > cam.near) || !(cam.far <= MAX_COORDINATE) {
+        fail SoftRenderError.InvalidCamera {
+            detail: "near ${cam.near} and far ${cam.far} must satisfy 1e-6 <= near < far <= 1e12"
+        }
+    }
+    let q = cam.rotation.normalize()
+    CameraFrame {
+        origin: cam.position
+        right: q.rotate(Vec3r.new(1.0, 0.0, 0.0))
+        up: q.rotate(Vec3r.new(0.0, 1.0, 0.0))
+        forward: q.rotate(Vec3r.new(0.0, 0.0, -1.0))
+    }
+}
+
+/// View direction through the centre of a pixel, scaled so its forward component is 1.
+priv fn pixel_direction(cam: CameraFrame, p: Projection, px: u64, py: u64) -> Vec3r {
+    let u = ((px.to_f64() + 0.5) / p.half_w - 1.0) * p.tan_x
+    let v = (1.0 - (py.to_f64() + 0.5) / p.half_h) * p.tan_y
+    Vec3r {
+        x: cam.forward.x + cam.right.x * u + cam.up.x * v
+        y: cam.forward.y + cam.right.y * u + cam.up.y * v
+        z: cam.forward.z + cam.right.z * u + cam.up.z * v
+    }
+}
+
+priv fn signed_unit(x: f64) -> f64 {
+    if x < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// Scale from mesh space to the instance's rotated frame, and the capsule shaft half-length in radii.
+priv fn instance_scale(inst: SoftInstance, mesh: SoftMesh) -> (Vec3r, f64) {
+    if !mesh.unit_space { return (inst.scale, 0.0) }
+    let hx = std.f64.max((inst.half_extents.x * inst.scale.x).abs(), 1.0e-6)
+    let hy = std.f64.max((inst.half_extents.y * inst.scale.y).abs(), 1.0e-6)
+    let hz = std.f64.max((inst.half_extents.z * inst.scale.z).abs(), 1.0e-6)
+    let shaft = 0.0
+    match mesh.shape {
+        // Caps stay round however long the capsule is.
+        .Capsule => {
+            let cap = std.f64.min(hy, std.f64.max(hx, hz))
+            shaft = (hy - cap) / cap
+            hy = cap
+        }
+        // Flat shapes have no thickness to scale.
+        .PlaneXz => { hy = 1.0 }
+        .QuadXy => { hz = 1.0 }
+        .Box | .Sphere | .Cylinder | .Cone | .Triangles => {}
+    }
+    let s = Vec3r {
+        x: hx * signed_unit(inst.scale.x)
+        y: hy * signed_unit(inst.scale.y)
+        z: hz * signed_unit(inst.scale.z)
+    }
+    (s, shaft)
+}
+
+/// Places an instance relative to the camera, or returns `.None` when its transform is unusable.
+priv fn place_instance(
+    inst: SoftInstance,
+    mesh_index: u64,
+    mesh: SoftMesh,
+    cam: CameraFrame,
+    entity: u64,
+    recipe: u64,
+    texture: u64,
+) -> Option<DrawItem> {
+    let usable = is_usable_vec3(inst.position) && is_usable_vec3(inst.scale)
+        && is_usable_vec3(inst.half_extents) && is_finite_quat(inst.rotation)
+    if !usable { return .None }
+    let (scale, shaft) = instance_scale(inst, mesh)
+    if !is_usable_vec3(scale) { return .None }
+    let to_world = affine_from_trs(inst.position.sub(cam.origin), inst.rotation.normalize(), scale)
+    let view_rotation = Affine3 {
+        xx: cam.right.x
+        xy: cam.right.y
+        xz: cam.right.z
+        yx: cam.up.x
+        yy: cam.up.y
+        yz: cam.up.z
+        zx: cam.forward.x
+        zy: cam.forward.y
+        zz: cam.forward.z
+    }
+    // Bounding sphere: the smaller of the scaled sphere and the sphere around the scaled box.
+    let unit = Vec3r.new(scale.x.abs(), scale.y.abs(), scale.z.abs())
+    let half = mesh.bounds_max.sub(mesh.bounds_min).scale(0.5)
+    let half_y = half.y + shaft
+    let box_radius = Vec3r.new(half.x * unit.x, half_y * unit.y, half.z * unit.z).length()
+    let max_unit = std.f64.max(unit.x, std.f64.max(unit.y, unit.z))
+    let radius = std.f64.min(box_radius, max_unit * mesh.radius + shaft * unit.y)
+    .Some(DrawItem {
+        entity
+        mesh: mesh_index
+        to_view: affine_mul(view_rotation, to_world)
+        normal_to_world: affine_normal_matrix(to_world)
+        unit_m: unit
+        shaft
+        mirrored: affine_determinant(to_world) < 0.0
+        center: affine_point(to_world, mesh.center)
+        // A hair of slack absorbs rounding, so nothing touching the sphere is ever culled.
+        radius: radius * 1.0000001
+        to_world
+        tint: if is_usable_color(inst.base_color) { inst.base_color } else { RgbColor.new(1.0, 0.0, 1.0) }
+        roughness: inst.roughness
+        metallic: inst.metallic
+        emissive: if is_usable_color(inst.emissive) { inst.emissive } else { RgbColor {} }
+        recipe
+        texture
+    })
+}
+
+/// Validates one light, or explains why it cannot be used.
+priv fn prepare_light(light: SoftLight, cam: CameraFrame) -> Result<PreparedLight, str> {
+    if !is_usable_color(light.color) || !std.f64.is_finite(light.intensity) || std.f64.is_nan(light.range) {
+        return .Err("colour, intensity or range is not finite")
+    }
+    if light.intensity < 0.0 { return .Err("intensity is negative") }
+    let is_directional = light.kind == SoftLightKind.Directional
+    if !is_directional && !is_usable_vec3(light.position) { return .Err("position is not finite") }
+    if light.kind != SoftLightKind.Point {
+        if !is_usable_vec3(light.direction) || !(light.direction.length_sq() > 1.0e-20) {
+            return .Err("direction is zero or not finite")
+        }
+    }
+    if light.kind == SoftLightKind.Spot {
+        if !std.f64.is_finite(light.inner_angle_deg) || !(light.outer_angle_deg > 0.0 && light.outer_angle_deg <= 180.0) {
+            return .Err("spot angles must satisfy 0 <= inner <= outer <= 180 degrees")
+        }
+    }
+    let outer = light.outer_angle_deg
+    let inner = std.f64.clamp(light.inner_angle_deg, 0.0, std.f64.max(outer, 0.0))
+    let axis = if light.kind == SoftLightKind.Point { Vec3r.new(0.0, -1.0, 0.0) } else { light.direction.normalize() }
+    .Ok(PreparedLight {
+        kind: light.kind
+        position: light.position.sub(cam.origin)
+        axis: if is_directional { axis.scale(-1.0) } else { axis }
+        color: RgbColor {
+            r: light.color.r * light.intensity
+            g: light.color.g * light.intensity
+            b: light.color.b * light.intensity
+        }
+        range: if light.range > 0.0 { light.range } else { std.f64.INFINITY }
+        cos_inner: std.f64.cos(inner * std.f64.PI / 180.0)
+        cos_outer: std.f64.cos(outer * std.f64.PI / 180.0)
+        cast_shadows: light.cast_shadows
+    })
+}
+
+/// Collects names with the entities that use them, in first-use order.
+priv fn note_unresolved(mut list: Vec<UnresolvedMesh>, mesh_asset: str, entity_id: u64) {
+    for i in 0..list.len() {
+        if list[i].mesh_asset == mesh_asset {
+            if !list[i].entity_ids.contains(entity_id) { list[i].entity_ids.push(entity_id) }
+            return
+        }
+    }
+    list.push(UnresolvedMesh { mesh_asset: mesh_asset.clone(), entity_ids: [entity_id] })
+}
+
+priv fn validate_options(options: SoftRenderOptions) fails { SoftRenderError } {
+    if options.grid is .Some(g) {
+        if !(g.spacing >= 1.0e-6) || !(g.half_extent >= 0.0) || !(g.half_extent <= MAX_COORDINATE) || !(g.y.abs() <= MAX_COORDINATE) {
+            fail SoftRenderError.InvalidOptions { detail: "grid needs a positive spacing and finite y and half_extent" }
+        }
+    }
+}
+
+/// Renders `scene` with a deterministic software rasterizer.
+///
+/// Triangles are clipped to the near plane, back-face culled (except double-sided materials) and
+/// resolved with an exact top-left fill rule and an `f64` depth buffer. Lighting is per pixel with
+/// smooth normals; every caster, on screen or not, throws hard ray-traced shadows. The same input
+/// always gives the same bytes. A `mesh_asset` that `library` cannot resolve is drawn as a box and
+/// listed in `SoftFrame.report.unresolved_meshes`.
+///
+/// Fails when a side is outside `1..=2048` or the camera is unusable. One bad instance or light does
+/// not fail the frame: it is left out and explained in the report.
+pub fn render_soft_scene(
+    scene: SoftScene,
+    library: MeshLibrary,
+    width: u32,
+    height: u32,
+    options: SoftRenderOptions,
+) -> SoftFrame fails { SoftRenderError } {
+    if width == 0u32 || height == 0u32 || width > MAX_SOFT_RENDER_SIDE || height > MAX_SOFT_RENDER_SIDE {
+        fail SoftRenderError.InvalidSize { width, height, max_side: MAX_SOFT_RENDER_SIDE }
+    }
+    validate_options(options)?
+    let camera = camera_frame(scene.camera)?
+    let projection = new_projection(width, height, scene.camera.fov_y_deg, scene.camera.near, scene.camera.far)
+
+    let lights: Vec<PreparedLight> = []
+    let skipped_lights: Vec<SkippedLight> = []
+    for i in 0..scene.lights.len() {
+        match prepare_light(scene.lights[i], camera) {
+            .Ok(light) => lights.push(light)
+            .Err(reason) => skipped_lights.push(SkippedLight { light_index: i, reason })
+        }
+    }
+
+    // Drawing in entity order groups each entity's instances and makes depth ties deterministic.
+    let order: Vec<u64> = Vec.with_capacity(scene.instances.len())
+    for i in 0..scene.instances.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let ia = scene.instances[a].entity_id
+        let ib = scene.instances[b].entity_id
+        if ia == ib { a.cmp(b) } else { ia.cmp(ib) }
+    }
+
+    let target = new_raster_target(projection)
+    let scratch = RasterScratch { verts: [], poly: [], clipped: [] }
+    let surfaces = new_surface_cache()
+    let items: Vec<DrawItem> = []
+    let casters: Vec<ShadowCaster> = []
+    let tallies: Vec<EntityTally> = []
+    let unresolved: Vec<UnresolvedMesh> = []
+    let submitted: u64 = 0
+    for index in order {
+        let inst: view SoftInstance = scene.instances[index]
+        if tallies.len() == 0u64 || tallies[tallies.len() - 1u64].entity_id != inst.entity_id {
+            tallies.push(new_tally(inst.entity_id, index, projection))
+        }
+        let entity = tallies.len() - 1u64
+        let (mesh_index, source) = resolve_mesh_index(library, inst.mesh_asset)
+        if source == MeshSource.Unresolved { note_unresolved(mut unresolved, inst.mesh_asset, inst.entity_id) }
+        if !inst.visible { continue }
+        tallies[entity].any_shown = true
+        let mesh: view SoftMesh = library.meshes[mesh_index]
+        let recipe = recipe_slot(mut surfaces, inst.material_slug)
+        let texture = texture_slot(mut surfaces, inst.shader_id, scene.time_sec)
+        let .Some(item) = place_instance(inst, mesh_index, mesh, camera, entity, recipe, texture) else {
+            tallies[entity].any_invalid = true
+            continue
+        }
+        let item_index = items.len()
+        if inst.cast_shadows && affine_inverse(item.to_world) is .Some(to_local) {
+            casters.push(ShadowCaster {
+                item: item_index
+                mesh: mesh_index
+                shape: mesh.shape
+                shaft: item.shaft
+                to_local
+                center: item.center
+                radius: item.radius
+            })
+        }
+        if !sphere_outside_view(projection, affine_point(item.to_view, mesh.center), item.radius) {
+            submitted += mesh.indices.len() / 3u64
+            target.silhouette = 0
+            target.saw_front = false
+            target.saw_back = false
+            target.saw_edge_on = false
+            let key = FillKey {
+                item_tag: item_index.to_u32() + 1u32
+                entity_tag: entity.to_u32() + 1u32
+                triangle: 0
+                double_sided: false
+                mirrored: item.mirrored
+            }
+            raster_mesh(mut target, mut scratch, projection, mesh, item.to_view, item.shaft, key)
+            tallies[entity].silhouette += target.silhouette
+            tallies[entity].saw_front = tallies[entity].saw_front || target.saw_front
+            tallies[entity].saw_back = tallies[entity].saw_back || target.saw_back
+            tallies[entity].saw_edge_on = tallies[entity].saw_edge_on || target.saw_edge_on
+        }
+        items.push(item)
+    }
+
+    let frame = PreparedFrame { projection, camera, items, casters, lights, surfaces, target }
+    let pixels = frame.projection.width * frame.projection.height
+    let depth: Vec<f32> = Vec.filled(pixels, std.f64.INFINITY.to_f32())
+    let entity_ids: Vec<u64> = Vec.filled(pixels, NO_ENTITY)
+    let background = resolve_visibility(frame, mut tallies, mut depth, mut entity_ids)
+    let report = SoftFrameReport {
+        width
+        height
+        entities: build_entity_reports(scene, tallies, frame.projection)
+        background_pixels: background
+        unresolved_meshes: unresolved
+        unresolved_materials: frame.surfaces.missing_materials.clone()
+        unresolved_shaders: frame.surfaces.missing_shaders.clone()
+        skipped_lights
+        triangles_submitted: submitted
+    }
+    let rgba = shade_frame(scene, library, frame, options, depth, entity_ids)
+    SoftFrame { width, height, rgba, depth, entity_ids, report }
+}
+
+priv fn new_tally(entity_id: u64, instance: u64, p: Projection) -> EntityTally {
+    EntityTally {
+        entity_id
+        instance
+        silhouette: 0
+        visible: 0
+        min_x: p.width
+        min_y: p.height
+        max_x: 0
+        max_y: 0
+        depth_sum: 0.0
+        saw_front: false
+        saw_back: false
+        saw_edge_on: false
+        any_shown: false
+        any_invalid: false
+    }
+}
+
+/// Reads the visibility buffer into depths, entity ids and per-entity totals; returns how many pixels
+/// are background.
+priv fn resolve_visibility(
+    f: PreparedFrame,
+    mut tallies: Vec<EntityTally>,
+    mut depth: Vec<f32>,
+    mut entity_ids: Vec<u64>,
+) -> u64 {
+    let background: u64 = 0
+    for y in 0..f.projection.height {
+        for x in 0..f.projection.width {
+            let i = y * f.projection.width + x
+            let tag = f.target.item[i].to_u64()
+            if tag == 0u64 {
+                background += 1u64
+                continue
+            }
+            let z = 1.0 / f.target.inv_depth[i]
+            let e = f.items[tag - 1u64].entity
+            depth[i] = z.to_f32()
+            entity_ids[i] = tallies[e].entity_id
+            tallies[e].visible += 1u64
+            tallies[e].depth_sum += z
+            tallies[e].min_x = std.num.min(tallies[e].min_x, x)
+            tallies[e].max_x = std.num.max(tallies[e].max_x, x)
+            tallies[e].min_y = std.num.min(tallies[e].min_y, y)
+            tallies[e].max_y = std.num.max(tallies[e].max_y, y)
+        }
+    }
+    background
+}
+
+priv fn classify_visibility(t: EntityTally) -> EntityVisibility {
+    if t.silhouette > 0u64 {
+        return if t.visible == 0u64 {
+            EntityVisibility.FullyOccluded
+        } else if t.visible < t.silhouette {
+            EntityVisibility.PartiallyOccluded
+        } else {
+            EntityVisibility.Visible
+        }
+    }
+    if t.saw_front { return .SubPixel }
+    if t.saw_back { return .BackFacing }
+    if t.saw_edge_on { return .SubPixel }
+    if t.any_invalid { return .InvalidTransform }
+    if !t.any_shown { return .Hidden }
+    .OffScreen
+}
+
+priv fn build_entity_reports(scene: SoftScene, tallies: [EntityTally], p: Projection) -> Vec<EntityReport> {
+    let out: Vec<EntityReport> = Vec.with_capacity(tallies.len())
+    for t in tallies {
+        let seen = t.visible > 0u64
+        out.push(EntityReport {
+            entity_id: t.entity_id
+            mesh_asset: scene.instances[t.instance].mesh_asset.clone()
+            visibility: classify_visibility(t)
+            visible_pixels: t.visible
+            silhouette_pixels: t.silhouette
+            visible_fraction: if seen { t.visible.to_f64() / t.silhouette.to_f64() } else { 0.0 }
+            screen_box: if seen {
+                .Some(ScreenBox {
+                    min_x: t.min_x.to_u32()
+                    min_y: t.min_y.to_u32()
+                    max_x: t.max_x.to_u32()
+                    max_y: t.max_y.to_u32()
+                })
+            } else {
+                .None
+            }
+            mean_depth: if seen { .Some(t.depth_sum / t.visible.to_f64()) } else { .None }
+            touches_edge: seen && (t.min_x == 0u64 || t.min_y == 0u64 || t.max_x + 1u64 == p.width || t.max_y + 1u64 == p.height)
+        })
+    }
+    out
+}
+
+/// World-space data of the triangle under the current pixel, kept while neighbours share it.
+priv struct TriangleFrame {
+    item_tag: u32
+    triangle: u32
+    p0: Vec3r
+    e1: Vec3r
+    e2: Vec3r
+    /// Dual basis: `g1 . (p - p0)` is the barycentric weight of the second vertex, `g2` the third's.
+    g1: Vec3r
+    g2: Vec3r
+    /// Unit geometric normal on the front side.
+    face: Vec3r
+    n0: Vec3r
+    n1: Vec3r
+    n2: Vec3r
+    l0: Vec3r
+    l1: Vec3r
+    l2: Vec3r
+    submesh: u64
+}
+
+priv fn empty_triangle_frame() -> TriangleFrame {
+    let z = Vec3r {}
+    TriangleFrame {
+        item_tag: 0
+        triangle: 0
+        p0: z
+        e1: z
+        e2: z
+        g1: z
+        g2: z
+        face: z
+        n0: z
+        n1: z
+        n2: z
+        l0: z
+        l1: z
+        l2: z
+        submesh: 0
+    }
+}
+
+priv fn load_triangle_frame(mut t: TriangleFrame, item: DrawItem, mesh: SoftMesh, item_tag: u32, triangle: u32) {
+    let k = triangle.to_u64() * 3u64
+    let v0 = mesh.indices[k].to_u64()
+    let v1 = mesh.indices[k + 1u64].to_u64()
+    let v2 = mesh.indices[k + 2u64].to_u64()
+    t.item_tag = item_tag
+    t.triangle = triangle
+    t.l0 = capsule_vertex(mesh, v0, item.shaft)
+    t.l1 = capsule_vertex(mesh, v1, item.shaft)
+    t.l2 = capsule_vertex(mesh, v2, item.shaft)
+    t.n0 = vec3_at(mesh.normals, v0)
+    t.n1 = vec3_at(mesh.normals, v1)
+    t.n2 = vec3_at(mesh.normals, v2)
+    t.p0 = affine_point(item.to_world, t.l0)
+    t.e1 = affine_point(item.to_world, t.l1).sub(t.p0)
+    t.e2 = affine_point(item.to_world, t.l2).sub(t.p0)
+    let n = t.e1.cross(t.e2)
+    let nn = n.length_sq()
+    let inv = if nn > 0.0 { 1.0 / nn } else { 0.0 }
+    t.g1 = t.e2.cross(n).scale(inv)
+    t.g2 = n.cross(t.e1).scale(inv)
+    t.face = n.scale(if item.mirrored { -1.0 } else { 1.0 }).normalize()
+    t.submesh = 0
+    while t.submesh + 1u64 < mesh.submeshes.len() && mesh.submeshes[t.submesh + 1u64].first_triangle <= triangle.to_u64() {
+        t.submesh += 1u64
+    }
+}
+
+/// Visible surface at one pixel, ready for lighting.
+priv struct SurfaceHit {
+    pixel: u64
+    item: u64
+    position: Vec3r
+    normal: Vec3r
+    face: Vec3r
+    to_viewer: Vec3r
+    base: RgbColor
+    surface: Reflectance
+    emissive: RgbColor
+    ao: f64
+}
+
+/// Evaluates position, normal and material at pixel `(px, py)`, whose visibility entry must be set.
+priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame, px: u64, py: u64) -> SurfaceHit {
+    let i = py * f.projection.width + px
+    let tag = f.target.item[i]
+    let item: view DrawItem = f.items[tag.to_u64() - 1u64]
+    let mesh: view SoftMesh = library.meshes[item.mesh]
+    if t.item_tag != tag || t.triangle != f.target.triangle[i] {
+        load_triangle_frame(mut t, item, mesh, tag, f.target.triangle[i])
+    }
+    let dir = pixel_direction(f.camera, f.projection, px, py)
+    let z = 1.0 / f.target.inv_depth[i]
+    let rel = dir.scale(z).sub(t.p0)
+    // Pixels on a snapped edge can fall just outside the true triangle; pull them back in.
+    let b1 = std.f64.max(t.g1.dot(rel), 0.0)
+    let b2 = std.f64.max(t.g2.dot(rel), 0.0)
+    let sum = b1 + b2
+    if sum > 1.0 {
+        b1 = b1 / sum
+        b2 = b2 / sum
+    }
+    let b0 = std.f64.max(1.0 - b1 - b2, 0.0)
+    let local_n = blend3(t.n0, t.n1, t.n2, b0, b1, b2)
+    let world_n = affine_vector(item.normal_to_world, local_n)
+    let normal = if world_n.length_sq() > 1.0e-60 { world_n.normalize() } else { t.face }
+    let face = t.face
+    if face.dot(dir) > 0.0 {
+        // Back of a double-sided surface.
+        face = face.scale(-1.0)
+        normal = normal.scale(-1.0)
+    }
+
+    let sub: view SoftSubmesh = mesh.submeshes[t.submesh]
+    let s = SurfaceSample {
+        color: RgbColor { r: sub.material.base_r, g: sub.material.base_g, b: sub.material.base_b }
+        roughness: sub.material.roughness
+        metallic: sub.material.metallic
+        ao: 1.0
+    }
+    if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
+        let local = blend3(t.l0, t.l1, t.l2, b0, b1, b2)
+        let half = mesh.bounds_max.sub(mesh.bounds_min).scale(0.5)
+        half.y += item.shaft
+        // Project along the dominant local axis: (coordinate, half size, metres per unit) for u and v.
+        let ax = local_n.x.abs()
+        let ay = local_n.y.abs()
+        let az = local_n.z.abs()
+        let c = local.sub(mesh.center)
+        let (cu, hu, mu, cv, hv, mv) = if ax > ay && ax > az {
+            (c.z, half.z, item.unit_m.z, c.y, half.y, item.unit_m.y)
+        } else if ay > az {
+            (c.x, half.x, item.unit_m.x, c.z, half.z, item.unit_m.z)
+        } else {
+            (c.x, half.x, item.unit_m.x, c.y, half.y, item.unit_m.y)
+        }
+        if item.recipe != NO_SURFACE_SLOT {
+            let footprint = z * f.projection.tan_y / f.projection.half_h
+            s = sample_recipe_filtered(f.surfaces.recipes[item.recipe], (cu + hu) * mu, (cv + hv) * mv, footprint)
+        }
+        if item.texture != NO_SURFACE_SLOT {
+            let tex_u = 0.5 * (cu / std.f64.max(hu, 1.0e-12) + 1.0)
+            let tex_v = 0.5 * (cv / std.f64.max(hv, 1.0e-12) + 1.0)
+            let c2 = sample_cached_shader(f.surfaces.textures[item.texture], tex_u, tex_v)
+            s.color = RgbColor { r: mix(s.color.r, c2.r, 0.5), g: mix(s.color.g, c2.g, 0.5), b: mix(s.color.b, c2.b, 0.5) }
+        }
+    }
+    let base = RgbColor { r: s.color.r * item.tint.r, g: s.color.g * item.tint.g, b: s.color.b * item.tint.b }
+    SurfaceHit {
+        pixel: i
+        item: tag.to_u64() - 1u64
+        position: t.p0.add(t.e1.scale(b1)).add(t.e2.scale(b2))
+        normal
+        face
+        to_viewer: dir.normalize().scale(-1.0)
+        base
+        surface: reflectance(base, item.metallic ?? s.metallic, item.roughness ?? s.roughness)
+        emissive: RgbColor {
+            r: sub.emissive.r + item.emissive.r
+            g: sub.emissive.g + item.emissive.g
+            b: sub.emissive.b + item.emissive.b
+        }
+        ao: s.ao
+    }
+}
+
+priv fn blend3(a: Vec3r, b: Vec3r, c: Vec3r, wa: f64, wb: f64, wc: f64) -> Vec3r {
+    Vec3r {
+        x: a.x * wa + b.x * wb + c.x * wc
+        y: a.y * wa + b.y * wb + c.y * wc
+        z: a.z * wa + b.z * wb + c.z * wc
+    }
+}
+
+/// Buffers reused from tile to tile.
+priv struct TileScratch {
+    hits: Vec<SurfaceHit>
+    lit: Vec<RgbColor>
+    casters: Vec<u32>
+    stack: Vec<u32>
+}
+
+/// Lists casters that could block `light` from any point within `radius` of `center`.
+priv fn gather_casters(f: PreparedFrame, light: PreparedLight, center: Vec3r, radius: f64, mut out: Vec<u32>) {
+    out.truncate(0)
+    let (dir, len) = if light.kind == SoftLightKind.Directional {
+        (light.axis, std.f64.INFINITY)
+    } else {
+        let d = light.position.sub(center)
+        (d.normalize(), d.length())
+    }
+    for i in 0..f.casters.len() {
+        let w = f.casters[i].center.sub(center)
+        let t = std.f64.clamp(w.dot(dir), 0.0, len)
+        let reach = f.casters[i].radius + radius
+        if w.sub(dir.scale(t)).length_sq() <= reach * reach { out.push(i.to_u32()) }
+    }
+}
+
+/// True when any gathered caster blocks the segment from `hit` toward the light.
+priv fn is_shadowed(
+    f: PreparedFrame,
+    library: MeshLibrary,
+    hit: SurfaceHit,
+    dir: Vec3r,
+    dist: f64,
+    bias: f64,
+    mut casters: Vec<u32>,
+    mut stack: Vec<u32>,
+) -> bool {
+    // Close to the camera a fixed bias would be visible, so it also shrinks with distance.
+    let eps = std.f64.min(bias, hit.position.length() * 1.0e-3)
+    let origin = hit.position.add(hit.face.scale(eps))
+    for k in 0..casters.len() {
+        let ci = casters[k].to_u64()
+        let caster: view ShadowCaster = f.casters[ci]
+        if caster.item == hit.item && caster.shape != ShadowShape.Triangles { continue }
+        if caster_blocks(caster, library.meshes[caster.mesh], origin, dir, dist - eps, mut stack) {
+            // Neighbouring pixels are usually blocked by the same caster: try it first next time.
+            let first = casters[0]
+            casters[0] = casters[k]
+            casters[k] = first
+            return true
+        }
+    }
+    false
+}
+
+/// Adds one light to every hit in the tile.
+priv fn add_light(
+    f: PreparedFrame,
+    library: MeshLibrary,
+    light: PreparedLight,
+    fx: PostProcessConfig,
+    center: Vec3r,
+    radius: f64,
+    mut tile: TileScratch,
+) {
+    let is_directional = light.kind == SoftLightKind.Directional
+    if !is_directional && light.position.sub(center).length() - radius > light.range { return }
+    let bias = if std.f64.is_finite(fx.shadow_bias) && fx.shadow_bias > 0.0 { fx.shadow_bias } else { 0.005 }
+    let test_shadows = fx.shadows_enabled && light.cast_shadows
+    let gathered = false
+    for k in 0..tile.hits.len() {
+        let hit: view SurfaceHit = tile.hits[k]
+        let dir = light.axis
+        let dist = std.f64.INFINITY
+        let atten = 1.0
+        if !is_directional {
+            let d = light.position.sub(hit.position)
+            dist = d.length()
+            if dist >= light.range || !(dist > 1.0e-9) { continue }
+            dir = d.scale(1.0 / dist)
+            atten = (1.0 - dist / light.range) / (1.0 + 0.15 * dist * dist)
+            if light.kind == SoftLightKind.Spot {
+                let c = -dir.dot(light.axis)
+                if c <= light.cos_outer { continue }
+                if c < light.cos_inner { atten *= (c - light.cos_outer) / (light.cos_inner - light.cos_outer) }
+            }
+        }
+        let ndotl = hit.normal.dot(dir)
+        if !(ndotl > 0.0) { continue }
+        if test_shadows {
+            if !gathered {
+                gather_casters(f, light, center, radius, mut tile.casters)
+                gathered = true
+            }
+            if is_shadowed(f, library, hit, dir, dist, bias, mut tile.casters, mut tile.stack) { continue }
+        }
+
+        let half = dir.add(hit.to_viewer).normalize()
+        let peak = highlight(hit.surface, std.f64.max(hit.normal.dot(half), 0.0), std.f64.max(dir.dot(half), 0.0))
+        let power = ndotl * atten
+        let c = tile.lit[k]
+        tile.lit[k] = RgbColor {
+            r: c.r + (hit.surface.diffuse.r + hit.surface.specular.r * peak) * light.color.r * power
+            g: c.g + (hit.surface.diffuse.g + hit.surface.specular.g * peak) * light.color.g * power
+            b: c.b + (hit.surface.diffuse.b + hit.surface.specular.b * peak) * light.color.b * power
+        }
+    }
+}
+
+/// Fills `hdr` (linear RGB) for the `Shaded` and `Unlit` views.
+priv fn shade_hdr(scene: SoftScene, library: MeshLibrary, f: PreparedFrame, options: SoftRenderOptions) -> Vec<f64> {
+    let w = f.projection.width
+    let h = f.projection.height
+    let hdr: Vec<f64> = Vec.filled(w * h * 3u64, 0.0)
+    let tri = empty_triangle_frame()
+    let tile = TileScratch {
+        hits: []
+        lit: []
+        casters: []
+        stack: Vec.filled(BVH_STACK_SIZE * 2u64, 0u32)
+    }
+    let is_lit = options.view == SoftViewMode.Shaded
+    for ty in 0..(h + TILE_SIDE - 1u64) / TILE_SIDE {
+        for tx in 0..(w + TILE_SIDE - 1u64) / TILE_SIDE {
+            tile.hits.truncate(0)
+            tile.lit.truncate(0)
+            let bounds = aabb_empty()
+            for py in ty * TILE_SIDE..std.num.min((ty + 1u64) * TILE_SIDE, h) {
+                for px in tx * TILE_SIDE..std.num.min((tx + 1u64) * TILE_SIDE, w) {
+                    let i = py * w + px
+                    if f.target.item[i] == 0u32 {
+                        let c = match scene.background {
+                            .Sky => sky_color(pixel_direction(f.camera, f.projection, px, py).normalize(), scene.ambient)
+                            .Solid { color } => color
+                        }
+                        hdr[i * 3u64] = c.r
+                        hdr[i * 3u64 + 1u64] = c.g
+                        hdr[i * 3u64 + 2u64] = c.b
+                        continue
+                    }
+                    let hit = surface_hit(f, library, mut tri, px, py)
+                    if is_lit {
+                        let c = sky_light(hit.surface, hit.normal, hit.to_viewer, scene.ambient)
+                        tile.lit.push(RgbColor {
+                            r: c.r * hit.ao + hit.emissive.r
+                            g: c.g * hit.ao + hit.emissive.g
+                            b: c.b * hit.ao + hit.emissive.b
+                        })
+                        bounds = aabb_grow(bounds, hit.position)
+                    } else {
+                        tile.lit.push(RgbColor {
+                            r: hit.base.r + hit.emissive.r
+                            g: hit.base.g + hit.emissive.g
+                            b: hit.base.b + hit.emissive.b
+                        })
+                    }
+                    tile.hits.push(hit)
+                }
+            }
+            if tile.hits.len() == 0u64 { continue }
+            if is_lit {
+                let lo = Vec3r.new(bounds.min_x, bounds.min_y, bounds.min_z)
+                let hi = Vec3r.new(bounds.max_x, bounds.max_y, bounds.max_z)
+                // The slack covers the shadow bias, which moves ray origins off the surface.
+                let radius = hi.sub(lo).length() * 0.5 + 0.01 + std.f64.max(options.post.shadow_bias, 0.0)
+                for li in 0..f.lights.len() {
+                    add_light(f, library, f.lights[li], options.post, lo.add(hi).scale(0.5), radius, mut tile)
+                }
+            }
+            for k in 0..tile.hits.len() {
+                let i = tile.hits[k].pixel * 3u64
+                hdr[i] = tile.lit[k].r
+                hdr[i + 1u64] = tile.lit[k].g
+                hdr[i + 2u64] = tile.lit[k].b
+            }
+        }
+    }
+    hdr
+}
+
+/// Blends grid lines over `hdr` wherever the grid plane is not hidden behind a surface.
+priv fn overlay_grid(mut hdr: Vec<f64>, f: PreparedFrame, g: SoftGrid) {
+    let cam: view CameraFrame = f.camera
+    let height = g.y - cam.origin.y
+    let step_x = cam.right.scale(f.projection.tan_x / f.projection.half_w)
+    let step_y = cam.up.scale(f.projection.tan_y / f.projection.half_h)
+    for py in 0..f.projection.height {
+        for px in 0..f.projection.width {
+            let dir = pixel_direction(cam, f.projection, px, py)
+            if dir.y.abs() < 1.0e-9 { continue }
+            let t = height / dir.y
+            if !(t >= f.projection.near && t <= f.projection.far) { continue }
+            let i = py * f.projection.width + px
+            // A floor drawn in the same plane must not hide the grid, hence the tolerance.
+            if f.target.item[i] != 0u32 && 1.0 / f.target.inv_depth[i] < t * 0.998 - 0.002 { continue }
+            let x = cam.origin.x + dir.x * t
+            let z = cam.origin.z + dir.z * t
+            if x.abs() > g.half_extent || z.abs() > g.half_extent { continue }
+            // Width of one pixel on the plane, from the screen-space derivatives of x and z.
+            let wx = plane_step(step_x.x, step_x.y, dir.x, dir.y, height) + plane_step(step_y.x, step_y.y, dir.x, dir.y, height)
+            let wz = plane_step(step_x.z, step_x.y, dir.z, dir.y, height) + plane_step(step_y.z, step_y.y, dir.z, dir.y, height)
+            let alpha = 0.45 * std.f64.max(line_coverage(x, g.spacing, wx), line_coverage(z, g.spacing, wz))
+            let color = RgbColor { r: 0.6, g: 0.6, b: 0.6 }
+            if z.abs() < wz {
+                color = RgbColor { r: 0.9, g: 0.12, b: 0.12 }
+                alpha = 0.85
+            } else if x.abs() < wx {
+                color = RgbColor { r: 0.12, g: 0.25, b: 0.95 }
+                alpha = 0.85
+            }
+            hdr[i * 3u64] = mix(hdr[i * 3u64], color.r, alpha)
+            hdr[i * 3u64 + 1u64] = mix(hdr[i * 3u64 + 1u64], color.g, alpha)
+            hdr[i * 3u64 + 2u64] = mix(hdr[i * 3u64 + 2u64], color.b, alpha)
+        }
+    }
+}
+
+/// How far `height * a / b` moves when the direction `(a, b)` moves by `(da, db)`.
+priv fn plane_step(da: f64, db: f64, a: f64, b: f64, height: f64) -> f64 {
+    ((da * b - a * db) / (b * b) * height).abs()
+}
+
+/// Coverage of a one-pixel line at every multiple of `spacing`, fading out where lines would merge.
+priv fn line_coverage(x: f64, spacing: f64, pixel: f64) -> f64 {
+    let k = x / spacing
+    let away = (k - std.f64.floor(k + 0.5)).abs() * spacing
+    std.f64.clamp(1.0 - away / std.f64.max(pixel, 1.0e-12), 0.0, 1.0) * std.f64.clamp(1.5 - 3.0 * pixel / spacing, 0.0, 1.0)
+}
+
+priv fn push_rgb(mut out: Vec<u8>, r: u8, g: u8, b: u8) {
+    out.push(r)
+    out.push(g)
+    out.push(b)
+    out.push(255u8)
+}
+
+/// Produces the RGBA image for the selected view.
+priv fn shade_frame(
+    scene: SoftScene,
+    library: MeshLibrary,
+    f: PreparedFrame,
+    options: SoftRenderOptions,
+    depth: [f32],
+    entity_ids: [u64],
+) -> Vec<u8> {
+    let w = f.projection.width
+    let h = f.projection.height
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    match options.view {
+        .Shaded | .Unlit => {
+            let hdr = shade_hdr(scene, library, f, options)
+            if options.grid is .Some(g) { overlay_grid(mut hdr, f, g) }
+            if options.view == SoftViewMode.Shaded {
+                return apply_post_process(w.to_u32(), h.to_u32(), hdr, options.post)
+            }
+            for i in 0..w * h {
+                push_rgb(
+                    mut out,
+                    quantize_gamma22_u8(sanitize_hdr_channel(hdr[i * 3u64])),
+                    quantize_gamma22_u8(sanitize_hdr_channel(hdr[i * 3u64 + 1u64])),
+                    quantize_gamma22_u8(sanitize_hdr_channel(hdr[i * 3u64 + 2u64])),
+                )
+            }
+        }
+        .Normals => {
+            let tri = empty_triangle_frame()
+            for py in 0..h {
+                for px in 0..w {
+                    if f.target.item[py * w + px] == 0u32 {
+                        push_rgb(mut out, 0, 0, 0)
+                        continue
+                    }
+                    let n = surface_hit(f, library, mut tri, px, py).normal
+                    push_rgb(mut out, quantize_u8(n.x * 0.5 + 0.5), quantize_u8(n.y * 0.5 + 0.5), quantize_u8(n.z * 0.5 + 0.5))
+                }
+            }
+        }
+        .Depth | .EntityId => return false_colors(options.view, depth, entity_ids),
+    }
+    out
+}
+
+/// Opaque RGBA pixels that show distances, nearer being brighter, or with `.EntityId` one colour for
+/// each entity. Background is black.
+pub fn false_colors(view: SoftViewMode, depth: [f32], entity_ids: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(entity_ids.len() * 4u64)
+    let near = std.f64.INFINITY
+    let far: f64 = 0.0
+    for i in 0..entity_ids.len() {
+        if entity_ids[i] == NO_ENTITY { continue }
+        near = std.f64.min(near, depth[i].to_f64())
+        far = std.f64.max(far, depth[i].to_f64())
+    }
+    let span = std.f64.max(far - near, 1.0e-12)
+    for i in 0..entity_ids.len() {
+        if entity_ids[i] == NO_ENTITY {
+            push_rgb(mut out, 0, 0, 0)
+        } else if view == SoftViewMode.EntityId {
+            let (r, g, b) = entity_id_color(entity_ids[i])
+            push_rgb(mut out, r, g, b)
+        } else {
+            let v = quantize_u8(1.0 - 0.85 * (depth[i].to_f64() - near) / span)
+            push_rgb(mut out, v, v, v)
+        }
+    }
+    out
+}

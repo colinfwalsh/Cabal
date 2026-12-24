@@ -1,0 +1,362 @@
+namespace cabal_runtime
+
+// A game file: one JSON document that holds a whole game, so it can be saved, diffed, reviewed and
+// loaded again. Agents, leases and registered assets are not part of it. What is derived, such as
+// physics bodies and the navmesh grid, is rebuilt on loading.
+
+pub const GAME_FILE_FORMAT: str = "cabal.game"
+/// Raised whenever an older engine could no longer read what this one writes.
+pub const GAME_FILE_VERSION: u32 = 1
+
+/// The blackboard of one entity.
+@derive(Eq, std.Json)
+pub struct EntityBoard {
+    pub entity_id: u64
+    pub board: cabal_ai.Blackboard
+}
+
+@derive(Eq, std.Json)
+pub struct GameFile {
+    pub format: str
+    pub version: u32
+    pub name: str = ""
+    pub world: cabal_core.WorldSnapshot
+    pub gravity: cabal_core.Vec3Data = cabal_core.Vec3Data { x: 0.0, y: -9.81, z: 0.0 }
+    pub rules: Vec<GameRule> = []
+    /// When each rule last ran, so a `once` rule stays done.
+    pub rules_fired: Option<Map<str, u64>> = .None
+    pub inputs: Option<Map<str, f64>> = .None
+    pub behavior_trees: Vec<cabal_ai.BehaviorTree> = []
+    pub event_rules: Vec<cabal_ai.EventRule> = []
+    pub blackboard: Vec<cabal_ai.BbEntry> = []
+    pub entity_blackboards: Vec<EntityBoard> = []
+    pub timeline: Option<cabal_media.Sequencer> = .None
+    pub post_fx: Option<cabal_render.PostProcessConfig> = .None
+    /// The parameters of `ai.bake_navmesh`.
+    pub navmesh: Option<AiBakeNavMeshParams> = .None
+    pub crowd: Vec<cabal_ai.CrowdAgent> = []
+    pub emitters: Vec<cabal_vfx.EmitterConfig> = []
+    pub terrain: Option<cabal_vfx.TerrainConfig> = .None
+    /// What was touching, so that loading doesn't begin those touches again.
+    pub touching: Vec<cabal_physics.TouchPair> = []
+}
+
+fn invalid_scene(detail: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(-32007i32, "invalid_scene: ${detail}")
+}
+
+/// The running game as a file.
+pub fn save_game(engine: Engine, name: str) -> GameFile {
+    let boards: Vec<EntityBoard> = []
+    engine.game.boards.for_each { id, board =>
+        boards.push(EntityBoard { entity_id: id, board: board.clone() })
+    }
+    let emitters: Vec<cabal_vfx.EmitterConfig> = []
+    for e in engine.vfx.emitters {
+        emitters.push(e.config.clone())
+    }
+    let nav: Option<AiBakeNavMeshParams> = if engine.game.nav_request.is_empty() {
+        .None
+    } else {
+        try std.json.decode<AiBakeNavMeshParams>(engine.game.nav_request)
+    }
+    let terrain: Option<cabal_vfx.TerrainConfig> = match engine.terrain {
+        .Some(t) => .Some(t.config.clone()),
+        .None => .None,
+    }
+    GameFile {
+        format: GAME_FILE_FORMAT.clone()
+        version: GAME_FILE_VERSION
+        name: name.clone()
+        world: cabal_core.take_snapshot(engine.world)
+        gravity: from_vec3f(engine.physics.config.gravity)
+        rules: engine.game.rules.clone()
+        rules_fired: .Some(engine.game.fired.clone())
+        inputs: .Some(engine.game.inputs.clone())
+        behavior_trees: engine.trees.clone()
+        event_rules: engine.event_graph.rules.clone()
+        blackboard: engine.blackboard.entries.clone()
+        entity_blackboards: boards
+        timeline: .Some(engine.sequencer.clone())
+        post_fx: .Some(engine.post_fx)
+        navmesh: nav
+        crowd: engine.crowd.clone()
+        emitters
+        terrain
+        touching: engine.physics.touching.clone()
+    }
+}
+
+/// Empties everything a game file holds. Agents, assets, networking and an active transaction stay.
+pub fn clear_game(mut engine: Engine) {
+    let next_seq = engine.game.next_seq
+    engine.world = cabal_core.World.new()
+    engine.physics = cabal_physics.PhysicsWorld.default_world()
+    engine.body_links = Map.new()
+    engine.sequencer = cabal_media.Sequencer.new(60u32)
+    engine.post_fx = cabal_render.PostProcessConfig.default_config()
+    engine.navmesh = .None
+    engine.crowd = []
+    engine.trees = []
+    engine.bt_runtime = cabal_ai.BtRuntime.new()
+    engine.blackboard = cabal_ai.Blackboard.new()
+    engine.event_graph = cabal_ai.EventGraph.new()
+    engine.vfx = cabal_vfx.VfxSystem.new()
+    engine.terrain = .None
+    engine.replication_hashes = Map.new()
+    engine.game = GameState.new()
+    // Someone following `sim.events` keeps a cursor, so numbers are never given out twice.
+    engine.game.next_seq = next_seq
+    engine.game.tick_seq = next_seq
+}
+
+/// Adds or replaces a rule. The caller has checked it with `rule_problem`.
+fn put_rule(mut engine: Engine, move rule: GameRule) fails { jsonrpc.RpcError } {
+    for i in 0u64..engine.game.rules.len() {
+        if engine.game.rules[i].id == rule.id {
+            engine.game.rules[i] = rule
+            return
+        }
+    }
+    if engine.game.rules.len() >= GAME_MAX_RULES {
+        fail limit_exceeded("rules", GAME_MAX_RULES)
+    }
+    engine.game.rules.push(rule)
+}
+
+priv fn load_rules(mut engine: Engine, move rules: Vec<GameRule>) fails { jsonrpc.RpcError } {
+    let seen: Set<str> = Set.new()
+    for rule in move rules {
+        if rule_problem(rule) is .Some(problem) {
+            fail invalid_scene(problem)
+        }
+        if !seen.insert(rule.id.clone()) {
+            fail invalid_scene("two rules are called ${rule.id}")
+        }
+        put_rule(mut engine, move rule)?
+    }
+}
+
+priv fn load_timeline(mut engine: Engine, move timeline: cabal_media.Sequencer) fails { jsonrpc.RpcError } {
+    let fresh = cabal_media.Sequencer.new(timeline.fps)
+    fresh.time_ns = timeline.time_ns
+    fresh.frame_index = timeline.frame_index
+    try {
+        for clip in timeline.clips {
+            fresh.add_clip_checked(clip.clone())?
+        }
+        for spring in timeline.springs {
+            fresh.add_spring_checked(spring.clone())?
+        }
+    } catch {
+        e => fail invalid_scene(media_problem(e)),
+    }
+    engine.sequencer = fresh
+}
+
+priv fn finite3(v: cabal_ai.Vec3a) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+priv fn fill_from(mut engine: Engine, move file: GameFile) fails { jsonrpc.RpcError } {
+    if file.world.entities.len() > MAX_ENTITIES {
+        fail limit_exceeded("entities", MAX_ENTITIES)
+    }
+    try {
+        cabal_core.load_snapshot(mut engine.world, move file.world)?
+    } catch {
+        cabal_core.CoreError.InvalidScene { path, detail } => fail invalid_scene("${path}: ${detail}"),
+        e => fail core_err_to_rpc(e),
+    }
+    if !file.gravity.is_finite() {
+        fail invalid_scene("gravity must be finite")
+    }
+    engine.physics.set_gravity(to_vec3f(file.gravity))
+    load_rules(mut engine, move file.rules)?
+    if file.rules_fired is .Some(fired) {
+        engine.game.fired = fired
+    }
+    if file.inputs is .Some(inputs) {
+        if inputs.len() > GAME_MAX_INPUTS {
+            fail limit_exceeded("inputs", GAME_MAX_INPUTS)
+        }
+        engine.game.last_inputs = inputs.clone()
+        engine.game.inputs = inputs
+    }
+    for tree in move file.behavior_trees {
+        put_tree(mut engine, move tree)?
+    }
+    if file.event_rules.len() > GAME_MAX_RULES {
+        fail limit_exceeded("event rules", GAME_MAX_RULES)
+    }
+    engine.event_graph.rules = file.event_rules
+    engine.blackboard.entries = file.blackboard
+    for b in move file.entity_blackboards {
+        let _ = engine.game.boards.insert(b.entity_id, b.board)
+    }
+    if file.timeline is .Some(timeline) {
+        load_timeline(mut engine, move timeline)?
+    }
+    if file.post_fx is .Some(fx) {
+        engine.post_fx = fx
+    }
+    if file.navmesh is .Some(nav) {
+        let _ = bake_nav(mut engine, nav)?
+    }
+    if file.crowd.len() > cabal_ai.CROWD_MAX_AGENTS {
+        fail limit_exceeded("crowd agents", cabal_ai.CROWD_MAX_AGENTS)
+    }
+    for a in file.crowd {
+        if !finite3(a.position) || !finite3(a.velocity) || !finite3(a.goal) {
+            fail invalid_scene("crowd agent ${a.entity_id} is not at a finite place")
+        }
+    }
+    engine.crowd = file.crowd
+    for config in move file.emitters {
+        try {
+            cabal_vfx.add_emitter_checked(mut engine.vfx, move config)?
+        } catch {
+            e => fail invalid_scene("emitters: ${vfx_problem(e)}"),
+        }
+    }
+    if file.terrain is .Some(config) {
+        engine.terrain = try {
+            .Some(cabal_vfx.generate_terrain_checked(config)?)
+        } catch {
+            e => fail invalid_scene("terrain: ${vfx_problem(e)}"),
+        }
+    }
+    let touching = file.touching
+    touching.retain { t =>
+        cabal_core.is_alive(engine.world, cabal_core.EntityId.from_u64(t.entity_a))
+            && cabal_core.is_alive(engine.world, cabal_core.EntityId.from_u64(t.entity_b))
+    }
+    touching.sort()
+    engine.physics.touching = touching
+}
+
+priv fn check_parts(api: ApiCatalog, list: std.json.Value, kind: str, path: str) fails { jsonrpc.RpcError } {
+    let .List { items } = list else {
+        return
+    }
+    let shape: ApiType = ApiType.Named { name: kind.clone() }
+    for i in 0u64..items.len() {
+        if check_api_value(shape, items[i], api.types, "${path}[${i}]") is .Some(problem) {
+            fail invalid_scene("${problem.param} ${problem.problem}")
+        }
+    }
+}
+
+/// Holds the entities and prefabs of a file to the same limits as `world.set_component`.
+priv fn check_world_values(world: cabal_core.WorldSnapshot) fails { jsonrpc.RpcError } {
+    let api = try {
+        ApiCatalog.build()?
+    } catch {
+        ApiNotationError.Unexpected { at, text } => fail jsonrpc.RpcError.internal_error("method table: position ${at} of ${text}"),
+    }
+    let entities: Option<std.json.Value> = try std.json.Value.parse(std.json.encode(world.entities))
+    let prefabs: Option<std.json.Value> = try std.json.Value.parse(std.json.encode(world.prefabs))
+    check_parts(api, entities ?? std.json.Value.Null, "EntitySnapshot", "world.entities")?
+    check_parts(api, prefabs ?? std.json.Value.Null, "Prefab", "world.prefabs")?
+}
+
+/// Replaces the running game with `file`. When anything in it is wrong, nothing changes.
+pub fn load_game(mut engine: Engine, move file: GameFile) fails { jsonrpc.RpcError } {
+    if file.format != GAME_FILE_FORMAT {
+        fail invalid_scene("format is ${file.format}, expected ${GAME_FILE_FORMAT}")
+    }
+    if file.version == 0 || file.version > GAME_FILE_VERSION {
+        fail invalid_scene("this engine reads game file versions 1 to ${GAME_FILE_VERSION}, not ${file.version}")
+    }
+    check_world_values(file.world)?
+    let before = capture_state(engine)
+    clear_game(mut engine)
+    if (try fill_from(mut engine, move file)) is .Err(problem) {
+        let _ = restore_state(mut engine, move before)
+        fail problem
+    }
+}
+
+priv fn read_plain_scene(text: str) -> GameFile fails { jsonrpc.RpcError } {
+    let file = try {
+        std.json.decode<cabal_core.SceneFile>(text)?
+    } catch {
+        e => fail invalid_scene("not a scene file: ${e.format_in(text)}"),
+    }
+    if file.version == 0 || file.version > cabal_core.SCENE_VERSION {
+        fail invalid_scene("this engine reads scene file versions 1 to ${cabal_core.SCENE_VERSION}, not ${file.version}")
+    }
+    GameFile { format: GAME_FILE_FORMAT.clone(), version: GAME_FILE_VERSION, name: file.name, world: file.world }
+}
+
+/// Reads a game file given as an object or as its text. A plain scene file, which holds only the
+/// entities, counts as a game without rules.
+fn read_game_file(given: std.json.Value) -> GameFile fails { jsonrpc.RpcError } {
+    let text = if given is .Str { value } { value.clone() } else { given.encode() }
+    let head: Option<std.json.Value> = try std.json.Value.parse(text)
+    if head is .Some(document) && (given_str(document, "format") ?? "") == cabal_core.SCENE_FORMAT {
+        return read_plain_scene(text)?
+    }
+    try {
+        std.json.decode<GameFile>(text)?
+    } catch {
+        e => fail invalid_scene("not a game file: ${e.format_in(text)}"),
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct SceneSaveResult {
+    pub name: str
+    pub entity_count: u64
+    pub tick: u64
+    pub world_hash: str
+    pub scene: GameFile
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SceneLoadResult {
+    pub ok: bool = true
+    pub name: str
+    pub entity_count: u64
+    pub tick: u64
+    pub world_hash: str
+}
+
+priv fn scene_state(engine: Engine, name: str) -> SceneLoadResult {
+    SceneLoadResult {
+        name: name.clone()
+        entity_count: cabal_core.entity_count(engine.world)
+        tick: engine.world.tick
+        world_hash: cabal_core.snapshot_hash(engine.world)
+    }
+}
+
+fn dispatch_scene(mut engine: Engine, method: str, given: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    match method {
+        "scene.save" => {
+            let name = given_str(given, "name") ?? "scene"
+            let state = scene_state(engine, name)
+            std.json.encode(SceneSaveResult {
+                name
+                entity_count: state.entity_count
+                tick: state.tick
+                world_hash: state.world_hash
+                scene: save_game(engine, state.name)
+            })
+        },
+        "scene.load" => {
+            let .Some(document) = given.get_view("scene") else {
+                fail jsonrpc.RpcError.invalid_params("scene is required")
+            }
+            let file = read_game_file(document)?
+            let name = file.name.clone()
+            load_game(mut engine, move file)?
+            std.json.encode(scene_state(engine, name))
+        },
+        "scene.clear" => {
+            clear_game(mut engine)
+            std.json.encode(scene_state(engine, ""))
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}

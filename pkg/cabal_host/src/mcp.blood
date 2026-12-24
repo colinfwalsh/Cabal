@@ -1,0 +1,175 @@
+namespace cabal_host
+
+// Model Context Protocol server. [[McpServer.handle]] is the stdio transport; `mcp_http.blood` has the
+// HTTP one. It speaks the current revision, where every request says
+// which version it uses, and the older ones that open with an `initialize` handshake.
+
+pub const MCP_VERSION: str = "2026-07-28"
+const HANDSHAKE_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+priv const TOOLS_TTL_MS: u64 = 3_600_000
+
+priv const INSTRUCTIONS: str = "Cabal is a game engine you drive with tools. The usual loop: spawn_entities and add_rules to build, play to run it, screenshot to look, expect to prove that it works, save_game to keep it. The simulation only advances when you ask, and the same calls always give the same result. Failed calls change nothing and say what to fix. Everything the tools don't cover is in describe_engine and call_engine."
+
+pub struct McpServer {
+    pub host: Host
+    tools: ToolSet
+    /// Set once a stdio client has opened with `initialize`.
+    handshake_done: bool = false
+}
+
+pub fn McpServer.new(move host: Host) -> McpServer fails { cabal_runtime.ApiNotationError } {
+    let tools = ToolSet.build(host.project is .Some(_))?
+    McpServer { host, tools }
+}
+
+/// Which protocol a request uses.
+@derive(Copy, Eq, Show)
+enum McpEra {
+    Current,
+    Handshake,
+}
+
+fn supported_versions() -> Vec<str> {
+    let versions: Vec<str> = [MCP_VERSION.clone()]
+    for v in HANDSHAKE_VERSIONS {
+        versions.push(v.clone())
+    }
+    versions
+}
+
+@derive(Eq, std.Json)
+struct VersionProblem {
+    supported: Vec<str>
+    requested: str
+}
+
+/// The version a request's `_meta` names.
+fn meta_version(params: std.json.Value) -> Option<str> {
+    match params.get_view("_meta") {
+        .Some(meta) => match meta.get_view(META_VERSION) {
+            .Some(v) => .Some(v.as_str() ?? ""),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn unsupported_version(requested: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.with_data(-32022i32, "Unsupported protocol version", VersionProblem { supported: supported_versions(), requested: requested.clone() })
+}
+
+/// `handshake` says whether requests without `_meta` are allowed because the client uses an older
+/// revision.
+priv fn era_of(params: std.json.Value, handshake: bool) -> McpEra fails { jsonrpc.RpcError } {
+    let meta = match params.get_view("_meta") {
+        .Some(m) => m.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let .Some(version) = meta.get_view(META_VERSION) else {
+        if handshake {
+            return .Handshake
+        }
+        fail jsonrpc.RpcError.new(-32602i32, "Invalid params: _meta[\"${META_VERSION}\"] is required (or open with initialize)")
+    }
+    let requested = version.as_str() ?? ""
+    if requested != MCP_VERSION {
+        fail unsupported_version(requested)
+    }
+    if meta.get_view(META_CAPABILITIES) is .None {
+        fail jsonrpc.RpcError.new(-32602i32, "Invalid params: _meta[\"${META_CAPABILITIES}\"] is required")
+    }
+    .Current
+}
+
+priv fn server_info() -> str {
+    "{\"name\":\"cabal\",\"title\":\"Cabal game engine\",\"version\":${std.json.encode(cabal_runtime.version())}}"
+}
+
+/// The fields every result of the current revision starts with.
+priv fn result_start(era: McpEra, cached: bool) -> str {
+    match era {
+        .Handshake => "",
+        .Current => if cached {
+            "\"resultType\":\"complete\",\"ttlMs\":${TOOLS_TTL_MS},\"cacheScope\":\"public\","
+        } else {
+            "\"resultType\":\"complete\","
+        },
+    }
+}
+
+fn McpServer.answer(mut s: McpServer, method: str, raw_params: str, handshake: bool) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let params = try {
+        std.json.Value.parse(raw_params)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("params are not valid JSON"),
+    }
+    if method == "initialize" {
+        let asked = match params.get_view("protocolVersion") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let version = HANDSHAKE_VERSIONS[0].clone()
+        for known in HANDSHAKE_VERSIONS {
+            if known == asked {
+                version = known.clone()
+            }
+        }
+        return "{\"protocolVersion\":\"${version}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":${server_info()},\"instructions\":${std.json.encode(INSTRUCTIONS)}}"
+    }
+    if method == "ping" {
+        return "{}"
+    }
+    let era = era_of(params, handshake)?
+    match method {
+        "server/discover" => {
+            let versions = std.json.encode(supported_versions())
+            "{${result_start(.Current, true)}\"supportedVersions\":${versions},\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(INSTRUCTIONS)},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${server_info()}}}"
+        },
+        "tools/list" => "{${result_start(era, true)}\"tools\":${s.tools.list_json()}}",
+        "tools/call" => {
+            let name = match params.get_view("name") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let .Some(index) = s.tools.find(name) else {
+                fail jsonrpc.RpcError.new(-32602i32, "Unknown tool: ${name}")
+            }
+            let args = match params.get_view("arguments") {
+                .Some(v) => if v.is_null() { "{}" } else { v.encode() },
+                .None => "{}",
+            }
+            cabal_runtime.begin_request(mut s.host.engine)
+            let answer = s.tools.run(mut s.host, index, args)
+            "{${result_start(era, false)}\"content\":[${answer.content}],\"isError\":${answer.failed}}"
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}
+
+/// Answers one line from the client. Returns `""` when there is nothing to answer.
+pub fn McpServer.handle(mut s: McpServer, raw: str) -> str needs { std.sys.Fs } {
+    let incoming = match (try jsonrpc.parse_incoming(raw)) {
+        .Ok(message) => message,
+        .Err(e) => return malformed(e),
+    }
+    let item = match incoming {
+        .Single { item } => item.clone(),
+        .Batch { .. } => return cabal_runtime.encode_response_safe(
+            jsonrpc.Response.err(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("MCP has no batches; send one message per line")),
+        ),
+    }
+    match item {
+        .Request { request } => {
+            if request.method == "initialize" {
+                s.handshake_done = true
+            }
+            let outcome = try s.answer(request.method, request.params ?? "{}", s.handshake_done)
+            cabal_runtime.encode_response_safe(respond(request.id, outcome))
+        },
+        // Calls run to the end before the next line is read, so there is never one to cancel.
+        .Notification { .. } => "",
+        .Invalid { id, error } => cabal_runtime.encode_response_safe(jsonrpc.Response.err(id.clone(), error.clone())),
+    }
+}

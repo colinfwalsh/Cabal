@@ -1,0 +1,312 @@
+namespace cabal_runtime
+
+// The `loom.*` methods: who works where, and what they tell each other.
+
+@derive(Eq, std.Json)
+pub struct LoomClaimParams {
+    pub agent: str
+    pub scope: cabal_loom.ScopeRegion
+    pub ttl_ticks: Option<u64> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct LoomRenewParams {
+    pub agent: str
+    pub scope: cabal_loom.ScopeRegion
+    pub fence: u64
+    pub ttl_ticks: u64
+}
+
+@derive(Eq, std.Json)
+pub struct LoomHeartbeatParams {
+    pub agent: str
+    pub ttl_ticks: u64
+}
+
+/// One lease. `expires_tick` is absent for a lease that lasts until it is given up.
+@derive(Eq, std.Json)
+pub struct LeaseSummary {
+    pub agent: str
+    pub scope: cabal_loom.ScopeRegion
+    pub fence: u64
+    pub granted_tick: u64
+    pub expires_tick: Option<u64>
+}
+
+@derive(Eq, std.Json)
+pub struct LoomLeasesResult {
+    pub tick: u64
+    pub leases: Vec<LeaseSummary>
+}
+
+@derive(Eq, std.Json)
+pub struct LoomCheckWriteParams {
+    pub agent: str = ""
+    pub entity_id: Option<u64> = .None
+    pub scope: Option<cabal_loom.ScopeRegion> = .None
+    pub subsystem: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct LoomCheckWriteResult {
+    pub allowed: bool
+    pub reason: str
+    pub holder: Option<str>
+    pub lease: Option<cabal_loom.ScopeRegion>
+    pub expires_tick: Option<u64>
+}
+
+priv fn loom_err_to_rpc(e: cabal_loom.LoomError) -> jsonrpc.RpcError {
+    match e {
+        .LeaseConflict { .. } => jsonrpc.RpcError.with_data(-32010i32, "loom_lease_conflict", e),
+        .UnauthorizedScope { .. } => jsonrpc.RpcError.with_data(-32010i32, "loom_scope_denied", e),
+        .AgentNotFound { agent } => unknown_agent(agent),
+        .AgentAlreadyRegistered { agent } => jsonrpc.RpcError.new(-32012i32, "loom_agent_already_registered: ${agent}"),
+        .InvalidScope { detail } => jsonrpc.RpcError.invalid_params("invalid_scope: ${detail}"),
+        .WorkItemNotFound { item_id, .. } => jsonrpc.RpcError.new(-32013i32, "loom_work_item_not_found: ${item_id}"),
+        .DuplicateWorkItem { item_id } => jsonrpc.RpcError.new(-32014i32, "loom_duplicate_work_item: ${item_id}"),
+    }
+}
+
+priv fn renew_refused(e: cabal_loom.LeaseRenewError) -> jsonrpc.RpcError {
+    match e {
+        .UnknownAgent { agent } => unknown_agent(agent),
+        .NotHeld { agent, .. } => jsonrpc.RpcError.with_data(-32010i32, "loom_lease_not_held: ${agent} has no such lease; it may have expired, so claim it again", e),
+        .StaleFence { current, .. } => jsonrpc.RpcError.with_data(-32010i32, "loom_stale_fence: the lease was granted again since; its fence is now ${current}", e),
+        .InvalidTtl { max_ticks, .. } => jsonrpc.RpcError.invalid_params("ttl_ticks must be from 1 to ${max_ticks}"),
+    }
+}
+
+priv fn unknown_agent(agent: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(-32011i32, "loom_agent_not_found: ${agent}; call loom.register_agent first")
+}
+
+/// The mesh ignores calls from strangers, which would look like success.
+priv fn registered(engine: Engine, agent: str) fails { jsonrpc.RpcError } {
+    if !(engine.loom.membranes.any { m => m.agent == agent }) {
+        fail unknown_agent(agent)
+    }
+}
+
+priv fn parse_message_kind(s: str) -> cabal_loom.MessageKind fails { jsonrpc.RpcError } {
+    match s {
+        "BoundaryCapsule" | "boundary_capsule" => .BoundaryCapsule,
+        "LeaseEvent" | "lease_event" => .LeaseEvent,
+        "PressurePulse" | "pressure_pulse" => .PressurePulse,
+        "SplitBid" | "split_bid" => .SplitBid,
+        "FrontierHandoff" | "frontier_handoff" => .FrontierHandoff,
+        "ConflictPulse" | "conflict_pulse" => .ConflictPulse,
+        "Directive" | "directive" => .Directive,
+        _ => fail jsonrpc.RpcError.invalid_params("unknown loom message kind: ${s}"),
+    }
+}
+
+/// Everything a lease over `scope` covers right now, so that a box and a subtree inside it conflict.
+priv fn lease_footprint(engine: Engine, scope: cabal_loom.ScopeRegion) -> cabal_loom.LeaseFootprint fails { jsonrpc.RpcError } {
+    match scope {
+        .EntitySubtree { root_id } => {
+            let root = living_entity(engine, root_id)?
+            let ids: Vec<u64> = []
+            let bounds: Vec<cabal_loom.WorldBox> = []
+            for member in subtree_of(engine, root) {
+                ids.push(member.to_u64())
+                bounds.push(point_box(cabal_core.compute_world_transform(engine.world, member).position))
+            }
+            cabal_loom.entity_footprint(root_id, ids, ancestors_of(engine, root), bounds)
+        },
+        .SpatialBox { min_x, min_y, min_z, max_x, max_y, max_z } => {
+            let low = cabal_core.Vec3Data.new(min_x, min_y, min_z)
+            let high = cabal_core.Vec3Data.new(max_x, max_y, max_z)
+            let ids: Vec<u64> = []
+            let above: Vec<u64> = []
+            for occupant in cabal_core.query_in_aabb(engine.world, low, high) {
+                ids.push(occupant.to_u64())
+                above.append_move(ancestors_of(engine, occupant))
+            }
+            above.sort()
+            above.dedup()
+            cabal_loom.spatial_footprint(scope, ids, above)
+        },
+        _ => cabal_loom.region_footprint(scope),
+    }
+}
+
+priv fn summary_of(lease: cabal_loom.LeaseRecord) -> LeaseSummary {
+    LeaseSummary {
+        agent: lease.agent.clone()
+        scope: lease.footprint.scope.clone()
+        fence: lease.fence
+        granted_tick: lease.granted_tick
+        expires_tick: lease.expires_tick
+    }
+}
+
+priv fn check_write_answer(engine: Engine, p: LoomCheckWriteParams) -> LoomCheckWriteResult fails { jsonrpc.RpcError } {
+    let footprint = match p.entity_id {
+        .Some(raw) => entity_write_footprint(engine, EntityWrite { entity_id: living_entity(engine, raw)? }),
+        .None => match p.scope {
+            .Some(scope) => lease_footprint(engine, scope)?,
+            .None => {
+                if p.subsystem.is_empty() {
+                    fail jsonrpc.RpcError.invalid_params("loom.check_write needs an entity_id, a scope or a subsystem")
+                }
+                cabal_loom.region_footprint(.Subsystem { name: p.subsystem.clone() })
+            },
+        },
+    }
+    match (try check_agent_write(engine, p.agent, footprint, p.subsystem)) {
+        .Ok(_) => LoomCheckWriteResult { allowed: true, reason: "", holder: .None, lease: .None, expires_tick: .None },
+        .Err(why) => match why {
+            .LeaseHeld { holder, lease, expires_tick, .. } => LoomCheckWriteResult {
+                allowed: false
+                reason: "${holder} holds a lease there"
+                holder: .Some(holder.clone())
+                lease: .Some(lease.clone())
+                expires_tick
+            },
+            .UnknownAgent { agent } => fail unknown_agent(agent),
+            .InvalidFootprint { detail } => fail jsonrpc.RpcError.invalid_params("invalid_scope: ${detail}"),
+            .StaleFence { .. } | .OutsideLease { .. } => LoomCheckWriteResult {
+                allowed: false
+                reason: "the write reaches outside the lease"
+                holder: .None
+                lease: .None
+                expires_tick: .None
+            },
+        },
+    }
+}
+
+fn dispatch_loom(mut engine: Engine, method: str, params: Option<str>) -> str fails { jsonrpc.RpcError } {
+    let now = engine.world.tick
+    match method {
+        "loom.register_agent" => {
+            let p = decode_req_params<LoomRegisterAgentParams>(params)?
+            try {
+                cabal_loom.register_agent(mut engine.loom, p.agent, move p.capabilities, p.throughput_rate)?
+            } catch {
+                e => fail loom_err_to_rpc(e),
+            }
+            std.json.encode(OkResult { ok: true })
+        },
+        "loom.unregister_agent" => {
+            let p = decode_req_params<LoomAgentParams>(params)?
+            registered(engine, p.agent)?
+            std.json.encode(OkResult { ok: cabal_loom.unregister_agent(mut engine.loom, p.agent) })
+        },
+        "loom.claim_lease" => {
+            let p = decode_req_params<LoomClaimParams>(params)?
+            let footprint = lease_footprint(engine, p.scope)?
+            let receipt = try {
+                cabal_loom.claim_lease_footprint(mut engine.loom, p.agent, footprint, now, p.ttl_ticks)?
+            } catch {
+                e => fail loom_err_to_rpc(e),
+            }
+            std.json.encode(receipt)
+        },
+        "loom.renew_lease" => {
+            let p = decode_req_params<LoomRenewParams>(params)?
+            let receipt = try {
+                cabal_loom.renew_lease(mut engine.loom, p.agent, p.scope, p.fence, now, p.ttl_ticks)?
+            } catch {
+                e => fail renew_refused(e),
+            }
+            std.json.encode(receipt)
+        },
+        "loom.heartbeat" => {
+            let p = decode_req_params<LoomHeartbeatParams>(params)?
+            let receipt = try {
+                cabal_loom.heartbeat(mut engine.loom, p.agent, now, p.ttl_ticks)?
+            } catch {
+                e => fail renew_refused(e),
+            }
+            std.json.encode(receipt)
+        },
+        "loom.release_lease" => {
+            let p = decode_req_params<LoomScopeParams>(params)?
+            registered(engine, p.agent)?
+            let before = engine.loom.leases.len()
+            cabal_loom.release_lease(mut engine.loom, p.agent, p.scope)
+            std.json.encode(OkResult { ok: engine.loom.leases.len() < before })
+        },
+        "loom.list_leases" => {
+            let agent = decode_opt_params<LoomCheckWriteParams>(params, LoomCheckWriteParams {})?.agent
+            let leases: Vec<LeaseSummary> = []
+            for lease in engine.loom.leases {
+                let over = (lease.expires_tick ?? std.u64.MAX) <= now
+                if !over && (agent.is_empty() || lease.agent == agent) {
+                    leases.push(summary_of(lease))
+                }
+            }
+            std.json.encode(LoomLeasesResult { tick: now, leases })
+        },
+        "loom.check_write" => {
+            let p = decode_opt_params<LoomCheckWriteParams>(params, LoomCheckWriteParams {})?
+            std.json.encode(check_write_answer(engine, p)?)
+        },
+        "loom.add_watch" => {
+            let p = decode_req_params<LoomScopeParams>(params)?
+            registered(engine, p.agent)?
+            cabal_loom.add_watch(mut engine.loom, p.agent, p.scope)
+            std.json.encode(OkResult { ok: true })
+        },
+        "loom.publish_capsule" => {
+            let p = decode_req_params<LoomPublishCapsuleParams>(params)?
+            std.json.encode(LoomPublishCapsuleResult { delivered: cabal_loom.publish_capsule(mut engine.loom, move p.capsule) })
+        },
+        "loom.get_capsules" => {
+            let p = decode_req_params<LoomAgentParams>(params)?
+            registered(engine, p.agent)?
+            std.json.encode(LoomCapsulesResult { capsules: cabal_loom.get_capsules_for(engine.loom, p.agent) })
+        },
+        "loom.publish" => {
+            let p = decode_req_params<LoomPublishParams>(params)?
+            let kind = parse_message_kind(p.kind)?
+            std.json.encode(LoomPublishResult {
+                envelope_id: cabal_loom.publish(mut engine.loom, p.sender, p.coord, kind, p.contract_hash, p.payload_json)
+            })
+        },
+        "loom.poll_inbox" => {
+            let p = decode_req_params<LoomAgentParams>(params)?
+            registered(engine, p.agent)?
+            std.json.encode(LoomInboxResult { messages: cabal_loom.poll_inbox(mut engine.loom, p.agent) })
+        },
+        "loom.enqueue_work" => {
+            let p = decode_req_params<LoomEnqueueWorkParams>(params)?
+            try {
+                cabal_loom.enqueue_work(mut engine.loom, p.agent, move p.item)?
+            } catch {
+                e => fail loom_err_to_rpc(e),
+            }
+            std.json.encode(LoomWorkWeightResult {
+                ok: true
+                remaining_weight: cabal_loom.agent_remaining_weight(engine.loom, p.agent)
+                total_remaining_weight: cabal_loom.total_remaining_weight(engine.loom)
+            })
+        },
+        "loom.complete_work" => {
+            let p = decode_req_params<LoomCompleteWorkParams>(params)?
+            let completed_weight = try {
+                cabal_loom.complete_work(mut engine.loom, p.agent, p.item_id)?
+            } catch {
+                e => fail loom_err_to_rpc(e),
+            }
+            std.json.encode(LoomCompleteWorkResult {
+                completed_weight
+                remaining_weight: cabal_loom.agent_remaining_weight(engine.loom, p.agent)
+                total_remaining_weight: cabal_loom.total_remaining_weight(engine.loom)
+            })
+        },
+        "loom.submit_split_bid" => {
+            let p = decode_req_params<LoomSplitBidParams>(params)?
+            registered(engine, p.bidder)?
+            std.json.encode(LoomSplitBidResult { handoff: cabal_loom.submit_split_bid(mut engine.loom, p.bidder, p.max_weight) })
+        },
+        "loom.rebalance" => {
+            let p = decode_opt_params<LoomRebalanceParams>(params, LoomRebalanceParams {})?
+            std.json.encode(LoomRebalanceResult { handoffs: cabal_loom.rebalance_all(mut engine.loom, p.low_water_bp, p.high_water_bp) })
+        },
+        "loom.snapshot" => std.json.encode(cabal_loom.snapshot(engine.loom)),
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}

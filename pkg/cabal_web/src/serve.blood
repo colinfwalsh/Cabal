@@ -1,0 +1,161 @@
+namespace cabal_web
+
+// The serving loop of every Cabal server: one reactor thread for sockets and signals, and one
+// worker for everything that takes the game lock, so a long game request cannot stop `/health` or
+// a SIGTERM from being answered.
+
+/// How long a shutdown waits for requests that are still running before it exits anyway.
+priv const DRAIN_MS: u64 = 2_000u64
+/// Game requests admitted at once (one running, the rest queued). More are answered 503.
+priv const MAX_GAME_REQUESTS: u64 = 64u64
+
+/// The web app behind the HTTP layer. It is shareable because game routes run on a worker task
+/// while the reactor thread answers the others.
+pub shareable service WebDesk {
+    /// Refuses a request on its headers alone, before its body is read. Security headers are added.
+    fn refuse_early(_req: http.Request) -> Option<http.Response> { .None }
+    /// Answers one request, security headers included.
+    fn answer(mut req: http.Request) -> http.Response;
+    /// The Content-Security-Policy of every response.
+    fn csp() -> str;
+}
+
+/// Runs `http.BodyPlan.Worker` routes on the worker.
+priv layer WebWorker: http.WorkerHandler needs { WebDesk } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(WebDesk.answer(mut req))
+    }
+}
+
+/// Serves an `http.App` and puts the security headers on the replies the HTTP layer makes itself,
+/// such as the 503 for a full worker queue.
+priv layer WebExchange: http.Exchange needs { http.App, WebDesk } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match WebDesk.refuse_early(req) {
+            .Some(refusal) => http.ExchangeHeadVerdict.Reply(move refusal),
+            .None => http.ExchangeHeadVerdict.Proceed,
+        }
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        secure_head(mut head, WebDesk.csp())
+    }
+}
+
+/// Runs `server` until SIGINT or SIGTERM. Returns the process exit code.
+priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher, label: str) -> u8 needs {
+    http.Exchange,
+    http.PipeLane,
+    http.SseHub,
+    http.Ticker,
+    http.WorkerLane,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    try {
+        server.run_on_signals(signals)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${label}: I/O error while serving")
+            1u8
+        },
+        conflict => {
+            std.sys.Stdio.eprintln("${label}: conflicting routes: ${conflict}")
+            1u8
+        },
+    }
+}
+
+/// Serves on `server`, with the game routes on one worker. Returns the process exit code.
+priv fn serve_bound(move server: http.BoundServer, label: str) -> u8 needs {
+    http.App,
+    WebDesk,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    provide { http.SseHub.None, WebExchange, WebWorker } {
+        // Before the worker starts: on Linux a thread that is already running would still take the
+        // signal, and it would end the process at once.
+        let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+        let signals = match (try std.sys.Signals.open(watched)) {
+            .Ok(watcher) => watcher,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("${label}: cannot watch for signals")
+                server.close()
+                return 1u8
+            },
+        }
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let config = http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: MAX_GAME_REQUESTS },
+            workers: 1u64,
+        }
+        let pool = try {
+            http.WorkerPool.new(config)?
+        } catch {
+            http.WorkerLimitExceeded { .. } => {
+                std.sys.Stdio.eprintln("${label}: cannot start the game worker")
+                server.close()
+                return 1u8
+            },
+        }
+        defer pool.release()
+        scope {
+            let worker = fork { pool.run() }
+            let code = provide { http.PipeLane.None, http.Ticker.None, http.WorkerLane.FromPool(pool) } { run_server(move server, signals, label) }
+            if pool.in_flight() > 0u64 {
+                // Leaving the scope would wait for the running request, however long it takes.
+                std.sys.Stdio.eprintln("${label}: stopped with a game request still running")
+                std.sys.Process.exit(code)
+            }
+            pool.close()
+            std.tasks.Task.join_ok(move worker)
+            code
+        }
+    }
+}
+
+/// Serves the provided app on `127.0.0.1:port` until SIGINT or SIGTERM. A request body longer than
+/// `max_body` is answered 413. Returns the process exit code.
+pub fn serve_app(port: u16, label: str, title: str, max_body: u64 = 1_048_576) -> u8 needs {
+    http.App,
+    WebDesk,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    try {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, drain_ms: DRAIN_MS, config: http.Config { max_body } })?
+        handle.release()
+        if (try std.sys.Stdio.write_out("${title} listening on http://127.0.0.1:${port}\n")).is_err() {
+            std.sys.Stdio.eprintln("${label}: failed to write startup banner")
+        }
+        serve_bound(move server, label)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${label}: failed to bind 127.0.0.1:${port}")
+            1u8
+        },
+    }
+}

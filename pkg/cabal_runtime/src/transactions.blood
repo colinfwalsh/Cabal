@@ -1,0 +1,148 @@
+namespace cabal_runtime
+
+/// Everything that decides how the game goes on. Left out are the agents and their leases, which
+/// belong to the people working on the game rather than to the game.
+pub struct EngineState {
+    pub world: cabal_core.WorldSnapshot
+    pub physics: cabal_physics.PhysicsWorld
+    pub body_links: Map<u64, BodyLink>
+    pub assets: cabal_assets.AssetRegistry
+    pub sequencer: cabal_media.Sequencer
+    pub post_fx: cabal_render.PostProcessConfig
+    pub navmesh: Option<cabal_ai.NavMesh>
+    pub crowd: Vec<cabal_ai.CrowdAgent>
+    pub trees: Vec<cabal_ai.BehaviorTree>
+    pub bt_runtime: cabal_ai.BtRuntime
+    pub blackboard: cabal_ai.Blackboard
+    pub event_graph: cabal_ai.EventGraph
+    pub vfx: cabal_vfx.VfxSystem
+    pub terrain: Option<cabal_vfx.Terrain>
+    pub rollback: Option<cabal_net.RollbackSession>
+    pub net_channel: Option<cabal_net.SimNetChannel>
+    pub replication_hashes: Map<str, str>
+    pub game: GameState
+}
+
+/// What `tx.begin` remembers.
+pub struct TransactionSnapshot {
+    pub label: str
+    /// The agent that began it, or `""`. While it is open nobody else may change anything, because a
+    /// rollback would undo their work too.
+    pub agent: str = ""
+    pub state: EngineState
+}
+
+pub fn capture_state(engine: Engine) -> EngineState {
+    EngineState {
+        world: cabal_core.take_snapshot(engine.world)
+        physics: engine.physics.clone()
+        body_links: engine.body_links.clone()
+        assets: engine.assets.clone()
+        sequencer: engine.sequencer.clone()
+        post_fx: engine.post_fx
+        navmesh: engine.navmesh.clone()
+        crowd: engine.crowd.clone()
+        trees: engine.trees.clone()
+        bt_runtime: engine.bt_runtime.clone()
+        blackboard: engine.blackboard.clone()
+        event_graph: engine.event_graph.clone()
+        vfx: engine.vfx.clone()
+        terrain: engine.terrain.clone()
+        rollback: engine.rollback.clone()
+        net_channel: engine.net_channel.clone()
+        replication_hashes: engine.replication_hashes.clone()
+        game: engine.game.clone()
+    }
+}
+
+/// Puts the engine back exactly, and returns the entities that existed until now and don't any more.
+/// Their IDs may be given to new entities, so callers must forget them.
+pub fn restore_state(mut engine: Engine, move state: EngineState) -> Vec<u64> {
+    let before = cabal_core.list_entities(engine.world)
+    cabal_core.restore_snapshot(mut engine.world, state.world)
+    engine.physics = state.physics
+    engine.body_links = state.body_links
+    engine.assets = state.assets
+    engine.sequencer = state.sequencer
+    engine.post_fx = state.post_fx
+    engine.navmesh = state.navmesh
+    engine.crowd = state.crowd
+    engine.trees = state.trees
+    engine.bt_runtime = state.bt_runtime
+    engine.blackboard = state.blackboard
+    engine.event_graph = state.event_graph
+    engine.vfx = state.vfx
+    engine.terrain = state.terrain
+    engine.rollback = state.rollback
+    engine.net_channel = state.net_channel
+    engine.replication_hashes = state.replication_hashes
+    engine.game = state.game
+    let discarded: Vec<u64> = []
+    for id in before {
+        if !cabal_core.is_alive(engine.world, id) {
+            discarded.push(id.to_u64())
+        }
+    }
+    discarded
+}
+
+/// Refuses `agent` a change while another agent has a transaction open. A transaction whose agent has
+/// left can be ended by anyone, and one begun without a name keeps nobody out.
+fn check_open_transaction(engine: Engine, agent: str) fails { jsonrpc.RpcError } {
+    if engine.active_tx is .Some(_) {
+        let (owner, label) = match engine.active_tx {
+            .Some(tx) => (tx.agent.clone(), tx.label.clone()),
+            .None => ("", ""),
+        }
+        if owner.is_empty() || owner == agent || !cabal_loom.is_registered(engine.loom, owner) {
+            return
+        }
+        fail jsonrpc.RpcError.new(
+            -32005i32,
+            "transaction_already_active: agent '${owner}' has the transaction '${label}' open; wait for its tx.commit or tx.rollback. If that agent is gone, loom.unregister_agent frees it",
+        )
+    }
+}
+
+fn dispatch_tx(mut engine: Engine, method: str, params: Option<str>) -> str fails { jsonrpc.RpcError } {
+    if method == "tx.begin" {
+        let p = decode_opt_params<TxBeginParams>(params, TxBeginParams {})?
+        if engine.active_tx is .Some(_) {
+            fail jsonrpc.RpcError.new(-32005i32, "transaction_already_active")
+        }
+        sync_ecs_to_physics(mut engine)
+        let state = capture_state(engine)
+        engine.active_tx = .Some(TransactionSnapshot { label: p.label.clone(), agent: p.agent ?? "", state })
+        return std.json.encode(TxBeginResult {
+            ok: true
+            label: p.label
+            tick: engine.world.tick
+            world_hash: cabal_core.snapshot_hash(engine.world)
+            physics_hash: cabal_physics.state_hash(engine.physics)
+        })
+    }
+    if method == "tx.diff" {
+        let .Some(tx) = engine.active_tx else {
+            fail jsonrpc.RpcError.new(-32006i32, "no_active_transaction")
+        }
+        return std.json.encode(cabal_core.diff_snapshots(tx.state.world, cabal_core.take_snapshot(engine.world)))
+    }
+    if method != "tx.commit" && method != "tx.rollback" {
+        fail jsonrpc.RpcError.method_not_found_name(method)
+    }
+    let .Some(tx) = std.mem.replace(mut engine.active_tx, .None) else {
+        fail jsonrpc.RpcError.new(-32006i32, "no_active_transaction")
+    }
+    let label = tx.label.clone()
+    let undone = method == "tx.rollback"
+    let discarded: Vec<u64> = if undone { restore_state(mut engine, move tx.state) } else { [] }
+    std.json.encode(TxEndResult {
+        ok: true
+        label
+        action: if undone { "rolled_back" } else { "committed" }
+        tick: engine.world.tick
+        world_hash: cabal_core.snapshot_hash(engine.world)
+        physics_hash: cabal_physics.state_hash(engine.physics)
+        discarded_entities: discarded
+    })
+}

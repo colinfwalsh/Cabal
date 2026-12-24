@@ -1,0 +1,269 @@
+namespace cabal_runtime
+
+// Every method is listed, listed methods exist, and calls are checked before they run.
+
+test "every listed method has a handler and every notation parses" {
+    let catalog = ApiCatalog.build()?
+    assert catalog.methods.len() == api_methods().len()
+    let engine = Engine.new()
+    for m in api_methods() {
+        // An empty call is refused for its parameters or answered, but never unknown.
+        let answer = send(mut engine, m.name, "{}")
+        if num(answer, "error.code") == -32601.0 {
+            dbg(m.name.clone())
+            assert false
+        }
+        let schema = std.json.Value.parse(catalog.input_schema(m.name).get()?)?
+        assert text(schema, "type") == "object"
+    }
+}
+
+test "every named type that a method uses is documented" {
+    let names: Vec<str> = []
+    for t in api_types() {
+        names.push(t.name.clone())
+    }
+    let types = describe_engine().types
+    for t in types {
+        assert names.contains(t.name)
+    }
+    // Nothing is documented that no method can reach.
+    assert types.len() == names.len()
+}
+
+test "an unknown method names the closest one" {
+    let engine = Engine.new()
+    let e = refusal(mut engine, "world.spwan", "{}")
+    assert code(e) == -32601
+    assert std.text.contains(text(e, "message"), "world.spawn")
+}
+
+test "a misspelled parameter is refused with a suggestion instead of ignored" {
+    let engine = Engine.new()
+    let e = refusal(mut engine, "world.spawn", r#"{"name":"A","positon":{"x":1,"y":2,"z":3}}"#)
+    assert code(e) == -32602
+    assert text(e, "data.did_you_mean") == "position"
+    assert num(ask(mut engine, "engine.status", "{}"), "entity_count") == 0.0
+}
+
+test "wrong types, missing parameters and values out of range are refused by name" {
+    let engine = Engine.new()
+    let wrong = refusal(mut engine, "world.spawn", r#"{"name":5}"#)
+    assert text(wrong, "data.param") == "name"
+    let missing = refusal(mut engine, "world.despawn", "{}")
+    assert text(missing, "data.param") == "entity_id"
+    let nested = refusal(mut engine, "world.spawn", r#"{"name":"A","position":{"x":1,"y":2}}"#)
+    assert text(nested, "data.param") == "position.z"
+    let wide = refusal(mut engine, "render.capture", r#"{"width":5000,"height":10}"#)
+    assert text(wide, "data.param") == "width"
+    let long = refusal(mut engine, "sim.step", r#"{"ticks":18446744073709551615}"#)
+    assert text(long, "data.param") == "ticks"
+}
+
+test "a union reports the problem of the option that was meant" {
+    let engine = Engine.new()
+    let e = refusal(
+        mut engine,
+        "logic.add_rule",
+        r#"{"rule":{"id":"r","on":{"event":"every"},"actions":[]}}"#,
+    )
+    assert std.text.contains(text(e, "data.param"), "ticks")
+}
+
+test "ticks are limited for a whole batch and not only for one call" {
+    let engine = Engine.new()
+    let step = r#"{"jsonrpc":"2.0","id":1,"method":"sim.step","params":{"ticks":30000}}"#
+    let answers = std.json.Value.parse(handle_rpc(mut engine, "[${step},${step}]"))?
+    assert num(answers, "0.result.tick") == 30000.0
+    assert num(answers, "1.error.code") == -32008.0
+    // The next request has its own budget.
+    assert num(ask(mut engine, "sim.step", r#"{"ticks":10}"#), "tick") == 30010.0
+}
+
+test "engine.describe can be narrowed, and lists schemas on request" {
+    let engine = Engine.new()
+    let physics = ask(mut engine, "engine.describe", r#"{"category":"physics","schemas":true}"#)
+    let listed = part(physics, "methods").len()
+    assert listed > 3
+    assert part(physics, "schemas").len() == listed
+    assert part(physics, "types").len() < 4
+    let one = ask(mut engine, "engine.describe", r#"{"method":"world.spawn"}"#)
+    assert part(one, "methods").len() == 1
+    let e = refusal(mut engine, "engine.describe", r#"{"category":"phisics"}"#)
+    assert code(e) == -32602
+    let whole = ask(mut engine, "engine.describe", "{}")
+    assert part(whole, "components").len() == 11
+    assert text(whole, "components.0.fields.0") == "position?: Vec3Data"
+}
+
+// --- Components ---
+
+test "changing one field of a component keeps the others" {
+    let engine = Engine.new()
+    let id = spawn_with(mut engine, r#"{"name":"Ball","position":{"x":1,"y":2,"z":3}}"#)
+    let _ = ask(mut engine, "world.set_component", "{\"entity_id\":${id},\"component\":\"rigid_body\",\"value\":{\"mass\":4,\"friction\":0.9}}")
+    let _ = ask(mut engine, "world.set_component", "{\"entity_id\":${id},\"component\":\"rigid_body\",\"value\":{\"mass\":5}}")
+    let body = cabal_core.get_rigid_body(engine.world, cabal_core.EntityId.from_u64(id)).get()?
+    assert body.mass == 5.0
+    assert body.friction == 0.9
+    let _ = ask(mut engine, "world.set_component", "{\"entity_id\":${id},\"component\":\"transform\",\"value\":{\"scale\":{\"x\":2,\"y\":2,\"z\":2}}}")
+    let place = cabal_core.get_transform(engine.world, cabal_core.EntityId.from_u64(id)).get()?
+    assert place.position == cabal_core.Vec3Data.new(1.0, 2.0, 3.0)
+    assert place.scale == cabal_core.Vec3Data.new(2.0, 2.0, 2.0)
+}
+
+// --- Leases ---
+
+test "a lease keeps others out of an area by any route, and unclaimed ground stays open" {
+    let engine = Engine.new()
+    let inside = spawn_with(mut engine, r#"{"name":"Inside","position":{"x":1,"y":0,"z":1}}"#)
+    let outside = spawn_with(mut engine, r#"{"name":"Outside","position":{"x":50,"y":0,"z":0}}"#)
+    for agent in ["builder", "visitor"] {
+        let _ = ask(mut engine, "loom.register_agent", "{\"agent\":\"${agent}\"}")
+    }
+    let area = r#"{"SpatialBox":{"min_x":-5,"min_y":-5,"min_z":-5,"max_x":5,"max_y":5,"max_z":5}}"#
+    let _ = ask(mut engine, "loom.claim_lease", "{\"agent\":\"builder\",\"scope\":${area}}")
+
+    // Without a name, with another name, by moving in from outside, and by spawning there.
+    let nudge = "{\"entity_id\":${inside},\"position\":{\"x\":2,\"y\":0,\"z\":1}"
+    assert code(refusal(mut engine, "world.set_transform", "${nudge}}")) == -32010
+    assert code(refusal(mut engine, "world.set_transform", "${nudge},\"agent\":\"visitor\"}")) == -32010
+    let enter = "{\"entity_id\":${outside},\"position\":{\"x\":0,\"y\":0,\"z\":0},\"agent\":\"visitor\"}"
+    assert code(refusal(mut engine, "world.set_transform", enter)) == -32010
+    assert code(refusal(mut engine, "world.spawn", r#"{"name":"New","position":{"x":0,"y":0,"z":0}}"#)) == -32010
+    assert code(refusal(mut engine, "world.set_transform", "${nudge},\"agent\":\"nobody\"}")) == -32011
+
+    let _ = ask(mut engine, "world.set_transform", "${nudge},\"agent\":\"builder\"}")
+    let _ = ask(mut engine, "world.set_transform", "{\"entity_id\":${outside},\"position\":{\"x\":60,\"y\":0,\"z\":0}}")
+
+    // Asking first gives the same answer without the refusal.
+    let answer = ask(mut engine, "loom.check_write", "{\"agent\":\"visitor\",\"entity_id\":${inside}}")
+    assert !flag(answer, "allowed")
+    assert text(answer, "holder") == "builder"
+}
+
+test "a lease with a time limit ends unless it is renewed" {
+    let engine = Engine.new()
+    let id = spawn_with(mut engine, r#"{"name":"Door"}"#)
+    let _ = ask(mut engine, "loom.register_agent", r#"{"agent":"a"}"#)
+    let scope = "{\"EntitySubtree\":{\"root_id\":${id}}}"
+    let receipt = ask(mut engine, "loom.claim_lease", "{\"agent\":\"a\",\"scope\":${scope},\"ttl_ticks\":10}")
+    assert num(receipt, "expires_tick") == 10.0
+    let fence = num(ask(mut engine, "loom.list_leases", "{}"), "leases.0.fence").to_u64()
+    let _ = ask(mut engine, "sim.step", r#"{"ticks":5}"#)
+    let _ = ask(mut engine, "loom.renew_lease", "{\"agent\":\"a\",\"scope\":${scope},\"fence\":${fence},\"ttl_ticks\":10}")
+    let _ = ask(mut engine, "sim.step", r#"{"ticks":7}"#)
+    let rename = "{\"entity_id\":${id},\"component\":\"name\",\"value\":{\"tag\":\"x\"}}"
+    assert code(refusal(mut engine, "world.set_component", rename)) == -32010
+    let _ = ask(mut engine, "sim.step", r#"{"ticks":4}"#)
+    let _ = ask(mut engine, "world.set_component", rename)
+    assert part(ask(mut engine, "loom.list_leases", "{}"), "leases").len() == 0
+    let late = "{\"agent\":\"a\",\"scope\":${scope},\"fence\":${fence},\"ttl_ticks\":10}"
+    assert code(refusal(mut engine, "loom.renew_lease", late)) == -32010
+}
+
+test "Loom calls by an agent nobody registered are refused" {
+    let engine = Engine.new()
+    for method in ["loom.poll_inbox", "loom.get_capsules", "loom.unregister_agent"] {
+        assert code(refusal(mut engine, method, r#"{"agent":"ghost"}"#)) == -32011
+    }
+    assert code(refusal(mut engine, "loom.add_watch", r#"{"agent":"ghost","scope":"Global"}"#)) == -32011
+    assert code(refusal(mut engine, "loom.release_lease", r#"{"agent":"ghost","scope":"Global"}"#)) == -32011
+}
+
+test "a subsystem lease guards the methods of that subsystem" {
+    let engine = Engine.new()
+    for agent in ["composer", "visitor"] {
+        let _ = ask(mut engine, "loom.register_agent", "{\"agent\":\"${agent}\"}")
+    }
+    let _ = ask(mut engine, "loom.claim_lease", r#"{"agent":"composer","scope":{"Subsystem":{"name":"media"}}}"#)
+    let clip = r#"{"clip":{"name":"c","duration_ns":1000,"tracks":[{"target_entity":0,"property":"position.x","keyframes":[{"time_ns":0,"value":0,"ease":"linear"}]}]}"#
+    assert code(refusal(mut engine, "media.add_clip", "${clip}}")) == -32010
+    assert code(refusal(mut engine, "media.add_clip", "${clip},\"agent\":\"visitor\"}")) == -32010
+    let _ = ask(mut engine, "media.add_clip", "${clip},\"agent\":\"composer\"}")
+}
+
+// --- Transactions ---
+
+test "rolling back restores every part of the game" {
+    let engine = Engine.new()
+    let id = spawn_with(mut engine, r#"{"name":"Keep"}"#)
+    let _ = ask(mut engine, "ai.set_bb", r#"{"key":"mood","text_val":"calm"}"#)
+    let before = engine_status(engine)
+    let _ = ask(mut engine, "tx.begin", r#"{"label":"try"}"#)
+    let extra = spawn_with(mut engine, r#"{"name":"Extra"}"#)
+    let _ = ask(mut engine, "world.despawn", "{\"entity_id\":${id}}")
+    let _ = ask(mut engine, "ai.set_bb", r#"{"key":"mood","text_val":"angry"}"#)
+    let _ = ask(mut engine, "logic.add_rule", r#"{"rule":{"id":"r","on":{"event":"tick"},"actions":[{"action":"raise","topic":"t"}]}}"#)
+    let _ = ask(mut engine, "vfx.add_emitter", r#"{"config":{"id":"smoke"}}"#)
+    let _ = ask(mut engine, "sim.step", r#"{"ticks":5}"#)
+    let undone = ask(mut engine, "tx.rollback", "{}")
+    assert num(undone, "discarded_entities.0") == extra.to_f64()
+    let after = engine_status(engine)
+    assert after.world_hash == before.world_hash
+    assert after.entity_count == 1
+    assert text(ask(mut engine, "ai.get_bb", r#"{"key":"mood"}"#), "value.Text.v") == "calm"
+    assert part(ask(mut engine, "logic.list_rules", "{}"), "rules").len() == 0
+    assert engine.vfx.emitters.is_empty()
+}
+
+// --- Errors of the AI, media and effects methods ---
+
+test "impossible clips, springs, trees and grids are refused with a reason" {
+    let engine = Engine.new()
+    let clip = refusal(mut engine, "media.add_clip", r#"{"clip":{"name":"","duration_ns":1000,"tracks":[]}}"#)
+    assert code(clip) == -32602
+    let spring = refusal(mut engine, "media.add_spring", r#"{"spring":{"target_entity":0,"property":"position.w","current":0,"target":1}}"#)
+    assert code(spring) == -32602
+    let loop_tree = r#"{"tree":{"name":"t","root":0,"nodes":[{"id":0,"name":"n","kind":{"Inverter":{"child":0}}}]}}"#
+    assert code(refusal(mut engine, "ai.register_bt", loop_tree)) == -32602
+    let grid = r#"{"config":{"cols":4000000000,"rows":4000000000}}"#
+    assert code(refusal(mut engine, "ai.bake_navmesh", grid)) < 0
+    assert code(refusal(mut engine, "vfx.generate_terrain", grid)) < 0
+    assert code(refusal(mut engine, "ai.find_path", r#"{"start":{"x":0,"y":0,"z":0},"goal":{"x":1,"y":0,"z":0}}"#)) == -32030
+    assert code(refusal(mut engine, "ai.tick_bt", r#"{"tree_name":"none"}"#)) == -32031
+}
+
+test "a mesh or asset from broken data is refused, and content is hashed here" {
+    let engine = Engine.new()
+    assert code(refusal(mut engine, "assets.import_mesh", r#"{"name":"m","glb_base64":"!!!"}"#)) == -32602
+    assert code(refusal(mut engine, "assets.import_mesh", r#"{"name":"m","glb_base64":"aGVsbG8="}"#)) == -32602
+    let stored = ask(mut engine, "assets.register", r#"{"id":"a","path":"a.txt","kind":"script","content":"hello"}"#)
+    assert flag(stored, "verified")
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("hello")))
+    assert text(stored, "content_hash") == digest
+    let claimed = ask(mut engine, "assets.register", r#"{"id":"b","path":"b.txt","kind":"script","content_hash":"abc"}"#)
+    assert !flag(claimed, "verified")
+    let lie = r#"{"id":"c","path":"c.txt","kind":"script","content":"hello","content_hash":"abc"}"#
+    assert code(refusal(mut engine, "assets.register", lie)) == -32602
+}
+
+test "a choice named without its fields is answered with what to write" {
+    let engine = Engine.new()
+    let id = spawn_with(mut engine, r#"{"name":"Ball"}"#)
+    let shapes: Vec<(str, str)> = [
+        ("Sphere", r#"{"Sphere":{"radius":1.0}}"#)
+        ("box", r#"{"Box":{"half_extents":{"x":1.0,"y":1.0,"z":1.0}}}"#)
+        ("Capsule", r#"{"Capsule":{"radius":1.0,"half_height":1.0}}"#)
+    ]
+    for (name, sample) in shapes {
+        let e = refusal(mut engine, "world.set_component", "{\"entity_id\":${id},\"component\":\"collider\",\"value\":{\"shape\":\"${name}\"}}")
+        assert text(e, "message").contains(sample)
+        // The sample is right as it stands.
+        let _ = ask(mut engine, "world.set_component", "{\"entity_id\":${id},\"component\":\"collider\",\"value\":{\"shape\":${sample}}}")
+    }
+}
+
+test "a component given beside `components` is answered with its place" {
+    let engine = Engine.new()
+    let e = refusal(mut engine, "world.spawn", r#"{"name":"Lamp","light":{}}"#)
+    assert text(e, "data.did_you_mean") == "components.light"
+}
+
+test "a null inside a list or an object counts as left out" {
+    let engine = Engine.new()
+    let sent = ask(mut engine, "net.replicate", r#"{"clients":[{"peer_id":1,"radius":null,"focus_x":2}]}"#)
+    assert part(sent, "packets").len() == 1
+    let channel = ask(mut engine, "net.init_channel", r#"{"config":{"latency_ticks":null,"jitter_ticks":3}}"#)
+    assert num(channel, "jitter_ticks") == 3.0
+}

@@ -1,0 +1,157 @@
+namespace cabal_host
+
+priv const TOKEN: str = "a-token-for-tests"
+
+priv struct Seen {
+    status: u16
+    text: str
+}
+
+/// Posts `body` with the given headers.
+priv fn post(path: str, headers: Vec<(str, str)>, body: str) -> Seen needs { http.Call } fails { http.InvalidHeader, http.ClientError, std.Malformed } {
+    let req = http.ClientRequest.post("http://localhost${path}").with_json_body(body)
+    for (name, value) in headers {
+        req = move req.with_header(name, value)?
+    }
+    let res = http.Call.execute(req)?
+    Seen { status: res.status, text: res.text()? }
+}
+
+priv fn signed_in(extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${TOKEN}")]
+    for (name, value) in extra {
+        headers.push((name.clone(), value.clone()))
+    }
+    headers
+}
+
+priv fn current(method: str, params: str) -> str {
+    let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"${MCP_VERSION}\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":{${meta}${params}}}"
+}
+
+test "without the right token nothing but the health check answers" {
+    provide { std.sys.SystemFs, EngineDesk(80u16, TOKEN.clone(), shared_server(Host.new())?), EngineRoutes, http.Call.Loopback } {
+        let health = http.Call.execute(http.ClientRequest.get("http://localhost/health"))?
+        assert health.status == 200u16
+        assert health.text()?.contains("\"engine\":\"cabal\"")
+        let status = r#"{"jsonrpc":"2.0","id":1,"method":"engine.status"}"#
+        for path in ["/rpc", "/mcp"] {
+            let none = post(path, [], status)?
+            assert none.status == 401u16
+            assert none.text.contains("Authorization: Bearer")
+            assert post(path, [("Authorization", "Bearer a-token-for-test")], status)?.status == 401u16
+            assert post(path, [("Authorization", "Bearer ")], status)?.status == 401u16
+        }
+        let ok = post("/rpc", signed_in([]), status)?
+        assert ok.status == 200u16
+        assert ok.text.contains("\"entity_count\":0")
+        // Another website's page can't get in even with the token.
+        assert post("/rpc", signed_in([("Origin", "http://evil.example")]), status)?.status == 403u16
+    }
+}
+
+test "agents share one world, and the Cabal-Agent header says who is calling" {
+    provide { std.sys.SystemFs, EngineDesk(80u16, TOKEN.clone(), shared_server(Host.new())?), EngineRoutes, http.Call.Loopback } {
+        let ana = signed_in([("Cabal-Agent", "ana")])
+        let bo = signed_in([("Cabal-Agent", "bo")])
+        let spawn = r#"{"jsonrpc":"2.0","id":1,"method":"world.spawn","params":{"name":"Tower"}}"#
+        assert post("/rpc", ana, r#"{"jsonrpc":"2.0","id":1,"method":"tx.begin","params":{"label":"tower"}}"#)?.text.contains("\"ok\":true")
+        assert post("/rpc", ana, spawn)?.text.contains("entity_u64")
+        let refused = post("/rpc", bo, spawn)?
+        assert refused.text.contains("-32005")
+        assert refused.text.contains("'ana'")
+        assert post("/rpc", signed_in([]), spawn)?.text.contains("-32005")
+        assert post("/rpc", ana, r#"{"jsonrpc":"2.0","id":1,"method":"tx.commit"}"#)?.text.contains("committed")
+        assert post("/rpc", bo, spawn)?.text.contains("entity_u64")
+        let status = post("/rpc", bo, r#"{"jsonrpc":"2.0","id":1,"method":"engine.status"}"#)?
+        assert status.text.contains("\"entity_count\":2")
+        assert post("/rpc", signed_in([("Cabal-Agent", "")]), spawn)?.status == 400u16
+    }
+}
+
+test "current MCP requests need headers that agree with the body" {
+    provide { std.sys.SystemFs, EngineDesk(80u16, TOKEN.clone(), shared_server(Host.new())?), EngineRoutes, http.Call.Loopback } {
+        let version = ("MCP-Protocol-Version", MCP_VERSION.clone())
+        let list = current("tools/list", "")
+        let good = post("/mcp", signed_in([version.clone(), ("Mcp-Method", "tools/list")]), list)?
+        assert good.status == 200u16
+        assert good.text.contains("\"resultType\":\"complete\"")
+        let wrong: Vec<Vec<(str, str)>> = [
+            [version.clone()]
+            [("Mcp-Method", "tools/list")]
+            [version.clone(), ("Mcp-Method", "tools/call")]
+            [version.clone(), ("Mcp-Method", "TOOLS/LIST")]
+            [("MCP-Protocol-Version", "2025-11-25"), ("Mcp-Method", "tools/list")]
+            [version.clone(), ("Mcp-Method", "=?base64?!!?=")]
+        ]
+        for headers in wrong {
+            let seen = post("/mcp", signed_in(headers), list)?
+            assert seen.status == 400u16
+            assert seen.text.contains("-32020")
+        }
+        let call = current("tools/call", r#","name":"play","arguments":{"ticks":2}"#)
+        let start: Vec<(str, str)> = [version.clone(), ("Mcp-Method", "tools/call")]
+        assert post("/mcp", signed_in(start), call)?.status == 400u16
+        for name in ["play", "=?base64?cGxheQ==?="] {
+            let headers = start.clone()
+            headers.push(("Mcp-Name", name.clone()))
+            let seen = post("/mcp", signed_in(headers), call)?
+            assert seen.status == 200u16
+            assert seen.text.contains("\"isError\":false")
+        }
+        let unknown = post("/mcp", signed_in([version.clone(), ("Mcp-Method", "no/such")]), current("no/such", ""))?
+        assert unknown.status == 404u16
+        assert unknown.text.contains("-32601")
+        let future = list.replace(MCP_VERSION, "2099-01-01")
+        let seen = post("/mcp", signed_in([("MCP-Protocol-Version", "2099-01-01"), ("Mcp-Method", "tools/list")]), future)?
+        assert seen.status == 400u16
+        assert seen.text.contains("-32022")
+        assert seen.text.contains("\"requested\":\"2099-01-01\"")
+    }
+}
+
+test "clients of older MCP revisions work over HTTP, each on its own" {
+    provide { std.sys.SystemFs, EngineDesk(80u16, TOKEN.clone(), shared_server(Host.new())?), EngineRoutes, http.Call.Loopback } {
+        let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+        let opened = post("/mcp", signed_in([]), hello)?
+        assert opened.status == 200u16
+        assert opened.text.contains("\"protocolVersion\":\"2025-06-18\"")
+        let version = ("MCP-Protocol-Version", "2025-06-18")
+        let ready = post("/mcp", signed_in([version.clone()]), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?
+        assert ready.status == 202u16
+        assert ready.text == ""
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"play","arguments":{"ticks":1}}}"#
+        let played = post("/mcp", signed_in([version.clone()]), call)?
+        assert played.status == 200u16
+        assert !played.text.contains("resultType")
+        assert post("/mcp", signed_in([]), call)?.status == 200u16
+        // One client's handshake doesn't loosen the rules for a client of the current revision.
+        assert post("/mcp", signed_in([("MCP-Protocol-Version", MCP_VERSION.clone())]), call)?.status == 400u16
+        assert post("/mcp", signed_in([("MCP-Protocol-Version", "1999-01-01")]), call)?.text.contains("-32022")
+        assert post("/mcp", signed_in([]), "{not json")?.status == 400u16
+        assert post("/mcp", signed_in([]), "[${call}]")?.status == 400u16
+    }
+}
+
+test "MCP has no stream to open and no session to end" {
+    provide { std.sys.SystemFs, EngineDesk(80u16, TOKEN.clone(), shared_server(Host.new())?), EngineRoutes, http.Call.Loopback } {
+        let get = http.ClientRequest.get("http://localhost/mcp").with_bearer(TOKEN)?
+        assert http.Call.execute(get)?.status == 405u16
+        let delete = http.ClientRequest.delete("http://localhost/mcp").with_bearer(TOKEN)?
+        assert http.Call.execute(delete)?.status == 405u16
+        let elsewhere = http.ClientRequest.get("http://localhost/nope").with_bearer(TOKEN)?
+        let res = http.Call.execute(elsewhere)?
+        assert res.status == 404u16
+        assert (res.header("content-security-policy") ?? "").contains("default-src 'none'")
+        assert (res.header("cache-control") ?? "") == "no-store"
+    }
+}
+
+test "tokens are long and never the same" {
+    provide { std.sys.Host } {
+        let one = new_token()?
+        assert one.len() == 32u64
+        assert one != new_token()?
+    }
+}

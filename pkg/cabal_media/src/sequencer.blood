@@ -17,12 +17,34 @@ pub struct AnimTrack {
     pub keyframes: Vec<Keyframe>
 }
 
+/// Most frames a sequencer counts to: over 500 years at 60 fps, and safe to turn into nanoseconds.
+pub const MEDIA_MAX_FRAMES: u64 = 1_000_000_000_000
+pub const MEDIA_MAX_CLIPS: u64 = 4096
+pub const MEDIA_MAX_SPRINGS: u64 = 4096
+pub const MEDIA_MAX_KEYFRAMES_PER_CLIP: u64 = 100_000
+/// One day, the longest clip.
+pub const MEDIA_MAX_CLIP_NS: u64 = 86_400_000_000_000
+pub const MEDIA_EASES: [str; 6] = ["linear", "snap", "glide", "crisp", "whip", "exit"]
+pub const MEDIA_SPRING_PRESETS: [str; 7] = ["snap", "glide", "pop", "settle", "drift", "swift", "camera"]
+
+/// Why a clip or spring was refused.
+@derive(Eq, Show, std.Json)
+pub enum MediaError {
+    InvalidClip { name: str, detail: str },
+    InvalidSpring { property: str, detail: str },
+    TooMany { what: str, limit: u64 },
+}
+
 /// Reusable animation clip holding one or more tracks over an exact nanosecond duration.
 @derive(Eq, Show, std.Json)
 pub struct AnimClip {
     pub name: str
     pub duration_ns: u64
     pub looping: bool = false
+    /// Sequencer time at which the clip begins. `media.add_clip` sets it to now unless told otherwise.
+    pub start_ns: u64 = 0u64
+    /// False for a clip that only plays through an entity's animator.
+    pub autoplay: bool = true
     pub tracks: Vec<AnimTrack>
 }
 
@@ -121,6 +143,80 @@ pub fn Sequencer.add_clip(mut seq: Sequencer, move clip: AnimClip) {
     seq.clips.push(move sorted_clip)
 }
 
+priv fn clip_problem(clip: AnimClip) -> Option<str> {
+    if clip.name.is_empty() {
+        return .Some("it needs a name")
+    }
+    if clip.duration_ns == 0 || clip.duration_ns > MEDIA_MAX_CLIP_NS {
+        return .Some("duration_ns must be from 1 to ${MEDIA_MAX_CLIP_NS}")
+    }
+    let keyframes: u64 = 0
+    for track in clip.tracks {
+        if track.keyframes.is_empty() {
+            return .Some("the track for ${track.property} has no keyframes")
+        }
+        keyframes += track.keyframes.len()
+        for k in track.keyframes {
+            if !std.f64.is_finite(k.value) {
+                return .Some("a keyframe of ${track.property} is not a finite number")
+            }
+            if k.time_ns > clip.duration_ns {
+                return .Some("a keyframe of ${track.property} is at ${k.time_ns} ns, after the clip ends (${clip.duration_ns} ns)")
+            }
+            if !(MEDIA_EASES.any { e => e == k.ease }) {
+                return .Some("unknown ease ${k.ease}; use linear, snap, glide, crisp, whip or exit")
+            }
+        }
+    }
+    if keyframes == 0 {
+        return .Some("it has no tracks")
+    }
+    if keyframes > MEDIA_MAX_KEYFRAMES_PER_CLIP {
+        return .Some("it has ${keyframes} keyframes; the limit is ${MEDIA_MAX_KEYFRAMES_PER_CLIP}")
+    }
+    .None
+}
+
+/// Adds a clip after checking it. A clip with the same name is replaced.
+pub fn Sequencer.add_clip_checked(mut seq: Sequencer, move clip: AnimClip) fails { MediaError } {
+    if clip_problem(clip) is .Some(detail) {
+        fail MediaError.InvalidClip { name: clip.name.clone(), detail }
+    }
+    let _ = seq.remove_clip(clip.name)
+    if seq.clips.len() >= MEDIA_MAX_CLIPS {
+        fail MediaError.TooMany { what: "clips", limit: MEDIA_MAX_CLIPS }
+    }
+    seq.add_clip(move clip)
+}
+
+pub fn Sequencer.remove_clip(mut seq: Sequencer, name: str) -> bool {
+    let before = seq.clips.len()
+    seq.clips.retain { c => c.name != name }
+    seq.clips.len() < before
+}
+
+/// Adds a spring after checking it. A spring on the same property of the same entity is replaced.
+pub fn Sequencer.add_spring_checked(mut seq: Sequencer, move spring: SpringChannel) fails { MediaError } {
+    let property = spring.property.clone()
+    if !std.f64.is_finite(spring.current) || !std.f64.is_finite(spring.velocity) || !std.f64.is_finite(spring.target) {
+        fail MediaError.InvalidSpring { property, detail: "current, velocity and target must be finite" }
+    }
+    if !(MEDIA_SPRING_PRESETS.any { e => e == spring.preset }) {
+        fail MediaError.InvalidSpring { property, detail: "unknown preset ${spring.preset}; use snap, glide, pop, settle, drift, swift or camera" }
+    }
+    let _ = seq.remove_spring(spring.target_entity, property)
+    if seq.springs.len() >= MEDIA_MAX_SPRINGS {
+        fail MediaError.TooMany { what: "springs", limit: MEDIA_MAX_SPRINGS }
+    }
+    seq.add_spring(move spring)
+}
+
+pub fn Sequencer.remove_spring(mut seq: Sequencer, target_entity: u64, property: str) -> bool {
+    let before = seq.springs.len()
+    seq.springs.retain { c => !(c.target_entity == target_entity && c.property == property) }
+    seq.springs.len() < before
+}
+
 /// Registers a `SpringChannel` on `seq`.
 pub fn Sequencer.add_spring(mut seq: Sequencer, move spring: SpringChannel) {
     seq.springs.push(move spring)
@@ -164,7 +260,7 @@ pub fn step_springs(mut seq: Sequencer, dt_sec: f64) {
 pub fn Sequencer.advance_frames(mut seq: Sequencer, frames: u64) -> u64 {
     let fps = clamp_fps(seq.fps)
     let prev_ns = seq.time_ns
-    seq.frame_index += frames
+    seq.frame_index = std.num.min(seq.frame_index.saturating_add(frames), MEDIA_MAX_FRAMES)
     let next_ns = timeline.frame_to_ns(seq.frame_index, fps)
     seq.time_ns = next_ns
     if next_ns > prev_ns {
@@ -198,28 +294,43 @@ priv fn evaluate_track_at(track: AnimTrack, t_ns: u64) -> Option<f64> {
     .Some(track.keyframes[n - 1].value)
 }
 
-/// Evaluates all registered animation clip tracks at `time_ns` (respecting looping) and returns
-/// interpolated `PropertySample`s plus current spring channel states.
+/// Every track of `clip` at `local_ns` from the clip's own start.
+pub fn sample_clip(clip: AnimClip, local_ns: u64) -> Vec<PropertySample> {
+    let out: Vec<PropertySample> = Vec.with_capacity(clip.tracks.len())
+    let at = if clip.duration_ns == 0 {
+        local_ns
+    } else if clip.looping {
+        local_ns % clip.duration_ns
+    } else {
+        std.num.min(local_ns, clip.duration_ns)
+    }
+    for track in clip.tracks {
+        if evaluate_track_at(track, at) is .Some(val) {
+            out.push(PropertySample {
+                target_entity: track.target_entity
+                property: track.property.clone()
+                value: val
+                source: "clip:${clip.name}"
+            })
+        }
+    }
+    out
+}
+
+/// Samples the playing clips and every spring at `time_ns`. A clip that isn't looping gives its last
+/// value on the frame after it ends, and then leaves the property alone.
 pub fn evaluate_at(seq: Sequencer, time_ns: u64) -> Vec<PropertySample> {
     let out: Vec<PropertySample> = []
+    let frame_ns = seq.frame_step_ns()
     for clip in seq.clips {
-        let local_ns = if clip.looping && clip.duration_ns > 0 {
-            time_ns % clip.duration_ns
-        } else if clip.duration_ns > 0 && time_ns > clip.duration_ns {
-            clip.duration_ns
-        } else {
-            time_ns
+        if !clip.autoplay || time_ns < clip.start_ns {
+            continue
         }
-        for track in clip.tracks {
-            if evaluate_track_at(track, local_ns) is .Some(val) {
-                out.push(PropertySample {
-                    target_entity: track.target_entity
-                    property: track.property.clone()
-                    value: val
-                    source: "clip:${clip.name}"
-                })
-            }
+        let local_ns = time_ns - clip.start_ns
+        if !clip.looping && clip.duration_ns > 0 && local_ns > clip.duration_ns.saturating_add(frame_ns) {
+            continue
         }
+        out.append_move(sample_clip(clip, local_ns))
     }
     for ch in seq.springs {
         out.push(PropertySample {

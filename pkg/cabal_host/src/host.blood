@@ -1,0 +1,286 @@
+namespace cabal_host
+
+// An engine together with the project folder it works in. The engine itself never touches the disk;
+// the `project.*` methods are answered here, and everything else goes to the engine.
+
+/// Remembers which meshes the project's games use.
+pub const PROJECT_FILE: str = "cabal.project.json"
+
+@derive(Eq, std.Json)
+pub struct ProjectMesh {
+    pub name: str
+    pub path: str
+}
+
+@derive(Eq, std.Json)
+pub struct ProjectInfo {
+    pub format: str = "cabal.project"
+    pub version: u32 = 1
+    pub meshes: Vec<ProjectMesh> = []
+}
+
+pub struct Host {
+    pub engine: cabal_runtime.Engine
+    pub project: Option<Project> = .None
+    pub info: ProjectInfo
+    /// What went wrong while opening the project, such as a mesh file that is gone. The engine works
+    /// without it.
+    pub warnings: Vec<str> = []
+}
+
+/// An engine without files.
+pub fn Host.new() -> Host {
+    Host { engine: cabal_runtime.Engine.new(), info: ProjectInfo {} }
+}
+
+/// An engine in a project folder, with the project's meshes imported.
+pub fn Host.open(dir: str) -> Host needs { std.sys.Fs } fails { std.sys.IoError } {
+    let host = Host.new()
+    let project = Project.open(dir)?
+    match (try read_info(project)) {
+        .Ok(info) => host.info = info,
+        .Err(e) => {
+            if e.code != -32062i32 {
+                host.warnings.push(e.message.clone())
+            }
+        },
+    }
+    for mesh in host.info.meshes {
+        if (try load_mesh(mut host.engine, project, mesh.name, mesh.path)) is .Err(e) {
+            host.warnings.push("mesh `${mesh.name}`: ${e.message}")
+        }
+    }
+    host.project = .Some(project)
+    host
+}
+
+priv fn read_info(project: Project) -> ProjectInfo needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let text = project.read_text(PROJECT_FILE, ".json", MAX_GAME_FILE_BYTES)?
+    let info = try {
+        std.json.decode<ProjectInfo>(text)?
+    } catch {
+        e => fail file_error(PROJECT_FILE, "can't be read: ${e.format_in(text)}"),
+    }
+    if info.format != "cabal.project" || info.version != 1 {
+        fail file_error(PROJECT_FILE, "is not a cabal.project file of version 1")
+    }
+    info
+}
+
+priv fn load_mesh(mut engine: cabal_runtime.Engine, project: Project, name: str, path: str) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let glb = project.read(path, ".glb", MAX_MESH_FILE_BYTES)?
+    std.json.encode(cabal_runtime.import_mesh(mut engine, name, glb.view_of())?)
+}
+
+@derive(Eq, std.Json)
+priv struct FileParams {
+    path: str = ""
+    name: str = ""
+    folder: str = ""
+    ending: str = ""
+    agent: Option<str> = .None
+    recording: std.json.Value = std.json.Value.Null
+}
+
+/// Runs one method and returns its result as JSON.
+pub fn Host.call(mut host: Host, method: str, params: str) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    if !method.starts_with("project.") {
+        return cabal_runtime.call_method(mut host.engine, method, params)?
+    }
+    let given = cabal_runtime.check_request(mut host.engine, method, .Some(params.clone()))?
+    let .Some(project) = host.project else {
+        fail jsonrpc.RpcError.new(-32060i32, "no_project: start the engine with --project DIR to work with files")
+    }
+    let p = try {
+        std.json.decode<FileParams>(given.encode())?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("${method}: unreadable parameters"),
+    }
+    match method {
+        "project.list_files" => "{\"files\":${std.json.encode(project.list_files(p.folder, p.ending)?)}}",
+        "project.save_game" => {
+            let name = if p.name.is_empty() { stem(p.path) } else { p.name.clone() }
+            let file = cabal_runtime.save_game(host.engine, name)
+            let text = std.json.encode(file)
+            project.write_json(p.path, cabal_runtime.GAME_FILE_FORMAT, "${text}\n")?
+            "{\"path\":${std.json.encode(p.path)},\"bytes\":${text.len() + 1},\"name\":${std.json.encode(name)}}"
+        },
+        "project.load_game" => {
+            let text = project.read_text(p.path, ".json", MAX_GAME_FILE_BYTES)?
+            load_scene(mut host.engine, p.path, text, p.agent)?
+        },
+        "project.import_mesh" => {
+            let name = if p.name.is_empty() { stem(p.path) } else { p.name.clone() }
+            let stats = load_mesh(mut host.engine, project, name, p.path)?
+            host.info.meshes.retain { m => m.name != name }
+            host.info.meshes.push(ProjectMesh { name, path: p.path.clone() })
+            project.write_json(PROJECT_FILE, "cabal.project", "${std.json.encode(host.info)}\n")?
+            stats
+        },
+        "project.screenshot" => save_screenshot(host.engine, project, p.path, given)?,
+        "project.save_recording" => {
+            let text = p.recording.encode()
+            if p.recording.get_view("format") is .Some(f) {
+                if f.as_str() == .Some(cabal_runtime.RECORDING_FORMAT.clone()) {
+                    project.write_json(p.path, cabal_runtime.RECORDING_FORMAT, "${text}\n")?
+                    return "{\"path\":${std.json.encode(p.path)},\"bytes\":${text.len() + 1}}"
+                }
+            }
+            fail jsonrpc.RpcError.invalid_params("project.save_recording: `recording` must be what sim.stop_recording returned")
+        },
+        "project.replay" => {
+            let text = project.read_text(p.path, ".json", MAX_GAME_FILE_BYTES)?
+            let apart = host.fresh_engine()
+            cabal_runtime.call_method(mut apart, "sim.replay", "{\"recording\":${checked_json(p.path, text)?}}")?
+        },
+        "project.run_tests" => std.json.encode(host.run_tests(p.path)?),
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}
+
+/// A new engine with the project's meshes, for work that must not touch the running game.
+fn Host.fresh_engine(host: Host) -> cabal_runtime.Engine {
+    let engine = cabal_runtime.Engine.new()
+    engine.meshes = host.engine.meshes.clone()
+    cabal_runtime.begin_request(mut engine)
+    engine
+}
+
+/// `levels/cave.json` is called `cave`.
+priv fn stem(path: str) -> str {
+    let leaf = match (try path.rsplit_once("/")) {
+        .Ok(pair) => pair.after.clone(),
+        .Err(_) => path.clone(),
+    }
+    match (try leaf.rsplit_once(".")) {
+        .Ok(pair) => pair.before.clone(),
+        .Err(_) => leaf,
+    }
+}
+
+/// `text`, once it is known to be one JSON value, so it can be put inside other JSON.
+fn checked_json(path: str, text: str) -> str fails { jsonrpc.RpcError } {
+    try {
+        std.json.Value.parse(text)?.encode()
+    } catch {
+        std.json.Bad { .. } => fail file_error(path, "is not valid JSON"),
+    }
+}
+
+fn load_scene(mut engine: cabal_runtime.Engine, path: str, text: str, agent: Option<str>) -> str fails { jsonrpc.RpcError } {
+    let signed = match agent {
+        .Some(name) => ",\"agent\":${std.json.encode(name)}",
+        .None => "",
+    }
+    cabal_runtime.call_method(mut engine, "scene.load", "{\"scene\":${checked_json(path, text)?}${signed}}")?
+}
+
+/// Writes a picture into the project folder, under the rules that `project.screenshot` follows.
+pub fn Host.write_png(host: Host, path: str, png: [u8]) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    match host.project {
+        .Some(project) => project.write_png(path, png)?,
+        .None => fail jsonrpc.RpcError.new(-32060i32, "no_project: a picture is a file in a project folder"),
+    }
+}
+
+/// Takes the parameters of `render.screenshot` and leaves out the picture, which is in the file.
+priv fn save_screenshot(engine: cabal_runtime.Engine, project: Project, path: str, given: std.json.Value) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let p = try {
+        std.json.decode<cabal_runtime.ScreenshotParams>(given.encode())?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("project.screenshot: unreadable parameters"),
+    }
+    let shot = cabal_runtime.take_screenshot(engine, p)?
+    let png = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(shot.png_base64).view_of(), .Standard)?
+    } catch {
+        _ => fail jsonrpc.RpcError.internal_error("the screenshot could not be decoded"),
+    }
+    project.write_png(path, png.view_of())?
+    // The picture is in the file, so the answer has its path instead.
+    shot.png_base64 = ""
+    let facts = std.json.object()
+    facts.push("path", std.json.Value.Str { value: path.clone() })
+    facts.push("bytes", std.json.Value.from_u64(png.len()))
+    push_facts(mut facts, checked_value(std.json.encode(shot))?)
+    facts.finish().encode()
+}
+
+fn checked_value(text: str) -> std.json.Value fails { jsonrpc.RpcError } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("a result is not JSON"),
+    }
+}
+
+/// Copies what a screenshot says about the scene, without the picture itself.
+fn push_facts(mut facts: std.json.ObjectBuilder, shot: std.json.Value) {
+    if shot is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != "png_base64" && keys[i] != "mime_type" {
+                facts.push(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+}
+
+priv fn Host.answer_item(mut host: Host, item: jsonrpc.IncomingItem) -> Option<jsonrpc.Response> needs { std.sys.Fs } {
+    match item {
+        .Request { request } => {
+            let outcome = try host.call(request.method, request.params ?? "{}")
+            .Some(respond(request.id, outcome))
+        },
+        // A notification is never answered, not even when it fails.
+        .Notification { notification } => {
+            let _ = try host.call(notification.method, notification.params ?? "{}")
+            .None
+        },
+        .Invalid { id, error } => .Some(jsonrpc.Response.err(id.clone(), error.clone())),
+    }
+}
+
+fn respond(id: jsonrpc.Id, outcome: Result<str, jsonrpc.RpcError>) -> jsonrpc.Response {
+    match outcome {
+        .Err(e) => jsonrpc.Response.err(id.clone(), e.clone()),
+        .Ok(raw) => match (try jsonrpc.Response.ok_raw(id.clone(), raw.clone())) {
+            .Ok(r) => r,
+            .Err(e) => jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.internal_error(e.message.clone())),
+        },
+    }
+}
+
+/// The reply to a line that isn't a JSON-RPC message.
+fn malformed(e: jsonrpc.Error) -> str {
+    let error = match e.kind {
+        .ParseError => jsonrpc.RpcError.parse_error(),
+        .BatchEmpty => jsonrpc.RpcError.invalid_request_msg("empty batch"),
+        _ => jsonrpc.RpcError.invalid_request_msg(e.message.clone()),
+    }
+    cabal_runtime.encode_response_safe(jsonrpc.Response.err(jsonrpc.Id.null(), error))
+}
+
+/// Answers one JSON-RPC message, single or batch, like [[cabal_runtime.handle_rpc]] but with the
+/// `project.*` methods. Returns `""` when there is nothing to answer.
+pub fn Host.handle_rpc(mut host: Host, raw: str) -> str needs { std.sys.Fs } {
+    cabal_runtime.begin_request(mut host.engine)
+    let incoming = match (try jsonrpc.parse_incoming(raw)) {
+        .Ok(message) => message,
+        .Err(e) => return malformed(e),
+    }
+    match incoming {
+        .Single { item } => match host.answer_item(item) {
+            .Some(reply) => cabal_runtime.encode_response_safe(reply),
+            .None => "",
+        },
+        .Batch { items } => {
+            let replies: Vec<str> = []
+            for item in items {
+                if host.answer_item(item) is .Some(reply) {
+                    replies.push(cabal_runtime.encode_response_safe(reply))
+                }
+            }
+            if replies.is_empty() { "" } else { "[${std.text.join(replies, ",")}]" }
+        },
+    }
+}

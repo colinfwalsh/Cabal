@@ -1,0 +1,461 @@
+namespace cabal_runtime
+
+/// Fastest speed at which an animated kinematic body sweeps to its new place.
+/// A larger jump within one tick is a teleport and pushes nothing.
+const MAX_DRIVE_SPEED: f64 = 100.0
+
+/// What the ECS and the physics world last agreed on about one body.
+/// It lets a tick skip bodies that nobody changed, so that they can fall asleep,
+/// and it keeps rounding in nested transforms from disturbing the solver.
+@derive(Copy, Eq)
+pub struct BodyLink {
+    /// World transform of the entity.
+    pub transform: cabal_core.TransformComp
+    pub rigid_body: Option<cabal_core.RigidBodyComp>
+    pub collider: cabal_core.ColliderComp
+    pub family: Option<u64>
+    pub position: cabal_physics.Vec3f
+    pub rotation: cabal_physics.Quatf
+    pub velocity: cabal_physics.Vec3f
+    pub angular_velocity: cabal_physics.Vec3f
+    /// Whether the last tick gave this kinematic body a temporary velocity towards its new place.
+    pub driven: bool = false
+}
+
+fn to_vec3f(v: cabal_core.Vec3Data) -> cabal_physics.Vec3f {
+    cabal_physics.Vec3f.new(v.x, v.y, v.z)
+}
+
+fn from_vec3f(v: cabal_physics.Vec3f) -> cabal_core.Vec3Data {
+    cabal_core.Vec3Data.new(v.x, v.y, v.z)
+}
+
+fn to_quatf(q: cabal_core.QuatData) -> cabal_physics.Quatf {
+    cabal_physics.Quatf.new(q.x, q.y, q.z, q.w)
+}
+
+fn from_quatf(q: cabal_physics.Quatf) -> cabal_core.QuatData {
+    cabal_core.QuatData.new(q.x, q.y, q.z, q.w)
+}
+
+/// A zero scale axis would flatten a shape to nothing, so it counts as unscaled.
+priv fn shape_scale(s: f64) -> f64 {
+    if s.abs() > 1.0e-6 { s.abs() } else { 1.0 }
+}
+
+/// Converts a collider shape to physics space. A plane is infinite, so it takes on the entity's
+/// position and rotation here; every other shape gets them through its body.
+priv fn convert_collider_shape(
+    shape: cabal_core.ColliderShape,
+    world: cabal_core.TransformComp,
+    centre: cabal_core.Vec3Data,
+) -> cabal_physics.Shape {
+    let sx = shape_scale(world.scale.x)
+    let sy = shape_scale(world.scale.y)
+    let sz = shape_scale(world.scale.z)
+    match shape {
+        .Box { half_extents } => .Box {
+            half_extents: cabal_physics.Vec3f.new(
+                half_extents.x.abs() * sx,
+                half_extents.y.abs() * sy,
+                half_extents.z.abs() * sz,
+            )
+        },
+        .Sphere { radius } => .Sphere { radius: radius.abs() * std.num.max(sx, std.num.max(sy, sz)) },
+        .Plane { normal, offset } => {
+            let turned = world.rotation.normalized().rotate(normal)
+            let len = turned.length()
+            let unit = if len > 1.0e-12 { turned.scale_by(1.0 / len) } else { turned }
+            .Plane { normal: to_vec3f(turned), offset: offset + unit.dot(centre) }
+        },
+        .Capsule { radius, half_height } => .Capsule {
+            radius: radius.abs() * std.num.max(sx, sz)
+            half_height: half_height.abs() * sy
+        },
+    }
+}
+
+/// World position of the centre of a collider, which is where physics places the body.
+priv fn collider_centre(world: cabal_core.TransformComp, offset: cabal_core.Vec3Data) -> cabal_core.Vec3Data {
+    if offset == cabal_core.Vec3Data.zero() {
+        return world.position
+    }
+    world.position.add(world.rotation.normalized().rotate(offset.mul_elem(world.scale)))
+}
+
+/// The entity whose rigid body carries `id`: itself, or its nearest ancestor with a rigid body.
+priv fn carrying_body(w: cabal_core.World, id: cabal_core.EntityId) -> Option<cabal_core.EntityId> {
+    let cur: Option<cabal_core.EntityId> = .Some(id)
+    let left: u64 = cabal_core.entity_count(w) + 1
+    while cur is .Some(e) {
+        if left == 0 {
+            break
+        }
+        left -= 1
+        if cabal_core.get_rigid_body(w, e) is .Some(_) {
+            return .Some(e)
+        }
+        cur = if cabal_core.get_hierarchy(w, e) is .Some(h) { h.parent } else { .None }
+    }
+    .None
+}
+
+priv fn body_kind(rb: cabal_core.RigidBodyComp) -> cabal_physics.BodyKind {
+    if rb.is_kinematic {
+        .Kinematic
+    } else if rb.mass <= 0.0 {
+        .Static
+    } else {
+        .Dynamic
+    }
+}
+
+priv fn describe_body(
+    raw_id: u64,
+    world: cabal_core.TransformComp,
+    rigid_body: Option<cabal_core.RigidBodyComp>,
+    collider: cabal_core.ColliderComp,
+    family: Option<u64>,
+) -> cabal_physics.BodyDesc {
+    let centre = collider_centre(world, collider.offset)
+    let base = cabal_physics.BodyDesc {
+        entity_id: raw_id
+        // A collider that hangs below somebody else's body moves with it.
+        kind: if family is .Some(_) { .Kinematic } else { .Static }
+        position: to_vec3f(centre)
+        rotation: to_quatf(world.rotation)
+        mass: 0.0
+        restitution: 0.2
+        friction: 0.5
+        linear_damping: 0.0
+        use_gravity: false
+        is_trigger: collider.is_trigger
+        shape: convert_collider_shape(collider.shape, world, centre)
+        group: collider.group
+        mask: collider.mask
+        family
+    }
+    match rigid_body {
+        .Some(rb) => cabal_physics.BodyDesc {
+            kind: body_kind(rb)
+            velocity: to_vec3f(rb.linear_vel)
+            angular_velocity: to_vec3f(rb.angular_vel)
+            mass: rb.mass
+            restitution: rb.restitution
+            friction: rb.friction
+            linear_damping: rb.linear_damping
+            angular_damping: rb.angular_damping
+            use_gravity: rb.use_gravity
+            gravity_scale: rb.gravity_scale
+            fixed_rotation: rb.fixed_rotation
+            ccd: rb.ccd
+            ..base
+        },
+        .None => base,
+    }
+}
+
+/// Angular velocity that turns `from` into `to` within `dt` seconds along the shorter way.
+priv fn turn_velocity(from: cabal_physics.Quatf, to: cabal_physics.Quatf, dt: f64) -> cabal_physics.Vec3f {
+    let d = to.mul(from.conjugate()).normalized()
+    let sign = if d.w < 0.0 { -1.0 } else { 1.0 }
+    let half_sin = std.f64.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    if half_sin < 1.0e-12 {
+        return cabal_physics.Vec3f.ZERO
+    }
+    let angle = 2.0 * std.f64.atan2(half_sin, d.w * sign)
+    let k = sign * angle / (half_sin * dt)
+    cabal_physics.Vec3f.new(d.x * k, d.y * k, d.z * k)
+}
+
+/// Gives a kinematic body the velocity that carries it to its new place within one tick, so that it
+/// pushes and carries what it touches. Returns false when the change is not a plain short move.
+priv fn drive_kinematic(
+    mut engine: Engine,
+    raw_id: u64,
+    old: BodyLink,
+    next: BodyLink,
+) -> bool {
+    let .Some(rb) = next.rigid_body else {
+        return false
+    }
+    if !rb.is_kinematic || old.rigid_body != next.rigid_body || old.collider != next.collider ||
+        old.family != next.family || old.transform.scale != next.transform.scale || engine.fixed_dt <= 0.0 {
+        return false
+    }
+    let .Some(body) = engine.physics.get_body(raw_id) else {
+        return false
+    }
+    let velocity = next.position.sub(body.position).scale(1.0 / engine.fixed_dt)
+    if !velocity.is_finite() || velocity.length() > MAX_DRIVE_SPEED {
+        return false
+    }
+    let spin = turn_velocity(body.rotation, next.rotation, engine.fixed_dt)
+    let moved = engine.physics.set_velocity(raw_id, velocity)
+    engine.physics.set_angular_velocity(raw_id, spin) && moved
+}
+
+/// Stands in for the collider of a rigid body that has none: it falls and can be pushed, passes
+/// through everything, and no query finds it.
+priv fn touches_nothing() -> cabal_core.ColliderComp {
+    cabal_core.ColliderComp { shape: .Sphere { radius: 0.5 }, group: 0, mask: 0 }
+}
+
+/// Copies every collider, rigid body and joint of the ECS that changed since the last exchange into
+/// `engine.physics`, and removes the bodies and joints whose entities or components are gone.
+/// A changed position is a teleport.
+pub fn sync_ecs_to_physics(mut engine: Engine) {
+    push_ecs_changes(mut engine, false)
+}
+
+/// Like `sync_ecs_to_physics`. With `drive`, a kinematic body moved by animation sweeps to its new place
+/// during the next step instead of jumping there.
+fn push_ecs_changes(mut engine: Engine, drive: bool) {
+    let active: Set<u64> = Set.new()
+    for id in cabal_core.list_entities(engine.world) {
+        let rigid_body = cabal_core.get_rigid_body(engine.world, id)
+        let solid = cabal_core.get_collider(engine.world, id)
+        if solid is .None && rigid_body is .None {
+            continue
+        }
+        let collider = solid ?? touches_nothing()
+        let raw_id = id.to_u64()
+        let _ = active.insert(raw_id)
+        let transform = cabal_core.compute_world_transform(engine.world, id)
+        let family: Option<u64> = if carrying_body(engine.world, id) is .Some(carrier) {
+            .Some(carrier.to_u64())
+        } else {
+            .None
+        }
+        let old = engine.body_links.lookup(raw_id)
+        if old is .Some(o) {
+            let same = o.transform == transform && o.rigid_body == rigid_body && o.collider == collider && o.family == family
+            if same && !o.driven {
+                continue
+            }
+            if same {
+                // The sweep of the last tick is over, so the body gets its own velocity back.
+                let _ = engine.physics.set_velocity(raw_id, o.velocity)
+                let _ = engine.physics.set_angular_velocity(raw_id, o.angular_velocity)
+                let _ = engine.body_links.insert(raw_id, BodyLink { driven: false, ..o })
+                continue
+            }
+        }
+        let desc = describe_body(raw_id, transform, rigid_body, collider, family)
+        let next = BodyLink {
+            transform
+            rigid_body
+            collider
+            family
+            position: desc.position
+            rotation: desc.rotation.normalized()
+            velocity: desc.velocity
+            angular_velocity: desc.angular_velocity
+        }
+        if drive && old is .Some(o) {
+            if drive_kinematic(mut engine, raw_id, o, next) {
+                let _ = engine.body_links.insert(raw_id, BodyLink { driven: true, ..next })
+                continue
+            }
+        }
+        engine.physics.upsert_body(move desc)
+        let _ = engine.body_links.insert(raw_id, next)
+    }
+
+    let stale: Vec<u64> = []
+    for body in engine.physics.bodies {
+        if !active.contains(body.entity_id) {
+            stale.push(body.entity_id)
+        }
+    }
+    for raw_id in stale {
+        let _ = engine.physics.remove_body(raw_id)
+    }
+    engine.body_links.retain { id, _ => active.contains(id) }
+
+    push_joints(mut engine)
+}
+
+/// Moves a joint anchor from entity space to body space.
+priv fn body_anchor(engine: Engine, id: cabal_core.EntityId, anchor: cabal_core.Vec3Data) -> cabal_physics.Vec3f {
+    let scale = cabal_core.compute_world_transform(engine.world, id).scale
+    let offset = if cabal_core.get_collider(engine.world, id) is .Some(c) { c.offset } else { cabal_core.Vec3Data.zero() }
+    to_vec3f(anchor.sub(offset).mul_elem(scale))
+}
+
+priv fn physics_joint_kind(kind: cabal_core.JointKind) -> cabal_physics.JointKind {
+    match kind {
+        .Fixed => .Fixed,
+        .Ball => .Ball,
+        .Hinge => .Hinge,
+        .Slider => .Slider,
+        .Distance => .Distance,
+    }
+}
+
+priv fn push_joints(mut engine: Engine) {
+    let active: Set<u64> = Set.new()
+    for id in cabal_core.list_joints(engine.world) {
+        let .Some(j) = cabal_core.get_joint(engine.world, id) else {
+            continue
+        }
+        let body_b: Option<u64> = if j.body_b is .Some(b) { .Some(b.to_u64()) } else { .None }
+        let desc = cabal_physics.JointDesc {
+            joint_id: id.to_u64()
+            body_a: j.body_a.to_u64()
+            body_b
+            kind: physics_joint_kind(j.kind)
+            anchor_a: body_anchor(engine, j.body_a, j.anchor_a)
+            anchor_b: if j.body_b is .Some(b) { body_anchor(engine, b, j.anchor_b) } else { to_vec3f(j.anchor_b) }
+            axis: to_vec3f(j.axis)
+            reference: if j.reference is .Some(q) { .Some(to_quatf(q)) } else { .None }
+            rest_length: j.rest_length
+            limits_enabled: j.limits_enabled
+            lower_limit: j.lower_limit
+            upper_limit: j.upper_limit
+            motor_enabled: j.motor_enabled
+            motor_speed: j.motor_speed
+            motor_max_force: j.motor_max_force
+            collide_connected: j.collide_connected
+        }
+        if engine.physics.upsert_joint(desc) {
+            let _ = active.insert(id.to_u64())
+        }
+    }
+    let stale: Vec<u64> = []
+    for j in engine.physics.joints {
+        if !active.contains(j.desc.joint_id) {
+            stale.push(j.desc.joint_id)
+        }
+    }
+    for joint_id in stale {
+        let _ = engine.physics.remove_joint(joint_id)
+    }
+}
+
+/// How many ancestors an entity has. Parents must be written before their children.
+priv fn depth_of(w: cabal_core.World, id: cabal_core.EntityId) -> u64 {
+    let depth: u64 = 0
+    let limit = cabal_core.entity_count(w)
+    let cur = id
+    while depth < limit {
+        let .Some(h) = cabal_core.get_hierarchy(w, cur) else {
+            break
+        }
+        let .Some(p) = h.parent else {
+            break
+        }
+        depth += 1
+        cur = p
+    }
+    depth
+}
+
+/// Writes the pose and velocity of every body that physics moved back to the ECS, parents first,
+/// and the rest poses that new joints captured.
+pub fn sync_physics_to_ecs(mut engine: Engine) {
+    let moved: Vec<(u64, u64)> = []
+    for body in engine.physics.bodies {
+        if body.kind is .Static {
+            continue
+        }
+        let .Some(link) = engine.body_links.lookup(body.entity_id) else {
+            continue
+        }
+        if link.driven || link.rigid_body is .None {
+            continue
+        }
+        if body.position == link.position && body.rotation == link.rotation &&
+            body.velocity == link.velocity && body.angular_velocity == link.angular_velocity {
+            continue
+        }
+        let id = cabal_core.EntityId.from_u64(body.entity_id)
+        if cabal_core.is_alive(engine.world, id) {
+            moved.push((depth_of(engine.world, id), body.entity_id))
+        }
+    }
+    moved.sort()
+
+    let carries_others = false
+    for (_, raw_id) in moved {
+        if write_body_back(mut engine, raw_id) {
+            carries_others = true
+        }
+    }
+    if carries_others {
+        // Colliders below a moved body follow it at once, so that a tick ends in the same state
+        // whether or not another one follows in the same call.
+        push_ecs_changes(mut engine, false)
+    }
+    capture_joint_references(mut engine)
+}
+
+/// Returns whether the entity has children that moved along.
+priv fn write_body_back(mut engine: Engine, raw_id: u64) -> bool {
+    let id = cabal_core.EntityId.from_u64(raw_id)
+    let body = engine.physics.get_body(raw_id)
+    let .Some(b) = body else {
+        return false
+    }
+    let .Some(link) = engine.body_links.lookup(raw_id) else {
+        return false
+    }
+    let local = cabal_core.get_transform(engine.world, id) ?? cabal_core.TransformComp.identity()
+    let hierarchy = cabal_core.get_hierarchy(engine.world, id)
+    let parent: Option<cabal_core.EntityId> = if hierarchy is .Some(h) { h.parent } else { .None }
+    let has_children = hierarchy is .Some(h) && !h.children.is_empty()
+
+    let rotation = if b.rotation == link.rotation { link.transform.rotation } else { from_quatf(b.rotation) }
+    let shift = rotation.normalized().rotate(link.collider.offset.mul_elem(link.transform.scale))
+    let world = cabal_core.TransformComp {
+        position: from_vec3f(b.position).sub(shift)
+        rotation
+        scale: link.transform.scale
+    }
+    let next_local = match parent {
+        .Some(p) => cabal_core.TransformComp {
+            scale: local.scale
+            ..cabal_core.TransformComp.to_local(cabal_core.compute_world_transform(engine.world, p), world)
+        },
+        .None => cabal_core.TransformComp { scale: local.scale, ..world },
+    }
+    // Only a local transform too large for a number is refused; the entity then stays where it was.
+    let _ = try cabal_core.set_transform(mut engine.world, id, next_local)
+    let rigid_body: Option<cabal_core.RigidBodyComp> = .None
+    if link.rigid_body is .Some(rb) {
+        let updated = cabal_core.RigidBodyComp {
+            linear_vel: from_vec3f(b.velocity)
+            angular_vel: from_vec3f(b.angular_velocity)
+            ..rb
+        }
+        let _ = try cabal_core.set_rigid_body(mut engine.world, id, updated)
+        rigid_body = .Some(updated)
+    }
+    let _ = engine.body_links.insert(raw_id, BodyLink {
+        transform: cabal_core.compute_world_transform(engine.world, id)
+        rigid_body
+        position: b.position
+        rotation: b.rotation
+        velocity: b.velocity
+        angular_velocity: b.angular_velocity
+        ..link
+    })
+    has_children
+}
+
+/// Saves the rest pose that a joint took on in its first step, so that a saved scene keeps it.
+priv fn capture_joint_references(mut engine: Engine) {
+    for id in cabal_core.list_joints(engine.world) {
+        let .Some(comp) = cabal_core.get_joint(engine.world, id) else {
+            continue
+        }
+        if comp.reference is .Some(_) {
+            continue
+        }
+        if engine.physics.get_joint(id.to_u64()) is .Some(state) {
+            if state.desc.reference is .Some(q) {
+                let _ = try cabal_core.set_joint(mut engine.world, id, cabal_core.JointComp { reference: .Some(from_quatf(q)), ..comp })
+            }
+        }
+    }
+}

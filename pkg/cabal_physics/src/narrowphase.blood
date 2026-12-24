@@ -2,482 +2,872 @@ namespace cabal_physics
 
 priv const PLANE_SENTINEL_EXTENT: f64 = 1_000_000_000.0
 
-/// Computes the deterministic world-space AABB for a collider at `position`.
+/// One point of a contact patch. `separation` is the gap along the normal and is negative inside.
+@derive(Copy)
+priv struct PatchPoint {
+    /// World-space point on the surface of the first shape.
+    on_a: Vec3f
+    /// World-space point on the surface of the second shape.
+    on_b: Vec3f
+    separation: f64
+}
+
+/// Buffers that box clipping reuses between pairs.
+priv struct ClipBuffers {
+    input: Vec<Vec3f>
+    output: Vec<Vec3f>
+}
+
+fn ClipBuffers.new() -> ClipBuffers {
+    ClipBuffers { input: [], output: [] }
+}
+
+/// Computes the deterministic world-space AABB for an unrotated collider at `position`.
 pub fn compute_bounds(position: Vec3f, shape: Shape) -> Aabb3f {
-    match shape {
-        .Sphere { radius } => {
-            let r = Vec3f.splat(radius)
-            Aabb3f { min: position.sub(r), max: position.add(r) }
-        }
-        .Box { half_extents } => {
-            Aabb3f {
-                min: position.sub(half_extents),
-                max: position.add(half_extents),
+    compute_rotated_bounds(position, Quatf.IDENTITY, shape)
+}
+
+/// Computes the deterministic world-space AABB for a collider at `position` with `rotation`.
+pub fn compute_rotated_bounds(position: Vec3f, rotation: Quatf, shape: Shape) -> Aabb3f {
+    let ext = match shape {
+        .Sphere { radius } => Vec3f.splat(radius)
+        .Box { half_extents: h } => {
+            if rotation == Quatf.IDENTITY {
+                h
+            } else {
+                let m = rotation.to_mat()
+                m.c0.abs().scale(h.x).add(m.c1.abs().scale(h.y)).add(m.c2.abs().scale(h.z))
             }
         }
         .Capsule { radius, half_height } => {
-            let ext = Vec3f { x: radius, y: half_height + radius, z: radius }
-            Aabb3f { min: position.sub(ext), max: position.add(ext) }
+            rotation.rotate(Vec3f { x: 0.0, y: half_height, z: 0.0 }).abs().add(Vec3f.splat(radius))
         }
         .Plane { .. } => {
-            let ext = Vec3f.splat(PLANE_SENTINEL_EXTENT)
-            Aabb3f { min: ext.neg(), max: ext }
+            let big = Vec3f.splat(PLANE_SENTINEL_EXTENT)
+            return Aabb3f { min: big.neg(), max: big }
         }
     }
+    Aabb3f { min: position.sub(ext), max: position.add(ext) }
 }
 
-priv fn flip_contact(c: Contact) -> Contact {
-    Contact {
-        entity_a: c.entity_b,
-        entity_b: c.entity_a,
-        point: c.point,
-        normal: c.normal.neg(),
-        penetration: c.penetration,
-        impulse: c.impulse,
-        is_trigger: c.is_trigger,
+/// Inverse principal moments of inertia of a solid body with uniform density.
+priv fn inverse_inertia(shape: Shape, mass: f64) -> Vec3f {
+    if mass <= 0.0 {
+        return Vec3f.ZERO
+    }
+    let moments = match shape {
+        .Sphere { radius } => Vec3f.splat(0.4 * mass * radius * radius)
+        .Box { half_extents: h } => {
+            let k = mass / 3.0
+            Vec3f {
+                x: k * (h.y * h.y + h.z * h.z),
+                y: k * (h.x * h.x + h.z * h.z),
+                z: k * (h.x * h.x + h.y * h.y),
+            }
+        }
+        .Capsule { radius: r, half_height: hh } => {
+            // Common factor pi * r^2 left out of both volumes.
+            let cylinder = 2.0 * hh
+            let caps = 4.0 / 3.0 * r
+            let total = cylinder + caps
+            if total <= 0.0 {
+                Vec3f.ZERO
+            } else {
+                let m_cyl = mass * cylinder / total
+                let m_caps = mass * caps / total
+                let along = m_cyl * r * r * 0.5 + m_caps * 0.4 * r * r
+                let across =
+                    m_cyl * (hh * hh / 3.0 + r * r * 0.25) +
+                    m_caps * (0.4 * r * r + hh * hh + 0.75 * hh * r)
+                Vec3f { x: across, y: along, z: across }
+            }
+        }
+        .Plane { .. } => Vec3f.ZERO
+    }
+    Vec3f {
+        x: safe_inverse(moments.x),
+        y: safe_inverse(moments.y),
+        z: safe_inverse(moments.z),
     }
 }
 
-priv fn sphere_vs_sphere(
-    id_a: u64,
-    pos_a: Vec3f,
-    r_a: f64,
-    id_b: u64,
-    pos_b: Vec3f,
-    r_b: f64,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let d = pos_b.sub(pos_a)
-    let r_sum = r_a + r_b
-    let dist_sq = d.length_sq()
-    if dist_sq >= r_sum * r_sum {
+priv fn safe_inverse(x: f64) -> f64 {
+    if x > 1e-18 { 1.0 / x } else { 0.0 }
+}
+
+/// Parameters of the closest points between segments `p1 + s * d1` and `p2 + t * d2`, both in 0..=1.
+priv fn closest_segments(p1: Vec3f, d1: Vec3f, p2: Vec3f, d2: Vec3f) -> (f64, f64) {
+    let r = p1.sub(p2)
+    let a = d1.length_sq()
+    let e = d2.length_sq()
+    let f = d2.dot(r)
+    if a <= 1e-18 && e <= 1e-18 {
+        return (0.0, 0.0)
+    }
+    if a <= 1e-18 {
+        return (0.0, clamp_f64(f / e, 0.0, 1.0))
+    }
+    let c = d1.dot(r)
+    if e <= 1e-18 {
+        return (clamp_f64(-c / a, 0.0, 1.0), 0.0)
+    }
+    let b = d1.dot(d2)
+    let denom = a * e - b * b
+    let s = if denom > 1e-12 * a * e { clamp_f64((b * f - c * e) / denom, 0.0, 1.0) } else { 0.5 }
+    let t = (b * s + f) / e
+    if t < 0.0 {
+        (clamp_f64(-c / a, 0.0, 1.0), 0.0)
+    } else if t > 1.0 {
+        (clamp_f64((b - c) / a, 0.0, 1.0), 1.0)
+    } else {
+        (s, t)
+    }
+}
+
+/// Rounded segments: spheres are segments of length zero.
+priv fn collide_segments(
+    ca: Vec3f,
+    da: Vec3f,
+    ra: f64,
+    cb: Vec3f,
+    db: Vec3f,
+    rb: f64,
+    margin: f64,
+    mut out: Vec<PatchPoint>,
+) -> Option<Vec3f> {
+    let a0 = ca.sub(da)
+    let b0 = cb.sub(db)
+    let seg_a = da.scale(2.0)
+    let seg_b = db.scale(2.0)
+    let (s, t) = closest_segments(a0, seg_a, b0, seg_b)
+    let pa = a0.add(seg_a.scale(s))
+    let pb = b0.add(seg_b.scale(t))
+    let d = pb.sub(pa)
+    let dist = d.length()
+    let r_sum = ra + rb
+    if dist - r_sum >= margin {
         return .None
     }
-    let dist = std.f64.sqrt(dist_sq)
+    let len_a = seg_a.length_sq()
+    let len_b = seg_b.length_sq()
+    let cross = seg_a.cross(seg_b)
+    let parallel = cross.length_sq() <= 1e-4 * len_a * len_b
     let normal = if dist > 1e-12 {
         d.scale(1.0 / dist)
+    } else if !parallel {
+        cross.normalize_or_zero()
+    } else if len_a > 1e-18 || len_b > 1e-18 {
+        let along = if len_a > len_b { seg_a } else { seg_b }
+        tangent_basis(along.normalize_or_zero()).0
     } else {
         Vec3f.UNIT_Y
     }
-    let pen = r_sum - dist
-    let point = pos_a.add(normal.scale(r_a - 0.5 * pen))
-    .Some(Contact {
-        entity_a: id_a,
-        entity_b: id_b,
-        point,
-        normal,
-        penetration: pen,
-        impulse: 0.0,
-        is_trigger,
+
+    if parallel && len_a > 1e-12 && len_b > 1e-12 {
+        // Side by side: use both ends of the shared span, so that a lying capsule does not rock.
+        let u0 = b0.sub(a0).dot(seg_a) / len_a
+        let u1 = b0.add(seg_b).sub(a0).dot(seg_a) / len_a
+        let lo = clamp_f64(min_f64(u0, u1), 0.0, 1.0)
+        let hi = clamp_f64(max_f64(u0, u1), 0.0, 1.0)
+        if hi - lo > 1e-3 {
+            for k in 0..2 {
+                let qa = a0.add(seg_a.scale(if k == 0 { lo } else { hi }))
+                let tb = clamp_f64(qa.sub(b0).dot(seg_b) / len_b, 0.0, 1.0)
+                let qb = b0.add(seg_b.scale(tb))
+                let sep = qb.sub(qa).dot(normal) - r_sum
+                if sep < margin {
+                    out.push(PatchPoint {
+                        on_a: qa.add(normal.scale(ra)),
+                        on_b: qb.sub(normal.scale(rb)),
+                        separation: sep,
+                    })
+                }
+            }
+            if !out.is_empty() {
+                return .Some(normal)
+            }
+        }
+    }
+    out.push(PatchPoint {
+        on_a: pa.add(normal.scale(ra)),
+        on_b: pb.sub(normal.scale(rb)),
+        separation: dist - r_sum,
     })
+    .Some(normal)
 }
 
-priv fn sphere_vs_plane(
-    id_a: u64,
-    pos_a: Vec3f,
-    r_a: f64,
-    id_b: u64,
+priv fn push_plane_point(
+    center: Vec3f,
+    radius: f64,
     n_plane: Vec3f,
     offset: f64,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let dist = pos_a.dot(n_plane) - offset
-    if dist >= r_a {
-        return .None
+    margin: f64,
+    mut out: Vec<PatchPoint>,
+) {
+    let sep = center.dot(n_plane) - offset - radius
+    if sep < margin {
+        let on_a = center.sub(n_plane.scale(radius))
+        out.push(PatchPoint { on_a, on_b: on_a.sub(n_plane.scale(sep)), separation: sep })
     }
-    let pen = r_a - dist
-    let normal = n_plane.neg()
-    let point = pos_a.sub(n_plane.scale(r_a - 0.5 * pen))
-    .Some(Contact {
-        entity_a: id_a,
-        entity_b: id_b,
-        point,
-        normal,
-        penetration: pen,
-        impulse: 0.0,
-        is_trigger,
-    })
 }
 
-priv fn sphere_vs_box(
-    id_a: u64,
-    pos_a: Vec3f,
-    r_a: f64,
-    id_b: u64,
-    pos_b: Vec3f,
-    h_b: Vec3f,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let b_min = pos_b.sub(h_b)
-    let b_max = pos_b.add(h_b)
-    let closest = pos_a.clamp(b_min, b_max)
-    let d = closest.sub(pos_a)
-    let dist_sq = d.length_sq()
+/// Nearest face of a box to the inside point `p`: `(axis, outward sign, depth)`.
+priv fn nearest_box_face(p: Vec3f, h: Vec3f) -> (u32, f64, f64) {
+    let best_axis: u32 = 0
+    let best_depth = h.x - std.f64.abs(p.x)
+    for i in 1u32..3 {
+        let depth = h.at(i) - std.f64.abs(p.at(i))
+        if depth < best_depth {
+            best_axis = i
+            best_depth = depth
+        }
+    }
+    (best_axis, if p.at(best_axis) >= 0.0 { 1.0 } else { -1.0 }, best_depth)
+}
 
-    if dist_sq > 1e-24 {
-        if dist_sq >= r_a * r_a {
+priv fn unit_axis(i: u32, sign: f64) -> Vec3f {
+    Vec3f.ZERO.with_at(i, sign)
+}
+
+priv fn collide_sphere_box(
+    ca: Vec3f,
+    ra: f64,
+    pb: Vec3f,
+    qb: Quatf,
+    h: Vec3f,
+    margin: f64,
+    mut out: Vec<PatchPoint>,
+) -> Option<Vec3f> {
+    let local = qb.inv_rotate(ca.sub(pb))
+    let closest = local.clamp(h.neg(), h)
+    let d = closest.sub(local)
+    let dist = d.length()
+    let (n_local, sep) = if dist > 1e-12 {
+        (d.scale(1.0 / dist), dist - ra)
+    } else {
+        let (axis, sign, depth) = nearest_box_face(local, h)
+        (unit_axis(axis, -sign), -(depth + ra))
+    }
+    if sep >= margin {
+        return .None
+    }
+    let normal = qb.rotate(n_local)
+    let on_a = ca.add(normal.scale(ra))
+    out.push(PatchPoint { on_a, on_b: on_a.add(normal.scale(sep)), separation: sep })
+    .Some(normal)
+}
+
+/// Half the derivative of the squared distance from `p0 + t * d` to the box, which never decreases with `t`.
+priv fn box_distance_slope(p0: Vec3f, d: Vec3f, h: Vec3f, t: f64) -> f64 {
+    let p = p0.add(d.scale(t))
+    p.sub(p.clamp(h.neg(), h)).dot(d)
+}
+
+/// The span of `t` in 0..=1 over which `p0 + t * d` is nearest to the box.
+priv fn nearest_span_to_box(p0: Vec3f, d: Vec3f, h: Vec3f) -> (f64, f64) {
+    let eps = 1e-10 * (d.length_sq() + 1e-6)
+    let first = if box_distance_slope(p0, d, h, 0.0) >= -eps {
+        0.0
+    } else if box_distance_slope(p0, d, h, 1.0) < -eps {
+        1.0
+    } else {
+        let lo: f64 = 0.0
+        let hi: f64 = 1.0
+        for _i in 0..48 {
+            let mid = 0.5 * (lo + hi)
+            if box_distance_slope(p0, d, h, mid) >= -eps {
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        hi
+    }
+    let last = if box_distance_slope(p0, d, h, 1.0) <= eps {
+        1.0
+    } else if box_distance_slope(p0, d, h, first) > eps {
+        first
+    } else {
+        let lo: f64 = first
+        let hi: f64 = 1.0
+        for _i in 0..48 {
+            let mid = 0.5 * (lo + hi)
+            if box_distance_slope(p0, d, h, mid) <= eps {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    }
+    (first, last)
+}
+
+/// Adds the ends of the part of a rounded segment that lies over one face of a box.
+priv fn push_segment_over_face(
+    p0: Vec3f,
+    d: Vec3f,
+    r: f64,
+    h: Vec3f,
+    axis: u32,
+    sign: f64,
+    pb: Vec3f,
+    qb: Quatf,
+    margin: f64,
+    mut out: Vec<PatchPoint>,
+) {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for i in 0u32..3 {
+        if i == axis {
+            continue
+        }
+        let start = p0.at(i)
+        let slope = d.at(i)
+        let limit = h.at(i)
+        if std.f64.abs(slope) <= 1e-12 {
+            if std.f64.abs(start) > limit {
+                return
+            }
+        } else {
+            let t0 = (-limit - start) / slope
+            let t1 = (limit - start) / slope
+            lo = max_f64(lo, min_f64(t0, t1))
+            hi = min_f64(hi, max_f64(t0, t1))
+        }
+    }
+    if lo > hi {
+        return
+    }
+    let normal = qb.rotate(unit_axis(axis, -sign))
+    let ends: u64 = if hi - lo > 1e-3 { 2 } else { 1 }
+    for k in 0..ends {
+        let p = p0.add(d.scale(if k == 0 { lo } else { hi }))
+        let sep = p.at(axis) * sign - h.at(axis) - r
+        if sep < margin {
+            let on_a = pb.add(qb.rotate(p)).add(normal.scale(r))
+            out.push(PatchPoint { on_a, on_b: on_a.add(normal.scale(sep)), separation: sep })
+        }
+    }
+}
+
+priv fn collide_capsule_box(
+    ca: Vec3f,
+    half_axis: Vec3f,
+    r: f64,
+    pb: Vec3f,
+    qb: Quatf,
+    h: Vec3f,
+    margin: f64,
+    mut out: Vec<PatchPoint>,
+) -> Option<Vec3f> {
+    let p0 = qb.inv_rotate(ca.sub(half_axis).sub(pb))
+    let d = qb.inv_rotate(half_axis.scale(2.0))
+    let (t0, t1) = nearest_span_to_box(p0, d, h)
+    let mid = p0.add(d.scale(0.5 * (t0 + t1)))
+    let gap = mid.clamp(h.neg(), h).sub(mid)
+    let dist = gap.length()
+    if dist - r >= margin {
+        return .None
+    }
+
+    if dist > 1e-9 {
+        let n_local = gap.scale(1.0 / dist)
+        for i in 0u32..3 {
+            if std.f64.abs(n_local.at(i)) > 0.98 {
+                let sign = if n_local.at(i) > 0.0 { -1.0 } else { 1.0 }
+                push_segment_over_face(p0, d, r, h, i, sign, pb, qb, margin, mut out)
+                if !out.is_empty() {
+                    return .Some(qb.rotate(unit_axis(i, -sign)))
+                }
+            }
+        }
+        let normal = qb.rotate(n_local)
+        let ends: u64 = if t1 - t0 > 1e-3 { 2 } else { 1 }
+        for k in 0..ends {
+            let t = if ends == 1 {
+                0.5 * (t0 + t1)
+            } else if k == 0 {
+                t0
+            } else {
+                t1
+            }
+            let on_a = pb.add(qb.rotate(p0.add(d.scale(t)))).add(normal.scale(r))
+            out.push(PatchPoint { on_a, on_b: on_a.add(normal.scale(dist - r)), separation: dist - r })
+        }
+        return .Some(normal)
+    }
+
+    // The segment passes through the box: take the direction of least penetration.
+    let p1 = p0.add(d)
+    let best_axis: u32 = 0
+    let best_sign: f64 = 1.0
+    let best_depth: f64 = std.f64.INFINITY
+    for i in 0u32..3 {
+        let up = h.at(i) - min_f64(p0.at(i), p1.at(i))
+        let down = h.at(i) + max_f64(p0.at(i), p1.at(i))
+        if up < best_depth {
+            best_axis = i
+            best_sign = 1.0
+            best_depth = up
+        }
+        if down < best_depth {
+            best_axis = i
+            best_sign = -1.0
+            best_depth = down
+        }
+    }
+    let edge_out: Vec3f = Vec3f.ZERO
+    let edge_axis: u32 = 3
+    for i in 0u32..3 {
+        let l = d.cross(unit_axis(i, 1.0))
+        let len = l.length()
+        if len > 1e-3 * d.length() && len > 1e-12 {
+            let dir = l.scale(1.0 / len)
+            let at = p0.dot(dir)
+            let depth = dir.abs().dot(h) - std.f64.abs(at)
+            if depth < 0.95 * best_depth {
+                best_depth = depth
+                edge_axis = i
+                edge_out = if at >= 0.0 { dir } else { dir.neg() }
+            }
+        }
+    }
+    if edge_axis == 3 {
+        push_segment_over_face(p0, d, r, h, best_axis, best_sign, pb, qb, margin, mut out)
+        let normal = qb.rotate(unit_axis(best_axis, -best_sign))
+        if out.is_empty() {
+            // Only an end of the capsule is inside, past the edge of the face.
+            let end = if p0.at(best_axis) * best_sign < p1.at(best_axis) * best_sign { p0 } else { p1 }
+            let on_a = pb.add(qb.rotate(end)).add(normal.scale(r))
+            let sep = -(best_depth + r)
+            out.push(PatchPoint { on_a, on_b: on_a.add(normal.scale(sep)), separation: sep })
+        }
+        return .Some(normal)
+    }
+    let corner = Vec3f {
+        x: std.f64.copysign(h.x, edge_out.x),
+        y: std.f64.copysign(h.y, edge_out.y),
+        z: std.f64.copysign(h.z, edge_out.z),
+    }
+    let edge_start = corner.with_at(edge_axis, -h.at(edge_axis))
+    let (t, _) = closest_segments(p0, d, edge_start, unit_axis(edge_axis, 2.0 * h.at(edge_axis)))
+    let normal = qb.rotate(edge_out.neg())
+    let on_a = pb.add(qb.rotate(p0.add(d.scale(t)))).add(normal.scale(r))
+    let sep = -(best_depth + r)
+    out.push(PatchPoint { on_a, on_b: on_a.add(normal.scale(sep)), separation: sep })
+    .Some(normal)
+}
+
+priv fn collide_box_plane(
+    pa: Vec3f,
+    qa: Quatf,
+    h: Vec3f,
+    n_plane: Vec3f,
+    offset: f64,
+    margin: f64,
+    mut out: Vec<PatchPoint>,
+) -> Option<Vec3f> {
+    let n_local = qa.inv_rotate(n_plane)
+    let center = pa.dot(n_plane) - offset
+    if center - n_local.abs().dot(h) >= margin {
+        return .None
+    }
+    for corner in 0u32..8 {
+        let local = Vec3f {
+            x: if (corner & 1) == 0 { h.x } else { -h.x },
+            y: if (corner & 2) == 0 { h.y } else { -h.y },
+            z: if (corner & 4) == 0 { h.z } else { -h.z },
+        }
+        let sep = center + local.dot(n_local)
+        if sep < margin {
+            let on_a = pa.add(qa.rotate(local))
+            out.push(PatchPoint { on_a, on_b: on_a.sub(n_plane.scale(sep)), separation: sep })
+        }
+    }
+    let normal = n_plane.neg()
+    keep_four(normal, mut out)
+    if out.is_empty() { .None } else { .Some(normal) }
+}
+
+/// Cuts the polygon in `buffers.input` with `sign * axis <= limit`.
+priv fn clip_polygon(mut buffers: ClipBuffers, axis: u32, sign: f64, limit: f64) {
+    buffers.output.clear()
+    let n = buffers.input.len()
+    for i in 0..n {
+        let cur = buffers.input[i]
+        let next = buffers.input[if i + 1 == n { 0 } else { i + 1 }]
+        let dc = cur.at(axis) * sign - limit
+        let dn = next.at(axis) * sign - limit
+        if dc <= 0.0 {
+            buffers.output.push(cur)
+        }
+        if (dc < 0.0 && dn > 0.0) || (dc > 0.0 && dn < 0.0) {
+            buffers.output.push(cur.add(next.sub(cur).scale(dc / (dc - dn))))
+        }
+    }
+    std.mem.swap(mut buffers.input, mut buffers.output)
+}
+
+priv fn collide_boxes(
+    pa: Vec3f,
+    qa: Quatf,
+    ha: Vec3f,
+    pb: Vec3f,
+    qb: Quatf,
+    hb: Vec3f,
+    margin: f64,
+    mut buffers: ClipBuffers,
+    mut out: Vec<PatchPoint>,
+) -> Option<Vec3f> {
+    let ma = qa.to_mat()
+    let mb = qb.to_mat()
+    let rel = pb.sub(pa)
+
+    // Separating axes: the faces of A, then the faces of B, then the edge pairs.
+    let face: u32 = 0
+    let face_sep: f64 = std.f64.NEG_INFINITY
+    for i in 0u32..3 {
+        let axis = ma.col(i)
+        let s = std.f64.abs(rel.dot(axis)) - ha.at(i) - mb.tmul_vec(axis).abs().dot(hb)
+        if s >= margin {
             return .None
         }
-        let dist = std.f64.sqrt(dist_sq)
-        let normal = d.scale(1.0 / dist)
-        let pen = r_a - dist
-        return .Some(Contact {
-            entity_a: id_a,
-            entity_b: id_b,
-            point: closest,
-            normal,
-            penetration: pen,
-            impulse: 0.0,
-            is_trigger,
-        })
+        if s > face_sep + 1e-6 {
+            face = i
+            face_sep = s
+        }
+    }
+    for i in 0u32..3 {
+        let axis = mb.col(i)
+        let s = std.f64.abs(rel.dot(axis)) - hb.at(i) - ma.tmul_vec(axis).abs().dot(ha)
+        if s >= margin {
+            return .None
+        }
+        if s > face_sep + 1e-3 {
+            face = i + 3
+            face_sep = s
+        }
+    }
+    let edge_sep: f64 = std.f64.NEG_INFINITY
+    let edge_a: u32 = 0
+    let edge_b: u32 = 0
+    let edge_dir: Vec3f = Vec3f.ZERO
+    for i in 0u32..3 {
+        for j in 0u32..3 {
+            let l = ma.col(i).cross(mb.col(j))
+            let len_sq = l.length_sq()
+            // Nearly parallel edges are covered by the faces.
+            if len_sq > 1e-4 {
+                let dir = l.scale(1.0 / std.f64.sqrt(len_sq))
+                let at = rel.dot(dir)
+                let s = std.f64.abs(at) - ma.tmul_vec(dir).abs().dot(ha) - mb.tmul_vec(dir).abs().dot(hb)
+                if s >= margin {
+                    return .None
+                }
+                if s > edge_sep + 1e-6 {
+                    edge_sep = s
+                    edge_a = i
+                    edge_b = j
+                    edge_dir = if at >= 0.0 { dir } else { dir.neg() }
+                }
+            }
+        }
     }
 
-    // Sphere center lies inside the box: push out along nearest face.
-    let rel = pos_a.sub(pos_b)
-    let dx = h_b.x - std.f64.abs(rel.x)
-    let dy = h_b.y - std.f64.abs(rel.y)
-    let dz = h_b.z - std.f64.abs(rel.z)
+    if edge_sep.is_finite() && 0.95 * edge_sep > face_sep + 0.005 {
+        let la = ma.tmul_vec(edge_dir)
+        let lb = mb.tmul_vec(edge_dir)
+        let edge_center_a = Vec3f {
+            x: std.f64.copysign(ha.x, la.x),
+            y: std.f64.copysign(ha.y, la.y),
+            z: std.f64.copysign(ha.z, la.z),
+        }
+        let edge_center_b = Vec3f {
+            x: -std.f64.copysign(hb.x, lb.x),
+            y: -std.f64.copysign(hb.y, lb.y),
+            z: -std.f64.copysign(hb.z, lb.z),
+        }
+        let a0 = pa.add(ma.mul_vec(edge_center_a.with_at(edge_a, -ha.at(edge_a))))
+        let b0 = pb.add(mb.mul_vec(edge_center_b.with_at(edge_b, -hb.at(edge_b))))
+        let da = ma.col(edge_a).scale(2.0 * ha.at(edge_a))
+        let db = mb.col(edge_b).scale(2.0 * hb.at(edge_b))
+        let (s, t) = closest_segments(a0, da, b0, db)
+        let on_a = a0.add(da.scale(s))
+        let on_b = b0.add(db.scale(t))
+        out.push(PatchPoint { on_a, on_b, separation: on_b.sub(on_a).dot(edge_dir) })
+        return .Some(edge_dir)
+    }
 
-    if dx <= dy && dx <= dz {
-        let sign = if rel.x >= 0.0 { -1.0 } else { 1.0 }
-        let normal = Vec3f { x: sign, y: 0.0, z: 0.0 }
-        let face_x = if rel.x >= 0.0 { b_max.x } else { b_min.x }
-        let point = Vec3f { x: face_x, y: pos_a.y, z: pos_a.z }
-        return .Some(Contact {
-            entity_a: id_a,
-            entity_b: id_b,
-            point,
-            normal,
-            penetration: dx + r_a,
-            impulse: 0.0,
-            is_trigger,
+    let a_is_ref = face < 3
+    let axis = if a_is_ref { face } else { face - 3 }
+    let (pr, mr, hr, pi, mi, hi) = if a_is_ref { (pa, ma, ha, pb, mb, hb) } else { (pb, mb, hb, pa, ma, ha) }
+    let toward = if a_is_ref { rel } else { rel.neg() }
+    let sign: f64 = if toward.dot(mr.col(axis)) >= 0.0 { 1.0 } else { -1.0 }
+    let n_ref = mr.col(axis).scale(sign)
+
+    // The incident face is the one that faces the reference face most directly.
+    let facing = mi.tmul_vec(n_ref)
+    let inc: u32 = 0
+    for i in 1u32..3 {
+        if std.f64.abs(facing.at(i)) > std.f64.abs(facing.at(inc)) + 1e-9 {
+            inc = i
+        }
+    }
+    let inc_sign: f64 = if facing.at(inc) > 0.0 { -1.0 } else { 1.0 }
+    let iu = (inc + 1) % 3
+    let iv = (inc + 2) % 3
+    let center = pi.add(mi.col(inc).scale(inc_sign * hi.at(inc))).sub(pr)
+    let eu = mi.col(iu).scale(hi.at(iu))
+    let ev = mi.col(iv).scale(hi.at(iv))
+    buffers.input.clear()
+    buffers.input.push(mr.tmul_vec(center.add(eu).add(ev)))
+    buffers.input.push(mr.tmul_vec(center.sub(eu).add(ev)))
+    buffers.input.push(mr.tmul_vec(center.sub(eu).sub(ev)))
+    buffers.input.push(mr.tmul_vec(center.add(eu).sub(ev)))
+    let ru = (axis + 1) % 3
+    let rv = (axis + 2) % 3
+    clip_polygon(mut buffers, ru, 1.0, hr.at(ru))
+    clip_polygon(mut buffers, ru, -1.0, hr.at(ru))
+    clip_polygon(mut buffers, rv, 1.0, hr.at(rv))
+    clip_polygon(mut buffers, rv, -1.0, hr.at(rv))
+
+    let normal = if a_is_ref { n_ref } else { n_ref.neg() }
+    for i in 0..buffers.input.len() {
+        let local = buffers.input[i]
+        let sep = local.at(axis) * sign - hr.at(axis)
+        if sep < margin {
+            let on_inc = pr.add(mr.mul_vec(local))
+            let on_ref = on_inc.sub(n_ref.scale(sep))
+            out.push(if a_is_ref {
+                PatchPoint { on_a: on_ref, on_b: on_inc, separation: sep }
+            } else {
+                PatchPoint { on_a: on_inc, on_b: on_ref, separation: sep }
+            })
+        }
+    }
+    if out.is_empty() {
+        if face_sep >= 0.0 {
+            return .None
+        }
+        // Deep overlap whose incident face lies outside the reference face: use the deepest corner.
+        let deepest = pi.add(mi.mul_vec(Vec3f {
+            x: -std.f64.copysign(hi.x, facing.x),
+            y: -std.f64.copysign(hi.y, facing.y),
+            z: -std.f64.copysign(hi.z, facing.z),
+        }))
+        let on_ref = deepest.sub(n_ref.scale(face_sep))
+        out.push(if a_is_ref {
+            PatchPoint { on_a: on_ref, on_b: deepest, separation: face_sep }
+        } else {
+            PatchPoint { on_a: deepest, on_b: on_ref, separation: face_sep }
         })
     }
-    if dy <= dz {
-        let sign = if rel.y >= 0.0 { -1.0 } else { 1.0 }
-        let normal = Vec3f { x: 0.0, y: sign, z: 0.0 }
-        let face_y = if rel.y >= 0.0 { b_max.y } else { b_min.y }
-        let point = Vec3f { x: pos_a.x, y: face_y, z: pos_a.z }
-        return .Some(Contact {
-            entity_a: id_a,
-            entity_b: id_b,
-            point,
-            normal,
-            penetration: dy + r_a,
-            impulse: 0.0,
-            is_trigger,
-        })
-    }
-    let sign = if rel.z >= 0.0 { -1.0 } else { 1.0 }
-    let normal = Vec3f { x: 0.0, y: 0.0, z: sign }
-    let face_z = if rel.z >= 0.0 { b_max.z } else { b_min.z }
-    let point = Vec3f { x: pos_a.x, y: pos_a.y, z: face_z }
-    .Some(Contact {
-        entity_a: id_a,
-        entity_b: id_b,
-        point,
-        normal,
-        penetration: dz + r_a,
-        impulse: 0.0,
-        is_trigger,
-    })
+    keep_four(normal, mut out)
+    .Some(normal)
 }
 
-priv fn box_vs_box(
-    id_a: u64,
-    pos_a: Vec3f,
-    h_a: Vec3f,
-    id_b: u64,
-    pos_b: Vec3f,
-    h_b: Vec3f,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let delta = pos_b.sub(pos_a)
-    let ox = (h_a.x + h_b.x) - std.f64.abs(delta.x)
-    if ox <= 0.0 {
+/// Reduces a patch to the four points that support it best: the deepest one and the widest spread.
+priv fn keep_four(normal: Vec3f, mut out: Vec<PatchPoint>) {
+    let n = out.len()
+    if n <= 4 {
+        return
+    }
+    let i0: u64 = 0
+    for i in 1..n {
+        if out[i].separation < out[i0].separation - 1e-9 {
+            i0 = i
+        }
+    }
+    let p0 = out[i0].on_a
+    let i1: u64 = i0
+    let far: f64 = 0.0
+    for i in 0..n {
+        let d = out[i].on_a.distance_sq(p0)
+        if d > far + 1e-12 {
+            i1 = i
+            far = d
+        }
+    }
+    let edge = out[i1].on_a.sub(p0)
+    let i2: u64 = i0
+    let i3: u64 = i0
+    let most: f64 = 1e-12
+    let least: f64 = -1e-12
+    for i in 0..n {
+        let area = edge.cross(out[i].on_a.sub(p0)).dot(normal)
+        if area > most {
+            i2 = i
+            most = area
+        }
+        if area < least {
+            i3 = i
+            least = area
+        }
+    }
+    // Compact in index order, so that the result does not depend on how the four were found.
+    let kept: u64 = 0
+    for i in 0..n {
+        if i == i0 || i == i1 || i == i2 || i == i3 {
+            out[kept] = out[i]
+            kept += 1
+        }
+    }
+    out.truncate(kept)
+}
+
+priv fn shape_rank(s: Shape) -> u32 {
+    match s {
+        .Sphere { .. } => 0
+        .Capsule { .. } => 1
+        .Box { .. } => 2
+        .Plane { .. } => 3
+    }
+}
+
+/// Collides two shapes and writes the patch to `out`. Returns the unit normal from A to B,
+/// or none when the shapes are at least `margin` apart.
+priv fn collide(
+    pa: Vec3f,
+    qa: Quatf,
+    sa: Shape,
+    pb: Vec3f,
+    qb: Quatf,
+    sb: Shape,
+    margin: f64,
+    mut buffers: ClipBuffers,
+    mut out: Vec<PatchPoint>,
+) -> Option<Vec3f> {
+    out.clear()
+    if shape_rank(sa) <= shape_rank(sb) {
+        return collide_ordered(pa, qa, sa, pb, qb, sb, margin, mut buffers, mut out)
+    }
+    let .Some(n) = collide_ordered(pb, qb, sb, pa, qa, sa, margin, mut buffers, mut out) else {
         return .None
     }
-    let oy = (h_a.y + h_b.y) - std.f64.abs(delta.y)
-    if oy <= 0.0 {
-        return .None
+    for i in 0..out.len() {
+        let p = out[i]
+        out[i] = PatchPoint { on_a: p.on_b, on_b: p.on_a, separation: p.separation }
     }
-    let oz = (h_a.z + h_b.z) - std.f64.abs(delta.z)
-    if oz <= 0.0 {
-        return .None
-    }
-
-    let min_a = pos_a.sub(h_a)
-    let max_a = pos_a.add(h_a)
-    let min_b = pos_b.sub(h_b)
-    let max_b = pos_b.add(h_b)
-    let ov_min = min_a.max(min_b)
-    let ov_max = max_a.min(max_b)
-    let point = ov_min.add(ov_max).scale(0.5)
-
-    if ox <= oy && ox <= oz {
-        let sign = if delta.x >= 0.0 { 1.0 } else { -1.0 }
-        return .Some(Contact {
-            entity_a: id_a,
-            entity_b: id_b,
-            point,
-            normal: Vec3f { x: sign, y: 0.0, z: 0.0 },
-            penetration: ox,
-            impulse: 0.0,
-            is_trigger,
-        })
-    }
-    if oy <= oz {
-        let sign = if delta.y >= 0.0 { 1.0 } else { -1.0 }
-        return .Some(Contact {
-            entity_a: id_a,
-            entity_b: id_b,
-            point,
-            normal: Vec3f { x: 0.0, y: sign, z: 0.0 },
-            penetration: oy,
-            impulse: 0.0,
-            is_trigger,
-        })
-    }
-    let sign = if delta.z >= 0.0 { 1.0 } else { -1.0 }
-    .Some(Contact {
-        entity_a: id_a,
-        entity_b: id_b,
-        point,
-        normal: Vec3f { x: 0.0, y: 0.0, z: sign },
-        penetration: oz,
-        impulse: 0.0,
-        is_trigger,
-    })
+    .Some(n.neg())
 }
 
-priv fn axis_support_sign(v: f64) -> f64 {
-    if v > 1e-12 {
-        1.0
-    } else if v < -1e-12 {
-        -1.0
-    } else {
-        0.0
-    }
+priv fn capsule_half_axis(q: Quatf, half_height: f64) -> Vec3f {
+    q.rotate(Vec3f { x: 0.0, y: half_height, z: 0.0 })
 }
 
-priv fn box_vs_plane(
-    id_a: u64,
-    pos_a: Vec3f,
-    h_a: Vec3f,
-    id_b: u64,
-    n_plane: Vec3f,
-    offset: f64,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let proj_r =
-        h_a.x * std.f64.abs(n_plane.x) +
-        h_a.y * std.f64.abs(n_plane.y) +
-        h_a.z * std.f64.abs(n_plane.z)
-    let dist = pos_a.dot(n_plane) - offset
-    if dist >= proj_r {
-        return .None
-    }
-    let pen = proj_r - dist
-    let deep = Vec3f {
-        x: pos_a.x - axis_support_sign(n_plane.x) * h_a.x,
-        y: pos_a.y - axis_support_sign(n_plane.y) * h_a.y,
-        z: pos_a.z - axis_support_sign(n_plane.z) * h_a.z,
-    }
-    let point = deep.add(n_plane.scale(0.5 * pen))
-    .Some(Contact {
-        entity_a: id_a,
-        entity_b: id_b,
-        point,
-        normal: n_plane.neg(),
-        penetration: pen,
-        impulse: 0.0,
-        is_trigger,
-    })
-}
-
-priv fn capsule_vs_plane(
-    id_a: u64,
-    pos_a: Vec3f,
-    r_a: f64,
-    hh_a: f64,
-    id_b: u64,
-    n_plane: Vec3f,
-    offset: f64,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let p0 = Vec3f { x: pos_a.x, y: pos_a.y - hh_a, z: pos_a.z }
-    let p1 = Vec3f { x: pos_a.x, y: pos_a.y + hh_a, z: pos_a.z }
-    let d0 = p0.dot(n_plane) - offset
-    let d1 = p1.dot(n_plane) - offset
-    let seg_pt = if std.f64.abs(d0 - d1) <= 1e-9 {
-        pos_a
-    } else if d0 < d1 {
-        p0
-    } else {
-        p1
-    }
-    sphere_vs_plane(id_a, seg_pt, r_a, id_b, n_plane, offset, is_trigger)
-}
-
-priv fn capsule_vs_sphere(
-    id_a: u64,
-    pos_a: Vec3f,
-    r_a: f64,
-    hh_a: f64,
-    id_b: u64,
-    pos_b: Vec3f,
-    r_b: f64,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let cy = clamp_f64(pos_b.y, pos_a.y - hh_a, pos_a.y + hh_a)
-    let seg_pt = Vec3f { x: pos_a.x, y: cy, z: pos_a.z }
-    sphere_vs_sphere(id_a, seg_pt, r_a, id_b, pos_b, r_b, is_trigger)
-}
-
-priv fn capsule_vs_box(
-    id_a: u64,
-    pos_a: Vec3f,
-    r_a: f64,
-    hh_a: f64,
-    id_b: u64,
-    pos_b: Vec3f,
-    h_b: Vec3f,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let a_lo = pos_a.y - hh_a
-    let a_hi = pos_a.y + hh_a
-    let b_lo = pos_b.y - h_b.y
-    let b_hi = pos_b.y + h_b.y
-    let cy = if a_hi < b_lo {
-        a_hi
-    } else if a_lo > b_hi {
-        a_lo
-    } else {
-        0.5 * (max_f64(a_lo, b_lo) + min_f64(a_hi, b_hi))
-    }
-    let seg_pt = Vec3f { x: pos_a.x, y: cy, z: pos_a.z }
-    sphere_vs_box(id_a, seg_pt, r_a, id_b, pos_b, h_b, is_trigger)
-}
-
-priv fn capsule_vs_capsule(
-    id_a: u64,
-    pos_a: Vec3f,
-    r_a: f64,
-    hh_a: f64,
-    id_b: u64,
-    pos_b: Vec3f,
-    r_b: f64,
-    hh_b: f64,
-    is_trigger: bool,
-) -> Option<Contact> {
-    let a_lo = pos_a.y - hh_a
-    let a_hi = pos_a.y + hh_a
-    let b_lo = pos_b.y - hh_b
-    let b_hi = pos_b.y + hh_b
-    let ya: f64 = if a_hi < b_lo {
-        a_hi
-    } else if a_lo > b_hi {
-        a_lo
-    } else {
-        0.5 * (max_f64(a_lo, b_lo) + min_f64(a_hi, b_hi))
-    }
-    let yb: f64 = if a_hi < b_lo {
-        b_lo
-    } else if a_lo > b_hi {
-        b_hi
-    } else {
-        ya
-    }
-    let pt_a = Vec3f { x: pos_a.x, y: ya, z: pos_a.z }
-    let pt_b = Vec3f { x: pos_b.x, y: yb, z: pos_b.z }
-    sphere_vs_sphere(id_a, pt_a, r_a, id_b, pt_b, r_b, is_trigger)
-}
-
-/// Runs narrowphase collision detection between two arbitrary bodies.
-pub fn detect_contact(a: BodyState, b: BodyState) -> Option<Contact> {
-    let is_trig = a.is_trigger || b.is_trigger
-    detect_shapes(a.entity_id, a.position, a.shape, b.entity_id, b.position, b.shape, is_trig)
-}
-
-priv fn detect_shapes(
-    id_a: u64,
-    pos_a: Vec3f,
-    shape_a: Shape,
-    id_b: u64,
-    pos_b: Vec3f,
-    shape_b: Shape,
-    is_trigger: bool,
-) -> Option<Contact> {
-    match shape_a {
+priv fn collide_ordered(
+    pa: Vec3f,
+    qa: Quatf,
+    sa: Shape,
+    pb: Vec3f,
+    qb: Quatf,
+    sb: Shape,
+    margin: f64,
+    mut buffers: ClipBuffers,
+    mut out: Vec<PatchPoint>,
+) -> Option<Vec3f> {
+    match sa {
         .Sphere { radius: ra } => {
-            match shape_b {
-                .Sphere { radius: rb } => sphere_vs_sphere(id_a, pos_a, ra, id_b, pos_b, rb, is_trigger),
-                .Plane { normal, offset } => sphere_vs_plane(id_a, pos_a, ra, id_b, normal, offset, is_trigger),
-                .Box { half_extents } => sphere_vs_box(id_a, pos_a, ra, id_b, pos_b, half_extents, is_trigger),
-                .Capsule { radius: rb, half_height: hhb } => {
-                    if capsule_vs_sphere(id_b, pos_b, rb, hhb, id_a, pos_a, ra, is_trigger) is .Some(c) {
-                        .Some(flip_contact(c))
-                    } else {
-                        .None
-                    }
+            match sb {
+                .Sphere { radius: rb } => collide_segments(pa, Vec3f.ZERO, ra, pb, Vec3f.ZERO, rb, margin, mut out)
+                .Capsule { radius: rb, half_height } => {
+                    let axis = capsule_half_axis(qb, half_height)
+                    collide_segments(pa, Vec3f.ZERO, ra, pb, axis, rb, margin, mut out)
                 }
-            }
-        }
-        .Box { half_extents: ha } => {
-            match shape_b {
-                .Sphere { radius: rb } => {
-                    if sphere_vs_box(id_b, pos_b, rb, id_a, pos_a, ha, is_trigger) is .Some(c) {
-                        .Some(flip_contact(c))
-                    } else {
-                        .None
-                    }
+                .Box { half_extents } => collide_sphere_box(pa, ra, pb, qb, half_extents, margin, mut out)
+                .Plane { normal, offset } => {
+                    push_plane_point(pa, ra, normal, offset, margin, mut out)
+                    if out.is_empty() { .None } else { .Some(normal.neg()) }
                 }
-                .Box { half_extents: hb } => box_vs_box(id_a, pos_a, ha, id_b, pos_b, hb, is_trigger),
-                .Plane { normal, offset } => box_vs_plane(id_a, pos_a, ha, id_b, normal, offset, is_trigger),
-                .Capsule { radius: rb, half_height: hhb } => {
-                    if capsule_vs_box(id_b, pos_b, rb, hhb, id_a, pos_a, ha, is_trigger) is .Some(c) {
-                        .Some(flip_contact(c))
-                    } else {
-                        .None
-                    }
-                }
-            }
-        }
-        .Plane { normal: na, offset: oa } => {
-            match shape_b {
-                .Sphere { radius: rb } => {
-                    if sphere_vs_plane(id_b, pos_b, rb, id_a, na, oa, is_trigger) is .Some(c) {
-                        .Some(flip_contact(c))
-                    } else {
-                        .None
-                    }
-                }
-                .Box { half_extents: hb } => {
-                    if box_vs_plane(id_b, pos_b, hb, id_a, na, oa, is_trigger) is .Some(c) {
-                        .Some(flip_contact(c))
-                    } else {
-                        .None
-                    }
-                }
-                .Capsule { radius: rb, half_height: hhb } => {
-                    if capsule_vs_plane(id_b, pos_b, rb, hhb, id_a, na, oa, is_trigger) is .Some(c) {
-                        .Some(flip_contact(c))
-                    } else {
-                        .None
-                    }
-                }
-                .Plane { .. } => .None,
             }
         }
         .Capsule { radius: ra, half_height: hha } => {
-            match shape_b {
-                .Sphere { radius: rb } => capsule_vs_sphere(id_a, pos_a, ra, hha, id_b, pos_b, rb, is_trigger),
-                .Box { half_extents: hb } => capsule_vs_box(id_a, pos_a, ra, hha, id_b, pos_b, hb, is_trigger),
-                .Plane { normal, offset } => capsule_vs_plane(id_a, pos_a, ra, hha, id_b, normal, offset, is_trigger),
+            let axis_a = capsule_half_axis(qa, hha)
+            match sb {
                 .Capsule { radius: rb, half_height: hhb } => {
-                    capsule_vs_capsule(id_a, pos_a, ra, hha, id_b, pos_b, rb, hhb, is_trigger)
+                    collide_segments(pa, axis_a, ra, pb, capsule_half_axis(qb, hhb), rb, margin, mut out)
                 }
+                .Box { half_extents } => {
+                    if hha <= 0.0 {
+                        collide_sphere_box(pa, ra, pb, qb, half_extents, margin, mut out)
+                    } else {
+                        collide_capsule_box(pa, axis_a, ra, pb, qb, half_extents, margin, mut out)
+                    }
+                }
+                .Plane { normal, offset } => {
+                    push_plane_point(pa.sub(axis_a), ra, normal, offset, margin, mut out)
+                    if hha > 0.0 {
+                        push_plane_point(pa.add(axis_a), ra, normal, offset, margin, mut out)
+                    }
+                    if out.is_empty() { .None } else { .Some(normal.neg()) }
+                }
+                .Sphere { .. } => .None
             }
         }
+        .Box { half_extents: ha } => {
+            match sb {
+                .Box { half_extents: hb } => collide_boxes(pa, qa, ha, pb, qb, hb, margin, mut buffers, mut out)
+                .Plane { normal, offset } => collide_box_plane(pa, qa, ha, normal, offset, margin, mut out)
+                _ => .None
+            }
+        }
+        .Plane { .. } => .None
     }
+}
+
+/// Centre of the overlapping part of a patch and its greatest depth, or none when nothing overlaps.
+priv fn summarize_patch(out: Vec<PatchPoint>) -> Option<(Vec3f, f64)> {
+    let sum: Vec3f = Vec3f.ZERO
+    let count: f64 = 0.0
+    let depth: f64 = 0.0
+    for i in 0..out.len() {
+        if out[i].separation < 0.0 {
+            sum = sum.add(out[i].on_a.add(out[i].on_b).scale(0.5))
+            count += 1.0
+            depth = max_f64(depth, -out[i].separation)
+        }
+    }
+    if count > 0.0 { .Some((sum.scale(1.0 / count), depth)) } else { .None }
+}
+
+/// Runs narrowphase collision detection between two arbitrary bodies.
+/// Groups, masks and joints are not considered.
+pub fn detect_contact(a: BodyState, b: BodyState) -> Option<Contact> {
+    let buffers = ClipBuffers.new()
+    let out: Vec<PatchPoint> = []
+    detect_with(a, b, mut buffers, mut out)
+}
+
+priv fn detect_with(
+    a: BodyState,
+    b: BodyState,
+    mut buffers: ClipBuffers,
+    mut out: Vec<PatchPoint>,
+) -> Option<Contact> {
+    let .Some(normal) = collide(
+        a.position,
+        a.rotation,
+        a.shape,
+        b.position,
+        b.rotation,
+        b.shape,
+        0.0,
+        mut buffers,
+        mut out,
+    ) else {
+        return .None
+    }
+    let .Some((point, penetration)) = summarize_patch(out) else {
+        return .None
+    }
+    .Some(Contact {
+        entity_a: a.entity_id,
+        entity_b: b.entity_id,
+        point,
+        normal,
+        penetration,
+        impulse: 0.0,
+        is_trigger: a.is_trigger || b.is_trigger,
+    })
 }

@@ -18,6 +18,49 @@ pub struct RollbackPlan {
     pub reason: str = ""
 }
 
+/// Longest rollback window; `RollbackSession.new` lowers larger values to this.
+pub const ROLLBACK_MAX_WINDOW: u64 = 256
+/// How far ahead of the local tick a remote input may be, and how many inputs of
+/// one peer are kept before the local peer has started.
+pub const ROLLBACK_MAX_INPUT_LEAD: u64 = 1024
+/// Most peers in a session, the local one included. `RollbackSession.new` leaves
+/// out the highest ids beyond it.
+pub const ROLLBACK_MAX_PEERS: u64 = 64
+/// Most bytes in one input.
+pub const ROLLBACK_MAX_INPUT_BYTES: u64 = 65536
+
+/// Why a rollback session refused an input or cannot go on.
+@derive(Eq, Show, std.Json)
+pub enum RollbackError {
+    UnknownPeer { peer_id: u32 }
+    /// A remote input that claims to come from the local peer.
+    LocalPeer { peer_id: u32 }
+    /// The state before `tick` is no longer kept. `oldest_tick` still is.
+    OutsideWindow { peer_id: u32, tick: u64, oldest_tick: u64 }
+    TooFarAhead { peer_id: u32, tick: u64, newest_tick: u64 }
+    /// A second, different input for a tick that the peer already settled.
+    ConflictingInput { peer_id: u32, tick: u64 }
+    InputTooLarge { peer_id: u32, bytes: u64, max: u64 }
+    WrongRecipient { expected: u32, actual: u32 }
+    InvalidPacket { detail: str }
+    /// Local inputs must come tick by tick, starting at 1 or later.
+    LocalTickOutOfOrder { tick: u64, expected: u64 }
+    /// Going on would lose the state that a late input can still need.
+    AheadOfPeers { tick: u64, confirmed_tick: u64, missing_peers: Vec<u32> }
+    /// Prediction needs a window of at least 2.
+    WindowTooSmall { window: u64 }
+    /// `save_checkpoint` was not called for this tick.
+    MissingCheckpoint { tick: u64 }
+    CheckpointUnreadable { tick: u64, error: NetError }
+}
+
+/// Newest tick up to which a peer has all inputs of the local peer.
+@derive(Copy, Eq, std.Json)
+pub struct PeerAck {
+    pub peer_id: u32 = 0
+    pub tick: u64 = 0
+}
+
 /// Deterministic rollback netcode session managing per-peer inputs, predictions,
 /// confirmed-tick advancement, and an LZ4-compressed checkpoint ring buffer.
 @derive(Eq, std.Json)
@@ -32,35 +75,47 @@ pub struct RollbackSession {
     pub checkpoints: Vec<CompressedSnapshot> = []
     pub rollback_count: u64 = 0
     pub misprediction_count: u64 = 0
+    /// First tick of the local peer.
+    pub first_tick: Option<u64> = .None
+    /// Next tick that `next_sim_step` simulates.
+    pub sim_tick: Option<u64> = .None
+    /// Newest tick that `next_sim_step` has handed out.
+    pub newest_sim_tick: u64 = 0
+    /// Earliest simulated tick whose inputs have changed since.
+    pub rollback_from: Option<u64> = .None
+    pub peer_acks: Vec<PeerAck> = []
 }
 
 priv fn normalize_peers(local_peer_id: u32, peer_ids: Vec<u32>) -> Vec<u32> {
-    let out: Vec<u32> = []
-    out.push(local_peer_id)
-    for i in 0..peer_ids.len() {
-        let pid = peer_ids[i]
-        if !out.contains(pid) {
+    let sorted = peer_ids.clone()
+    sorted.sort()
+    let out: Vec<u32> = [local_peer_id]
+    let last = local_peer_id
+    for pid in sorted {
+        if pid != local_peer_id && pid != last && out.len() < ROLLBACK_MAX_PEERS {
             out.push(pid)
+            last = pid
         }
     }
     out.sort()
     out
 }
 
-priv fn ensure_peer_registered(mut sess: RollbackSession, peer_id: u32) {
-    if !sess.peer_ids.contains(peer_id) {
-        sess.peer_ids.push(peer_id)
-        sess.peer_ids.sort()
-    }
-}
-
 /// Creates a new deterministic rollback session with deduplicated, sorted peer IDs.
+/// Only these peers can deliver inputs. A window of `n` keeps `n` checkpoints, which
+/// is enough to undo `n - 1` ticks.
 pub fn RollbackSession.new(
     local_peer_id: u32,
     peer_ids: Vec<u32>,
     max_rollback_window: u64,
 ) -> RollbackSession {
-    let window = if max_rollback_window == 0 { 1 } else { max_rollback_window }
+    let window = if max_rollback_window == 0 {
+        1
+    } else if max_rollback_window > ROLLBACK_MAX_WINDOW {
+        ROLLBACK_MAX_WINDOW
+    } else {
+        max_rollback_window
+    }
     RollbackSession {
         local_peer_id,
         peer_ids: normalize_peers(local_peer_id, peer_ids),
@@ -133,6 +188,8 @@ priv fn advance_confirmed_tick(mut sess: RollbackSession) {
     }
     let start_tick: u64 = if sess.has_confirmed_tick {
         saturating_add_u64(sess.confirmed_tick, 1)
+    } else if sess.first_tick is .Some(first) {
+        first
     } else {
         match min_history_tick(sess) {
             .Some(t) => t,
@@ -191,9 +248,12 @@ pub fn predict_input(sess: RollbackSession, peer_id: u32, tick: u64) -> InputFra
 }
 
 /// Explicitly records a predicted input frame for `(peer_id, tick)` if no authoritative frame exists.
+/// The prediction for a peer that is not in the session is returned but not recorded.
 pub fn record_predicted_input(mut sess: RollbackSession, peer_id: u32, tick: u64) -> InputFrame {
-    ensure_peer_registered(mut sess, peer_id)
     let frame = predict_input(sess, peer_id, tick)
+    if !sess.peer_ids.contains(peer_id) {
+        return frame
+    }
     if frame.predicted {
         upsert_input_frame(mut sess, frame.clone())
     }
@@ -206,7 +266,6 @@ pub fn record_predicted_input(mut sess: RollbackSession, peer_id: u32, tick: u64
 /// Records the local peer's authoritative input at `tick`, materializes predictions
 /// for any remote peers missing at `tick`, advances `current_tick`, and advances `confirmed_tick`.
 pub fn record_local_input(mut sess: RollbackSession, tick: u64, input_json: str) {
-    ensure_peer_registered(mut sess, sess.local_peer_id)
     let local_frame = InputFrame {
         tick,
         peer_id: sess.local_peer_id,
@@ -214,6 +273,10 @@ pub fn record_local_input(mut sess: RollbackSession, tick: u64, input_json: str)
         predicted: false,
     }
     upsert_input_frame(mut sess, move local_frame)
+    sess.first_tick = match sess.first_tick {
+        .Some(first) if first < tick => .Some(first),
+        _ => .Some(tick),
+    }
 
     // Any remote peer that has not yet delivered an authoritative frame for `tick`
     // is simulated locally using its predicted input for `tick`.
@@ -231,9 +294,33 @@ pub fn record_local_input(mut sess: RollbackSession, tick: u64, input_json: str)
         sess.current_tick = tick
     }
     advance_confirmed_tick(mut sess)
+    prune_input_history(mut sess)
 }
 
-priv fn refresh_future_predictions(mut sess: RollbackSession, peer_id: u32, after_tick: u64) {
+/// Drops inputs that neither a rollback nor a resend can need. The newest input
+/// of each peer stays, because predictions repeat it.
+priv fn prune_input_history(mut sess: RollbackSession) {
+    let reach = sess.max_rollback_window * 2 + 2
+    if sess.current_tick <= reach {
+        return
+    }
+    let floor = sess.current_tick - reach
+    let newest: Map<u32, u64> = Map.new()
+    for i in 0..sess.input_history.len() {
+        let peer = sess.input_history[i].peer_id
+        let t = sess.input_history[i].tick
+        if !sess.input_history[i].predicted && t < floor && t >= (newest.lookup(peer) ?? 0) {
+            newest.insert(peer, t)
+        }
+    }
+    sess.input_history.retain { f =>
+        f.tick >= floor || (!f.predicted && newest.lookup(f.peer_id) == .Some(f.tick))
+    }
+}
+
+/// Predicts again what was predicted after `after_tick`, and returns the first tick
+/// that came out different.
+priv fn refresh_future_predictions(mut sess: RollbackSession, peer_id: u32, after_tick: u64) -> Option<u64> {
     // Collect ticks of existing predicted frames for `peer_id` strictly after `after_tick`,
     // sorted ascending, stopping at the first authoritative frame.
     let pred_ticks: Vec<u64> = []
@@ -259,60 +346,123 @@ priv fn refresh_future_predictions(mut sess: RollbackSession, peer_id: u32, afte
         }
     }
     pred_ticks.sort()
+    let changed: Option<u64> = .None
     for i in 0..pred_ticks.len() {
         let t = pred_ticks[i]
         let updated = predict_input(sess, peer_id, t)
+        if changed is .None && find_input_index(sess, peer_id, t) is .Some(idx) {
+            if sess.input_history[idx].input_json != updated.input_json {
+                changed = .Some(t)
+            }
+        }
         upsert_input_frame(mut sess, move updated)
+    }
+    changed
+}
+
+/// Oldest tick that can still be simulated again: the checkpoint before it is kept.
+priv fn oldest_replay_tick(sess: RollbackSession) -> u64 {
+    let newest = saturating_add_u64(sess.current_tick, 2)
+    if newest > sess.max_rollback_window { newest - sess.max_rollback_window } else { 0 }
+}
+
+priv fn inputs_held(sess: RollbackSession, peer_id: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..sess.input_history.len() {
+        if sess.input_history[i].peer_id == peer_id {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Takes in the input that `peer_id` really made at `tick`.
+///
+/// The plan says `needed` if any tick was predicted with a different input, be it
+/// `tick` itself or a later one that repeated an older input. Simulate again from
+/// `rollback_to_tick`, starting with the state after the tick before it; sessions
+/// driven by `next_sim_step` do that by themselves. Repeated and already confirmed
+/// inputs are accepted and change nothing. A refused input changes nothing either.
+pub fn submit_remote_input(
+    mut sess: RollbackSession,
+    peer_id: u32,
+    tick: u64,
+    input_json: str,
+) -> RollbackPlan fails { RollbackError } {
+    if peer_id == sess.local_peer_id {
+        fail RollbackError.LocalPeer { peer_id }
+    }
+    if !sess.peer_ids.contains(peer_id) {
+        fail RollbackError.UnknownPeer { peer_id }
+    }
+    let bytes = input_json.len()
+    if bytes > ROLLBACK_MAX_INPUT_BYTES {
+        fail RollbackError.InputTooLarge { peer_id, bytes, max: ROLLBACK_MAX_INPUT_BYTES }
+    }
+    let known = find_input_index(sess, peer_id, tick)
+    let guess_was_wrong = false
+    if known is .Some(idx) {
+        let same = sess.input_history[idx].input_json == input_json
+        if !sess.input_history[idx].predicted {
+            if !same {
+                fail RollbackError.ConflictingInput { peer_id, tick }
+            }
+            return RollbackPlan {}
+        }
+        guess_was_wrong = !same
+    }
+    if sess.has_confirmed_tick && tick <= sess.confirmed_tick {
+        return RollbackPlan {}
+    }
+    if sess.first_tick is .Some(first) {
+        let floor = oldest_replay_tick(sess)
+        let oldest = if first > floor { first } else { floor }
+        if tick < oldest {
+            fail RollbackError.OutsideWindow { peer_id, tick, oldest_tick: oldest }
+        }
+        let newest = saturating_add_u64(sess.current_tick, ROLLBACK_MAX_INPUT_LEAD)
+        if tick > newest {
+            fail RollbackError.TooFarAhead { peer_id, tick, newest_tick: newest }
+        }
+    } else if known is .None && inputs_held(sess, peer_id) >= ROLLBACK_MAX_INPUT_LEAD {
+        fail RollbackError.TooFarAhead { peer_id, tick, newest_tick: sess.current_tick }
+    }
+
+    upsert_input_frame(mut sess, InputFrame { tick, peer_id, input_json: input_json.clone(), predicted: false })
+    let later = refresh_future_predictions(mut sess, peer_id, tick)
+    advance_confirmed_tick(mut sess)
+
+    let from: Option<u64> = if guess_was_wrong { .Some(tick) } else { later }
+    let .Some(start) = from else { return RollbackPlan {} }
+    sess.misprediction_count = saturating_add_u64(sess.misprediction_count, 1)
+    sess.rollback_count = saturating_add_u64(sess.rollback_count, 1)
+    sess.rollback_from = match sess.rollback_from {
+        .Some(t) if t < start => .Some(t),
+        _ => .Some(start),
+    }
+    rollback_plan(sess, start)
+}
+
+priv fn rollback_plan(sess: RollbackSession, start: u64) -> RollbackPlan {
+    RollbackPlan {
+        needed: true,
+        rollback_to_tick: start,
+        resimulate_ticks: if sess.current_tick >= start { saturating_add_u64(sess.current_tick - start, 1) } else { 1 },
+        reason: "input_misprediction",
     }
 }
 
-/// Incorporates an authoritative remote input for `(peer_id, tick)`.
-/// Compares against any previously used predicted input for `(peer_id, tick)`:
-/// if they differ, emits a rollback plan and increments misprediction and rollback counters.
+/// `submit_remote_input` for callers that cannot take an error: a refused input
+/// gives a plan with `needed: false` and the cause in `reason`.
 pub fn receive_remote_input(
     mut sess: RollbackSession,
     peer_id: u32,
     tick: u64,
     input_json: str,
 ) -> RollbackPlan {
-    ensure_peer_registered(mut sess, peer_id)
-
-    let mispredicted: bool = match find_input_index(sess, peer_id, tick) {
-        .Some(idx) => sess.input_history[idx].input_json != input_json,
-        .None => false,
-    }
-
-    let auth_frame = InputFrame {
-        tick,
-        peer_id,
-        input_json: input_json.clone(),
-        predicted: false,
-    }
-    upsert_input_frame(mut sess, move auth_frame)
-    refresh_future_predictions(mut sess, peer_id, tick)
-    advance_confirmed_tick(mut sess)
-
-    if mispredicted {
-        sess.misprediction_count += 1
-        sess.rollback_count += 1
-        let resim_ticks: u64 = if sess.current_tick >= tick {
-            sess.current_tick - tick + 1
-        } else {
-            1
-        }
-        RollbackPlan {
-            needed: true,
-            rollback_to_tick: tick,
-            resimulate_ticks: resim_ticks,
-            reason: "input_misprediction",
-        }
-    } else {
-        RollbackPlan {
-            needed: false,
-            rollback_to_tick: 0,
-            resimulate_ticks: 0,
-            reason: "",
-        }
+    match (try submit_remote_input(mut sess, peer_id, tick, input_json)) {
+        .Ok(plan) => plan,
+        .Err(e) => RollbackPlan { reason: "refused: ${e}" },
     }
 }
 

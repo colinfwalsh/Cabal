@@ -1,0 +1,642 @@
+namespace cabal_runtime
+
+// The `world.*` methods. Parameters were checked against the method table before they get here.
+
+/// Most entities one world may hold through the RPC layer.
+pub const MAX_ENTITIES: u64 = 100_000
+
+pub fn limit_exceeded(what: str, limit: u64) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(-32008i32, "limit_exceeded: at most ${limit} ${what}")
+}
+
+@derive(Eq, std.Json)
+pub struct ComponentResult {
+    pub entity_u64: u64
+    pub component: str
+    pub value: std.json.Value
+}
+
+@derive(Eq, std.Json)
+pub struct EntityDataResult {
+    pub entity_u64: u64
+    pub data: Map<str, std.json.Value>
+}
+
+@derive(Eq, std.Json)
+struct ComponentParams {
+    pub entity_id: u64
+    pub component: str
+    pub agent: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+struct EntityDataParams {
+    pub entity_id: u64
+    pub key: Option<str> = .None
+    pub agent: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+struct CapturePrefabParams {
+    pub entity_id: u64
+    pub name: str
+    pub agent: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PrefabListResult {
+    pub count: u64
+    pub prefabs: Vec<str>
+}
+
+@derive(Eq, std.Json)
+struct WorldQueryParams {
+    pub name: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub layer: Option<u32> = .None
+    pub component: Option<str> = .None
+    pub data_key: Option<str> = .None
+    pub near: Option<cabal_core.Vec3Data> = .None
+    pub within: Option<f64> = .None
+    pub limit: u64 = 1_000
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EntityMatch {
+    pub entity_u64: u64
+    pub name: str
+    pub tag: str
+    pub layer: u32
+    pub position: cabal_core.Vec3Data
+    /// From `near`, when that was given.
+    pub distance: Option<f64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorldQueryResult {
+    /// How many entities matched, including those beyond `limit`.
+    pub total: u64
+    pub matches: Vec<EntityMatch>
+}
+
+/// The living entity with this ID.
+fn living_entity(engine: Engine, raw_id: u64) -> cabal_core.EntityId fails { jsonrpc.RpcError } {
+    let id = cabal_core.EntityId.from_u64(raw_id)
+    if !cabal_core.is_alive(engine.world, id) {
+        fail jsonrpc.RpcError.with_data(-32001i32, "stale_entity", id)
+    }
+    id
+}
+
+fn given_u64(given: std.json.Value, name: str) -> Option<u64> {
+    match given.get_view(name) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+fn given_str(given: std.json.Value, name: str) -> Option<str> {
+    match given.get_view(name) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn entity_done(id: cabal_core.EntityId) -> str {
+    std.json.encode(OkEntityResult { ok: true, entity_u64: id.to_u64() })
+}
+
+/// The component fields in a `world.set_*` call: everything but who and which entity.
+priv fn component_fields(given: std.json.Value) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    let .Object { keys, values } = given else {
+        return out
+    }
+    for i in 0u64..keys.len() {
+        match keys[i] {
+            "entity_id" => {},
+            "agent" => {},
+            "velocity" => out.push("linear_vel", values[i].clone()),
+            "angular_velocity" => out.push("angular_vel", values[i].clone()),
+            key => out.push(key.clone(), values[i].clone()),
+        }
+    }
+    out
+}
+
+/// Turns the flat collider parameters into a `ColliderComp` patch, keeping what the current
+/// collider already says about the same shape.
+priv fn collider_patch(engine: Engine, id: cabal_core.EntityId, given: std.json.Value) -> std.json.Value fails { jsonrpc.RpcError } {
+    let current: Option<cabal_core.ColliderShape> = match cabal_core.get_collider(engine.world, id) {
+        .Some(c) => .Some(c.shape),
+        .None => .None,
+    }
+    let half_extents = cabal_core.Vec3Data.new(0.5, 0.5, 0.5)
+    let radius = 0.5
+    let half_height = 0.5
+    let normal = cabal_core.Vec3Data.new(0.0, 1.0, 0.0)
+    let offset = 0.0
+    let kind = ""
+    if current is .Some(shape) {
+        match shape {
+            .Box { half_extents: h } => {
+                kind = "box"
+                half_extents = h
+            },
+            .Sphere { radius: r } => {
+                kind = "sphere"
+                radius = r
+            },
+            .Plane { normal: n, offset: o } => {
+                kind = "plane"
+                normal = n
+                offset = o
+            },
+            .Capsule { radius: r, half_height: h } => {
+                kind = "capsule"
+                radius = r
+                half_height = h
+            },
+        }
+    }
+    let flat = decode_component<ColliderShapeParams>("collider", given.encode())?
+    kind = std.text.ascii_lower_str(flat.shape_kind ?? kind)
+    let shape = match kind {
+        "box" => cabal_core.ColliderShape.Box { half_extents: flat.half_extents ?? half_extents },
+        "sphere" => cabal_core.ColliderShape.Sphere { radius: flat.radius ?? radius },
+        "plane" => cabal_core.ColliderShape.Plane { normal: flat.normal ?? normal, offset: flat.offset ?? offset },
+        "capsule" => cabal_core.ColliderShape.Capsule {
+            radius: flat.radius ?? radius,
+            half_height: flat.half_height ?? half_height,
+        },
+        _ => fail jsonrpc.RpcError.invalid_params("world.set_collider: `shape_kind` is needed the first time"),
+    }
+    let patch = std.json.object()
+    let shape_json = try {
+        std.json.Value.parse(std.json.encode(shape))?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("collider shape"),
+    }
+    patch.push("shape", shape_json)
+    for (from, to) in [("is_trigger", "is_trigger"), ("group", "group"), ("mask", "mask"), ("center", "offset")] {
+        if given.get_view(from) is .Some(v) {
+            patch.push(to, v.clone())
+        }
+    }
+    patch.finish()
+}
+
+@derive(Eq, std.Json)
+struct ColliderShapeParams {
+    pub shape_kind: Option<str> = .None
+    pub half_extents: Option<cabal_core.Vec3Data> = .None
+    pub radius: Option<f64> = .None
+    pub half_height: Option<f64> = .None
+    pub normal: Option<cabal_core.Vec3Data> = .None
+    pub offset: Option<f64> = .None
+}
+
+/// Where `local` puts a child of `id`'s parent, in the world.
+priv fn destination_of(engine: Engine, id: cabal_core.EntityId, local: cabal_core.TransformComp) -> cabal_core.Vec3Data {
+    let parent = match cabal_core.get_hierarchy(engine.world, id) {
+        .Some(h) => h.parent,
+        .None => Option<cabal_core.EntityId>.None,
+    }
+    match parent {
+        .Some(p) => cabal_core.TransformComp.compose(cabal_core.compute_world_transform(engine.world, p), local).position,
+        .None => local.position,
+    }
+}
+
+/// Checks the caller's right to change `component` of `id` to what `given` says.
+priv fn authorize_component_write(
+    mut engine: Engine,
+    agent: Option<str>,
+    id: cabal_core.EntityId,
+    component: str,
+    given: std.json.Value,
+) fails { jsonrpc.RpcError } {
+    let write = EntityWrite { entity_id: id, subsystem: component_subsystem(component) }
+    if component == "transform" {
+        write.whole_subtree = true
+        let next = decode_component<cabal_core.TransformComp>(
+            component,
+            merged_component(component, component_json(engine.world, id, component), given),
+        )?
+        write.destination = .Some(destination_of(engine, id, next))
+    }
+    authorize_entity_write(mut engine, agent, write)?
+    if component == "joint" {
+        // A joint moves the bodies it holds, not the entity it is stored on.
+        let joint = decode_component<cabal_core.JointComp>(
+            component,
+            merged_component(component, component_json(engine.world, id, component), given),
+        )?
+        for body in [Option<cabal_core.EntityId>.Some(joint.body_a), joint.body_b] {
+            if body is .Some(b) {
+                let _ = living_entity(engine, b.to_u64())?
+                authorize_entity_write(mut engine, agent, EntityWrite { entity_id: b, subsystem: "physics" })?
+            }
+        }
+    }
+}
+
+priv fn change_component(mut engine: Engine, given: std.json.Value, component: str, patch: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let id = living_entity(engine, given_u64(given, "entity_id") ?? 0)?
+    authorize_component_write(mut engine, given_str(given, "agent"), id, component, patch)?
+    edit_component(mut engine, id, component, patch)?
+    entity_done(id)
+}
+
+priv fn spawn_entity(mut engine: Engine, given: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let p = decode_component<WorldSpawnParams>("world.spawn", given.encode())?
+    if cabal_core.entity_count(engine.world) >= MAX_ENTITIES {
+        fail limit_exceeded("entities", MAX_ENTITIES)
+    }
+    let components = given.get_view("components")
+    let local = cabal_core.TransformComp.identity()
+    if components is .Some(set) {
+        if set.get_view("transform") is .Some(t) {
+            local = decode_component<cabal_core.TransformComp>("components.transform", t.encode())?
+        }
+    }
+    if p.position is .Some(at) {
+        local.position = at
+    }
+    let parent: Option<cabal_core.EntityId> = match given_u64(given, "parent_id") {
+        .Some(raw) => .Some(living_entity(engine, raw)?),
+        .None => .None,
+    }
+    let at = local.position
+    if parent is .Some(id) {
+        at = cabal_core.TransformComp.compose(cabal_core.compute_world_transform(engine.world, id), local).position
+        authorize_entity_write(mut engine, p.agent, EntityWrite { entity_id: id, subsystem: "world" })?
+    }
+    authorize_place_write(mut engine, p.agent, at, "world")?
+
+    let slots_before = cabal_core.slot_count(engine.world)
+    let id = cabal_core.spawn(mut engine.world, p.name)
+    if (try furnish_entity(mut engine, id, p, local, parent, given)) is .Err(problem) {
+        // All or nothing: a caller never has to clean up half an entity, and a recording that leaves
+        // the refused call out still gives every later entity the same ID.
+        cabal_core.cancel_spawn(mut engine.world, id, slots_before)
+        fail problem
+    }
+    std.json.encode(WorldSpawnResult { id, entity_u64: id.to_u64() })
+}
+
+/// Everything about a new entity after its slot is taken.
+priv fn furnish_entity(
+    mut engine: Engine,
+    id: cabal_core.EntityId,
+    p: WorldSpawnParams,
+    local: cabal_core.TransformComp,
+    parent: Option<cabal_core.EntityId>,
+    given: std.json.Value,
+) fails { jsonrpc.RpcError } {
+    let named = cabal_core.NameComp { name: p.name.clone(), tag: p.tag.clone(), layer: p.layer }
+    for done in [
+        (try cabal_core.set_name(mut engine.world, id, move named))
+        (try cabal_core.set_transform(mut engine.world, id, local))
+        (try cabal_core.set_parent(mut engine.world, id, parent))
+    ] {
+        if done is .Err(e) {
+            fail core_err_to_rpc(e)
+        }
+    }
+    if given.get_view("components") is .Some(set) {
+        if set is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if keys[i] == "transform" || values[i].is_null() {
+                    continue
+                }
+                authorize_component_write(mut engine, p.agent, id, keys[i], values[i])?
+                edit_component(mut engine, id, keys[i], values[i])?
+            }
+        }
+    }
+    if given.get_view("data") is .Some(data) {
+        let .Object { keys, values } = data else {
+            fail jsonrpc.RpcError.invalid_params("world.spawn: `data` must be an object of keys and values")
+        }
+        for i in 0u64..keys.len() {
+            if (try cabal_core.set_data(mut engine.world, id, keys[i], values[i].clone())) is .Err(e) {
+                fail core_err_to_rpc(e)
+            }
+        }
+    }
+}
+
+priv fn nearer_first(a: f64, b: f64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn query_world(engine: Engine, q: WorldQueryParams) -> WorldQueryResult {
+    let found: Vec<EntityMatch> = []
+    for id in cabal_core.list_entities(engine.world) {
+        let named = cabal_core.get_name(engine.world, id) ?? cabal_core.NameComp {}
+        if q.name is .Some(name) && named.name != name {
+            continue
+        }
+        if q.tag is .Some(tag) && named.tag != tag {
+            continue
+        }
+        if q.layer is .Some(layer) && named.layer != layer {
+            continue
+        }
+        if q.component is .Some(component) && component_json(engine.world, id, component_key(component)) is .None {
+            continue
+        }
+        if q.data_key is .Some(key) && cabal_core.get_data(engine.world, id, key) is .None {
+            continue
+        }
+        let position = cabal_core.compute_world_transform(engine.world, id).position
+        let distance: Option<f64> = match q.near {
+            .Some(from) => .Some(position.sub(from).length()),
+            .None => .None,
+        }
+        if q.within is .Some(reach) && (distance ?? 0.0) > reach {
+            continue
+        }
+        found.push(EntityMatch {
+            entity_u64: id.to_u64()
+            name: named.name.clone()
+            tag: named.tag.clone()
+            layer: named.layer
+            position
+            distance
+        })
+    }
+    if q.near is .Some(_) {
+        found.sort_by { a, b =>
+            let nearer = nearer_first(a.distance ?? 0.0, b.distance ?? 0.0)
+            if nearer is .Equal { a.entity_u64.cmp(b.entity_u64) } else { nearer }
+        }
+    }
+    let total = found.len()
+    found.truncate(q.limit)
+    WorldQueryResult { total, matches: found }
+}
+
+fn dispatch_world(mut engine: Engine, method: str, given: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let params: Option<str> = .Some(given.encode())
+    let agent = given_str(given, "agent")
+    match method {
+        "world.spawn" => return spawn_entity(mut engine, given)?,
+        "world.despawn" => {
+            let id = living_entity(engine, given_u64(given, "entity_id") ?? 0)?
+            authorize_entity_write(mut engine, agent, EntityWrite { entity_id: id, whole_subtree: true, subsystem: "world" })?
+            let gone = subtree_of(engine, id)
+            if (try cabal_core.despawn(mut engine.world, id)) is .Err(e) {
+                fail core_err_to_rpc(e)
+            }
+            for member in gone {
+                let _ = cabal_physics.remove_body(mut engine.physics, member.to_u64())
+            }
+            return entity_done(id)
+        },
+        "world.set_parent" => {
+            let child = living_entity(engine, given_u64(given, "child_id") ?? 0)?
+            let parent: Option<cabal_core.EntityId> = match given_u64(given, "parent_id") {
+                .Some(raw) => .Some(living_entity(engine, raw)?),
+                .None => .None,
+            }
+            let local = cabal_core.get_transform(engine.world, child) ?? cabal_core.TransformComp.identity()
+            let destination = match parent {
+                .Some(p) => cabal_core.TransformComp.compose(cabal_core.compute_world_transform(engine.world, p), local).position,
+                .None => local.position,
+            }
+            authorize_entity_write(mut engine, agent, EntityWrite {
+                entity_id: child
+                whole_subtree: true
+                destination: .Some(destination)
+                new_parent: parent
+                subsystem: "world"
+            })?
+            if (try cabal_core.set_parent(mut engine.world, child, parent)) is .Err(e) {
+                fail core_err_to_rpc(e)
+            }
+            return entity_done(child)
+        },
+        "world.set_transform" => return change_component(mut engine, given, "transform", component_fields(given).finish())?,
+        "world.set_mesh" => return change_component(mut engine, given, "mesh_renderer", component_fields(given).finish())?,
+        "world.set_camera" => return change_component(mut engine, given, "camera", component_fields(given).finish())?,
+        "world.set_light" => return change_component(mut engine, given, "light", component_fields(given).finish())?,
+        "world.set_rigid_body" => return change_component(mut engine, given, "rigid_body", component_fields(given).finish())?,
+        "world.set_audio_source" => return change_component(mut engine, given, "audio_source", component_fields(given).finish())?,
+        "world.set_agent_note" => return change_component(mut engine, given, "agent_note", component_fields(given).finish())?,
+        "world.set_collider" => {
+            let id = living_entity(engine, given_u64(given, "entity_id") ?? 0)?
+            let patch = collider_patch(engine, id, given)?
+            return change_component(mut engine, given, "collider", patch)?
+        },
+        "world.set_joint" => {
+            let fields = component_fields(given)
+            if given.get_view("lower_limit") is .Some(_) || given.get_view("upper_limit") is .Some(_) {
+                fields.push("limits_enabled", std.json.Value.Bool { value: true })
+            }
+            if given.get_view("motor_speed") is .Some(_) {
+                fields.push("motor_enabled", std.json.Value.Bool { value: true })
+            }
+            return change_component(mut engine, given, "joint", fields.finish())?
+        },
+        "world.set_component" => {
+            let component = component_key(given_str(given, "component") ?? "")
+            let .Some(value) = given.get_view("value") else {
+                fail jsonrpc.RpcError.invalid_params("world.set_component: `value` is required")
+            }
+            let patch = value.clone()
+            check_component_fields(engine, component, patch)?
+            return change_component(mut engine, given, component, patch)?
+        },
+        "world.get_component" => {
+            let p = decode_req_params<ComponentParams>(params)?
+            let id = living_entity(engine, p.entity_id)?
+            let component = component_key(p.component)
+            let .Some(text) = component_json(engine.world, id, component) else {
+                fail core_err_to_rpc(cabal_core.CoreError.ComponentNotFound { id, component })
+            }
+            let value = decode_component<std.json.Value>(component, text)?
+            return std.json.encode(ComponentResult { entity_u64: p.entity_id, component, value })
+        },
+        "world.remove_component" => {
+            let p = decode_req_params<ComponentParams>(params)?
+            let id = living_entity(engine, p.entity_id)?
+            let component = component_key(p.component)
+            authorize_entity_write(mut engine, p.agent, EntityWrite {
+                entity_id: id
+                whole_subtree: component == "transform"
+                subsystem: component_subsystem(component)
+            })?
+            if (try cabal_core.remove_component(mut engine.world, id, component)) is .Err(e) {
+                fail core_err_to_rpc(e)
+            }
+            return entity_done(id)
+        },
+        "world.set_data" => {
+            let id = living_entity(engine, given_u64(given, "entity_id") ?? 0)?
+            authorize_entity_write(mut engine, agent, EntityWrite { entity_id: id, subsystem: "world" })?
+            let value = match given.get_view("value") {
+                .Some(v) => v.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            if (try cabal_core.set_data(mut engine.world, id, given_str(given, "key") ?? "", move value)) is .Err(e) {
+                fail core_err_to_rpc(e)
+            }
+            return entity_done(id)
+        },
+        "world.get_data" => {
+            let p = decode_req_params<EntityDataParams>(params)?
+            let id = living_entity(engine, p.entity_id)?
+            let data = cabal_core.get_all_data(engine.world, id) ?? Map.new()
+            if p.key is .Some(key) {
+                let .Some(value) = data.get_view(key) else {
+                    fail jsonrpc.RpcError.new(-32004i32, "component_not_found: data.${key}")
+                }
+                let one: Map<str, std.json.Value> = Map.new()
+                let _ = one.insert(key.clone(), value.to_owned())
+                return std.json.encode(EntityDataResult { entity_u64: p.entity_id, data: one })
+            }
+            return std.json.encode(EntityDataResult { entity_u64: p.entity_id, data })
+        },
+        "world.remove_data" => {
+            let p = decode_req_params<EntityDataParams>(params)?
+            let id = living_entity(engine, p.entity_id)?
+            authorize_entity_write(mut engine, p.agent, EntityWrite { entity_id: id, subsystem: "world" })?
+            let key = p.key ?? ""
+            match (try cabal_core.remove_data(mut engine.world, id, key)) {
+                .Ok(removed) => {
+                    if removed is .None {
+                        fail jsonrpc.RpcError.new(-32004i32, "component_not_found: data.${key}")
+                    }
+                },
+                .Err(e) => fail core_err_to_rpc(e),
+            }
+            return entity_done(id)
+        },
+        "world.inspect_entity" => {
+            let p = decode_req_params<EntityIdParam>(params)?
+            let id = living_entity(engine, p.entity_id)?
+            return std.json.encode(EntityInspectResult {
+                entity_u64: p.entity_id
+                snapshot: cabal_core.snapshot_entity(engine.world, id)
+                world_transform: cabal_core.compute_world_transform(engine.world, id)
+                world_aabb: cabal_core.world_aabb(engine.world, id)
+            })
+        },
+        "world.list_entities" => {
+            let ids = cabal_core.list_entities(engine.world)
+            let items: Vec<EntitySummary> = Vec.with_capacity(ids.len())
+            for id in ids {
+                let named = cabal_core.get_name(engine.world, id) ?? cabal_core.NameComp {}
+                items.push(EntitySummary {
+                    id
+                    entity_u64: id.to_u64()
+                    name: named.name.clone()
+                    tag: named.tag.clone()
+                    layer: named.layer
+                })
+            }
+            return std.json.encode(EntityListResult { count: items.len(), entities: items })
+        },
+        "world.query" => {
+            let p = decode_req_params<WorldQueryParams>(params)?
+            if p.within is .Some(_) && p.near is .None {
+                fail jsonrpc.RpcError.invalid_params("world.query: `within` needs `near`, the point to measure from")
+            }
+            return std.json.encode(query_world(engine, p))
+        },
+        "world.query_tag" => {
+            let p = decode_req_params<QueryTagParams>(params)?
+            return encode_entity_ids(cabal_core.query_by_tag(engine.world, p.tag))
+        },
+        "world.query_aabb" => {
+            let p = decode_req_params<QueryAabbParams>(params)?
+            return encode_entity_ids(cabal_core.query_in_aabb(engine.world, p.min, p.max))
+        },
+        "world.snapshot_hash" => {
+            return std.json.encode(SnapshotHashResult {
+                tick: engine.world.tick
+                world_hash: cabal_core.snapshot_hash(engine.world)
+            })
+        },
+        "world.register_prefab" => {
+            let p = decode_req_params<RegisterPrefabParams>(params)?
+            authorize_subsystem_write(mut engine, agent, "world")?
+            let name = p.prefab.name.clone()
+            cabal_core.register_prefab(mut engine.world, move p.prefab)
+            let count = cabal_core.list_prefabs(engine.world).len()
+            return std.json.encode(RegisterPrefabResult { ok: true, name, prefab_count: count })
+        },
+        "world.capture_prefab" => {
+            let p = decode_req_params<CapturePrefabParams>(params)?
+            let id = living_entity(engine, p.entity_id)?
+            authorize_subsystem_write(mut engine, p.agent, "world")?
+            match (try cabal_core.capture_prefab(engine.world, id, p.name)) {
+                .Ok(prefab) => cabal_core.register_prefab(mut engine.world, move prefab),
+                .Err(e) => fail core_err_to_rpc(e),
+            }
+            let count = cabal_core.list_prefabs(engine.world).len()
+            return std.json.encode(RegisterPrefabResult { ok: true, name: p.name.clone(), prefab_count: count })
+        },
+        "world.list_prefabs" => {
+            let names = cabal_core.list_prefabs(engine.world)
+            return std.json.encode(PrefabListResult { count: names.len(), prefabs: names })
+        },
+        "world.instantiate_prefab" => {
+            let p = decode_req_params<InstantiatePrefabParams>(params)?
+            let pos = p.position ?? cabal_core.Vec3Data.zero()
+            authorize_place_write(mut engine, p.agent, pos, "world")?
+            if cabal_core.get_prefab(engine.world, p.prefab_name) is .Some(prefab) {
+                if cabal_core.entity_count(engine.world) + prefab_size(prefab) > MAX_ENTITIES {
+                    fail limit_exceeded("entities", MAX_ENTITIES)
+                }
+            }
+            match (try cabal_core.instantiate_prefab(mut engine.world, p.prefab_name, pos)) {
+                .Ok(id) => return std.json.encode(WorldSpawnResult { id, entity_u64: id.to_u64() }),
+                .Err(e) => fail core_err_to_rpc(e),
+            }
+        },
+        _ => {},
+    }
+    fail jsonrpc.RpcError.method_not_found_name(method)
+}
+
+priv fn prefab_size(prefab: cabal_core.Prefab) -> u64 {
+    let size: u64 = 1
+    for child in prefab.children {
+        size += prefab_size(child)
+    }
+    size
+}
+
+priv fn encode_entity_ids(ids: Vec<cabal_core.EntityId>) -> str {
+    let raw_ids: Vec<u64> = Vec.with_capacity(ids.len())
+    for id in ids {
+        raw_ids.push(id.to_u64())
+    }
+    std.json.encode(EntityQueryResult { entities: ids.clone(), entity_u64s: raw_ids })
+}
+
+/// `value` is free-form in the method table, so its fields are checked here, against the component.
+priv fn check_component_fields(engine: Engine, component: str, value: std.json.Value) fails { jsonrpc.RpcError } {
+    let .Some(api) = engine.api else {
+        return
+    }
+    if api.types.get_view("ComponentSet") is .Some(.Object { fields }) {
+        for f in fields {
+            if f.name == component {
+                if check_api_value(f.kind, value, api.types, "value") is .Some(problem) {
+                    problem.method = "world.set_component"
+                    fail jsonrpc.RpcError.with_data(-32602i32, problem.sentence(), problem)
+                }
+            }
+        }
+    }
+}

@@ -17,10 +17,18 @@ pub enum BuildProfile {
     Release
 }
 
+/// Most bytes in `BuildRequest.app_name`, `.entry` and `.scene_name`.
+pub const BUILD_MAX_APP_NAME_BYTES: u64 = 64
+pub const BUILD_MAX_ENTRY_BYTES: u64 = 256
+pub const BUILD_MAX_SCENE_NAME_BYTES: u64 = 256
+
 /// Cross-platform build and asset packaging request.
 @derive(Eq, std.Json)
 pub struct BuildRequest {
+    /// Names the output file: letters, digits, `.`, `_` and `-`, starting with a
+    /// letter or digit.
     pub app_name: str = ""
+    /// Dotted name of the main function, such as `cabal_cli.main`; not a file.
     pub entry: str = ""
     pub target: BuildTarget = BuildTarget.MacosArm64
     pub profile: BuildProfile = BuildProfile.Release
@@ -29,17 +37,23 @@ pub struct BuildRequest {
     pub bundle_json: str = "{}"
 }
 
-/// Reproducible cross-platform build command and LZ4-compressed bundle plan.
+/// Build command and figures of the asset bundle.
 @derive(Eq, std.Json)
 pub struct BuildPackagePlan {
     pub target_triple: str = ""
+    /// The command as one line, for people. Its parts need no quoting.
     pub blood_command: str = ""
+    /// The command as separate arguments. Start the process with these.
+    pub argv: Vec<str> = []
     pub output_artifact: str = ""
     pub raw_bundle_bytes: u64 = 0
     pub compressed_bundle_bytes: u64 = 0
+    /// BLAKE3 of the bundle. The same request always gives the same bundle.
     pub bundle_hash: str = ""
     pub asset_count: u64 = 0
-    pub reproducible: bool = true
+    /// Whether two builds of the executable were compared and found equal. A plan
+    /// builds nothing, so it says `false`: not known.
+    pub reproducible: bool = false
 }
 
 /// Maps a `BuildTarget` to its exact Blood LLVM/WASM target triple.
@@ -100,43 +114,104 @@ priv fn build_canonical_bundle(
     unique_assets: Vec<str>,
 ) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"app\":\"")
-    b.push_str(req.app_name)
-    b.push_str("\",\"entry\":\"")
-    b.push_str(req.entry)
-    b.push_str("\",\"target\":\"")
+    b.push_str("{\"app\":")
+    b.push_str(std.json.encode(req.app_name))
+    b.push_str(",\"entry\":")
+    b.push_str(std.json.encode(req.entry))
+    b.push_str(",\"target\":\"")
     b.push_str(triple)
     b.push_str("\",\"profile\":\"")
     b.push_str(prof)
-    b.push_str("\",\"scene\":\"")
-    b.push_str(req.scene_name)
-    b.push_str("\",\"assets\":[")
-    for i in 0..unique_assets.len() {
-        if i > 0 {
-            b.push_byte(',')
-        }
-        b.push_byte('"')
-        b.push_str(unique_assets[i])
-        b.push_byte('"')
-    }
-    b.push_str("],\"bundle\":")
+    b.push_str("\",\"scene\":")
+    b.push_str(std.json.encode(req.scene_name))
+    b.push_str(",\"assets\":")
+    b.push_str(std.json.encode(unique_assets))
+    b.push_str(",\"bundle\":")
     b.push_str(req.bundle_json)
     b.push_byte('}')
     b
 }
 
-/// Validates a cross-platform build request, generates the exact `blood build` invocation
-/// and target artifact path, compresses the canonical scene/asset bundle with LZ4,
-/// and computes a deterministic BLAKE3 `bundle_hash`.
+priv fn is_ascii_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Letters, digits, `.`, `_`, `-`. No shell gives these a meaning, and a name that
+/// starts with a letter or digit is neither an option nor a parent folder.
+priv fn is_safe_app_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.is_empty() || bytes.len() > BUILD_MAX_APP_NAME_BYTES {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let plain = is_ascii_letter(c) || is_ascii_digit(c)
+        if !plain && (i == 0 || !(c == '.' || c == '_' || c == '-')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Two or more identifiers joined by dots.
+priv fn is_dotted_entry(entry: str) -> bool {
+    let bytes = std.bytes.of_str(entry)
+    if bytes.len() > BUILD_MAX_ENTRY_BYTES {
+        return false
+    }
+    let segments: u64 = 1
+    let at_start = true
+    for c in bytes {
+        if c == '.' {
+            if at_start {
+                return false
+            }
+            segments += 1
+            at_start = true
+        } else {
+            if !(is_ascii_letter(c) || c == '_' || (is_ascii_digit(c) && !at_start)) {
+                return false
+            }
+            at_start = false
+        }
+    }
+    !at_start && segments >= 2
+}
+
+/// Exactly one well-formed JSON value.
+priv fn is_one_json_value(text: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    match (try c.next_doc()) {
+        .Ok(first) => first is .Some(_) && (try c.next_doc()) is .Ok(.None),
+        .Err(_) => false,
+    }
+}
+
+/// Checks a build request and returns the `blood build` command, the output path
+/// and the size and hash of the bundle of scene and assets. Nothing is built.
+///
+/// Fails with `InvalidBuildRequest` if a name could mean something else to a shell
+/// or a file system, or if `bundle_json` is not JSON.
 pub fn plan_and_pack_build(req: BuildRequest) -> BuildPackagePlan fails { NetError } {
-    if req.app_name.trim().is_empty() {
-        fail NetError.InvalidBuildRequest { detail: "app_name must not be empty" }
+    if !is_safe_app_name(req.app_name) {
+        fail NetError.InvalidBuildRequest {
+            detail: "app_name must be 1 to 64 letters, digits, '.', '_' or '-', and start with a letter or digit",
+        }
     }
-    if req.entry.trim().is_empty() {
-        fail NetError.InvalidBuildRequest { detail: "entry must not be empty" }
+    if !is_dotted_entry(req.entry) {
+        fail NetError.InvalidBuildRequest {
+            detail: "entry must be the dotted name of a function such as cabal_cli.main, not a file",
+        }
     }
-    if req.scene_name.trim().is_empty() {
-        fail NetError.InvalidBuildRequest { detail: "scene_name must not be empty" }
+    if req.scene_name.trim().is_empty() || req.scene_name.len() > BUILD_MAX_SCENE_NAME_BYTES {
+        fail NetError.InvalidBuildRequest { detail: "scene_name must have 1 to 256 bytes" }
+    }
+    if !is_one_json_value(req.bundle_json) {
+        fail NetError.InvalidBuildRequest { detail: "bundle_json must be one JSON value" }
     }
 
     let triple = target_triple(req.target)
@@ -144,7 +219,17 @@ pub fn plan_and_pack_build(req: BuildRequest) -> BuildPackagePlan fails { NetErr
     let flag = profile_flag(req.profile)
     let ext = artifact_extension(req.target)
     let output_artifact = "dist/${triple}/${prof}/${req.app_name}${ext}"
-    let blood_command = "blood build ${req.entry} --target ${triple} ${flag} -o ${output_artifact}"
+    let argv: Vec<str> = [
+        "blood",
+        "build",
+        req.entry.clone(),
+        "--target",
+        triple.clone(),
+        flag,
+        "-o",
+        output_artifact.clone(),
+    ]
+    let blood_command = std.text.join(argv, " ")
 
     let unique_assets = sorted_unique_assets(req.asset_ids)
     let canonical = build_canonical_bundle(req, triple, prof, unique_assets)
@@ -163,11 +248,12 @@ pub fn plan_and_pack_build(req: BuildRequest) -> BuildPackagePlan fails { NetErr
     BuildPackagePlan {
         target_triple: triple,
         blood_command,
+        argv,
         output_artifact,
         raw_bundle_bytes,
         compressed_bundle_bytes,
         bundle_hash,
         asset_count: unique_assets.len(),
-        reproducible: true,
+        reproducible: false,
     }
 }

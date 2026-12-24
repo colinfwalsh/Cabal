@@ -1,0 +1,337 @@
+namespace cabal_net
+
+// Runs a rollback session. Closures cannot be stored, and a world cannot be lent to
+// three of them at once, so the driver is a state machine: `next_sim_step` says
+// what to do next and the caller does it with its own world.
+//
+//     save_checkpoint(mut sess, start_tick, hash, world_json)?
+//     // every frame:
+//     for packet in arrived { apply_input_packet(mut sess, packet)? }
+//     let sent = try submit_local_input(mut sess, tick, input)   // AheadOfPeers: retry later
+//     loop {
+//         match next_sim_step(mut sess)? {
+//             .Restore { state_json, .. } => { /* load the world */ }
+//             .Simulate { tick, inputs, .. } => {
+//                 /* step the world with `inputs`, then */
+//                 save_checkpoint(mut sess, tick, hash, world_json)?
+//             }
+//             .Idle => break
+//         }
+//     }
+//     for peer in others { send(build_input_packet(sess, peer)?) }
+
+/// Most inputs in one `InputPacket`.
+pub const ROLLBACK_MAX_PACKET_INPUTS: u64 = 1024
+
+/// What the owner of the world has to do next.
+@derive(Eq, std.Json)
+pub enum SimStep {
+    /// Replace the world with the state after `tick`.
+    Restore { tick: u64, state_hash: str, state_json: str }
+    /// Advance the world by one tick with these inputs, sorted by peer, then call
+    /// `save_checkpoint` for `tick`. `replay` marks ticks that were simulated before.
+    Simulate { tick: u64, inputs: Vec<InputFrame>, replay: bool }
+    /// The world is up to date.
+    Idle
+}
+
+/// Records the local input for the next tick. Fails with `AheadOfPeers`, and
+/// changes nothing, if the peers are so late that their inputs could not be
+/// applied any more; try again after more packets came in.
+pub fn submit_local_input(
+    mut sess: RollbackSession,
+    tick: u64,
+    input_json: str,
+) fails { RollbackError } {
+    if sess.max_rollback_window < 2 {
+        fail RollbackError.WindowTooSmall { window: sess.max_rollback_window }
+    }
+    let bytes = input_json.len()
+    if bytes > ROLLBACK_MAX_INPUT_BYTES {
+        fail RollbackError.InputTooLarge {
+            peer_id: sess.local_peer_id,
+            bytes,
+            max: ROLLBACK_MAX_INPUT_BYTES,
+        }
+    }
+    if sess.first_tick is .Some(first) {
+        let expected = saturating_add_u64(sess.current_tick, 1)
+        if tick != expected || tick == std.u64.MAX {
+            fail RollbackError.LocalTickOutOfOrder { tick, expected }
+        }
+        let settled = settled_through(sess, first)
+        // Tick `settled + 1` can still change, so the state after `settled` must stay.
+        if tick - settled >= sess.max_rollback_window {
+            fail RollbackError.AheadOfPeers {
+                tick,
+                confirmed_tick: settled,
+                missing_peers: peers_without_input(sess, settled + 1),
+            }
+        }
+    } else {
+        if tick == 0 || tick == std.u64.MAX {
+            fail RollbackError.LocalTickOutOfOrder { tick, expected: 1 }
+        }
+        if !has_checkpoint(sess, tick - 1) {
+            fail RollbackError.MissingCheckpoint { tick: tick - 1 }
+        }
+        sess.first_tick = .Some(tick)
+        sess.sim_tick = .Some(tick)
+    }
+    upsert_input_frame(mut sess, InputFrame {
+        tick,
+        peer_id: sess.local_peer_id,
+        input_json: input_json.clone(),
+        predicted: false,
+    })
+    sess.current_tick = tick
+    advance_confirmed_tick(mut sess)
+    prune_input_history(mut sess)
+}
+
+/// Tick up to which no input can change any more, given the first tick.
+priv fn settled_through(sess: RollbackSession, first: u64) -> u64 {
+    if sess.has_confirmed_tick {
+        sess.confirmed_tick
+    } else if first > 0 {
+        first - 1
+    } else {
+        0
+    }
+}
+
+priv fn peers_without_input(sess: RollbackSession, tick: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..sess.peer_ids.len() {
+        if !has_authoritative_input(sess, sess.peer_ids[i], tick) {
+            out.push(sess.peer_ids[i])
+        }
+    }
+    out
+}
+
+priv fn has_checkpoint(sess: RollbackSession, tick: u64) -> bool {
+    for i in 0..sess.checkpoints.len() {
+        if sess.checkpoints[i].tick == tick {
+            return true
+        }
+    }
+    false
+}
+
+/// Next step on the way to a world that has seen every known input: back to the
+/// last correct checkpoint if an input came late, then forward to the present.
+pub fn next_sim_step(mut sess: RollbackSession) -> SimStep fails { RollbackError } {
+    let .Some(next) = sess.sim_tick else { return SimStep.Idle }
+    if sess.rollback_from is .Some(from) {
+        if from < next {
+            let step = restore_step(sess, from - 1)?
+            sess.checkpoints.retain { c => c.tick < from }
+            sess.rollback_from = .None
+            sess.sim_tick = .Some(from)
+            return step
+        }
+        // That tick has not been simulated yet, so there is nothing to undo.
+        sess.rollback_from = .None
+    }
+    if next > sess.current_tick {
+        return SimStep.Idle
+    }
+    if !has_checkpoint(sess, next - 1) {
+        fail RollbackError.MissingCheckpoint { tick: next - 1 }
+    }
+    let inputs: Vec<InputFrame> = []
+    for i in 0..sess.peer_ids.len() {
+        let frame = predict_input(sess, sess.peer_ids[i], next)
+        if frame.predicted {
+            upsert_input_frame(mut sess, frame.clone())
+        }
+        inputs.push(move frame)
+    }
+    let replay = next <= sess.newest_sim_tick
+    if !replay {
+        sess.newest_sim_tick = next
+    }
+    sess.sim_tick = .Some(next + 1)
+    SimStep.Simulate { tick: next, inputs, replay }
+}
+
+priv fn restore_step(sess: RollbackSession, tick: u64) -> SimStep fails { RollbackError } {
+    for i in 0..sess.checkpoints.len() {
+        if sess.checkpoints[i].tick == tick {
+            let state_json = try {
+                decompress_snapshot(sess.checkpoints[i])?
+            } catch {
+                e => fail RollbackError.CheckpointUnreadable { tick, error: e }
+            }
+            return SimStep.Restore { tick, state_hash: sess.checkpoints[i].state_hash.clone(), state_json }
+        }
+    }
+    fail RollbackError.MissingCheckpoint { tick }
+}
+
+/// Everything one peer has to tell another: its inputs since the last one that was
+/// acknowledged, so that a lost packet is made up for by the next, what it has
+/// received itself, and the hash of its newest settled state.
+@derive(Eq, std.Json)
+pub struct InputPacket {
+    pub from_peer: u32 = 0
+    pub to_peer: u32 = 0
+    /// Tick of `inputs[0]`; the others follow without gaps.
+    pub first_tick: u64 = 0
+    pub inputs: Vec<str> = []
+    /// `from_peer` has all inputs of `to_peer` up to this tick; 0 if none.
+    pub ack_tick: u64 = 0
+    /// Tick of `state_hash`; 0 if there is none.
+    pub state_tick: u64 = 0
+    pub state_hash: str = ""
+}
+
+/// Two peers reached different states from the same inputs.
+@derive(Eq, Show, std.Json)
+pub struct DesyncReport {
+    pub peer_id: u32
+    pub tick: u64
+    pub local_hash: str
+    pub remote_hash: str
+}
+
+@derive(Eq, std.Json)
+pub struct InputPacketReceipt {
+    pub plan: RollbackPlan
+    pub desync: Option<DesyncReport> = .None
+}
+
+priv fn acked_by(sess: RollbackSession, peer_id: u32) -> u64 {
+    for a in sess.peer_acks {
+        if a.peer_id == peer_id {
+            return a.tick
+        }
+    }
+    0
+}
+
+/// Newest tick up to which every input of `peer_id` has arrived.
+priv fn received_through(sess: RollbackSession, peer_id: u32) -> u64 {
+    let .Some(first) = sess.first_tick else { return 0 }
+    let t = settled_through(sess, first)
+    while t < std.u64.MAX && has_authoritative_input(sess, peer_id, t + 1) {
+        t += 1
+    }
+    if t < first { 0 } else { t }
+}
+
+/// Newest checkpoint that no input can change any more.
+priv fn settled_checkpoint(sess: RollbackSession) -> Option<u64> {
+    let .Some(next) = sess.sim_tick else { return .None }
+    if !sess.has_confirmed_tick {
+        return .None
+    }
+    let found: Option<u64> = .None
+    for i in 0..sess.checkpoints.len() {
+        let t = sess.checkpoints[i].tick
+        // Checkpoints from `next` on, or behind a pending rollback, are outdated.
+        let current = t < next && (match sess.rollback_from {
+            .Some(from) => t < from,
+            .None => true,
+        })
+        if current && t <= sess.confirmed_tick {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// The packet to send to `to_peer` this frame.
+pub fn build_input_packet(sess: RollbackSession, to_peer: u32) -> InputPacket fails { RollbackError } {
+    if to_peer == sess.local_peer_id || !sess.peer_ids.contains(to_peer) {
+        fail RollbackError.UnknownPeer { peer_id: to_peer }
+    }
+    let packet = InputPacket { from_peer: sess.local_peer_id, to_peer, ack_tick: received_through(sess, to_peer) }
+    if settled_checkpoint(sess) is .Some(i) {
+        packet.state_tick = sess.checkpoints[i].tick
+        packet.state_hash = sess.checkpoints[i].state_hash.clone()
+    }
+    let .Some(first) = sess.first_tick else { return packet }
+    let acked = acked_by(sess, to_peer)
+    let start = if acked >= first { acked + 1 } else { first }
+    packet.first_tick = start
+    let t = start
+    while t <= sess.current_tick && packet.inputs.len() < ROLLBACK_MAX_PACKET_INPUTS {
+        let .Some(idx) = find_input_index(sess, sess.local_peer_id, t) else { break }
+        packet.inputs.push(sess.input_history[idx].input_json.clone())
+        t += 1
+    }
+    packet
+}
+
+/// Takes in a packet from another peer, in any order and any number of times.
+/// Call `next_sim_step` afterwards. `desync` is set if both peers have settled the
+/// same tick with different states; the inputs count all the same. If an input is
+/// refused, the ones before it in the packet still count.
+pub fn apply_input_packet(
+    mut sess: RollbackSession,
+    packet: InputPacket,
+) -> InputPacketReceipt fails { RollbackError } {
+    let peer_id = packet.from_peer
+    if packet.to_peer != sess.local_peer_id {
+        fail RollbackError.WrongRecipient { expected: sess.local_peer_id, actual: packet.to_peer }
+    }
+    if peer_id == sess.local_peer_id || !sess.peer_ids.contains(peer_id) {
+        fail RollbackError.UnknownPeer { peer_id }
+    }
+    if packet.inputs.len() > ROLLBACK_MAX_PACKET_INPUTS {
+        fail RollbackError.InvalidPacket { detail: "too many inputs" }
+    }
+    if packet.first_tick > std.u64.MAX - ROLLBACK_MAX_PACKET_INPUTS {
+        fail RollbackError.InvalidPacket { detail: "first_tick is out of range" }
+    }
+    if packet.ack_tick > sess.current_tick {
+        fail RollbackError.InvalidPacket { detail: "ack_tick is ahead of the local peer" }
+    }
+
+    let earliest: Option<u64> = .None
+    for i in 0..packet.inputs.len() {
+        let plan = submit_remote_input(mut sess, peer_id, packet.first_tick + i, packet.inputs[i])?
+        if plan.needed && (earliest is .None || earliest > .Some(plan.rollback_to_tick)) {
+            earliest = .Some(plan.rollback_to_tick)
+        }
+    }
+    note_ack(mut sess, peer_id, packet.ack_tick)
+
+    let desync: Option<DesyncReport> = .None
+    if packet.state_tick > 0 && settled_checkpoint(sess) is .Some(newest) {
+        for i in 0..=newest {
+            if check_desync(
+                sess.checkpoints[i].tick,
+                sess.checkpoints[i].state_hash,
+                packet.state_tick,
+                packet.state_hash,
+            ) {
+                desync = .Some(DesyncReport {
+                    peer_id,
+                    tick: packet.state_tick,
+                    local_hash: sess.checkpoints[i].state_hash.clone(),
+                    remote_hash: packet.state_hash.clone(),
+                })
+            }
+        }
+    }
+    let plan = match earliest {
+        .Some(start) => rollback_plan(sess, start),
+        .None => RollbackPlan {},
+    }
+    InputPacketReceipt { plan, desync }
+}
+
+priv fn note_ack(mut sess: RollbackSession, peer_id: u32, tick: u64) {
+    for i in 0..sess.peer_acks.len() {
+        if sess.peer_acks[i].peer_id == peer_id {
+            if tick > sess.peer_acks[i].tick {
+                sess.peer_acks[i].tick = tick
+            }
+            return
+        }
+    }
+    sess.peer_acks.push(PeerAck { peer_id, tick })
+}

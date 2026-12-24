@@ -1,0 +1,408 @@
+namespace cabal_runtime
+
+// The `sim.*`, `logic.*` and `physics.*` methods: running the game, asking what happened, giving it
+// input and rules, and probing its bodies.
+
+pub const EXPECT_MAX_CHECKS: u64 = 64
+pub const EXPECT_MAX_INPUTS: u64 = 4096
+
+@derive(Eq, std.Json)
+struct TimedInput {
+    /// Ticks after the start of the run; 0 is held during its first tick.
+    pub tick: u64
+    pub name: str
+    pub value: f64
+}
+
+@derive(Eq, std.Json)
+struct ExpectParams {
+    pub checks: Vec<GameCheck>
+    pub within_ticks: u64 = 600
+    pub mode: str = "eventually"
+    pub rewind: bool = false
+    pub inputs: Vec<TimedInput> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExpectAnswer {
+    pub check: str
+    pub passed: bool
+    /// The tick on which it first held, or for `always` the tick on which it first failed.
+    pub decided_tick: Option<u64> = .None
+    /// What was found when it was decided, or at the end.
+    pub actual: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExpectResult {
+    pub ok: bool
+    pub mode: str
+    pub start_tick: u64
+    pub end_tick: u64
+    pub ticks_run: u64
+    pub checks: Vec<ExpectAnswer>
+    /// Problems the game logged during the run.
+    pub problems: Vec<str>
+    pub rewound: bool
+    pub world_hash: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EventsResult {
+    pub events: Vec<GameEvent>
+    /// Pass this as `after_seq` to continue.
+    pub next_after_seq: u64
+    pub more: bool
+    /// Events after `after_seq` that are no longer kept.
+    pub dropped: u64
+}
+
+@derive(Eq, std.Json)
+struct EventsParams {
+    pub after_seq: u64 = 0
+    pub kinds: Vec<str> = []
+    pub limit: u64 = 100
+}
+
+@derive(Eq, std.Json)
+struct PushParams {
+    pub entity_id: u64
+    pub impulse: cabal_physics.Vec3f
+    pub at: Option<cabal_physics.Vec3f> = .None
+    pub agent: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+struct CastParams {
+    pub origin: cabal_physics.Vec3f
+    pub dir: cabal_physics.Vec3f
+    pub radius: f64 = 0.0
+    pub max_dist: f64 = 100.0
+    pub mask: u32 = 4294967295
+    pub include_triggers: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+struct GravityParams {
+    pub gravity: cabal_physics.Vec3f
+}
+
+@derive(Eq, std.Json)
+struct RuleParams {
+    pub rule: GameRule
+}
+
+@derive(Eq, std.Json)
+pub struct RuleListResult {
+    pub count: u64
+    pub rules: Vec<GameRule>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuleAckResult {
+    pub ok: bool
+    pub id: str
+    pub rule_count: u64
+}
+
+/// Takes `ticks` out of what this request may still run.
+fn spend_ticks(mut engine: Engine, ticks: u64) fails { jsonrpc.RpcError } {
+    if ticks > engine.tick_budget {
+        fail limit_exceeded("ticks in one request", MAX_TICKS_PER_REQUEST)
+    }
+    engine.tick_budget -= ticks
+}
+
+fn set_input(mut engine: Engine, name: str, value: f64) fails { jsonrpc.RpcError } {
+    if !engine.game.inputs.contains(name) && engine.game.inputs.len() >= GAME_MAX_INPUTS {
+        fail limit_exceeded("inputs", GAME_MAX_INPUTS)
+    }
+    let _ = engine.game.inputs.insert(name.clone(), value)
+    let tick = engine.world.tick
+    engine.game.note(tick, "input", .None, .None, "${name} = ${value}")
+}
+
+/// `near self` in the words of the check, for reading a result without the request at hand.
+priv fn check_name(c: GameCheck) -> str {
+    let subject = match c.check {
+        "input" => c.name.clone(),
+        "event" => c.topic.clone(),
+        "tick" => "",
+        "data" => "${c.of} ${c.key}",
+        "board" => "${c.of} ${c.key}",
+        "touching" => "${c.of} ${c.to}",
+        "near" => "${c.of} ${c.to}",
+        "position" => "${c.of} ${c.axis}",
+        _ => c.of.clone(),
+    }
+    let wanted = match c.value {
+        .Some(v) => " ${c.op} ${v.encode()}",
+        .None => "",
+    }
+    let not = if c.negate { "not " } else { "" }
+    "${not}${c.check} ${subject}${wanted}"
+}
+
+priv fn expect_problem(p: ExpectParams) -> Option<str> {
+    if p.checks.is_empty() {
+        return .Some("checks is empty, so there is nothing to wait for")
+    }
+    for i in 0u64..p.checks.len() {
+        let c = p.checks[i].clone()
+        let about = "checks[${i}]"
+        if check_problem(c) is .Some(problem) {
+            return .Some("${about}: ${problem}")
+        }
+        let uses_self = c.check != "input" && c.check != "event" && c.check != "tick" && (c.of == "self" || c.of == "other")
+        if uses_self || c.to == "self" || c.to == "other" {
+            return .Some("${about}: self and other only mean something in rules; use id:N, name:X or tag:X")
+        }
+    }
+    .None
+}
+
+/// Runs the game until the checks are decided, looking after every tick.
+priv fn run_expect(mut engine: Engine, p: ExpectParams) -> ExpectResult fails { jsonrpc.RpcError } {
+    let start_tick = engine.world.tick
+    let since = engine.game.next_seq
+    let answers: Vec<ExpectAnswer> = []
+    for c in p.checks {
+        answers.push(ExpectAnswer { check: check_name(c), passed: false })
+    }
+    let always = p.mode == "always"
+    let ran: u64 = 0
+    let ok = false
+    loop {
+        let holding: u64 = 0
+        let passed: u64 = 0
+        for i in 0u64..p.checks.len() {
+            if p.mode == "eventually" && answers[i].passed {
+                passed += 1
+                continue
+            }
+            let answer = evaluate_check(engine, p.checks[i], .None, .None, since)
+            answers[i].actual = answer.actual
+            answers[i].passed = answer.holds
+            if answer.holds {
+                holding += 1
+                passed += 1
+            }
+            if answer.holds != always {
+                if answers[i].decided_tick is .None {
+                    answers[i].decided_tick = .Some(engine.world.tick)
+                }
+            }
+        }
+        if always && holding < p.checks.len() {
+            break
+        }
+        if !always && passed == p.checks.len() {
+            ok = true
+            break
+        }
+        if ran >= p.within_ticks {
+            ok = always
+            break
+        }
+        for t in p.inputs {
+            if t.tick == ran {
+                set_input(mut engine, t.name, t.value)?
+            }
+        }
+        let _ = step_simulation(mut engine, 1)
+        ran += 1
+    }
+    let problems: Vec<str> = []
+    for e in engine.game.log {
+        if e.seq >= since && e.kind == "problem" && problems.len() < 20 {
+            problems.push(e.text.clone())
+        }
+    }
+    ExpectResult {
+        ok
+        mode: p.mode.clone()
+        start_tick
+        end_tick: engine.world.tick
+        ticks_run: ran
+        checks: answers
+        problems
+        rewound: p.rewind
+        world_hash: cabal_core.snapshot_hash(engine.world)
+    }
+}
+
+priv fn expect(mut engine: Engine, p: ExpectParams) -> ExpectResult fails { jsonrpc.RpcError } {
+    if p.checks.len() > EXPECT_MAX_CHECKS {
+        fail limit_exceeded("checks", EXPECT_MAX_CHECKS)
+    }
+    if p.inputs.len() > EXPECT_MAX_INPUTS {
+        fail limit_exceeded("timed inputs", EXPECT_MAX_INPUTS)
+    }
+    if expect_problem(p) is .Some(problem) {
+        fail jsonrpc.RpcError.invalid_params(problem)
+    }
+    spend_ticks(mut engine, p.within_ticks)?
+    if !p.rewind {
+        return run_expect(mut engine, p)?
+    }
+    let before = capture_state(engine)
+    let outcome = try run_expect(mut engine, p)
+    let _ = restore_state(mut engine, move before)
+    match move outcome {
+        .Ok(result) => result,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn list_events(engine: Engine, p: EventsParams) -> EventsResult fails { jsonrpc.RpcError } {
+    let newest = engine.game.next_seq - 1
+    if p.after_seq > newest {
+        fail jsonrpc.RpcError.invalid_params("after_seq ${p.after_seq} is ahead of the newest event, $newest: a game was loaded, cleared or rolled back since. Ask again with 0 or $newest")
+    }
+    let found: Vec<GameEvent> = []
+    let last = p.after_seq
+    let more = false
+    let oldest = if engine.game.log.is_empty() { engine.game.next_seq } else { engine.game.log[0].seq }
+    for e in engine.game.log {
+        if e.seq <= p.after_seq {
+            continue
+        }
+        if !p.kinds.is_empty() && !(p.kinds.any { k => k == e.kind }) {
+            continue
+        }
+        if found.len() >= p.limit {
+            more = true
+            break
+        }
+        last = e.seq
+        found.push(e.clone())
+    }
+    if !more {
+        last = newest
+    }
+    EventsResult {
+        events: found
+        next_after_seq: last
+        more
+        dropped: if p.after_seq + 1 < oldest { oldest - 1 - p.after_seq } else { 0 }
+    }
+}
+
+fn dispatch_sim(mut engine: Engine, method: str, given: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let params: Option<str> = .Some(given.encode())
+    match method {
+        "sim.step" => {
+            let p = decode_req_params<SimStepParams>(params)?
+            spend_ticks(mut engine, p.ticks)?
+            std.json.encode(step_simulation(mut engine, p.ticks))
+        },
+        "sim.expect" => {
+            let p = decode_req_params<ExpectParams>(params)?
+            std.json.encode(expect(mut engine, p)?)
+        },
+        "sim.events" => std.json.encode(list_events(engine, decode_req_params<EventsParams>(params)?)?),
+        "sim.set_input" => {
+            let p = decode_req_params<TimedInputNow>(params)?
+            set_input(mut engine, p.name, p.value)?
+            std.json.encode(engine.game.inputs)
+        },
+        "sim.start_recording" => {
+            start_recording(mut engine)?
+            std.json.encode(scene_state(engine, "recording"))
+        },
+        "sim.stop_recording" => std.json.encode(stop_recording(mut engine)?),
+        "sim.replay" => {
+            let .Some(document) = given.get_view("recording") else {
+                fail jsonrpc.RpcError.invalid_params("recording is required")
+            }
+            let keep = match given.get_view("keep") {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+            std.json.encode(replay(mut engine, document, keep)?)
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}
+
+@derive(Eq, std.Json)
+struct TimedInputNow {
+    pub name: str
+    pub value: f64
+}
+
+fn dispatch_logic(mut engine: Engine, method: str, given: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    match method {
+        "logic.add_rule" => {
+            let p = decode_req_params<RuleParams>(.Some(given.encode()))?
+            if rule_problem(p.rule) is .Some(problem) {
+                fail jsonrpc.RpcError.invalid_params(problem)
+            }
+            let id = p.rule.id.clone()
+            put_rule(mut engine, move p.rule)?
+            std.json.encode(RuleAckResult { ok: true, id, rule_count: engine.game.rules.len() })
+        },
+        "logic.remove_rule" => {
+            let id = given_str(given, "id") ?? ""
+            let count = engine.game.rules.len()
+            engine.game.rules.retain { r => r.id != id }
+            let prefix = "${id}/"
+            engine.game.fired.retain { key, _ => key != id && !key.starts_with(prefix) }
+            std.json.encode(RuleAckResult { ok: engine.game.rules.len() < count, id, rule_count: engine.game.rules.len() })
+        },
+        "logic.list_rules" => std.json.encode(RuleListResult {
+            count: engine.game.rules.len()
+            rules: engine.game.rules.clone()
+        }),
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}
+
+priv fn push_body(mut engine: Engine, p: PushParams) -> ApplyImpulseResult fails { jsonrpc.RpcError } {
+    let id = living_entity(engine, p.entity_id)?
+    authorize_entity_write(mut engine, p.agent, EntityWrite { entity_id: id, subsystem: "physics" })?
+    sync_ecs_to_physics(mut engine)
+    let applied = match p.at {
+        .Some(at) => engine.physics.apply_impulse_at(p.entity_id, p.impulse, at),
+        .None => engine.physics.apply_impulse(p.entity_id, p.impulse),
+    }
+    sync_physics_to_ecs(mut engine)
+    ApplyImpulseResult {
+        applied
+        entity_u64: p.entity_id
+        velocity: match engine.physics.get_body(p.entity_id) {
+            .Some(body) => .Some(body.velocity),
+            .None => .None,
+        }
+    }
+}
+
+fn dispatch_physics(mut engine: Engine, method: str, given: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let params: Option<str> = .Some(given.encode())
+    match method {
+        "physics.apply_impulse" => {
+            let p = decode_req_params<PushParams>(params)?
+            std.json.encode(push_body(mut engine, p)?)
+        },
+        "physics.raycast" | "physics.spherecast" => {
+            let p = decode_req_params<CastParams>(params)?
+            sync_ecs_to_physics(mut engine)
+            let filter = cabal_physics.QueryFilter { mask: p.mask, include_triggers: p.include_triggers }
+            let hit = engine.physics.spherecast_filtered(p.origin, p.dir, p.radius, p.max_dist, filter)
+            std.json.encode(RaycastResult { hit })
+        },
+        "physics.overlap_sphere" => {
+            let p = decode_req_params<OverlapSphereParams>(params)?
+            sync_ecs_to_physics(mut engine)
+            std.json.encode(OverlapSphereResult { entity_ids: engine.physics.overlap_sphere(p.center, p.radius) })
+        },
+        "physics.set_gravity" => {
+            let p = decode_req_params<GravityParams>(params)?
+            if !engine.physics.set_gravity(p.gravity) {
+                fail jsonrpc.RpcError.invalid_params("gravity must be finite")
+            }
+            std.json.encode(p)
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}

@@ -15,6 +15,8 @@ pub struct EntitySnapshot {
     pub audio_source: Option<AudioSourceComp> = .None
     pub animator: Option<AnimatorComp> = .None
     pub agent_note: Option<AgentNoteComp> = .None
+    pub joint: Option<JointComp> = .None
+    pub data: Option<Map<str, std.json.Value>> = .None
 }
 
 /// Hierarchical prefab template supporting nested children.
@@ -31,6 +33,11 @@ pub struct WorldSnapshot {
     pub tick: u64 = 0
     pub entities: Vec<EntitySnapshot> = []
     pub prefabs: Vec<Prefab> = []
+    /// Generation of every slot, including dead ones. Restoring these keeps handles that were
+    /// already stale from matching an entity spawned later. Empty in files written by hand.
+    pub slot_generations: Vec<u32> = []
+    /// Dead slots in reuse order, so that spawns after a restore produce the same IDs.
+    pub free_slots: Vec<u32> = []
 }
 
 /// Component-level diff entry for a single surviving entity.
@@ -77,7 +84,7 @@ priv fn apply_snapshot_components(
     override_pos: Option<Vec3Data>,
 ) fails { CoreError } {
     let base_t: TransformComp = match snap.transform {
-        .Some(t) => t.clone(),
+        .Some(t) => t,
         .None => TransformComp.identity(),
     }
     let final_t: TransformComp = match override_pos {
@@ -99,7 +106,7 @@ priv fn apply_snapshot_components(
         set_light(mut w, id, lt)?
     }
     if snap.rigid_body is .Some(rb) {
-        set_rigid_body(mut w, id, rb.clone())?
+        set_rigid_body(mut w, id, rb)?
     }
     if snap.collider is .Some(col) {
         set_collider(mut w, id, col)?
@@ -113,12 +120,19 @@ priv fn apply_snapshot_components(
     if snap.agent_note is .Some(note) {
         set_agent_note(mut w, id, note.clone())?
     }
+    if snap.data is .Some(fields) {
+        w.custom_data.insert(id, fields.clone())
+    }
 }
 
+/// `made` maps each template ID to the entity spawned for it, and `jointed` collects the entities
+/// whose joints still refer to template IDs.
 priv fn instantiate_prefab_tree(
     mut w: World,
     prefab: Prefab,
     override_pos: Option<Vec3Data>,
+    mut made: Map<EntityId, EntityId>,
+    mut jointed: Vec<(EntityId, JointComp)>,
 ) -> EntityId fails { CoreError } {
     let spawn_name: str = match prefab.root_components.name {
         .Some(nc) => nc.name,
@@ -126,9 +140,16 @@ priv fn instantiate_prefab_tree(
     }
     let root_id: EntityId = spawn(mut w, spawn_name)
     apply_snapshot_components(mut w, root_id, prefab.root_components, override_pos)?
+    if !made.contains(prefab.root_components.id) {
+        made.insert(prefab.root_components.id, root_id)
+    }
+    if prefab.root_components.joint is .Some(joint) {
+        jointed.push((root_id, joint))
+    }
 
     for i in 0..prefab.children.len() {
-        let child_id: EntityId = instantiate_prefab_tree(mut w, prefab.children[i].clone(), .None)?
+        let child_id: EntityId =
+            instantiate_prefab_tree(mut w, prefab.children[i].clone(), .None, mut made, mut jointed)?
         set_parent(mut w, child_id, .Some(root_id))?
     }
     root_id
@@ -139,7 +160,44 @@ pub fn instantiate_prefab(mut w: World, prefab_name: str, position: Vec3Data) ->
     let .Some(prefab) = w.prefabs.lookup(prefab_name) else {
         fail CoreError.PrefabNotFound { name: prefab_name.clone() }
     }
-    instantiate_prefab_tree(mut w, prefab, .Some(position))?
+    let made: Map<EntityId, EntityId> = Map.new()
+    let jointed: Vec<(EntityId, JointComp)> = []
+    let root_id: EntityId =
+        instantiate_prefab_tree(mut w, prefab, .Some(position), mut made, mut jointed)?
+    for i in 0..jointed.len() {
+        let (owner, template) = jointed[i]
+        let body_b: Option<EntityId> = match template.body_b {
+            .Some(b) => .Some(made.lookup(b) ?? b),
+            .None => .None,
+        }
+        let joint = JointComp { body_a: made.lookup(template.body_a) ?? template.body_a, body_b, ..template }
+        set_joint(mut w, owner, joint)?
+    }
+    root_id
+}
+
+/// Captures an entity and its descendants as a prefab named `name`, without registering it.
+/// Template IDs are kept, so joints between captured entities are rewired when it is instantiated.
+pub fn capture_prefab(w: World, id: EntityId, name: str) -> Prefab fails { CoreError } {
+    ensure_alive(w, id)?
+    capture_prefab_node(w, id, name)
+}
+
+priv fn capture_prefab_node(w: World, id: EntityId, name: str) -> Prefab {
+    let snap: EntitySnapshot = snapshot_entity(w, id)
+    snap.hierarchy = .None
+    let children: Vec<Prefab> = []
+    if get_hierarchy(w, id) is .Some(h) {
+        for i in 0..h.children.len() {
+            let child: EntityId = h.children[i]
+            let child_name: str = match get_name(w, child) {
+                .Some(nc) => nc.name,
+                .None => "",
+            }
+            children.push(capture_prefab_node(w, child, child_name))
+        }
+    }
+    Prefab { name: name.clone(), root_components: snap, children }
 }
 
 // --- Deterministic Snapshots, Rollback, Hashing & Diffs ---
@@ -182,6 +240,14 @@ priv fn canon_entity_snapshot(s: EntitySnapshot) -> EntitySnapshot {
             .None => .None,
         },
         agent_note: s.agent_note.clone(),
+        joint: match s.joint {
+            .Some(j) => .Some(canon_joint(j)),
+            .None => .None,
+        },
+        data: match s.data {
+            .Some(d) => .Some(canon_data(d)),
+            .None => .None,
+        },
     }
 }
 
@@ -197,27 +263,33 @@ priv fn canon_prefab(p: Prefab) -> Prefab {
     }
 }
 
+/// Captures every component of one entity. A dead `id` yields a snapshot without components.
+pub fn snapshot_entity(w: World, id: EntityId) -> EntitySnapshot {
+    let raw_snap: EntitySnapshot = EntitySnapshot {
+        id,
+        transform: get_transform(w, id),
+        name: get_name(w, id),
+        hierarchy: get_hierarchy(w, id),
+        mesh_renderer: get_mesh_renderer(w, id),
+        camera: get_camera(w, id),
+        light: get_light(w, id),
+        rigid_body: get_rigid_body(w, id),
+        collider: get_collider(w, id),
+        audio_source: get_audio_source(w, id),
+        animator: get_animator(w, id),
+        agent_note: get_agent_note(w, id),
+        joint: get_joint(w, id),
+        data: get_all_data(w, id),
+    }
+    canon_entity_snapshot(raw_snap)
+}
+
 /// Captures a canonical, deterministic `WorldSnapshot` sorted by entity ID and prefab name.
 pub fn take_snapshot(w: World) -> WorldSnapshot {
     let ids: Vec<EntityId> = list_entities(w)
     let entities: Vec<EntitySnapshot> = Vec.with_capacity(ids.len())
     for i in 0..ids.len() {
-        let id: EntityId = ids[i]
-        let raw_snap: EntitySnapshot = EntitySnapshot {
-            id,
-            transform: get_transform(w, id),
-            name: get_name(w, id),
-            hierarchy: get_hierarchy(w, id),
-            mesh_renderer: get_mesh_renderer(w, id),
-            camera: get_camera(w, id),
-            light: get_light(w, id),
-            rigid_body: get_rigid_body(w, id),
-            collider: get_collider(w, id),
-            audio_source: get_audio_source(w, id),
-            animator: get_animator(w, id),
-            agent_note: get_agent_note(w, id),
-        }
-        entities.push(canon_entity_snapshot(raw_snap))
+        entities.push(snapshot_entity(w, ids[i]))
     }
 
     let prefab_names: Vec<str> = list_prefabs(w)
@@ -228,14 +300,25 @@ pub fn take_snapshot(w: World) -> WorldSnapshot {
         }
     }
 
+    let slot_generations: Vec<u32> = Vec.with_capacity(w.slots.len())
+    for i in 0..w.slots.len() {
+        slot_generations.push(w.slots[i].generation)
+    }
+
     WorldSnapshot {
         tick: w.tick,
         entities,
         prefabs,
+        slot_generations,
+        free_slots: w.free_list.clone(),
     }
 }
 
-/// Restores `w` completely from `snap`, preserving exact entity IDs, generations, components, tick, and prefabs.
+/// Restores `w` completely from `snap`: entity IDs, slot generations and reuse order, components,
+/// tick, and prefabs. After it, the world behaves exactly as it did when the snapshot was taken.
+///
+/// `snap` must come from `take_snapshot` or have passed `validate_snapshot`. Use `load_snapshot` for
+/// data from a file or another process.
 pub fn restore_snapshot(mut w: World, snap: WorldSnapshot) {
     w.tick = snap.tick
     w.slots.clear()
@@ -251,17 +334,20 @@ pub fn restore_snapshot(mut w: World, snap: WorldSnapshot) {
     w.audio_sources = Map.new()
     w.animators = Map.new()
     w.agent_notes = Map.new()
+    w.joints = Map.new()
+    w.custom_data = Map.new()
     w.prefabs = Map.new()
 
-    let max_slots: u64 = 0
+    let max_slots: u64 = snap.slot_generations.len()
     for i in 0..snap.entities.len() {
         let needed: u64 = snap.entities[i].id.index.to_u64() + 1
         if needed > max_slots {
             max_slots = needed
         }
     }
-    for _ in 0..max_slots {
-        w.slots.push(EntitySlot { generation: 1, alive: false })
+    for i in 0..max_slots {
+        let generation: u32 = if i < snap.slot_generations.len() { snap.slot_generations[i] } else { 1u32 }
+        w.slots.push(EntitySlot { generation, alive: false })
     }
 
     for i in 0..snap.entities.len() {
@@ -271,7 +357,7 @@ pub fn restore_snapshot(mut w: World, snap: WorldSnapshot) {
         w.slots[slot_idx] = EntitySlot { generation: id.generation, alive: true }
 
         if es.transform is .Some(t) {
-            w.transforms.insert(id, t.clone())
+            w.transforms.insert(id, t)
         }
         if es.name is .Some(nc) {
             w.names.insert(id, nc.clone())
@@ -289,7 +375,7 @@ pub fn restore_snapshot(mut w: World, snap: WorldSnapshot) {
             w.lights.insert(id, lt)
         }
         if es.rigid_body is .Some(rb) {
-            w.rigid_bodies.insert(id, rb.clone())
+            w.rigid_bodies.insert(id, rb)
         }
         if es.collider is .Some(col) {
             w.colliders.insert(id, col)
@@ -303,12 +389,22 @@ pub fn restore_snapshot(mut w: World, snap: WorldSnapshot) {
         if es.agent_note is .Some(note) {
             w.agent_notes.insert(id, note.clone())
         }
+        if es.joint is .Some(joint) {
+            w.joints.insert(id, joint)
+        }
+        if es.data is .Some(fields) {
+            w.custom_data.insert(id, fields.clone())
+        }
     }
 
-    for i in 0..w.slots.len() {
-        if !w.slots[i].alive {
-            w.free_list.push(i.to_u32())
+    if snap.slot_generations.is_empty() {
+        for i in 0..w.slots.len() {
+            if !w.slots[i].alive {
+                w.free_list.push(i.to_u32())
+            }
         }
+    } else {
+        w.free_list = snap.free_slots.clone()
     }
 
     for i in 0..snap.prefabs.len() {
@@ -339,6 +435,8 @@ priv fn diff_entity_components(a: EntitySnapshot, b: EntitySnapshot) -> Vec<str>
     if a.audio_source != b.audio_source { changed.push("audio_source") }
     if a.animator != b.animator { changed.push("animator") }
     if a.agent_note != b.agent_note { changed.push("agent_note") }
+    if a.joint != b.joint { changed.push("joint") }
+    if a.data != b.data { changed.push("data") }
     changed
 }
 

@@ -1,0 +1,175 @@
+namespace cabal_render
+
+/// One object that can block light. Positions are world space relative to the camera.
+priv struct ShadowCaster {
+    /// Index of the drawable item, so a convex shape never shadows itself.
+    item: u64
+    mesh: u64
+    shape: ShadowShape
+    shaft: f64
+    to_local: Affine3
+    center: Vec3r
+    radius: f64
+}
+
+/// Shadow ray in a caster's local space. The direction is not normalized, so `t` keeps its world
+/// scale.
+@derive(Copy)
+priv struct LocalRay {
+    o: Vec3r
+    d: Vec3r
+    t_max: f64
+}
+
+priv fn overlap(near: f64, far: f64, t_max: f64) -> bool {
+    std.f64.max(near, 0.0) <= std.f64.min(far, t_max)
+}
+
+/// Parameter interval in which `|o + t d| <= half`, possibly empty.
+priv fn slab_interval(o: f64, d: f64, half: f64) -> (f64, f64) {
+    let inv = safe_reciprocal(d)
+    let t1 = (-half - o) * inv
+    let t2 = (half - o) * inv
+    if t1 < t2 { (t1, t2) } else { (t2, t1) }
+}
+
+/// Parameter interval in which `a t² + 2 b t + c <= 0` for `a >= 0`; empty as `(inf, -inf)`.
+priv fn quadratic_interval(a: f64, b: f64, c: f64) -> (f64, f64) {
+    if !(a > 1.0e-300) {
+        return if c <= 0.0 { (-std.f64.INFINITY, std.f64.INFINITY) } else { (std.f64.INFINITY, -std.f64.INFINITY) }
+    }
+    let disc = b * b - a * c
+    if !(disc >= 0.0) { return (std.f64.INFINITY, -std.f64.INFINITY) }
+    let s = std.f64.sqrt(disc)
+    ((-b - s) / a, (-b + s) / a)
+}
+
+priv fn ray_hits_sphere(r: LocalRay, center_y: f64) -> bool {
+    let oy = r.o.y - center_y
+    let b = r.o.x * r.d.x + oy * r.d.y + r.o.z * r.d.z
+    let c = r.o.x * r.o.x + oy * oy + r.o.z * r.o.z - 1.0
+    let (near, far) = quadratic_interval(r.d.length_sq(), b, c)
+    overlap(near, far, r.t_max)
+}
+
+priv fn ray_hits_box(r: LocalRay) -> bool {
+    let (x0, x1) = slab_interval(r.o.x, r.d.x, 1.0)
+    let (y0, y1) = slab_interval(r.o.y, r.d.y, 1.0)
+    let (z0, z1) = slab_interval(r.o.z, r.d.z, 1.0)
+    overlap(std.f64.max(x0, std.f64.max(y0, z0)), std.f64.min(x1, std.f64.min(y1, z1)), r.t_max)
+}
+
+/// Solid cylinder of radius 1 about the Y axis between `-half` and `half`.
+priv fn ray_hits_cylinder(r: LocalRay, half: f64) -> bool {
+    let (y0, y1) = slab_interval(r.o.y, r.d.y, half)
+    let a = r.d.x * r.d.x + r.d.z * r.d.z
+    let b = r.o.x * r.d.x + r.o.z * r.d.z
+    let c = r.o.x * r.o.x + r.o.z * r.o.z - 1.0
+    let (c0, c1) = quadratic_interval(a, b, c)
+    overlap(std.f64.max(y0, c0), std.f64.min(y1, c1), r.t_max)
+}
+
+/// Solid cone with its apex at `y = 1` and a base of radius 1 at `y = -1`.
+priv fn ray_hits_cone(r: LocalRay) -> bool {
+    let (y0, y1) = slab_interval(r.o.y, r.d.y, 1.0)
+    // Inside means x² + z² <= k² with k = (1 - y) / 2.
+    let k0 = (1.0 - r.o.y) * 0.5
+    let k1 = -0.5 * r.d.y
+    let a = r.d.x * r.d.x + r.d.z * r.d.z - k1 * k1
+    let b = r.o.x * r.d.x + r.o.z * r.d.z - k0 * k1
+    let c = r.o.x * r.o.x + r.o.z * r.o.z - k0 * k0
+    if a > 0.0 {
+        let (c0, c1) = quadratic_interval(a, b, c)
+        return overlap(std.f64.max(y0, c0), std.f64.min(y1, c1), r.t_max)
+    }
+    // A steep ray is outside only between the roots; the slab keeps the part below the apex.
+    let disc = b * b - a * c
+    if !(a < 0.0) || !(disc > 0.0) {
+        if a < 0.0 { return overlap(y0, y1, r.t_max) }
+        if b == 0.0 { return c <= 0.0 && overlap(y0, y1, r.t_max) }
+        let root = -c / (2.0 * b)
+        return if b > 0.0 {
+            overlap(y0, std.f64.min(y1, root), r.t_max)
+        } else {
+            overlap(std.f64.max(y0, root), y1, r.t_max)
+        }
+    }
+    let s = std.f64.sqrt(disc)
+    let r0 = (-b + s) / a
+    let r1 = (-b - s) / a
+    overlap(y0, std.f64.min(y1, r0), r.t_max) || overlap(std.f64.max(y0, r1), y1, r.t_max)
+}
+
+/// Flat unit square at zero on one axis; `o`/`d` are along that axis, the rest span the square.
+priv fn ray_hits_square(o: f64, d: f64, u0: f64, du: f64, v0: f64, dv: f64, t_max: f64) -> bool {
+    if d == 0.0 { return false }
+    let t = -o / d
+    t > 0.0 && t < t_max && (u0 + du * t).abs() <= 1.0 && (v0 + dv * t).abs() <= 1.0
+}
+
+/// Two-sided any-hit test against a mesh's triangles (Moller-Trumbore).
+priv fn ray_hits_triangles(r: LocalRay, mesh: SoftMesh, mut stack: Vec<u32>) -> bool {
+    if mesh.bvh.nodes.len() == 0u64 { return false }
+    let br = bvh_ray(r.o, r.d, 0.0, r.t_max)
+    stack[0] = 0u32
+    let depth: u64 = 1
+    while depth > 0u64 {
+        depth -= 1u64
+        let node = mesh.bvh.nodes[stack[depth].to_u64()]
+        if !ray_hits_node(node, br) { continue }
+        let first = node.first.to_u64()
+        if node.count == 0u32 {
+            stack[depth] = node.first + 1u32
+            stack[depth + 1u64] = node.first
+            depth += 2u64
+            continue
+        }
+        for k in first..first + node.count.to_u64() {
+            let tri = mesh.bvh.order[k].to_u64() * 3u64
+            let p0 = vec3_at(mesh.positions, mesh.indices[tri].to_u64())
+            let e1 = vec3_at(mesh.positions, mesh.indices[tri + 1u64].to_u64()).sub(p0)
+            let e2 = vec3_at(mesh.positions, mesh.indices[tri + 2u64].to_u64()).sub(p0)
+            let pv = r.d.cross(e2)
+            let det = e1.dot(pv)
+            if det == 0.0 { continue }
+            let inv = 1.0 / det
+            let tv = r.o.sub(p0)
+            let u = tv.dot(pv) * inv
+            if !(u >= 0.0 && u <= 1.0) { continue }
+            let qv = tv.cross(e1)
+            let v = r.d.dot(qv) * inv
+            if !(v >= 0.0 && u + v <= 1.0) { continue }
+            let t = e2.dot(qv) * inv
+            if t > 0.0 && t < r.t_max { return true }
+        }
+    }
+    false
+}
+
+/// True when `caster` blocks the segment that starts at `origin` and runs `t_max` along unit `dir`.
+priv fn caster_blocks(
+    caster: ShadowCaster,
+    mesh: SoftMesh,
+    origin: Vec3r,
+    dir: Vec3r,
+    t_max: f64,
+    mut stack: Vec<u32>,
+) -> bool {
+    // Most candidates miss: reject against the bounding sphere before changing space.
+    let to_center = caster.center.sub(origin)
+    let along = std.f64.clamp(to_center.dot(dir), 0.0, t_max)
+    if to_center.sub(dir.scale(along)).length_sq() > caster.radius * caster.radius { return false }
+    let r = LocalRay { o: affine_point(caster.to_local, origin), d: affine_vector(caster.to_local, dir), t_max }
+    match caster.shape {
+        .Box => ray_hits_box(r)
+        .Sphere => ray_hits_sphere(r, 0.0)
+        .Capsule => ray_hits_cylinder(r, caster.shaft)
+            || ray_hits_sphere(r, caster.shaft)
+            || ray_hits_sphere(r, -caster.shaft)
+        .Cylinder => ray_hits_cylinder(r, 1.0)
+        .Cone => ray_hits_cone(r)
+        .PlaneXz => ray_hits_square(r.o.y, r.d.y, r.o.x, r.d.x, r.o.z, r.d.z, t_max)
+        .QuadXy => ray_hits_square(r.o.z, r.d.z, r.o.x, r.d.x, r.o.y, r.d.y, t_max)
+        .Triangles => ray_hits_triangles(r, mesh, mut stack)
+    }
+}

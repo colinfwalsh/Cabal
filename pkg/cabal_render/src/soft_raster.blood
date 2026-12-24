@@ -1,0 +1,397 @@
+namespace cabal_render
+
+// Pixel coordinates are fixed point with 8 fractional bits, so coverage is decided by exact integer
+// arithmetic: triangles that share an edge never overlap and never leave a gap.
+priv const SUBPIXEL_BITS: i64 = 8
+priv const SUBPIXEL_ONE: i64 = 256
+priv const SUBPIXEL_HALF: i64 = 128
+
+/// Vertices beyond this many half-screens from the centre are clipped, which bounds the integers.
+priv const GUARD_BAND: f64 = 256.0
+
+priv const CLIP_LEFT: u32 = 1
+priv const CLIP_RIGHT: u32 = 2
+priv const CLIP_TOP: u32 = 4
+priv const CLIP_BOTTOM: u32 = 8
+priv const CLIP_NEAR: u32 = 16
+priv const CLIP_FAR: u32 = 32
+priv const CLIP_GUARD: u32 = 64
+
+/// Fixed projection data for one frame. View space has `x` right, `y` up and `z` forward.
+@derive(Copy)
+priv struct Projection {
+    width: u64
+    height: u64
+    half_w: f64
+    half_h: f64
+    tan_x: f64
+    tan_y: f64
+    near: f64
+    far: f64
+}
+
+priv fn new_projection(width: u32, height: u32, fov_y_deg: f64, near: f64, far: f64) -> Projection {
+    let tan_y = std.f64.tan(fov_y_deg * std.f64.PI / 360.0)
+    Projection {
+        width: width.to_u64()
+        height: height.to_u64()
+        half_w: width.to_f64() * 0.5
+        half_h: height.to_f64() * 0.5
+        tan_x: tan_y * width.to_f64() / height.to_f64()
+        tan_y
+        near
+        far
+    }
+}
+
+/// True when a view-space sphere is completely outside one of the view planes.
+priv fn sphere_outside_view(p: Projection, c: Vec3r, radius: f64) -> bool {
+    if c.z + radius < p.near || c.z - radius > p.far { return true }
+    // The side planes are tilted, so the distance to them is `(|x| - z tan) / sqrt(1 + tan²)`.
+    let sec_x = std.f64.sqrt(1.0 + p.tan_x * p.tan_x)
+    let sec_y = std.f64.sqrt(1.0 + p.tan_y * p.tan_y)
+    c.x.abs() - c.z * p.tan_x > radius * sec_x || c.y.abs() - c.z * p.tan_y > radius * sec_y
+}
+
+/// Vertex in view space with its projection; the projection is only set when neither `CLIP_NEAR` nor
+/// `CLIP_GUARD` is flagged.
+@derive(Copy)
+priv struct ScreenVertex {
+    x: f64
+    y: f64
+    z: f64
+    inv_z: f64
+    fx: i64
+    fy: i64
+    flags: u32
+}
+
+priv fn project_vertex(p: Projection, v: Vec3r) -> ScreenVertex {
+    let lx = v.z * p.tan_x
+    let ly = v.z * p.tan_y
+    let flags: u32 = 0
+    if v.z < p.near { flags += CLIP_NEAR }
+    if v.z > p.far { flags += CLIP_FAR }
+    if v.x < -lx { flags += CLIP_LEFT }
+    if v.x > lx { flags += CLIP_RIGHT }
+    if v.y > ly { flags += CLIP_TOP }
+    if v.y < -ly { flags += CLIP_BOTTOM }
+    // Written so that NaN counts as outside.
+    if !(v.x.abs() <= GUARD_BAND * lx && v.y.abs() <= GUARD_BAND * ly) { flags += CLIP_GUARD }
+    if flags >= CLIP_GUARD || (flags & CLIP_NEAR) != 0u32 {
+        return ScreenVertex { x: v.x, y: v.y, z: v.z, inv_z: 0.0, fx: 0, fy: 0, flags }
+    }
+    project_clipped(p, v, flags)
+}
+
+/// Projects a vertex that is known to lie in front of the near plane and inside the guard band.
+priv fn project_clipped(p: Projection, v: Vec3r, flags: u32) -> ScreenVertex {
+    let inv_z = 1.0 / v.z
+    let sx = (v.x * inv_z / p.tan_x + 1.0) * p.half_w
+    let sy = (1.0 - v.y * inv_z / p.tan_y) * p.half_h
+    ScreenVertex {
+        x: v.x
+        y: v.y
+        z: v.z
+        inv_z
+        fx: std.f64.floor(sx * 256.0 + 0.5).to_i64()
+        fy: std.f64.floor(sy * 256.0 + 0.5).to_i64()
+        flags
+    }
+}
+
+/// Visibility buffer: the nearest surface per pixel, plus which entity last touched each pixel.
+priv struct RasterTarget {
+    /// `1 / z`; starts at `1 / far`, so nothing beyond the far plane is ever drawn.
+    inv_depth: Vec<f64>
+    /// Index of the visible item plus one; zero is background.
+    item: Vec<u32>
+    /// Triangle of that item's mesh.
+    triangle: Vec<u32>
+    /// Tag of the last entity that covered the pixel, visible or not.
+    stamp: Vec<u32>
+    /// Pixels covered by the entity being drawn, counted once each.
+    silhouette: u64
+    saw_front: bool
+    saw_back: bool
+    saw_edge_on: bool
+}
+
+priv fn new_raster_target(p: Projection) -> RasterTarget {
+    let n = p.width * p.height
+    RasterTarget {
+        inv_depth: Vec.filled(n, 1.0 / p.far)
+        item: Vec.filled(n, 0u32)
+        triangle: Vec.filled(n, 0u32)
+        stamp: Vec.filled(n, 0u32)
+        silhouette: 0
+        saw_front: false
+        saw_back: false
+        saw_edge_on: false
+    }
+}
+
+/// Identity and facing rules of the triangle being filled.
+@derive(Copy)
+priv struct FillKey {
+    item_tag: u32
+    entity_tag: u32
+    triangle: u32
+    double_sided: bool
+    mirrored: bool
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0i64 { q - 1i64 } else { q }
+}
+
+/// Directed edge function `e(x) = c - step * x` over pixel columns of the current row.
+@derive(Copy)
+priv struct EdgeRow {
+    c: i64
+    step: i64
+    row_step: i64
+}
+
+/// Sets up the edge from `p` to `q` for the row at fixed-point `y`. Pixels exactly on the edge belong
+/// to the triangle only when it is a left or top edge.
+priv fn edge_row(p: ScreenVertex, q: ScreenVertex, y: i64) -> EdgeRow {
+    let dx = q.fx - p.fx
+    let dy = q.fy - p.fy
+    let owns_edge = dy < 0i64 || (dy == 0i64 && dx > 0i64)
+    let bias: i64 = if owns_edge { 0 } else { 1 }
+    EdgeRow {
+        c: dx * (y - p.fy) - dy * (SUBPIXEL_HALF - p.fx) - bias
+        step: dy * SUBPIXEL_ONE
+        row_step: dx * SUBPIXEL_ONE
+    }
+}
+
+/// Narrows the inclusive pixel span `[lo, hi]` to where the edge function is not negative.
+priv fn narrow_span(e: EdgeRow, lo: i64, hi: i64) -> (i64, i64) {
+    if e.step > 0i64 {
+        (lo, std.num.min(hi, floor_div(e.c, e.step)))
+    } else if e.step < 0i64 {
+        (std.num.max(lo, -floor_div(e.c, -e.step)), hi)
+    } else if e.c < 0i64 {
+        (lo, lo - 1i64)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Rasterizes one projected triangle into the visibility buffer.
+priv fn fill_triangle(
+    mut t: RasterTarget,
+    p: Projection,
+    v0: ScreenVertex,
+    v1: ScreenVertex,
+    v2: ScreenVertex,
+    key: FillKey,
+) {
+    let min_fx = std.num.min(v0.fx, std.num.min(v1.fx, v2.fx))
+    let max_fx = std.num.max(v0.fx, std.num.max(v1.fx, v2.fx))
+    let min_fy = std.num.min(v0.fy, std.num.min(v1.fy, v2.fy))
+    let max_fy = std.num.max(v0.fy, std.num.max(v1.fy, v2.fy))
+    let w = p.width.to_i64()
+    let h = p.height.to_i64()
+    if max_fx < 0i64 || max_fy < 0i64 || min_fx > w * SUBPIXEL_ONE || min_fy > h * SUBPIXEL_ONE { return }
+
+    let area = (v1.fx - v0.fx) * (v2.fy - v0.fy) - (v2.fx - v0.fx) * (v1.fy - v0.fy)
+    if area == 0i64 {
+        t.saw_edge_on = true
+        return
+    }
+    // The image is y-down, so a counter-clockwise triangle has negative area.
+    let is_front = (area < 0i64) != key.mirrored
+    if !is_front && !key.double_sided {
+        t.saw_back = true
+        return
+    }
+    t.saw_front = true
+
+    let px_lo = std.num.max(0i64, (min_fx + SUBPIXEL_HALF - 1i64) >> SUBPIXEL_BITS)
+    let px_hi = std.num.min(w - 1i64, (max_fx - SUBPIXEL_HALF) >> SUBPIXEL_BITS)
+    let py_lo = std.num.max(0i64, (min_fy + SUBPIXEL_HALF - 1i64) >> SUBPIXEL_BITS)
+    let py_hi = std.num.min(h - 1i64, (max_fy - SUBPIXEL_HALF) >> SUBPIXEL_BITS)
+    if px_lo > px_hi || py_lo > py_hi { return }
+
+    let a = v0
+    let b = if area > 0i64 { v1 } else { v2 }
+    let c = if area > 0i64 { v2 } else { v1 }
+    let area_f = area.abs().to_f64()
+
+    // `1 / z` is linear in screen space.
+    let d1 = b.inv_z - a.inv_z
+    let d2 = c.inv_z - a.inv_z
+    let grad_x = (d1 * (c.fy - a.fy).to_f64() - d2 * (b.fy - a.fy).to_f64()) / area_f
+    let grad_y = (d2 * (b.fx - a.fx).to_f64() - d1 * (c.fx - a.fx).to_f64()) / area_f
+    let iz_min = std.f64.min(a.inv_z, std.f64.min(b.inv_z, c.inv_z))
+    let iz_max = std.f64.max(a.inv_z, std.f64.max(b.inv_z, c.inv_z))
+    let far_iz = 1.0 / p.far
+
+    let first_y = py_lo * SUBPIXEL_ONE + SUBPIXEL_HALF
+    let e0 = edge_row(a, b, first_y)
+    let e1 = edge_row(b, c, first_y)
+    let e2 = edge_row(c, a, first_y)
+    for py in py_lo..py_hi + 1i64 {
+        let (lo0, hi0) = narrow_span(e0, px_lo, px_hi)
+        let (lo1, hi1) = narrow_span(e1, lo0, hi0)
+        let (lo, hi) = narrow_span(e2, lo1, hi1)
+        e0.c += e0.row_step
+        e1.c += e1.row_step
+        e2.c += e2.row_step
+        if lo > hi { continue }
+        let y_f = (py * SUBPIXEL_ONE + SUBPIXEL_HALF - a.fy).to_f64()
+        let row = py.to_u64() * p.width
+        for px in lo..hi + 1i64 {
+            let x_f = (px * SUBPIXEL_ONE + SUBPIXEL_HALF - a.fx).to_f64()
+            let iz = std.f64.clamp(a.inv_z + grad_x * x_f + grad_y * y_f, iz_min, iz_max)
+            if !(iz >= far_iz) { continue }
+            let i = row + px.to_u64()
+            if t.stamp[i] != key.entity_tag {
+                t.stamp[i] = key.entity_tag
+                t.silhouette += 1u64
+            }
+            if iz > t.inv_depth[i] {
+                t.inv_depth[i] = iz
+                t.item[i] = key.item_tag
+                t.triangle[i] = key.triangle
+            }
+        }
+    }
+}
+
+/// Reused buffers, so drawing an item allocates nothing.
+priv struct RasterScratch {
+    verts: Vec<ScreenVertex>
+    poly: Vec<Vec3r>
+    clipped: Vec<Vec3r>
+}
+
+/// Signed distance-like value of `v` from clip plane `plane`; negative is outside.
+priv fn clip_distance(p: Projection, v: Vec3r, plane: u64) -> f64 {
+    if plane == 0u64 {
+        v.z - p.near
+    } else if plane == 1u64 {
+        v.z * p.tan_x * GUARD_BAND - v.x
+    } else if plane == 2u64 {
+        v.z * p.tan_x * GUARD_BAND + v.x
+    } else if plane == 3u64 {
+        v.z * p.tan_y * GUARD_BAND - v.y
+    } else {
+        v.z * p.tan_y * GUARD_BAND + v.y
+    }
+}
+
+/// Point where the edge from `inside` to `outside` meets the plane, placed exactly on it. Always
+/// working from the inside vertex gives both triangles that share the edge the same point.
+priv fn clip_edge(p: Projection, inside: Vec3r, outside: Vec3r, d_in: f64, d_out: f64, plane: u64) -> Vec3r {
+    let r = inside.add(outside.sub(inside).scale(d_in / (d_in - d_out)))
+    if plane == 0u64 {
+        r.z = p.near
+    } else if plane == 1u64 {
+        r.x = r.z * p.tan_x * GUARD_BAND
+    } else if plane == 2u64 {
+        r.x = -(r.z * p.tan_x * GUARD_BAND)
+    } else if plane == 3u64 {
+        r.y = r.z * p.tan_y * GUARD_BAND
+    } else {
+        r.y = -(r.z * p.tan_y * GUARD_BAND)
+    }
+    r
+}
+
+/// Clips `scratch.poly` against one plane (Sutherland-Hodgman).
+priv fn clip_against(mut scratch: RasterScratch, p: Projection, plane: u64) {
+    scratch.clipped.truncate(0)
+    let n = scratch.poly.len()
+    for i in 0..n {
+        let a = scratch.poly[i]
+        let b = scratch.poly[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
+        let da = clip_distance(p, a, plane)
+        let db = clip_distance(p, b, plane)
+        if da >= 0.0 { scratch.clipped.push(a) }
+        if da >= 0.0 && db < 0.0 {
+            scratch.clipped.push(clip_edge(p, a, b, da, db, plane))
+        } else if da < 0.0 && db >= 0.0 {
+            scratch.clipped.push(clip_edge(p, b, a, db, da, plane))
+        }
+    }
+    scratch.poly.truncate(0)
+    for v in scratch.clipped { scratch.poly.push(v) }
+}
+
+/// Clips a triangle to the near plane and the guard band, then fills what is left.
+priv fn fill_clipped(
+    mut t: RasterTarget,
+    mut scratch: RasterScratch,
+    p: Projection,
+    v0: ScreenVertex,
+    v1: ScreenVertex,
+    v2: ScreenVertex,
+    key: FillKey,
+) {
+    scratch.poly.truncate(0)
+    scratch.poly.push(Vec3r.new(v0.x, v0.y, v0.z))
+    scratch.poly.push(Vec3r.new(v1.x, v1.y, v1.z))
+    scratch.poly.push(Vec3r.new(v2.x, v2.y, v2.z))
+    for plane in 0u64..5u64 {
+        clip_against(mut scratch, p, plane)
+        if scratch.poly.len() < 3u64 { return }
+    }
+    for v in scratch.poly {
+        if !is_finite_vec3(v) || !(v.z >= p.near) { return }
+    }
+    let first = project_clipped(p, scratch.poly[0], 0)
+    let prev = project_clipped(p, scratch.poly[1], 0)
+    for i in 2u64..scratch.poly.len() {
+        let next = project_clipped(p, scratch.poly[i], 0)
+        fill_triangle(mut t, p, first, prev, next, key)
+        prev = next
+    }
+}
+
+/// Draws every triangle of `mesh` through `to_view`. `shaft` stretches capsules (see `SoftMesh`).
+priv fn raster_mesh(
+    mut t: RasterTarget,
+    mut scratch: RasterScratch,
+    p: Projection,
+    mesh: SoftMesh,
+    to_view: Affine3,
+    shaft: f64,
+    key: FillKey,
+) {
+    scratch.verts.truncate(0)
+    let vertex_count = mesh.positions.len() / 3u64
+    for v in 0..vertex_count {
+        let local = capsule_vertex(mesh, v, shaft)
+        scratch.verts.push(project_vertex(p, affine_point(to_view, local)))
+    }
+    for s in 0..mesh.submeshes.len() {
+        let first = mesh.submeshes[s].first_triangle
+        let end = first + mesh.submeshes[s].triangle_count
+        let k = key
+        k.double_sided = mesh.submeshes[s].double_sided
+        for tri in first..end {
+            let a = scratch.verts[mesh.indices[tri * 3u64].to_u64()]
+            let b = scratch.verts[mesh.indices[tri * 3u64 + 1u64].to_u64()]
+            let c = scratch.verts[mesh.indices[tri * 3u64 + 2u64].to_u64()]
+            if (a.flags & b.flags & c.flags & (CLIP_GUARD - 1u32)) != 0u32 { continue }
+            k.triangle = tri.to_u32()
+            if ((a.flags | b.flags | c.flags) & (CLIP_NEAR | CLIP_GUARD)) != 0u32 {
+                fill_clipped(mut t, mut scratch, p, a, b, c, k)
+            } else {
+                fill_triangle(mut t, p, a, b, c, k)
+            }
+        }
+    }
+}
+
+/// Local position of vertex `v`, with a capsule's caps moved apart to `±shaft`.
+priv fn capsule_vertex(mesh: SoftMesh, v: u64, shaft: f64) -> Vec3r {
+    let q = vec3_at(mesh.positions, v)
+    if mesh.upper_cap_vertices > 0u64 { q.y += if v < mesh.upper_cap_vertices { shaft } else { -shaft } }
+    q
+}

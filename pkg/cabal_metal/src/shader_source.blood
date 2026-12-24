@@ -1,0 +1,349 @@
+namespace cabal_metal
+
+// The Metal shaders. The lighting is that of `pkg/cabal_render/src/soft_surface.blood` and
+// `soft_render.blood`, function by function: change both or neither. Shadows are rays, as there.
+priv const SHADER_SOURCE: str = """
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct Frame {
+    float4 right;    // w: tangent of half the horizontal view angle
+    float4 up;       // w: tangent of half the vertical view angle
+    float4 forward;  // w: near distance
+    float4 ambient;  // w: far distance
+    float4 back;     // w: 1 for a plain background, 0 for the sky
+    float4 size;     // width, height, number of lights, view (0 shaded, 1 unlit, 2 normals)
+    float4 fx;       // exposure, bloom threshold, bloom strength, vignette
+    float4 flags;    // ACES, effects on, shadows on, shadow bias
+    float4 extra;    // metres per pixel at distance 1, material tiles per metre, shadow rays
+};
+
+struct Light {
+    float4 position; // w: 0 directional, 1 point, 2 spot
+    float4 axis;     // w: range, 0 for unlimited
+    float4 color;    // w: 1 when it casts shadows
+    float4 cone;     // cosines of the inner and outer angle
+};
+
+struct Instance {
+    float4 x, y, z;     // rows of the matrix from mesh to world, relative to the camera
+    float4 nx, ny, nz;  // rows of the normal matrix; w: roughness or -1, metallic or -1, analytic shape
+    float4 tint;        // w: 1 when the averages below replace the mesh's material
+    float4 emissive;    // w: layer of the baked material, or -1
+    float4 mean;        // average colour; w: roughness
+    float4 half_size;   // w: average metallic
+    float4 center;      // w: average ambient occlusion
+    float4 unit_m;      // metres per mesh unit; w: layer of the shader texture, or -1
+};
+
+struct Material {
+    float4 base;     // w: roughness
+    float4 emissive; // w: metallic
+};
+
+struct Vertex {
+    packed_float3 position;
+    packed_float3 normal;
+};
+
+struct Surface {
+    float4 clip [[position]];
+    float3 world [[centroid_perspective]];
+    float3 normal [[centroid_perspective]];
+    float3 local [[centroid_perspective]];
+    float3 local_normal [[centroid_perspective]];
+    uint index [[flat]];
+};
+
+struct IdSurface {
+    float4 clip [[position]];
+    float depth [[center_perspective]];
+    uint index [[flat]];
+};
+
+static float3 place(const device Instance& i, float3 p) {
+    float4 q = float4(p, 1.0);
+    return float3(dot(i.x, q), dot(i.y, q), dot(i.z, q));
+}
+
+// Depth runs from 1 at the near plane to 0 at the far one, which keeps it precise far away.
+static float4 project(constant Frame& f, float3 world, float z) {
+    float near = f.forward.w;
+    float far = f.ambient.w;
+    return float4(dot(world, f.right.xyz) / f.right.w, dot(world, f.up.xyz) / f.up.w, near * (far - z) / (far - near), z);
+}
+
+vertex Surface scene_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                            const device Vertex* vertices [[buffer(0)]],
+                            const device Instance* instances [[buffer(1)]],
+                            const device uint* visible [[buffer(2)]],
+                            constant Frame& f [[buffer(3)]]) {
+    uint index = visible[iid];
+    const device Instance& i = instances[index];
+    float3 p = vertices[vid].position;
+    float3 n = vertices[vid].normal;
+    Surface out;
+    out.world = place(i, p);
+    out.clip = project(f, out.world, dot(out.world, f.forward.xyz));
+    out.normal = float3(dot(i.nx.xyz, n), dot(i.ny.xyz, n), dot(i.nz.xyz, n));
+    out.local = p;
+    out.local_normal = n;
+    out.index = index;
+    return out;
+}
+
+vertex IdSurface id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                           const device Vertex* vertices [[buffer(0)]],
+                           const device Instance* instances [[buffer(1)]],
+                           const device uint* visible [[buffer(2)]],
+                           constant Frame& f [[buffer(3)]]) {
+    uint index = visible[iid];
+    float3 world = place(instances[index], vertices[vid].position);
+    IdSurface out;
+    out.depth = dot(world, f.forward.xyz);
+    out.clip = project(f, world, out.depth);
+    out.index = index;
+    return out;
+}
+
+struct IdPixel {
+    uint id [[color(0)]];
+    float depth [[color(1)]];
+};
+
+fragment IdPixel id_fragment(IdSurface in [[stage_in]]) {
+    return IdPixel { in.index + 1, in.depth };
+}
+
+struct Reflectance {
+    float3 diffuse;
+    float3 specular;
+    float roughness;
+};
+
+static Reflectance reflectance(float3 base, float metallic, float roughness) {
+    float metal = saturate(metallic);
+    return Reflectance { base * 0.96 * (1.0 - metal), mix(float3(0.04), base, metal), clamp(roughness, 0.05, 1.0) };
+}
+
+static float highlight(Reflectance s, float n_dot_h, float l_dot_h) {
+    float a = s.roughness * s.roughness;
+    float a2 = a * a;
+    float d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return min(a2 / (d * d * max(0.1, l_dot_h * l_dot_h) * (4.0 * a + 2.0)), 40.0);
+}
+
+static float surroundings(float up, float blur) {
+    float t = saturate(0.5 + 0.5 * up / (0.08 + 0.92 * blur));
+    return mix(0.8, 2.3, t * t * (3.0 - 2.0 * t));
+}
+
+static float3 sky_light(Reflectance s, float3 normal, float3 to_viewer, float3 ambient) {
+    float facing = saturate(dot(normal, to_viewer));
+    float mirrored_up = 2.0 * facing * normal.y - to_viewer.y;
+    float grazing = 1.0 - facing;
+    float rim = grazing * grazing * grazing * grazing * grazing * (1.0 - s.roughness);
+    float scattered = surroundings(normal.y, 1.0);
+    float mirrored = surroundings(mirrored_up, s.roughness);
+    return ambient * (s.diffuse * scattered + mix(s.specular, float3(1.0), rim) * mirrored);
+}
+
+static float3 sky_color(float3 dir, float3 ambient) {
+    float3 low = float3(0.06, 0.08, 0.12) + ambient * 0.5;
+    float3 high = float3(0.22, 0.34, 0.62) + ambient * 0.85;
+    return max(mix(low, high, saturate(0.5 * (dir.y + 1.0))), 0.0);
+}
+
+// True when something stands between `origin` and the light.
+static bool blocked(instance_acceleration_structure world, float3 origin, float3 dir, float dist, uint self, bool skip_self) {
+    ray r(origin, dir, 0.0, dist);
+    if (skip_self) {
+        // Round shapes are made of flat triangles; near the edge of the light these would shade each
+        // other, which the true shape does not.
+        intersection_params params;
+        params.force_opacity(forced_opacity::non_opaque);
+        params.assume_geometry_type(geometry_type::triangle);
+        intersection_query<triangle_data, instancing> q;
+        q.reset(r, world, 0xFF, params);
+        while (q.next()) {
+            if (q.get_candidate_instance_id() != self) { return true; }
+        }
+        return false;
+    }
+    intersector<triangle_data, instancing> any;
+    any.accept_any_intersection(true);
+    any.assume_geometry_type(geometry_type::triangle);
+    any.force_opacity(forced_opacity::opaque);
+    return any.intersect(r, world, 0xFF).type != intersection_type::none;
+}
+
+// Where inside a pixel shadow rays start, so that the edge of a shadow has steps in between.
+constant float2 SHADOW_OFFSETS[4] = { float2(-0.125, -0.375), float2(0.375, -0.125), float2(-0.375, 0.125), float2(0.125, 0.375) };
+
+fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facing]],
+                               const device Instance* instances [[buffer(1)]],
+                               constant Frame& f [[buffer(3)]],
+                               constant Material& m [[buffer(4)]],
+                               constant Light* lights [[buffer(5)]],
+                               instance_acceleration_structure world [[buffer(6)]],
+                               texture2d_array<float> recipe_color [[texture(0)]],
+                               texture2d_array<float> recipe_surface [[texture(1)]],
+                               texture2d_array<float> shader_texture [[texture(2)]]) {
+    const device Instance& i = instances[in.index];
+    float3 step_x = dfdx(in.world);
+    float3 step_y = dfdy(in.world);
+    float3 to_viewer = -normalize(in.world);
+    float3 face = cross(step_x, step_y);
+    float face_length = length(face);
+    face = face_length > 0.0 ? face / face_length : to_viewer;
+    if (dot(face, to_viewer) < 0.0) { face = -face; }
+    float3 normal = length_squared(in.normal) > 1e-30 ? normalize(in.normal) : face;
+    if (!front) { normal = -normal; }
+
+    float3 color = m.base.rgb;
+    float roughness = m.base.w;
+    float metallic = m.emissive.w;
+    float ao = 1.0;
+    float view_z = dot(in.world, f.forward.xyz);
+    if (i.tint.w > 0.5) {
+        color = i.mean.rgb;
+        roughness = i.mean.w;
+        metallic = i.half_size.w;
+        ao = i.center.w;
+    }
+    if (i.emissive.w >= 0.0 || i.unit_m.w >= 0.0) {
+        float3 n = abs(in.local_normal);
+        float3 c = in.local - i.center.xyz;
+        float3 h = i.half_size.xyz;
+        float2 cc, hh, mm;
+        if (n.x > n.y && n.x > n.z) {
+            cc = c.zy; hh = h.zy; mm = i.unit_m.zy;
+        } else if (n.y > n.z) {
+            cc = c.xz; hh = h.xz; mm = i.unit_m.xz;
+        } else {
+            cc = c.xy; hh = h.xy; mm = i.unit_m.xy;
+        }
+        if (i.emissive.w >= 0.0) {
+            float footprint = view_z * f.extra.x;
+            float detail = saturate((0.06 - footprint) / 0.05);
+            if (detail > 0.0) {
+                constexpr sampler fine(address::mirrored_repeat, filter::linear, mip_filter::linear);
+                float2 uv = (cc + hh) * mm * f.extra.y;
+                float lod = log2(max(footprint * f.extra.y * float(recipe_color.get_width()), 1.0));
+                float4 a = recipe_color.sample(fine, uv, uint(i.emissive.w), level(lod));
+                float4 b = recipe_surface.sample(fine, uv, uint(i.emissive.w), level(lod));
+                color = mix(color, a.rgb, detail);
+                ao = mix(ao, a.a, detail);
+                roughness = mix(roughness, b.r, detail);
+                metallic = mix(metallic, b.g, detail);
+            }
+        }
+        if (i.unit_m.w >= 0.0) {
+            constexpr sampler blocky(address::repeat, filter::nearest);
+            float2 uv = 0.5 * (cc / max(hh, 1e-12) + 1.0);
+            color = mix(color, shader_texture.sample(blocky, uv, uint(i.unit_m.w), level(0.0)).rgb, 0.5);
+        }
+    }
+    float3 base = color * i.tint.rgb;
+    float3 emissive = m.emissive.rgb + i.emissive.rgb;
+    if (f.size.w > 1.5) { return float4(normal * 0.5 + 0.5, 1.0); }
+    if (f.size.w > 0.5) { return float4(base + emissive, 1.0); }
+
+    Reflectance s = reflectance(base, i.ny.w >= 0.0 ? i.ny.w : metallic, i.nx.w >= 0.0 ? i.nx.w : roughness);
+    float3 lit = sky_light(s, normal, to_viewer, f.ambient.rgb) * ao + emissive;
+    float eps = min(f.flags.w, length(in.world) * 1e-3);
+    int rays = int(f.extra.z);
+    for (int k = 0; k < int(f.size.z); k++) {
+        constant Light& light = lights[k];
+        float3 dir = light.axis.xyz;
+        float dist = INFINITY;
+        float power = 1.0;
+        if (light.position.w > 0.5) {
+            float3 d = light.position.xyz - in.world;
+            dist = length(d);
+            float range = light.axis.w > 0.0 ? light.axis.w : INFINITY;
+            if (dist >= range || !(dist > 1e-9)) { continue; }
+            dir = d / dist;
+            power = (1.0 - dist / range) / (1.0 + 0.15 * dist * dist);
+            if (light.position.w > 1.5) {
+                float c = -dot(dir, light.axis.xyz);
+                if (c <= light.cone.y) { continue; }
+                if (c < light.cone.x) { power *= (c - light.cone.y) / (light.cone.x - light.cone.y); }
+            }
+        }
+        float n_dot_l = dot(normal, dir);
+        if (!(n_dot_l > 0.0)) { continue; }
+        if (rays > 0 && f.flags.z > 0.5 && light.color.w > 0.5) {
+            bool skip_self = i.nz.w > 0.5 && dot(face, dir) < 0.02;
+            float3 origin = in.world + face * eps;
+            float open = 0.0;
+            for (int j = 0; j < rays; j++) {
+                float2 o = rays > 1 ? SHADOW_OFFSETS[j] : float2(0.0);
+                open += blocked(world, origin + step_x * o.x + step_y * o.y, dir, dist - eps, in.index, skip_self) ? 0.0 : 1.0;
+            }
+            if (open == 0.0) { continue; }
+            power *= open / float(rays);
+        }
+        float3 halfway = normalize(dir + to_viewer);
+        float peak = highlight(s, max(dot(normal, halfway), 0.0), max(dot(dir, halfway), 0.0));
+        lit += (s.diffuse + s.specular * peak) * light.color.rgb * n_dot_l * power;
+    }
+    return float4(lit, 1.0);
+}
+
+// One triangle that covers the picture.
+vertex float4 cover_vertex(uint vid [[vertex_id]]) {
+    return float4(vid == 1 ? 3.0 : -1.0, vid == 2 ? 3.0 : -1.0, 0.0, 1.0);
+}
+
+fragment float4 sky_fragment(float4 at [[position]], constant Frame& f [[buffer(3)]]) {
+    if (f.size.w > 1.5) { return float4(0.0, 0.0, 0.0, 1.0); }
+    if (f.back.w > 0.5) { return float4(f.back.rgb, 1.0); }
+    float2 ndc = float2(at.x / f.size.x * 2.0 - 1.0, 1.0 - at.y / f.size.y * 2.0);
+    float3 dir = f.forward.xyz + f.right.xyz * (ndc.x * f.right.w) + f.up.xyz * (ndc.y * f.up.w);
+    return float4(sky_color(normalize(dir), f.ambient.rgb), 1.0);
+}
+
+static float3 clean(float3 c) {
+    return select(min(max(c, 0.0), 1e6), float3(0.0), isnan(c));
+}
+
+constant float BLUR[5] = { 0.06136, 0.24477, 0.38774, 0.24477, 0.06136 };
+
+static uint2 inside(int2 p, texture2d<float> t) {
+    return uint2(clamp(p, int2(0), int2(t.get_width(), t.get_height()) - 1));
+}
+
+// What is brighter than the bloom threshold, blurred sideways.
+fragment float4 bright_fragment(float4 at [[position]], texture2d<float> hdr [[texture(0)]], constant Frame& f [[buffer(3)]]) {
+    float3 sum = float3(0.0);
+    for (int k = 0; k < 5; k++) {
+        float3 c = clean(hdr.read(inside(int2(at.xy) + int2(k - 2, 0), hdr)).rgb) * f.fx.x;
+        float energy = max(dot(c, float3(0.2126, 0.7152, 0.0722)), max(c.r, max(c.g, c.b)));
+        if (energy > f.fx.y && energy > 1e-6) { sum += c * ((energy - f.fx.y) / energy) * BLUR[k]; }
+    }
+    return float4(sum, 1.0);
+}
+
+static float3 aces(float3 x) {
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
+fragment float4 finish_fragment(float4 at [[position]], texture2d<float> hdr [[texture(0)]],
+                                texture2d<float> bright [[texture(1)]], constant Frame& f [[buffer(3)]]) {
+    float3 c = clean(hdr.read(uint2(at.xy)).rgb);
+    if (f.size.w > 1.5) { return float4(c, 1.0); }
+    if (f.flags.y > 0.5) {
+        c *= f.fx.x;
+        if (f.fx.z > 0.0) {
+            for (int k = 0; k < 5; k++) { c += bright.read(inside(int2(at.xy) + int2(0, k - 2), bright)).rgb * BLUR[k] * f.fx.z; }
+        }
+        c = f.flags.x > 0.5 ? aces(c) : c / (1.0 + c);
+        float2 n = at.xy / f.size.xy * 2.0 - 1.0;
+        c *= saturate(1.0 - f.fx.w * dot(n, n) * 0.5);
+    }
+    return float4(pow(saturate(c), 1.0 / 2.2), 1.0);
+}
+"""

@@ -1,241 +1,485 @@
 namespace cabal_cli
 
+// The `cabal` command. Agents use `mcp` or `serve`; people and CI use the rest. Exit codes: 0 when it
+// worked, 1 when it failed or a test didn't pass, 2 when the command line is wrong.
+
+priv const HELP: str = """
+Cabal, a game engine that agents drive.
+
+usage: cabal COMMAND [options]
+
+  for agents
+    mcp                       Model Context Protocol server on stdin/stdout
+    serve                     JSON-RPC 2.0 server on stdin/stdout, one message per line
+                              both: [--http PORT] serves several agents on this computer instead,
+                              with the token in CABAL_TOKEN or a new one
+    describe                  the methods as JSON [--category NAME] [--method NAME] [--schemas]
+    call METHOD [PARAMS]      one call, with JSON parameters [--game FILE]
+
+  for people and CI (paths are relative to the project folder)
+    run GAME.json             play a saved game without a window [--ticks N]
+    test [PATH]               run .test.json files; exits 1 unless all pass [--json]
+    replay RECORDING.json     play a recording; exits 1 unless it goes the same way
+    screenshot GAME.json OUT.png   [--ticks N] [--width N] [--height N]
+                              [--gpu-experimental] draws on the Mac's graphics
+                              processor: unfinished, without shadows, may hang it
+
+  demos
+    demo [--v1]               a tour of the engine's subsystems
+    render-png OUT.png [WIDTH] [HEIGHT]
+
+options
+    --project DIR             the project folder. Default: the current one; for serve and mcp, none
+    --version, --help
+"""
+
+pub struct Options {
+    command: str = "serve"
+    /// Arguments that aren't options, after the command.
+    rest: Vec<str> = []
+    project: Option<str> = .None
+    ticks: Option<u64> = .None
+    width: Option<u64> = .None
+    height: Option<u64> = .None
+    /// Serve HTTP on this port instead of standard input and output.
+    http: Option<u16> = .None
+    category: Option<str> = .None
+    method: Option<str> = .None
+    game: Option<str> = .None
+    schemas: bool = false
+    json: bool = false
+    v1: bool = false
+    gpu: bool = false
+}
+
+@derive(Eq, Show)
+pub enum UsageError {
+    Usage { message: str },
+}
+
+/// Options that each command takes, besides `--project`.
+priv fn options_of(command: str) -> Vec<str> {
+    match command {
+        "serve" | "mcp" => ["--http"],
+        "describe" => ["--category", "--method", "--schemas"],
+        "call" => ["--game"],
+        "run" => ["--ticks"],
+        "test" => ["--json"],
+        "screenshot" => ["--ticks", "--width", "--height", "--gpu-experimental"],
+        "demo" => ["--v1", "--full"],
+        _ => [],
+    }
+}
+
+priv const COMMANDS: [str; 12] = ["serve", "mcp", "describe", "call", "run", "test", "replay", "screenshot", "demo", "render-png", "version", "help"]
+
+pub fn parse_args(args: Vec<str>) -> Options fails { UsageError } {
+    let o = Options {}
+    if args.is_empty() {
+        return o
+    }
+    o.command = match args[0] {
+        "--version" | "-V" => "version",
+        "--help" | "-h" => "help",
+        other => other.clone(),
+    }
+    if o.command.starts_with("--") {
+        fail UsageError.Usage { message: "the command comes first, then ${o.command}; try cabal --help" }
+    }
+    let exists = false
+    for c in COMMANDS {
+        exists = exists || c == o.command
+    }
+    if !exists {
+        fail UsageError.Usage { message: "no command '${o.command}'; try cabal --help" }
+    }
+    let known = options_of(o.command)
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--help" || arg == "-h" {
+            o.command = "help"
+            return o
+        }
+        if !arg.starts_with("--") {
+            o.rest.push(arg)
+            continue
+        }
+        if arg != "--project" && !known.contains(arg) {
+            fail UsageError.Usage { message: "cabal ${o.command} has no option ${arg}" }
+        }
+        match arg {
+            "--schemas" => {
+                o.schemas = true
+                continue
+            },
+            "--json" => {
+                o.json = true
+                continue
+            },
+            "--v1" => {
+                o.v1 = true
+                continue
+            },
+            "--gpu-experimental" => {
+                o.gpu = true
+                continue
+            },
+            "--full" => continue,
+            _ => {},
+        }
+        if i >= args.len() {
+            fail UsageError.Usage { message: "${arg} needs a value" }
+        }
+        let value = args[i].clone()
+        i += 1
+        match arg {
+            "--project" => o.project = .Some(value),
+            "--category" => o.category = .Some(value),
+            "--method" => o.method = .Some(value),
+            "--game" => o.game = .Some(value),
+            _ => {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(n) = parsed else {
+                    fail UsageError.Usage { message: "${arg} needs a whole number, not '${value}'" }
+                }
+                match arg {
+                    "--http" => {
+                        if n == 0 || n > 65_535 {
+                            fail UsageError.Usage { message: "--http needs a port from 1 to 65535, not ${n}" }
+                        }
+                        o.http = .Some(n.to_u16())
+                    },
+                    "--ticks" => o.ticks = .Some(n),
+                    "--width" => o.width = .Some(n),
+                    _ => o.height = .Some(n),
+                }
+            },
+        }
+    }
+    o
+}
+
+priv fn usage_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    2
+}
+
+priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cabal: ${message}")
+    1
+}
+
+/// Prints a result. A reader that went away, such as `head`, is no reason to complain.
+priv fn say(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${text}\n")?
+        code
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { code } else { failed("can't write to stdout: ${kind.message()}") },
+    }
+}
+
 priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(text)?
         true
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("cabal: failed writing stdout")
-            false
-        },
+        std.sys.IoError { .. } => false,
     }
 }
 
-priv fn run_describe() -> u8 needs { std.sys.Stdio } {
-    let desc = cabal_runtime.describe_engine()
-    let json = std.json.encode(desc)
-    if write_stdout("${json}\n") { 0u8 } else { 1u8 }
+priv fn run_describe(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let host = cabal_host.Host.new()
+    let params = std.json.encode(cabal_runtime.DescribeParams { category: o.category.clone(), method: o.method.clone(), schemas: o.schemas })
+    match (try host.call("engine.describe", params)) {
+        .Ok(text) => say(text, 0),
+        .Err(e) => failed(e.message),
+    }
 }
 
-priv fn run_demo_v1() -> u8 needs { std.sys.Stdio } {
-    let report = cabal_runtime.run_multi_agent_demo()
-    let json = std.json.encode(report)
-    let banner = "=== Cabal Agent-First Engine Multi-Agent Demo (Phase 1) ===\n"
-    let summary = "ok=${report.ok} rpc_calls=${report.rpc_calls_executed} agents=${report.registered_agents} cleaved=${report.cleaved_transferred_weight} (${report.donor_remaining_weight}/${report.bidder_remaining_weight})\n"
-    let sim_line = "ticks=${report.ticks_simulated} contacts=${report.physics_contact_count} triggers=${report.trigger_event_count} gpu_draws=${report.gpu_sim_draw_calls} visible=${report.vision_visible_entities.len()} audio_silent=${report.audio_silent} audio_clipping=${report.audio_clipping}\n"
-    let preview = "--- Headless Agent Vision (32x16 ASCII) ---\n${report.vision_ascii_preview}\n--- JSON Report ---\n${json}\n"
-    if !write_stdout(banner) { return 1u8 }
-    if !write_stdout(summary) { return 1u8 }
-    if !write_stdout(sim_line) { return 1u8 }
-    if !write_stdout(preview) { return 1u8 }
-    if report.ok { 0u8 } else { 1u8 }
-}
-
-priv fn run_demo() -> u8 needs { std.sys.Stdio } {
-    let report = cabal_runtime.run_full_parity_demo()
-    let json = std.json.encode(report)
-    let banner = "=== Cabal Agent-First Engine Full Phase 1+2+3 Parity Demo ===\n"
-    let p1 = "phase1: ok=${report.ok} rpc_methods=${report.rpc_method_count} rpc_calls=${report.rpc_calls_executed} agents=${report.registered_agents} cleaved=${report.cleaved_transferred_weight} (${report.donor_remaining_weight}/${report.bidder_remaining_weight}) ticks=${report.ticks_simulated} contacts=${report.physics_contact_count} triggers=${report.trigger_event_count} audio_silent=${report.audio_silent} audio_clipping=${report.audio_clipping}\n"
-    let p2 = "phase2: nav_obstacles=${report.navmesh_obstacle_count} path_found=${report.nav_path_found} crowd_moved=${report.crowd_agent_moved} bt=${report.bt_status} ik2=${report.two_bone_ik_reached} fabrik=${report.fabrik_converged} vfx_alive=${report.vfx_alive_particles} terrain_hit=${report.terrain_raycast_hit}\n"
-    let p3 = "phase3: png_bytes=${report.png_byte_len} png_magic=${report.png_magic_ok} lod_meshlets=${report.lod_meshlets_submitted}/${report.lod_meshlets_culled} multipass=${report.multipass_total_passes} rollback_lz4=${report.rollback_checkpoint_lz4_bytes}/${report.rollback_checkpoint_raw_bytes} mispred=${report.rollback_misprediction_detected} rep_sent=${report.replication_first_tick_sent} rep_skip=${report.replication_second_tick_skipped} wasm=${report.wasm_target_triple} macos=${report.macos_target_triple}\n"
-    let preview = "--- Headless Agent Vision with Shadows + ACES + Bloom (32x16 ASCII) ---\n${report.fx_ascii_preview}\n--- JSON Report ---\n${json}\n"
-    if !write_stdout(banner) { return 1u8 }
-    if !write_stdout(p1) { return 1u8 }
-    if !write_stdout(p2) { return 1u8 }
-    if !write_stdout(p3) { return 1u8 }
-    if !write_stdout(preview) { return 1u8 }
-    if report.ok { 0u8 } else { 1u8 }
-}
-
-priv fn parse_dim_arg(raw: str, label: str) -> Option<u32> needs { std.sys.Stdio } {
-    let val = try {
-        std.num.parse_u64(raw)?
+/// Opens the project folder and says what in it could not be used.
+priv fn open_host(dir: str) -> Option<cabal_host.Host> needs { std.sys.Stdio, std.sys.Fs } {
+    let host = try {
+        cabal_host.Host.open(dir)?
     } catch {
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("cabal render-png: invalid ${label} '${raw}'")
-            return .None
-        },
-        std.Overflow { .. } => {
-            std.sys.Stdio.eprintln("cabal render-png: ${label} overflow '${raw}'")
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cabal: can't open the project folder '${dir}': ${kind.message()}")
             return .None
         },
     }
-    if val == 0u64 || val > 4096u64 {
-        std.sys.Stdio.eprintln("cabal render-png: ${label} must be in 1..=4096")
+    for w in host.warnings {
+        std.sys.Stdio.eprintln("cabal: ${w}")
+    }
+    .Some(host)
+}
+
+/// The host for `serve` and `mcp`, which work without files unless given a project.
+priv fn server_host(o: Options) -> Option<cabal_host.Host> needs { std.sys.Stdio, std.sys.Fs } {
+    match o.project {
+        .Some(dir) => open_host(dir),
+        .None => .Some(cabal_host.Host.new()),
+    }
+}
+
+priv const MIN_TOKEN_LENGTH: u64 = 16
+
+/// The token that clients must send: the one in `CABAL_TOKEN`, or a new one, which is printed.
+priv fn choose_token() -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    if std.sys.Env.var_non_empty("CABAL_TOKEN") is .Some(token) {
+        if token.len() < MIN_TOKEN_LENGTH {
+            std.sys.Stdio.eprintln("cabal: CABAL_TOKEN must have at least ${MIN_TOKEN_LENGTH} characters")
+            return .None
+        }
+        return .Some(token.clone())
+    }
+    let made: Option<str> = try cabal_host.new_token()
+    let .Some(token) = made else {
+        std.sys.Stdio.eprintln("cabal: the system gave no random bytes for a token; set CABAL_TOKEN")
         return .None
     }
-    .Some(val.to_u32())
+    let _ = write_stdout("token: ${token}\n")
+    .Some(token)
 }
 
-priv fn run_render_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    if args.len() < 2u64 {
-        std.sys.Stdio.eprintln("usage: cabal render-png <output_path> [width] [height]")
-        return 2u8
+/// `serve --http` and `mcp --http` are the same server; both addresses are there.
+priv fn run_http(o: Options, port: u16) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    if !o.rest.is_empty() {
+        return usage_error("cabal ${o.command} takes no '${o.rest[0]}'")
     }
-    let output_path = args[1]
-    let width: u32 = if args.len() >= 3u64 {
-        let .Some(w) = parse_dim_arg(args[2], "width") else { return 2u8 }
-        w
-    } else {
-        160u32
+    let .Some(host) = server_host(o) else { return 1 }
+    let .Some(token) = choose_token() else { return 1 }
+    let shared = match (try cabal_host.shared_server(move host)) {
+        .Ok(s) => s,
+        .Err(_) => return failed("the tool table can't be read"),
     }
-    let height: u32 = if args.len() >= 4u64 {
-        let .Some(h) = parse_dim_arg(args[3], "height") else { return 2u8 }
-        h
-    } else {
-        120u32
+    let _ = write_stdout("MCP: http://127.0.0.1:${port}/mcp   JSON-RPC: http://127.0.0.1:${port}/rpc\nsend `Authorization: Bearer TOKEN`, and `Cabal-Agent: NAME` to say which agent is calling\n")
+    provide { cabal_host.EngineDesk(port, move token, move shared), cabal_host.EngineRoutes } {
+        cabal_host.serve_http(port)
     }
+}
 
-    let report = try {
-        cabal_runtime.render_demo_scene_png(width, height)?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("cabal render-png: render failed: ${std.text.show(e)}")
-            return 1u8
-        },
+priv fn run_server(o: Options, mcp: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if !o.rest.is_empty() {
+        return usage_error("cabal ${o.command} takes no '${o.rest[0]}'")
     }
-
+    let .Some(host) = server_host(o) else { return 1 }
+    let desk = match (try cabal_host.Desk.new(move host, mcp)) {
+        .Ok(d) => d,
+        .Err(_) => return failed("the tool table can't be read"),
+    }
     try {
-        std.sys.Fs.write(output_path, report.png_bytes)?
+        desk.serve()?
+        0
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("cabal render-png: failed writing '${output_path}'")
-            return 1u8
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0 } else { failed("the connection broke: ${kind.message()}") },
+    }
+}
+
+/// Runs calls against a project, stopping at the first that fails, and gives the last result.
+priv fn play_calls(o: Options, calls: Vec<(str, str)>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(host) = open_host(o.project ?? ".") else {
+        return .None
+    }
+    run_calls(mut host, calls)
+}
+
+priv fn run_calls(mut host: cabal_host.Host, calls: Vec<(str, str)>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    let last = "null"
+    for (method, params) in calls {
+        cabal_runtime.begin_request(mut host.engine)
+        match (try host.call(method, params)) {
+            .Ok(text) => last = text.clone(),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("cabal: ${e.message}")
+                return .None
+            },
+        }
+    }
+    .Some(last)
+}
+
+priv fn load_call(path: str) -> (str, str) {
+    ("project.load_game", "{\"path\":${std.json.encode(path)}}")
+}
+
+/// A long run is cut into requests of the size that the engine allows.
+priv fn push_ticks(mut calls: Vec<(str, str)>, ticks: u64) {
+    let left = ticks
+    while left > 0 {
+        let now = std.num.min(left, cabal_runtime.MAX_TICKS_PER_REQUEST)
+        calls.push(("sim.step", "{\"ticks\":${now}}"))
+        left -= now
+    }
+}
+
+priv fn run_call(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if o.rest.is_empty() || o.rest.len() > 2 {
+        return usage_error("usage: cabal call METHOD ['{\"json\": \"params\"}'] [--game FILE] [--project DIR]")
+    }
+    let calls: Vec<(str, str)> = []
+    if o.game is .Some(path) {
+        calls.push(load_call(path))
+    }
+    calls.push((o.rest[0].clone(), if o.rest.len() > 1 { o.rest[1].clone() } else { "{}" }))
+    match play_calls(o, calls) {
+        .Some(text) => say(text, 0),
+        .None => 1,
+    }
+}
+
+priv fn run_game(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if o.rest.len() != 1 {
+        return usage_error("usage: cabal run GAME.json [--ticks N] [--project DIR]")
+    }
+    let calls: Vec<(str, str)> = [load_call(o.rest[0])]
+    push_ticks(mut calls, o.ticks ?? 60)
+    calls.push(("engine.status", "{}"))
+    match play_calls(o, calls) {
+        .Some(text) => say(text, 0),
+        .None => 1,
+    }
+}
+
+priv fn run_screenshot(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if o.rest.len() != 2 {
+        return usage_error("usage: cabal screenshot GAME.json OUT.png [--ticks N] [--width N] [--height N] [--project DIR]")
+    }
+    let calls: Vec<(str, str)> = [load_call(o.rest[0])]
+    push_ticks(mut calls, o.ticks ?? 0)
+    calls.push(("project.screenshot", "{\"path\":${std.json.encode(o.rest[1])},\"width\":${o.width ?? 640},\"height\":${o.height ?? 360}}"))
+    match play_calls(o, calls) {
+        .Some(text) => say(text, 0),
+        .None => 1,
+    }
+}
+
+priv fn run_replay(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if o.rest.len() != 1 {
+        return usage_error("usage: cabal replay RECORDING.json [--project DIR]")
+    }
+    let .Some(text) = play_calls(o, [("project.replay", "{\"path\":${std.json.encode(o.rest[0])}}")]) else {
+        return 1
+    }
+    say(text, if text.starts_with("{\"ok\":true") { 0 } else { 1 })
+}
+
+priv fn run_tests(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if o.rest.len() > 1 {
+        return usage_error("usage: cabal test [FILE.test.json | FOLDER] [--json] [--project DIR]")
+    }
+    let .Some(host) = open_host(o.project ?? ".") else {
+        return 1
+    }
+    let path = if o.rest.is_empty() { "" } else { o.rest[0].clone() }
+    let result = match (try host.run_tests(path)) {
+        .Ok(r) => r,
+        .Err(e) => return failed(e.message),
+    }
+    let code: u8 = if result.ok { 0 } else { 1 }
+    if o.json {
+        return say(std.json.encode(result), code)
+    }
+    let lines: Vec<str> = []
+    for t in result.tests {
+        lines.push("${if t.ok { "pass" } else { "FAIL" }}  ${t.file}  ${t.name}")
+        if !t.error.is_empty() {
+            lines.push("      ${t.error}")
+        } else if !t.ok {
+            for why in failed_checks(t.outcome) {
+                lines.push("      ${why}")
+            }
+        }
+    }
+    lines.push("${result.passed} passed, ${result.failed} failed")
+    say(std.text.join(lines, "\n"), code)
+}
+
+/// The checks that didn't hold, with what was found instead, and the problems the game reported.
+priv fn failed_checks(outcome: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    if outcome.get_view("checks") is .Some(checks) {
+        for i in 0u64..checks.len() {
+            let .Some(c) = checks.at_view(i) else { continue }
+            let passed = match c.get_view("passed") {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+            if passed {
+                continue
+            }
+            let check = match c.get_view("check") {
+                .Some(v) => v.encode(),
+                .None => "",
+            }
+            let actual = match c.get_view("actual") {
+                .Some(v) => v.as_str() ?? v.encode(),
+                .None => "",
+            }
+            found.push("${check}: ${actual}")
+        }
+    }
+    if outcome.get_view("problems") is .Some(problems) {
+        for i in 0u64..problems.len() {
+            if problems.at_view(i) is .Some(p) {
+                found.push("problem: ${p.encode()}")
+            }
+        }
+    }
+    found
+}
+
+/// The options, or `.None` after saying what is wrong with them.
+priv fn read_options(args: Vec<str>) -> Option<Options> needs { std.sys.Stdio } {
+    try {
+        .Some(parse_args(args)?)
+    } catch {
+        UsageError.Usage { message } => {
+            let _ = usage_error("cabal: ${message}")
+            .None
         },
     }
-
-    let line = "wrote ${output_path} (${report.width}x${report.height}, ${report.png_byte_len} bytes, pixel_hash=${report.pixel_hash}, avg_luma=${report.avg_luma}, visible=${report.visible_entity_ids.len()})\n"
-    if write_stdout(line) { 0u8 } else { 1u8 }
 }
 
-priv fn handle_serve_line(mut engine: cabal_runtime.Engine, line: str) -> bool needs { std.sys.Stdio } {
-    let trimmed = line.trim()
-    if trimmed.is_empty() {
-        return true
-    }
-    let resp = cabal_runtime.handle_rpc(mut engine, trimmed)
-    if resp.is_empty() {
-        return true
-    }
-    write_stdout("${resp}\n")
-}
-
-priv fn drain_complete_lines(
-    mut engine: cabal_runtime.Engine,
-    mut pending: std.bytes.Bytes,
-) -> bool needs { std.sys.Stdio } {
-    loop (start: u64 = 0u64) {
-        let len = pending.len()
-        if start >= len {
-            pending.clear()
-            break true
-        }
-        let nl_pos = loop (i: u64 = start) {
-            if i >= len {
-                break Option<u64>.None
-            }
-            if pending.view_of()[i] == '\n' {
-                break Option<u64>.Some(i)
-            }
-            continue(i + 1u64)
-        }
-        match nl_pos {
-            .Some(nl) => {
-                let slice = pending.view_of()[start..nl]
-                let line = try {
-                    std.text.from_utf8_slice(slice)?
-                } catch {
-                    std.Malformed { .. } => {
-                        std.sys.Stdio.eprintln("cabal serve: invalid utf-8 request line")
-                        ""
-                    },
-                }
-                if !handle_serve_line(mut engine, line) {
-                    break false
-                }
-                continue(nl + 1u64)
-            },
-            .None => {
-                if start > 0u64 {
-                    let tail_len = len - start
-                    let next_buf = std.bytes.Bytes.with_capacity(tail_len)
-                    next_buf.push_bytes(pending.view_of()[start..len])
-                    pending = next_buf
-                }
-                break true
-            },
-        }
+/// Every command but the HTTP server, which needs more than files and the terminal.
+priv fn run_options(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    match o.command {
+        "serve" => run_server(o, false),
+        "mcp" => run_server(o, true),
+        "describe" => run_describe(o),
+        "call" => run_call(o),
+        "run" => run_game(o),
+        "test" => run_tests(o),
+        "replay" => run_replay(o),
+        "screenshot" => run_screenshot(o),
+        "demo" => if o.v1 { run_demo_v1() } else { run_demo() },
+        "render-png" => run_render_png(o),
+        "version" => say("cabal ${cabal_runtime.version()}", 0),
+        _ => say(HELP.trim(), 0),
     }
 }
 
-priv fn run_serve() -> u8 needs { std.sys.Stdio } {
-    let engine = cabal_runtime.Engine.new()
-    let pending = std.bytes.Bytes.new()
-    let exit_code: u8 = 0u8
-
-    loop () {
-        let n = try {
-            std.sys.Stdio.read_in(mut pending)?
-        } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cabal serve: stdin read error")
-                exit_code = 1u8
-                break
-            },
-        }
-        if n == 0u64 {
-            break
-        }
-        if !drain_complete_lines(mut engine, mut pending) {
-            exit_code = 1u8
-            break
-        }
-    }
-
-    if exit_code == 0u8 && !pending.is_empty() {
-        let trailing = try {
-            pending.to_str()?
-        } catch {
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("cabal serve: invalid utf-8 trailing line")
-                ""
-            },
-        }
-        if !handle_serve_line(mut engine, trailing) {
-            exit_code = 1u8
-        }
-    }
-    exit_code
-}
-
-/// Native `cabal` CLI entry point:
-/// - `cabal describe`: prints self-describing JSON-RPC catalog (89 methods).
-/// - `cabal demo [--full | --v1]`: runs the full Phase 1+2+3 parity demo (or `--v1` Phase 1 demo).
-/// - `cabal render-png <output_path> [width] [height]`: renders shadowed/ACES/bloom demo scene to PNG.
-/// - `cabal serve` (or no args): newline-delimited JSON-RPC 2.0 stdio server.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.is_empty() {
-            return run_serve()
+        let .Some(o) = read_options(std.os.args()) else { return 2 }
+        if o.http is .Some(port) {
+            return provide { std.tasks.PoolTasks } { run_http(o, port) }
         }
-        let cmd = args[0]
-        if cmd == "describe" {
-            run_describe()
-        } else if cmd == "demo" {
-            if args.len() >= 2u64 && args[1] == "--v1" {
-                run_demo_v1()
-            } else {
-                run_demo()
-            }
-        } else if cmd == "render-png" {
-            run_render_png(args)
-        } else if cmd == "serve" {
-            run_serve()
-        } else {
-            std.sys.Stdio.eprintln("usage: cabal [describe | demo [--full|--v1] | render-png <path> [w] [h] | serve]")
-            2u8
+        if o.gpu {
+            return provide { cabal_metal.MetalC } { run_gpu_screenshot(o) }
         }
+        run_options(o)
     }
 }

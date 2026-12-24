@@ -1,0 +1,863 @@
+namespace cabal_runtime
+
+// The parameter notation behind every RPC method, and what is built from it.
+//
+//     { entity_id: u64, mass?: f64[0..], kind: 'box' | 'sphere', points?: Vec<Vec3Data> }
+//
+// `name?` marks an optional parameter. A type is `str`, `bool`, `u32`, `u64`, `i64`, `f64`, `json`
+// (anything), `Vec<T>`, `{ .. }`, a quoted literal, a type named in `api_types()`, or several of
+// those joined with `|`. A number may carry an inclusive range: `u32[1..2048]`, `f64[0..]`.
+// One text gives the documentation, the JSON Schema and the check made on every call, so the three
+// can't drift apart.
+
+@derive(Eq)
+pub enum ApiType {
+    Str,
+    Bool,
+    Json,
+    /// `whole` numbers can't be negative unless `signed`.
+    Number { whole: bool, signed: bool, low: Option<f64>, high: Option<f64> },
+    List { item: Vec<ApiType> },
+    Object { fields: Vec<ApiField> },
+    Named { name: str },
+    Literal { text: str },
+    OneOf { options: Vec<ApiType> },
+}
+
+@derive(Eq)
+pub struct ApiField {
+    pub name: str
+    pub optional: bool
+    pub kind: ApiType
+}
+
+/// The notation itself is wrong. Only a mistake in `api_methods()` or `api_types()` causes this.
+@derive(Eq, Show)
+pub enum ApiNotationError {
+    Unexpected { at: u64, text: str },
+}
+
+/// What a call got wrong, as sent in the `data` of a `-32602` reply.
+@derive(Eq, Show, std.Json)
+pub struct ParamProblem {
+    pub method: str = ""
+    pub param: str = ""
+    pub problem: str = ""
+    pub did_you_mean: str = ""
+    pub accepted: Vec<str> = []
+}
+
+struct NotationReader {
+    text: str
+    at: u64 = 0
+}
+
+fn NotationReader.skip_space(mut r: NotationReader) {
+    while r.at < r.text.len() && (std.text.byte(r.text, r.at) == 32u8 || std.text.byte(r.text, r.at) == 10u8) {
+        r.at += 1
+    }
+}
+
+fn NotationReader.peek(r: NotationReader) -> u8 {
+    if r.at < r.text.len() { std.text.byte(r.text, r.at) } else { 0u8 }
+}
+
+/// Takes `symbol` when it comes next.
+fn NotationReader.accept(mut r: NotationReader, symbol: str) -> bool {
+    r.skip_space()
+    if std.text.matches_at(r.text, r.at, symbol) {
+        r.at += symbol.len()
+        return true
+    }
+    false
+}
+
+fn NotationReader.unexpected(r: NotationReader) -> ApiNotationError {
+    ApiNotationError.Unexpected { at: r.at, text: r.text.clone() }
+}
+
+fn NotationReader.expect(mut r: NotationReader, symbol: str) fails { ApiNotationError } {
+    if !r.accept(symbol) {
+        fail r.unexpected()
+    }
+}
+
+/// Reads up to the first byte that isn't part of a name or a number.
+fn NotationReader.word(mut r: NotationReader) -> str fails { ApiNotationError } {
+    r.skip_space()
+    let start = r.at
+    while r.at < r.text.len() {
+        let b = std.text.byte(r.text, r.at)
+        let letter = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+        let digit = b >= 48u8 && b <= 57u8
+        if !letter && !digit && b != 45u8 {
+            break
+        }
+        r.at += 1
+    }
+    if r.at == start {
+        fail r.unexpected()
+    }
+    substring(r.text, start, r.at)
+}
+
+fn NotationReader.bound(mut r: NotationReader) -> Option<f64> fails { ApiNotationError } {
+    r.skip_space()
+    let b = r.peek()
+    if b == 46u8 || b == 93u8 {
+        return .None
+    }
+    let whole = r.word()?
+    let text = whole
+    // A single dot is a decimal point; two dots separate the bounds.
+    if r.peek() == 46u8 && r.at + 1 < r.text.len() && std.text.byte(r.text, r.at + 1) != 46u8 {
+        r.at += 1
+        text.push(".")
+        text.push(r.word()?)
+    }
+    try {
+        .Some(std.json.decode<f64>(text)?)
+    } catch {
+        std.json.Bad { .. } => fail r.unexpected(),
+    }
+}
+
+fn NotationReader.number(mut r: NotationReader, whole: bool, signed: bool, ceiling: Option<f64>) -> ApiType fails { ApiNotationError } {
+    let low: Option<f64> = .None
+    let high = ceiling
+    if r.peek() == 91u8 {
+        r.at += 1
+        low = r.bound()?
+        r.expect("..")?
+        let top = r.bound()?
+        if top is .Some(_) {
+            high = top
+        }
+        r.expect("]")?
+    }
+    ApiType.Number { whole, signed, low, high }
+}
+
+fn NotationReader.fields(mut r: NotationReader) -> Vec<ApiField> fails { ApiNotationError } {
+    let fields: Vec<ApiField> = []
+    while !r.accept("}") {
+        let name = r.word()?
+        let optional = r.accept("?")
+        r.expect(":")?
+        let kind = r.kind()?
+        fields.push(ApiField { name, optional, kind })
+        if !r.accept(",") {
+            r.expect("}")?
+            break
+        }
+    }
+    fields
+}
+
+fn NotationReader.single(mut r: NotationReader) -> ApiType fails { ApiNotationError } {
+    if r.accept("{") {
+        return ApiType.Object { fields: r.fields()? }
+    }
+    if r.accept("'") {
+        let start = r.at
+        while r.at < r.text.len() && r.peek() != 39u8 {
+            r.at += 1
+        }
+        if r.at == start || r.at == r.text.len() {
+            fail r.unexpected()
+        }
+        let text = substring(r.text, start, r.at)
+        r.at += 1
+        return ApiType.Literal { text }
+    }
+    let name = r.word()?
+    match name {
+        "str" => ApiType.Str,
+        "bool" => ApiType.Bool,
+        "json" => ApiType.Json,
+        "u64" => r.number(true, false, .None)?,
+        "u32" => r.number(true, false, .Some(4294967295.0))?,
+        "i64" => r.number(true, true, .None)?,
+        "f64" => r.number(false, true, .None)?,
+        "Vec" => {
+            r.expect("<")?
+            let item = r.kind()?
+            r.expect(">")?
+            ApiType.List { item: [item] }
+        },
+        _ => ApiType.Named { name },
+    }
+}
+
+fn NotationReader.kind(mut r: NotationReader) -> ApiType fails { ApiNotationError } {
+    let first = r.single()?
+    if !r.accept("|") {
+        return first
+    }
+    let options: Vec<ApiType> = [first]
+    loop {
+        options.push(r.single()?)
+        if !r.accept("|") {
+            break
+        }
+    }
+    ApiType.OneOf { options }
+}
+
+/// Reads one type written in the notation above.
+pub fn parse_api_type(text: str) -> ApiType fails { ApiNotationError } {
+    let reader = NotationReader { text: text.clone() }
+    let kind = reader.kind()?
+    reader.skip_space()
+    if reader.at != reader.text.len() {
+        fail reader.unexpected()
+    }
+    kind
+}
+
+/// The bytes of `text` from `start` up to `end`, which must fall between characters.
+fn substring(text: str, start: u64, end: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.text.from_utf8_lossy(bytes.view_of()[start..end])
+}
+
+/// Every method and named type, parsed and ready to check calls with.
+pub struct ApiCatalog {
+    pub methods: Map<str, ApiMethod>
+    pub params: Map<str, ApiType>
+    pub types: Map<str, ApiType>
+}
+
+pub fn ApiCatalog.build() -> ApiCatalog fails { ApiNotationError } {
+    ApiCatalog.of(api_methods())?
+}
+
+/// A catalog of other methods that use the engine's types, for a protocol on top of the engine.
+pub fn ApiCatalog.of(methods: Vec<ApiMethod>) -> ApiCatalog fails { ApiNotationError } {
+    let catalog = ApiCatalog { methods: Map.new(), params: Map.new(), types: Map.new() }
+    for t in api_types() {
+        let _ = catalog.types.insert(t.name.clone(), parse_api_type(t.notation)?)
+    }
+    for m in methods {
+        let _ = catalog.params.insert(m.name.clone(), parse_api_type(m.params)?)
+        let _ = catalog.methods.insert(m.name.clone(), m.clone())
+    }
+    catalog
+}
+
+// --- JSON Schema ---
+
+priv fn push_json_str(mut out: str, text: str) {
+    out.push(std.json.encode(text))
+}
+
+priv fn push_schema(mut out: str, kind: ApiType, types: Map<str, ApiType>, depth: u64) {
+    match kind {
+        .Str => out.push("{\"type\":\"string\"}"),
+        .Bool => out.push("{\"type\":\"boolean\"}"),
+        .Json => out.push("{}"),
+        .Number { whole, signed, low, high } => {
+            out.push(if whole { "{\"type\":\"integer\"" } else { "{\"type\":\"number\"" })
+            let bottom = if low is .Some(_) || signed { low } else { Option<f64>.Some(0.0) }
+            if bottom is .Some(v) {
+                out.push(",\"minimum\":")
+                out.push(std.json.encode(v))
+            }
+            if high is .Some(v) {
+                out.push(",\"maximum\":")
+                out.push(std.json.encode(v))
+            }
+            out.push("}")
+        },
+        .List { item } => {
+            out.push("{\"type\":\"array\",\"items\":")
+            for one in item {
+                push_schema(mut out, one, types, depth)
+            }
+            out.push("}")
+        },
+        .Literal { text } => {
+            out.push("{\"const\":")
+            push_json_str(mut out, text)
+            out.push("}")
+        },
+        .Named { name } => {
+            // A type that contains itself (a prefab's children) would never end.
+            if depth >= 6 {
+                out.push("{\"description\":")
+                push_json_str(mut out, "another ${name}")
+                out.push("}")
+                return
+            }
+            if types.get_view(name) is .Some(inner) {
+                push_schema(mut out, inner, types, depth + 1)
+            } else {
+                out.push("{}")
+            }
+        },
+        .OneOf { options } => {
+            if (options.all { o => o is .Literal { .. } }) {
+                out.push("{\"type\":\"string\",\"enum\":[")
+                for i in 0u64..options.len() {
+                    if i > 0 {
+                        out.push(",")
+                    }
+                    if options[i] is .Literal { text } {
+                        push_json_str(mut out, text)
+                    }
+                }
+                out.push("]}")
+                return
+            }
+            out.push("{\"anyOf\":[")
+            for i in 0u64..options.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                push_schema(mut out, options[i], types, depth)
+            }
+            out.push("]}")
+        },
+        .Object { fields } => {
+            out.push("{\"type\":\"object\",\"properties\":{")
+            for i in 0u64..fields.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                push_json_str(mut out, fields[i].name)
+                out.push(":")
+                push_schema(mut out, fields[i].kind, types, depth)
+            }
+            out.push("}")
+            let required: Vec<str> = []
+            for f in fields {
+                if !f.optional {
+                    required.push(f.name.clone())
+                }
+            }
+            if !required.is_empty() {
+                out.push(",\"required\":")
+                out.push(std.json.encode(required))
+            }
+            out.push(",\"additionalProperties\":false}")
+        },
+    }
+}
+
+/// The JSON Schema of a method's `params`, or `.None` for a method that doesn't exist.
+pub fn ApiCatalog.input_schema(catalog: ApiCatalog, method: str) -> Option<str> {
+    let .Some(kind) = catalog.params.get_view(method) else {
+        return .None
+    }
+    let out = ""
+    push_schema(mut out, kind, catalog.types, 0)
+    .Some(out)
+}
+
+/// The JSON Schema of a named type such as a component, or `.None`.
+pub fn ApiCatalog.type_schema(catalog: ApiCatalog, name: str) -> Option<str> {
+    let .Some(kind) = catalog.types.get_view(name) else {
+        return .None
+    }
+    let out = ""
+    push_schema(mut out, kind, catalog.types, 0)
+    .Some(out)
+}
+
+// --- Checking a call ---
+
+priv fn json_kind_name(v: std.json.Value) -> str {
+    match v.kind() {
+        .Null => "null",
+        .Bool => "a boolean",
+        .Number => "a number",
+        .Str => "a string",
+        .Array => "an array",
+        .Object => "an object",
+    }
+}
+
+priv fn child_path(path: str, name: str) -> str {
+    if path.is_empty() { name.clone() } else { "${path}.${name}" }
+}
+
+/// The accepted spelling closest to `given`, when one is close enough to be a typo.
+pub fn closest_name(given: str, accepted: [str]) -> str {
+    let best = ""
+    let best_distance: u64 = 1 + given.len() / 3
+    for name in accepted {
+        if std.text.damerau_levenshtein(given, name, best_distance) is .Some(d) {
+            if d < best_distance || (best.is_empty() && d == best_distance) {
+                best_distance = d
+                best = name.clone()
+            }
+        }
+    }
+    best
+}
+
+/// The accepted name closest to `given`, or where it belongs when a sibling takes it: `components.light`.
+priv fn name_or_place(given: str, accepted: [str], fields: [ApiField], types: Map<str, ApiType>) -> str {
+    for f in fields {
+        let .Named { name } = f.kind else { continue }
+        if types.get_view(name) is .Some(.Object { fields: inner }) && (inner.any { x => x.name == given }) {
+            return "${f.name}.${given}"
+        }
+    }
+    closest_name(given, accepted)
+}
+
+/// Lower-case literals also match the `PascalCase` spelling that earlier versions accepted.
+priv fn literal_matches(literal: str, given: str) -> bool {
+    if literal == given {
+        return true
+    }
+    let first = std.text.byte(literal, 0)
+    first >= 97u8 && first <= 122u8 && std.text.ascii_lower_str(literal.replace("_", "")) == std.text.ascii_lower_str(given.replace("_", ""))
+}
+
+priv fn bound_text(bound: f64, whole: bool) -> str {
+    if whole && std.f64.abs(bound) < 9.0e15 { "${bound.to_i64()}" } else { "${bound}" }
+}
+
+priv fn describe_type(kind: ApiType) -> str {
+    match kind {
+        .Str => "a string",
+        .Bool => "true or false",
+        .Json => "any value",
+        .Number { whole, signed, low, high } => {
+            let text = if whole { "a whole number" } else { "a number" }
+            let bottom = if low is .Some(_) || signed { low } else { Option<f64>.Some(0.0) }
+            if bottom is .Some(l) {
+                text.push(" from ${bound_text(l, whole)}")
+            }
+            if high is .Some(h) {
+                text.push(" up to ${bound_text(h, whole)}")
+            }
+            text
+        },
+        .List { .. } => "an array",
+        .Object { .. } => "an object",
+        .Named { name } => "a ${name}",
+        .Literal { text } => "\"${text}\"",
+        .OneOf { options } => {
+            let text = "one of "
+            for i in 0u64..options.len() {
+                if i > 0 {
+                    text.push(", ")
+                }
+                match options[i] {
+                    .Object { fields } => {
+                        text.push("{ ")
+                        for f in fields {
+                            text.push(f.name)
+                            text.push(" ")
+                        }
+                        text.push("}")
+                    },
+                    _ => text.push(describe_type(options[i])),
+                }
+            }
+            text
+        },
+    }
+}
+
+/// A value of this type to copy from: `{"Sphere":{"radius":1}}`. Only what is required is in it.
+fn sample_value(kind: ApiType, types: Map<str, ApiType>, depth: u64 = 0) -> str {
+    if depth > 8 {
+        return "null"
+    }
+    match kind {
+        .Str => "\"text\"",
+        .Bool => "true",
+        .Json => "{}",
+        .Number { low, high, .. } => std.json.encode(std.f64.clamp(1.0, low ?? 0.0, high ?? 1.0)),
+        .Literal { text } => std.json.encode(text),
+        .List { item } => {
+            let parts: Vec<str> = []
+            for one in item {
+                parts.push(sample_value(one, types, depth + 1))
+            }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Named { name } => match types.get_view(name) {
+            .Some(inner) => sample_value(inner, types, depth + 1),
+            .None => "null",
+        },
+        .OneOf { options } => sample_value(options[0], types, depth + 1),
+        .Object { fields } => {
+            let parts: Vec<str> = []
+            for f in fields {
+                if !f.optional {
+                    parts.push("${std.json.encode(f.name)}:${sample_value(f.kind, types, depth + 1)}")
+                }
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+priv fn wrong_kind(path: str, kind: ApiType, v: std.json.Value) -> ParamProblem {
+    let given = if v is .Str { value } {
+        if value.len() <= 40 { "\"${value}\"" } else { "a string" }
+    } else if v.is_number() {
+        v.encode()
+    } else {
+        json_kind_name(v)
+    }
+    ParamProblem { param: path.clone(), problem: "must be ${describe_type(kind)}, not ${given}" }
+}
+
+/// The words a literal, or a union of nothing but literals, stands for.
+priv fn literal_words(kind: ApiType) -> Vec<str> {
+    match kind {
+        .Literal { text } => [text.clone()],
+        .OneOf { options } => {
+            let words: Vec<str> = []
+            for o in options {
+                let .Literal { text } = o else {
+                    return []
+                }
+                words.push(text.clone())
+            }
+            words
+        },
+        _ => [],
+    }
+}
+
+/// `{ action: 'despawn', .. } | { action: 'raise', .. }`: the first field says which one was meant, so
+/// report what is wrong in that one. `.None` when the options aren't told apart like this.
+priv fn tagged_option_problem(options: Vec<ApiType>, v: std.json.Value, types: Map<str, ApiType>, path: str) -> Option<ParamProblem> {
+    let tag = ""
+    let accepted: Vec<str> = []
+    let meant: Option<u64> = .None
+    let given = ""
+    for i in 0u64..options.len() {
+        let .Object { fields } = options[i] else {
+            return .None
+        }
+        if fields.is_empty() || (i > 0 && fields[0].name != tag) {
+            return .None
+        }
+        let words = literal_words(fields[0].kind)
+        if words.is_empty() {
+            return .None
+        }
+        if i == 0 {
+            tag = fields[0].name.clone()
+            if v.get_view(tag) is .Some(chosen) {
+                given = chosen.as_str() ?? chosen.encode()
+            }
+        }
+        if (words.any { w => w == given }) {
+            meant = .Some(i)
+        }
+        accepted.append_move(words)
+    }
+    if !v.is_object() {
+        return .None
+    }
+    if meant is .Some(i) {
+        return check_api_value(options[i], v, types, path)
+    }
+    .Some(ParamProblem {
+        param: child_path(path, tag)
+        problem: if given.is_empty() { "is required" } else { "must be one of the accepted values, not \"${given}\"" }
+        did_you_mean: closest_name(given, accepted)
+        accepted
+    })
+}
+
+/// `.None` when `v` fits `kind`, otherwise the first thing wrong with it.
+pub fn check_api_value(kind: ApiType, v: std.json.Value, types: Map<str, ApiType>, path: str) -> Option<ParamProblem> {
+    match kind {
+        .Json => .None,
+        .Str => if v.is_str() { .None } else { .Some(wrong_kind(path, kind, v)) },
+        .Bool => if v.is_bool() { .None } else { .Some(wrong_kind(path, kind, v)) },
+        .Literal { text } => {
+            if v is .Str { value } {
+                if literal_matches(text, value) {
+                    return .None
+                }
+            }
+            .Some(wrong_kind(path, kind, v))
+        },
+        .Number { whole, signed, low, high } => {
+            let fits = if !v.is_number() {
+                false
+            } else if whole && !signed {
+                v.as_u64() is .Some(_)
+            } else if whole {
+                v.as_i64() is .Some(_)
+            } else {
+                true
+            }
+            let number = v.as_f64() ?? std.f64.NAN
+            let too_low = low is .Some(l) && number < l
+            let too_high = high is .Some(h) && number > h
+            if !fits || !std.f64.is_finite(number) || too_low || too_high {
+                return .Some(wrong_kind(path, kind, v))
+            }
+            .None
+        },
+        .List { item } => {
+            let .List { items } = v else {
+                return .Some(wrong_kind(path, kind, v))
+            }
+            for one in item {
+                for i in 0u64..items.len() {
+                    if check_api_value(one, items[i], types, "${path}[${i}]") is .Some(problem) {
+                        return .Some(problem)
+                    }
+                }
+            }
+            .None
+        },
+        .Named { name } => {
+            let .Some(inner) = types.get_view(name) else {
+                return .None
+            }
+            if !v.is_object() && inner is .Object { .. } {
+                return .Some(wrong_kind(path, kind, v))
+            }
+            if name == "EntitySelector" && v is .Number { .. } {
+                let id = v.encode()
+                return .Some(ParamProblem { param: path.clone(), problem: "must be a string; for entity ${id} write \"id:${id}\"" })
+            }
+            check_api_value(inner, v, types, path)
+        },
+        .OneOf { options } => {
+            for o in options {
+                if check_api_value(o, v, types, path) is .None {
+                    return .None
+                }
+            }
+            if tagged_option_problem(options, v, types, path) is .Some(problem) {
+                return .Some(problem)
+            }
+            // `{ "SpatialBox": { .. } }`: the key says which one was meant, so report what is wrong in it.
+            if v is .Object { keys, .. } {
+                for o in options {
+                    if o is .Object { fields } {
+                        if keys.len() == 1 && fields.len() == 1 && fields[0].name == keys[0] {
+                            return check_api_value(o, v, types, path)
+                        }
+                    }
+                }
+            }
+            // `"Sphere"` for `{ "Sphere": { "radius": 1 } }`: the right choice without what belongs to it.
+            if v is .Str { value } {
+                for o in options {
+                    if o is .Object { fields } {
+                        if fields.len() == 1 && fields[0].name.eq_ignore_ascii_case(value) {
+                            let problem = "needs what belongs to ${fields[0].name} too, such as ${sample_value(o, types)}"
+                            return .Some(ParamProblem { param: path.clone(), problem })
+                        }
+                    }
+                }
+            }
+            let accepted: Vec<str> = []
+            for o in options {
+                match o {
+                    .Literal { text } => accepted.push(text.clone()),
+                    .Object { fields } => {
+                        for f in fields {
+                            accepted.push(f.name.clone())
+                        }
+                    },
+                    _ => accepted.push(describe_type(o)),
+                }
+            }
+            let problem = wrong_kind(path, kind, v)
+            if v is .Str { value } {
+                problem.did_you_mean = closest_name(value, accepted)
+            }
+            problem.accepted = accepted
+            .Some(problem)
+        },
+        .Object { fields } => {
+            let .Object { keys, values } = v else {
+                return .Some(wrong_kind(path, kind, v))
+            }
+            for i in 0u64..keys.len() {
+                let known: Option<u64> = .None
+                for fi in 0u64..fields.len() {
+                    if fields[fi].name == keys[i] {
+                        known = .Some(fi)
+                    }
+                }
+                let .Some(fi) = known else {
+                    let accepted: Vec<str> = []
+                    for f in fields {
+                        accepted.push(f.name.clone())
+                    }
+                    return .Some(ParamProblem {
+                        param: child_path(path, keys[i])
+                        problem: "is not a known parameter"
+                        did_you_mean: name_or_place(keys[i], accepted, fields, types)
+                        accepted
+                    })
+                }
+                // A null stands for "left out", which only an optional parameter may be.
+                if values[i].is_null() && fields[fi].optional {
+                    continue
+                }
+                if check_api_value(fields[fi].kind, values[i], types, child_path(path, keys[i])) is .Some(problem) {
+                    return .Some(problem)
+                }
+            }
+            for f in fields {
+                if f.optional {
+                    continue
+                }
+                let given = false
+                for i in 0u64..keys.len() {
+                    if keys[i] == f.name {
+                        given = true
+                    }
+                }
+                if !given {
+                    return .Some(ParamProblem {
+                        param: child_path(path, f.name)
+                        problem: "is required (${describe_type(f.kind)})"
+                    })
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// Whether there is a null anywhere in `v`.
+priv fn holds_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if holds_null(items[i]) {
+                    return true
+                }
+            }
+            false
+        },
+        .Object { values, .. } => {
+            for i in 0u64..values.len() {
+                if holds_null(values[i]) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// `v` without the optional parameters that were given as null, so a decoder sees them as left out.
+priv fn without_null_options(v: std.json.Value, kind: ApiType, types: Map<str, ApiType>) -> std.json.Value {
+    match kind {
+        .Named { name } => {
+            // There a null means something: it resets a field.
+            if name == "ComponentSet" {
+                return v.clone()
+            }
+            if types.get_view(name) is .Some(inner) { without_null_options(v, inner, types) } else { v.clone() }
+        },
+        .OneOf { options } => {
+            for o in options {
+                if check_api_value(o, v, types, "") is .None {
+                    return without_null_options(v, o, types)
+                }
+            }
+            v.clone()
+        },
+        .List { item } => {
+            let .List { items } = v else { return v.clone() }
+            // `std.json` has no way to build a list value except from text.
+            let parts: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                parts.push(without_null_options(items[i], item[0], types).encode())
+            }
+            try { std.json.Value.parse("[${std.text.join(parts, ",")}]")? } catch { std.json.Bad { .. } => v.clone() }
+        },
+        .Object { fields } => {
+            let .Object { keys, values } = v else { return v.clone() }
+            let out = std.json.object()
+            for i in 0u64..keys.len() {
+                let known: Option<u64> = .None
+                for fi in 0u64..fields.len() {
+                    if fields[fi].name == keys[i] {
+                        known = .Some(fi)
+                    }
+                }
+                if known is .Some(fi) {
+                    if !(values[i].is_null() && fields[fi].optional) {
+                        out.push(keys[i].clone(), without_null_options(values[i], fields[fi].kind, types))
+                    }
+                } else {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            out.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+/// Checks a call's `params` and returns them ready to decode: `{}` when left out.
+pub fn ApiCatalog.check_call(catalog: ApiCatalog, method: str, params: Option<str>) -> std.json.Value fails { ParamProblemError } {
+    let given = match params {
+        .None => "{}",
+        .Some(raw) => if raw.trim().is_empty() { "{}" } else { raw.clone() },
+    }
+    let value = try {
+        std.json.Value.parse(given)?
+    } catch {
+        std.json.Bad { .. } => fail ParamProblemError.Rejected {
+            problem: ParamProblem { method: method.clone(), problem: "params are not valid JSON" }
+        },
+    }
+    let .Some(kind) = catalog.params.get_view(method) else {
+        return value
+    }
+    if !value.is_object() {
+        fail ParamProblemError.Rejected {
+            problem: ParamProblem { method: method.clone(), problem: "params must be an object of named parameters" }
+        }
+    }
+    if check_api_value(kind, value, catalog.types, "") is .Some(problem) {
+        problem.method = method.clone()
+        fail ParamProblemError.Rejected { problem }
+    }
+    if holds_null(value) { without_null_options(value, kind, catalog.types) } else { value }
+}
+
+/// What is wrong with `value` as a named type, such as a file read from disk. `.None` when it's fine.
+pub fn ApiCatalog.check_type(catalog: ApiCatalog, name: str, value: std.json.Value) -> Option<ParamProblem> {
+    let .Some(kind) = catalog.types.get_view(name) else {
+        return .Some(ParamProblem { method: name.clone(), problem: "is not a known type" })
+    }
+    let .Some(problem) = check_api_value(kind, value, catalog.types, "") else {
+        return .None
+    }
+    problem.method = name.clone()
+    .Some(problem)
+}
+
+@derive(Eq, Show)
+pub enum ParamProblemError {
+    Rejected { problem: ParamProblem },
+}
+
+/// One sentence a reader (or a model) can act on.
+pub fn ParamProblem.sentence(p: ParamProblem) -> str {
+    let text = if p.param.is_empty() { "${p.method}: ${p.problem}" } else { "${p.method}: `${p.param}` ${p.problem}" }
+    if !p.did_you_mean.is_empty() {
+        text.push("; did you mean `${p.did_you_mean}`?")
+    } else if !p.accepted.is_empty() && !p.problem.starts_with("must be") {
+        text.push("; accepted: ")
+        text.push(std.text.join(p.accepted, ", "))
+    }
+    text
+}

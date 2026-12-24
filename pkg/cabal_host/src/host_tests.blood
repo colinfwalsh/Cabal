@@ -1,0 +1,253 @@
+namespace cabal_host
+
+priv fn parse_or_null(raw: str) -> std.json.Value {
+    let read: Option<std.json.Value> = try std.json.Value.parse(raw)
+    read ?? std.json.Value.Null
+}
+
+/// The value at a path such as `result.files.0.path`, or null.
+fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let here = v.clone()
+    for step in path.split(".") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        let next = match index {
+            .Some(i) => match here.at_view(i) {
+                .Some(x) => x.to_owned(),
+                .None => std.json.Value.Null,
+            },
+            .None => match here.get_view(step) {
+                .Some(x) => x.to_owned(),
+                .None => std.json.Value.Null,
+            },
+        }
+        here = next
+    }
+    here
+}
+
+fn word(v: std.json.Value, path: str) -> str {
+    at(v, path).as_str() ?? ""
+}
+
+fn amount(v: std.json.Value, path: str) -> f64 {
+    at(v, path).as_f64() ?? -1.0
+}
+
+fn yes(v: std.json.Value, path: str) -> bool {
+    at(v, path).as_bool() ?? false
+}
+
+priv fn send(mut host: Host, method: str, params: str) -> std.json.Value needs { std.sys.Fs } {
+    parse_or_null(host.handle_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}"))
+}
+
+fn ask(mut host: Host, method: str, params: str) -> std.json.Value needs { std.sys.Fs } {
+    let answer = send(mut host, method, params)
+    if answer.get_view("result") is .None {
+        dbg("${method}: ${answer.encode()}")
+        assert false
+    }
+    at(answer, "result")
+}
+
+fn refused(mut host: Host, method: str, params: str) -> i64 needs { std.sys.Fs } {
+    let answer = send(mut host, method, params)
+    if answer.get_view("error") is .None {
+        dbg("${method} was accepted: ${answer.encode()}")
+        assert false
+    }
+    at(answer, "error.code").as_i64() ?? 0
+}
+
+priv fn feed(mut buffer: LineBuffer, text: str) {
+    buffer.bytes.push_bytes(std.bytes.of_str(text).view_of())
+}
+
+priv fn texts(lines: Vec<Line>) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in lines {
+        found.push(match line {
+            .Text { text } => text.clone(),
+            .NotUtf8 => "<not utf-8>",
+            .TooLong => "<too long>",
+        })
+    }
+    found
+}
+
+// --- Lines ---
+
+test "lines come out whole however the input is cut up" {
+    let buffer = LineBuffer.new(100)
+    feed(mut buffer, "on")
+    assert buffer.take_lines().is_empty()
+    feed(mut buffer, "e\ntwo\r\n\n  \nthr")
+    assert texts(buffer.take_lines()) == ["one", "two"]
+    feed(mut buffer, "ee")
+    assert buffer.take_lines().is_empty()
+    let left = match buffer.take_rest() {
+        .Some(line) => texts([line.clone()]),
+        .None => [],
+    }
+    assert left == ["three"]
+    assert buffer.take_rest() is .None
+}
+
+test "a line that is not text or too long gets an answer, and the next one still works" {
+    let buffer = LineBuffer.new(8)
+    buffer.bytes.push_bytes([255u8, 254u8, 10u8])
+    feed(mut buffer, "fine\n")
+    assert texts(buffer.take_lines()) == ["<not utf-8>", "fine"]
+    let seen: Vec<str> = []
+    for _ in 0u64..10 {
+        feed(mut buffer, "123456")
+        for t in texts(buffer.take_lines()) {
+            seen.push(t.clone())
+        }
+        assert buffer.bytes.len() <= 16
+    }
+    feed(mut buffer, "\nok\n")
+    for t in texts(buffer.take_lines()) {
+        seen.push(t.clone())
+    }
+    assert seen == ["<too long>", "ok"]
+    let reply = parse_or_null(unreadable_line_reply(.TooLong))
+    assert amount(reply, "error.code") == -32700.0
+    assert at(reply, "id").is_null()
+}
+
+// --- Files ---
+
+test "project paths can't leave the project" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let t = std.test.TempDir.new_in("/tmp", "cabal-host")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("game/levels")?)?
+        std.sys.Fs.write(t.join("secret.json")?, std.bytes.of_str("{}"))?
+        std.sys.Fs.symlink(t.path(), t.join("game/out")?)?
+        std.sys.Fs.symlink(t.join("secret.json")?, t.join("game/link.json")?)?
+        let host = Host.open(t.join("game")?)?
+        for path in ["../secret.json", "levels/../../secret.json", "/etc/hosts.json", "out/secret.json", "link.json", ".hidden/a.json", "a\\\\b.json", "", ".json"] {
+            let load = refused(mut host, "project.load_game", "{\"path\":\"${path}\"}")
+            if load != -32061 && load != -32602 {
+                dbg("${path} -> ${load}")
+                assert false
+            }
+            let save = refused(mut host, "project.save_game", "{\"path\":\"${path}\"}")
+            assert save == -32061 || save == -32602
+        }
+        assert refused(mut host, "project.save_game", r#"{"path":"levels/one.txt"}"#) == -32061
+        assert refused(mut host, "project.load_game", r#"{"path":"levels/none.json"}"#) == -32062
+        assert std.sys.Fs.read_text(t.join("secret.json")?)? == "{}"
+    }
+}
+
+test "saving never overwrites a file that isn't a saved game" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let t = std.test.TempDir.new_in("/tmp", "cabal-host")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.write(t.join("package.json")?, std.bytes.of_str("{\"name\":\"mine\"}"))?
+        std.sys.Fs.write(t.join("photo.png")?, std.bytes.of_str("not a picture"))?
+        let host = Host.open(t.path())?
+        assert refused(mut host, "project.save_game", r#"{"path":"package.json"}"#) == -32063
+        assert refused(mut host, "project.screenshot", r#"{"path":"photo.png"}"#) == -32063
+        assert std.sys.Fs.read_text(t.join("package.json")?)? == "{\"name\":\"mine\"}"
+        let _ = ask(mut host, "project.save_game", r#"{"path":"level.json"}"#)
+        let _ = ask(mut host, "project.save_game", r#"{"path":"level.json"}"#)
+    }
+}
+
+test "a saved game, a picture and a recording come back from disk" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let t = std.test.TempDir.new_in("/tmp", "cabal-host")?
+        defer std.test.TempDir.close_quiet(move t)
+        let host = Host.open(t.path())?
+        let _ = ask(mut host, "world.spawn", r#"{"name":"Ball","position":{"x":0,"y":3,"z":0},"components":{"rigid_body":{},"collider":{"shape":{"Sphere":{"radius":0.5}}},"mesh_renderer":{"mesh_asset":"sphere"}}}"#)
+        let hash = word(ask(mut host, "engine.status", "{}"), "world_hash")
+        let _ = ask(mut host, "project.save_game", r#"{"path":"levels/a/one.json","name":"One"}"#)
+        let _ = ask(mut host, "world.spawn", r#"{"name":"Extra"}"#)
+        let _ = ask(mut host, "project.load_game", r#"{"path":"levels/a/one.json"}"#)
+        assert word(ask(mut host, "engine.status", "{}"), "world_hash") == hash
+
+        let _ = ask(mut host, "project.screenshot", r#"{"path":"shots/one.png","width":64,"height":48}"#)
+        let png = std.sys.Fs.read(t.join("shots/one.png")?)?
+        assert png.view_of()[1..4].to_vec() == [80u8, 78u8, 71u8]
+
+        let _ = ask(mut host, "sim.start_recording", "{}")
+        let _ = ask(mut host, "sim.step", r#"{"ticks":30}"#)
+        let recording = ask(mut host, "sim.stop_recording", "{}")
+        let _ = ask(mut host, "project.save_recording", "{\"path\":\"runs/one.json\",\"recording\":${recording.encode()}}")
+        assert yes(ask(mut host, "project.replay", r#"{"path":"runs/one.json"}"#), "ok")
+
+        let files = ask(mut host, "project.list_files", r#"{"ending":".json"}"#)
+        assert word(files, "files.0.path") == "levels/a/one.json"
+        assert word(files, "files.1.path") == "runs/one.json"
+        assert at(files, "files.2").is_null()
+
+        // A broken file changes nothing.
+        std.sys.Fs.write(t.join("bad.json")?, std.bytes.of_str("{\"format\":\"cabal.game\",\"version\":1}"))?
+        let before = word(ask(mut host, "engine.status", "{}"), "world_hash")
+        assert refused(mut host, "project.load_game", r#"{"path":"bad.json"}"#) != 0
+        assert word(ask(mut host, "engine.status", "{}"), "world_hash") == before
+    }
+}
+
+test "an engine without a project says so" {
+    provide { std.sys.Fs.Empty } {
+        let host = Host.new()
+        assert (try host.write_png("a.png", [1u8])) is .Err(_)
+        assert refused(mut host, "project.list_files", "{}") == -32060
+        assert refused(mut host, "project.run_tests", "{}") == -32060
+        assert yes(ask(mut host, "world.spawn", r#"{"name":"A"}"#), "ok") || cabal_core.entity_count(host.engine.world) == 1
+    }
+}
+
+test "batches and notifications follow JSON-RPC" {
+    provide { std.sys.Fs.Empty } {
+        let host = Host.new()
+        assert host.handle_rpc(r#"{"jsonrpc":"2.0","method":"world.spawn","params":{"name":"A"}}"#).is_empty()
+        let answers = parse_or_null(host.handle_rpc(r#"[{"jsonrpc":"2.0","id":1,"method":"engine.status"},{"jsonrpc":"2.0","method":"sim.step","params":{"ticks":2}},{"jsonrpc":"2.0","id":"b","method":"engine.status"},7]"#))
+        assert answers.len() == 3
+        assert amount(answers, "0.result.tick") == 0.0
+        assert amount(answers, "1.result.tick") == 2.0
+        assert word(answers, "1.id") == "b"
+        assert amount(answers, "2.error.code") == -32600.0
+        assert amount(parse_or_null(host.handle_rpc("{oops")), "error.code") == -32700.0
+        assert amount(parse_or_null(host.handle_rpc("[]")), "error.code") == -32600.0
+    }
+}
+
+// --- Game tests ---
+
+test "game tests report what passed, what failed and why" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let t = std.test.TempDir.new_in("/tmp", "cabal-host")?
+        defer std.test.TempDir.close_quiet(move t)
+        let host = Host.open(t.path())?
+        assert refused(mut host, "project.run_tests", "{}") == -32062
+        let _ = ask(mut host, "world.spawn", r#"{"name":"Ball","position":{"x":0,"y":3,"z":0},"components":{"rigid_body":{},"collider":{"shape":{"Sphere":{"radius":0.5}}}}}"#)
+        let _ = ask(mut host, "project.save_game", r#"{"path":"drop.json"}"#)
+        let running = word(ask(mut host, "engine.status", "{}"), "world_hash")
+        std.sys.Fs.make_dir_all(t.join("tests")?)?
+        std.sys.Fs.write(t.join("tests/drop.test.json")?, std.bytes.of_str(r#"{"format":"cabal.test","version":1,"tests":[
+            {"name":"falls","game":"drop.json","expect":{"checks":[{"check":"position","of":"name:Ball","axis":"y","op":"<","value":0}],"within_ticks":120}},
+            {"name":"lands on a floor","game":"drop.json",
+             "setup":[{"method":"world.spawn","params":{"name":"Floor","components":{"collider":{"shape":{"Box":{"half_extents":{"x":5,"y":0.5,"z":5}}}}}}}],
+             "expect":{"checks":[{"check":"grounded","of":"name:Ball"}],"within_ticks":120}},
+            {"name":"flies","game":"drop.json","expect":{"checks":[{"check":"position","of":"name:Ball","axis":"y","op":">","value":10}],"within_ticks":30}},
+            {"name":"no such game","game":"none.json","expect":{"checks":[{"check":"tick","op":">","value":1}]}}
+        ]}"#))?
+        std.sys.Fs.write(t.join("tests/typo.test.json")?, std.bytes.of_str(r#"{"format":"cabal.test","version":1,"tests":[{"name":"x","expekt":{}}]}"#))?
+        let result = ask(mut host, "project.run_tests", "{}")
+        assert !yes(result, "ok")
+        assert amount(result, "passed") == 2.0
+        assert amount(result, "failed") == 3.0
+        assert word(result, "tests.0.name") == "falls" && yes(result, "tests.0.ok")
+        assert yes(result, "tests.1.ok")
+        assert !yes(result, "tests.2.ok") && !at(result, "tests.2.outcome.checks").is_null()
+        assert word(result, "tests.3.error").contains("none.json")
+        assert word(result, "tests.4.error").contains("expekt")
+        // The running game was left alone.
+        assert word(ask(mut host, "engine.status", "{}"), "world_hash") == running
+    }
+}

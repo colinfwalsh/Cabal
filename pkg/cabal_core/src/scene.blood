@@ -1,0 +1,256 @@
+namespace cabal_core
+
+/// Most entity slots that a loaded scene may use.
+pub const MAX_SCENE_SLOTS: u64 = 1_048_576
+/// Deepest prefab nesting that a loaded scene may use.
+pub const MAX_PREFAB_DEPTH: u64 = 64
+/// Newest tick that a loaded scene may be at: the largest whole number that every JSON reader keeps exact.
+pub const MAX_SCENE_TICK: u64 = 9_007_199_254_740_991
+
+pub const SCENE_FORMAT: str = "cabal.scene"
+/// Version written by `save_scene`. Raise it when an older reader could misread a new file.
+pub const SCENE_VERSION: u32 = 1
+
+/// Versioned envelope of a scene file.
+@derive(Eq, std.Json)
+pub struct SceneFile {
+    pub format: str
+    pub version: u32
+    pub name: str = ""
+    pub world: WorldSnapshot
+}
+
+/// Encodes the whole world as a scene file.
+pub fn save_scene(w: World, name: str) -> str {
+    std.json.encode(SceneFile {
+        format: SCENE_FORMAT.clone(),
+        version: SCENE_VERSION,
+        name: name.clone(),
+        world: take_snapshot(w),
+    })
+}
+
+/// Replaces the world with the scene in `text` and returns the scene's name.
+/// Nothing changes when the scene is malformed, too new, or inconsistent.
+pub fn load_scene(mut w: World, text: str) -> str fails { CoreError } {
+    let file: SceneFile = try {
+        std.json.decode(text)?
+    } catch {
+        e => fail CoreError.InvalidScene { path: "", detail: "not a scene file: ${e.format_in(text)}" },
+    }
+    if file.format != SCENE_FORMAT {
+        fail CoreError.InvalidScene { path: "format", detail: "expected $SCENE_FORMAT, found ${file.format}" }
+    }
+    if file.version == 0 || file.version > SCENE_VERSION {
+        fail CoreError.InvalidScene {
+            path: "version",
+            detail: "this engine reads versions 1 to $SCENE_VERSION, found ${file.version}",
+        }
+    }
+    load_snapshot(mut w, move file.world)?
+    file.name
+}
+
+/// Validates `snap` and then replaces the world with it. Nothing changes when validation fails.
+/// A child whose parent does not list it is added to that parent, so a scene written by hand needs
+/// to state only `parent`.
+pub fn load_snapshot(mut w: World, move snap: WorldSnapshot) fails { CoreError } {
+    link_missing_children(mut snap)
+    validate_snapshot(snap)?
+    restore_snapshot(mut w, snap)
+}
+
+priv fn invalid(path: str, detail: str) -> CoreError {
+    CoreError.InvalidScene { path: path.clone(), detail: detail.clone() }
+}
+
+priv fn index_entities(snap: WorldSnapshot) -> Map<EntityId, u64> {
+    let index: Map<EntityId, u64> = Map.with_capacity(snap.entities.len())
+    for i in 0..snap.entities.len() {
+        index.insert(snap.entities[i].id, i)
+    }
+    index
+}
+
+priv fn link_missing_children(mut snap: WorldSnapshot) {
+    let index: Map<EntityId, u64> = index_entities(snap)
+    let listed: Set<EntityId> = Set.new()
+    for i in 0..snap.entities.len() {
+        if snap.entities[i].hierarchy is .Some(h) {
+            for c in 0..h.children.len() {
+                let _ = listed.insert(h.children[c])
+            }
+        }
+    }
+    for i in 0..snap.entities.len() {
+        let child: EntityId = snap.entities[i].id
+        let parent: Option<EntityId> = match snap.entities[i].hierarchy {
+            .Some(h) => h.parent,
+            .None => .None,
+        }
+        if parent is .Some(p) && !listed.contains(child) {
+            if index.lookup(p) is .Some(slot) {
+                let link: HierarchyComp = snap.entities[slot].hierarchy.clone() ?? HierarchyComp {}
+                link.children.push(child)
+                snap.entities[slot].hierarchy = .Some(link)
+            }
+        }
+    }
+}
+
+/// Checks that `snap` describes a world that `restore_snapshot` can rebuild without breaking an
+/// engine invariant: bounded size, unique live slots, consistent slot bookkeeping, a hierarchy that
+/// is a forest with matching links in both directions, finite transforms, and bounded prefabs.
+pub fn validate_snapshot(snap: WorldSnapshot) fails { CoreError } {
+    if snap.entities.len() > MAX_SCENE_SLOTS || snap.slot_generations.len() > MAX_SCENE_SLOTS {
+        fail invalid("entities", "a scene may use at most $MAX_SCENE_SLOTS entity slots")
+    }
+    if snap.tick > MAX_SCENE_TICK {
+        fail invalid("tick", "${snap.tick} is above the limit $MAX_SCENE_TICK")
+    }
+    validate_slots(snap)?
+    validate_entities(snap)?
+    validate_hierarchy(snap)?
+
+    let names: Set<str> = Set.new()
+    for i in 0..snap.prefabs.len() {
+        if !names.insert(snap.prefabs[i].name.clone()) {
+            fail invalid("prefabs[$i].name", "duplicate prefab name ${snap.prefabs[i].name}")
+        }
+        validate_prefab(snap.prefabs[i], "prefabs[$i]", 1)?
+    }
+}
+
+priv fn validate_slots(snap: WorldSnapshot) fails { CoreError } {
+    let known: u64 = snap.slot_generations.len()
+    let live: Set<u32> = Set.new()
+    for i in 0..snap.entities.len() {
+        let id: EntityId = snap.entities[i].id
+        let slot: u64 = id.index.to_u64()
+        if slot >= MAX_SCENE_SLOTS {
+            fail invalid("entities[$i].id.index", "$slot is above the slot limit $MAX_SCENE_SLOTS")
+        }
+        if !live.insert(id.index) {
+            fail invalid("entities[$i].id.index", "slot $slot is used by two entities")
+        }
+        if known > 0 {
+            if slot >= known {
+                fail invalid("entities[$i].id.index", "slot $slot is missing from slot_generations")
+            }
+            if snap.slot_generations[slot] != id.generation {
+                fail invalid("entities[$i].id.generation", "does not match slot_generations[$slot]")
+            }
+        }
+    }
+
+    if known == 0 {
+        if !snap.free_slots.is_empty() {
+            fail invalid("free_slots", "needs slot_generations")
+        }
+        return
+    }
+    let free: Set<u32> = Set.new()
+    for i in 0..snap.free_slots.len() {
+        let slot: u32 = snap.free_slots[i]
+        if slot.to_u64() >= known || live.contains(slot) || !free.insert(slot) {
+            fail invalid("free_slots[$i]", "slot $slot is out of range, alive, or repeated")
+        }
+    }
+    if live.len() + free.len() != known {
+        fail invalid("free_slots", "every slot must be either alive or free")
+    }
+}
+
+priv fn validate_transform(t: TransformComp, path: str) fails { CoreError } {
+    if !t.position.is_finite() || !t.rotation.is_finite() || !t.scale.is_finite() {
+        fail invalid("$path.transform", "has a value that is not finite")
+    }
+}
+
+priv fn validate_entities(snap: WorldSnapshot) fails { CoreError } {
+    for i in 0..snap.entities.len() {
+        if snap.entities[i].transform is .Some(t) {
+            validate_transform(t, "entities[$i]")?
+        }
+    }
+}
+
+priv fn validate_hierarchy(snap: WorldSnapshot) fails { CoreError } {
+    let index: Map<EntityId, u64> = index_entities(snap)
+    let parent_slot: Vec<Option<u64>> = Vec.with_capacity(snap.entities.len())
+    let child_links: u64 = 0
+    let parent_links: u64 = 0
+    for i in 0..snap.entities.len() {
+        let parent: Option<EntityId> = match snap.entities[i].hierarchy {
+            .Some(h) => h.parent,
+            .None => .None,
+        }
+        if parent is .Some(p) {
+            let .Some(slot) = index.lookup(p) else {
+                fail invalid("entities[$i].hierarchy.parent", "refers to an entity that is not in the scene")
+            }
+            parent_links += 1
+            parent_slot.push(.Some(slot))
+        } else {
+            parent_slot.push(.None)
+        }
+    }
+
+    let seen: Set<EntityId> = Set.new()
+    for i in 0..snap.entities.len() {
+        if snap.entities[i].hierarchy is .Some(h) {
+            for c in 0..h.children.len() {
+                let path: str = "entities[$i].hierarchy.children[$c]"
+                let .Some(slot) = index.lookup(h.children[c]) else {
+                    fail invalid(path, "refers to an entity that is not in the scene")
+                }
+                if parent_slot[slot] != .Some(i) {
+                    fail invalid(path, "lists an entity whose parent is different")
+                }
+                if !seen.insert(h.children[c]) {
+                    fail invalid(path, "lists the same child twice")
+                }
+                child_links += 1
+            }
+        }
+    }
+    if child_links != parent_links {
+        fail invalid("entities", "a parent does not list one of its children")
+    }
+
+    // Marks: 0 not visited, 1 on the current path, 2 known to reach a root.
+    let marks: Vec<u8> = Vec.with_capacity(snap.entities.len())
+    for _ in 0..snap.entities.len() {
+        marks.push(0u8)
+    }
+    for start in 0..snap.entities.len() {
+        let path: Vec<u64> = []
+        let cur: Option<u64> = .Some(start)
+        while cur is .Some(at) {
+            if marks[at] == 2u8 {
+                break
+            }
+            if marks[at] == 1u8 {
+                fail invalid("entities[$at].hierarchy.parent", "is part of a cycle")
+            }
+            marks[at] = 1u8
+            path.push(at)
+            cur = parent_slot[at]
+        }
+        for i in 0..path.len() {
+            marks[path[i]] = 2u8
+        }
+    }
+}
+
+priv fn validate_prefab(p: Prefab, path: str, depth: u64) fails { CoreError } {
+    if depth > MAX_PREFAB_DEPTH {
+        fail invalid(path, "prefabs may nest at most $MAX_PREFAB_DEPTH levels")
+    }
+    if p.root_components.transform is .Some(t) {
+        validate_transform(t, "$path.root_components")?
+    }
+    for i in 0..p.children.len() {
+        validate_prefab(p.children[i], "$path.children[$i]", depth + 1)?
+    }
+}

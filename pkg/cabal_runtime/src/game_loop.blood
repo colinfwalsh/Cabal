@@ -1,0 +1,495 @@
+namespace cabal_runtime
+
+// One tick of the game, and everything that happens in it. The order is fixed, and written down at
+// `run_tick`; nothing outside it may depend on time.
+
+/// Contacts and triggers listed in a `sim.step` result. The counts always cover all of them.
+pub const MAX_REPORTED_CONTACTS: u64 = 256
+
+/// Result returned by `step_simulation` and the `sim.step` JSON-RPC method.
+@derive(Eq, std.Json)
+pub struct SimStepSummary {
+    pub tick: u64
+    pub ticks_executed: u64
+    /// Contacts of every tick, up to `MAX_REPORTED_CONTACTS`.
+    pub contacts: Vec<cabal_physics.Contact>
+    pub triggers: Vec<cabal_physics.Contact>
+    pub contact_count: u64 = 0
+    pub trigger_count: u64 = 0
+    /// Pairs that began and stopped touching.
+    pub began: Vec<cabal_physics.TouchPair> = []
+    pub ended: Vec<cabal_physics.TouchPair> = []
+    /// Pass this to `sim.events` as `after_seq` next time to get only what is new.
+    pub last_event_seq: u64 = 0
+    /// What went wrong for the first time during these ticks.
+    pub problems: Vec<str> = []
+    pub world_hash: str
+    pub physics_hash: str
+    pub total_kinetic_energy: f64
+}
+
+// --- Animation ---
+
+/// Properties that clips and springs can drive, besides `data.<key>`.
+pub const ANIMATED_PROPERTIES: [str; 19] = [
+    "position.x", "position.y", "position.z", "rotation.yaw", "rotation.pitch", "rotation.roll",
+    "scale", "scale.x", "scale.y", "scale.z", "light.intensity", "light.range", "light.color.r",
+    "light.color.g", "light.color.b", "audio.volume", "audio.pitch", "camera.fov", "mesh.visible",
+]
+
+pub fn is_animated_property(property: str) -> bool {
+    (property.starts_with("data.") && property.len() > 5) || (ANIMATED_PROPERTIES.any { p => p == property })
+}
+
+/// Turn about Y, then X, then Z, in degrees.
+@derive(Copy, Eq, Show)
+struct TurnDegrees {
+    yaw: f64
+    pitch: f64
+    roll: f64
+}
+
+fn turn_of(q: cabal_core.QuatData) -> TurnDegrees {
+    let degrees = 180.0 / std.f64.PI
+    let sin_pitch = std.f64.clamp(2.0 * (q.w * q.x - q.y * q.z), -1.0, 1.0)
+    let pitch = std.f64.asin(sin_pitch)
+    if std.f64.abs(sin_pitch) > 0.9999999 {
+        // Looking straight up or down, yaw and roll turn about the same axis; call all of it yaw.
+        let yaw = std.f64.atan2(0.0 - 2.0 * (q.x * q.z - q.w * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return TurnDegrees { yaw: yaw * degrees, pitch: pitch * degrees, roll: 0.0 }
+    }
+    TurnDegrees {
+        yaw: std.f64.atan2(2.0 * (q.x * q.z + q.w * q.y), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)) * degrees
+        pitch: pitch * degrees
+        roll: std.f64.atan2(2.0 * (q.x * q.y + q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z)) * degrees
+    }
+}
+
+fn TurnDegrees.to_quat(t: TurnDegrees) -> cabal_core.QuatData {
+    let radians = std.f64.PI / 180.0
+    let yaw = cabal_core.QuatData.from_axis_angle(cabal_core.Vec3Data.new(0.0, 1.0, 0.0), t.yaw * radians)
+    let pitch = cabal_core.QuatData.from_axis_angle(cabal_core.Vec3Data.new(1.0, 0.0, 0.0), t.pitch * radians)
+    let roll = cabal_core.QuatData.from_axis_angle(cabal_core.Vec3Data.new(0.0, 0.0, 1.0), t.roll * radians)
+    yaw.mul(pitch).mul(roll).normalized()
+}
+
+priv fn apply_transform_sample(t: cabal_core.TransformComp, property: str, value: f64) -> cabal_core.TransformComp {
+    let p = t.position
+    let s = t.scale
+    match property {
+        "position.x" => cabal_core.TransformComp { position: cabal_core.Vec3Data.new(value, p.y, p.z), ..t },
+        "position.y" => cabal_core.TransformComp { position: cabal_core.Vec3Data.new(p.x, value, p.z), ..t },
+        "position.z" => cabal_core.TransformComp { position: cabal_core.Vec3Data.new(p.x, p.y, value), ..t },
+        "scale" => cabal_core.TransformComp { scale: cabal_core.Vec3Data.new(value, value, value), ..t },
+        "scale.x" => cabal_core.TransformComp { scale: cabal_core.Vec3Data.new(value, s.y, s.z), ..t },
+        "scale.y" => cabal_core.TransformComp { scale: cabal_core.Vec3Data.new(s.x, value, s.z), ..t },
+        "scale.z" => cabal_core.TransformComp { scale: cabal_core.Vec3Data.new(s.x, s.y, value), ..t },
+        _ => t,
+    }
+}
+
+priv fn apply_light_sample(light: cabal_core.LightComp, property: str, value: f64) -> cabal_core.LightComp {
+    let v = std.f64.max(value, 0.0)
+    let c = light.color
+    match property {
+        "light.intensity" => cabal_core.LightComp { intensity: v, ..light },
+        "light.range" => cabal_core.LightComp { range: v, ..light },
+        "light.color.r" => cabal_core.LightComp { color: cabal_core.ColorRgba { r: v, ..c }, ..light },
+        "light.color.g" => cabal_core.LightComp { color: cabal_core.ColorRgba { g: v, ..c }, ..light },
+        "light.color.b" => cabal_core.LightComp { color: cabal_core.ColorRgba { b: v, ..c }, ..light },
+        _ => light,
+    }
+}
+
+/// Writes animated values into the components they belong to. A component the entity lacks is not
+/// created.
+fn apply_property_samples(mut engine: Engine, samples: Vec<cabal_media.PropertySample>) {
+    // The three angles of one entity have to be combined before any of them can be written.
+    let turns: Map<u64, TurnDegrees> = Map.new()
+    for sample in samples {
+        let id = cabal_core.EntityId.from_u64(sample.target_entity)
+        if !cabal_core.is_alive(engine.world, id) || !std.f64.is_finite(sample.value) {
+            continue
+        }
+        let what = sample.property
+        let value = sample.value
+        if what.starts_with("rotation.") {
+            let here = turns.lookup(sample.target_entity)
+                ?? turn_of((cabal_core.get_transform(engine.world, id) ?? cabal_core.TransformComp.identity()).rotation)
+            let turned = match what {
+                "rotation.yaw" => TurnDegrees { yaw: value, ..here },
+                "rotation.pitch" => TurnDegrees { pitch: value, ..here },
+                "rotation.roll" => TurnDegrees { roll: value, ..here },
+                _ => here,
+            }
+            let _ = turns.insert(sample.target_entity, turned)
+        } else if what.starts_with("position.") || what.starts_with("scale") {
+            if cabal_core.get_transform(engine.world, id) is .Some(t) {
+                let _ = try cabal_core.set_transform(mut engine.world, id, apply_transform_sample(t, what, value))
+            }
+        } else if what.starts_with("light.") {
+            if cabal_core.get_light(engine.world, id) is .Some(light) {
+                let _ = try cabal_core.set_light(mut engine.world, id, apply_light_sample(light, what, value))
+            }
+        } else if what.starts_with("audio.") {
+            if cabal_core.get_audio_source(engine.world, id) is .Some(source) {
+                if what == "audio.volume" {
+                    source.volume = std.f64.max(value, 0.0)
+                } else {
+                    source.pitch = std.f64.max(value, 0.0)
+                }
+                let _ = try cabal_core.set_audio_source(mut engine.world, id, move source)
+            }
+        } else if what == "camera.fov" {
+            if cabal_core.get_camera(engine.world, id) is .Some(camera) {
+                let fov = std.f64.clamp(value, 1.0, 179.0)
+                let _ = try cabal_core.set_camera(mut engine.world, id, cabal_core.CameraComp { fov_deg: fov, ..camera })
+            }
+        } else if what == "mesh.visible" {
+            if cabal_core.get_mesh_renderer(engine.world, id) is .Some(mesh) {
+                mesh.visible = value >= 0.5
+                let _ = try cabal_core.set_mesh_renderer(mut engine.world, id, move mesh)
+            }
+        } else if what.starts_with("data.") {
+            let _ = try cabal_core.set_data(mut engine.world, id, substring(what, 5, what.len()), std.json.Value.from_f64(value))
+        }
+    }
+    for (raw, turn) in turns.into_entries() {
+        let id = cabal_core.EntityId.from_u64(raw)
+        if cabal_core.get_transform(engine.world, id) is .Some(t) {
+            let _ = try cabal_core.set_transform(mut engine.world, id, cabal_core.TransformComp { rotation: turn.to_quat(), ..t })
+        }
+    }
+}
+
+/// Moves every playing animator on by one tick and returns what its clip says. Whatever entity the
+/// tracks of the clip name, here they drive the entity that plays it, so many can share a clip.
+priv fn run_animators(mut engine: Engine) -> Vec<cabal_media.PropertySample> {
+    let out: Vec<cabal_media.PropertySample> = []
+    for id in cabal_core.query_playing_animators(engine.world) {
+        let .Some(anim) = cabal_core.get_animator(engine.world, id) else {
+            continue
+        }
+        let raw = id.to_u64()
+        let found: Option<u64> = for i in 0u64..engine.sequencer.clips.len() {
+            if engine.sequencer.clips[i].name == anim.clip_name {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(at) = found else {
+            engine.game.note_problem(engine.world.tick, .Some(raw), "entity ${raw} plays ${anim.clip_name}, but there is no such clip")
+            anim.playing = false
+            let _ = try cabal_core.set_animator(mut engine.world, id, move anim)
+            continue
+        }
+        let length = engine.sequencer.clips[at].duration_ns
+        let looping = engine.sequencer.clips[at].looping
+        let step = std.f64.floor(engine.fixed_dt * 1.0e9 * std.f64.abs(anim.speed) + 0.5)
+        let by = std.f64.min(step, 8.64e13).to_u64()
+        let finished = false
+        if anim.speed >= 0.0 {
+            anim.time_ns = anim.time_ns.saturating_add(by)
+            if anim.time_ns >= length && !looping {
+                anim.time_ns = length
+                finished = true
+            }
+        } else if anim.time_ns >= by {
+            anim.time_ns -= by
+        } else if looping && length > 0 {
+            anim.time_ns = length - (by - anim.time_ns) % length
+        } else {
+            anim.time_ns = 0
+            finished = true
+        }
+        if looping && length > 0 {
+            anim.time_ns %= length
+        }
+        for s in cabal_media.sample_clip(engine.sequencer.clips[at], anim.time_ns) {
+            out.push(cabal_media.PropertySample { target_entity: raw, property: s.property.clone(), value: s.value, source: s.source.clone() })
+        }
+        if finished {
+            anim.playing = false
+            engine.game.raise("clip_finished", .Some(raw), anim.clip_name)
+        }
+        let _ = try cabal_core.set_animator(mut engine.world, id, move anim)
+    }
+    out
+}
+
+// --- Behavior trees ---
+
+/// The game action behind a behavior tree action: its name, and its other fields as a JSON object.
+/// `.None` when the arguments aren't an object with the right kinds of fields.
+fn tree_action(name: str, arg_json: str) -> Option<GameAction> {
+    let fields = std.json.object()
+    fields.push("action", std.json.Value.Str { value: name.clone() })
+    if !arg_json.trim().is_empty() {
+        let given: Option<std.json.Value> = try std.json.Value.parse(arg_json)
+        let .Some(object) = given else {
+            return .None
+        }
+        if object is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if keys[i] != "action" {
+                    fields.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        } else {
+            return .None
+        }
+    }
+    let action: Option<GameAction> = try std.json.decode<GameAction>(fields.finish().encode())
+    action
+}
+
+priv fn do_tree_action(mut engine: Engine, id: cabal_core.EntityId, text: str) {
+    let raw = id.to_u64()
+    let now = engine.world.tick
+    let name = text.clone()
+    let arg = ""
+    if (try text.split_once(":")) is .Ok(pair) {
+        name = pair.before.clone()
+        arg = pair.after.clone()
+    }
+    if name == "move_to" {
+        let board = engine.game.boards.lookup(raw) ?? cabal_ai.Blackboard.new()
+        let here = place_of(engine.world, id)
+        let dx = (board.get_num("${arg}_x") ?? here.x) - here.x
+        let dz = (board.get_num("${arg}_z") ?? here.z) - here.z
+        let speed = board.get_num("speed") ?? 3.0
+        let flat = std.f64.max(std.f64.hypot(dx, dz), 1.0e-9)
+        // Never faster than arriving exactly on the next tick.
+        let pace = std.f64.min(speed, flat / engine.fixed_dt)
+        steer(mut engine, id, AxisVelocity { x: .Some(dx / flat * pace), z: .Some(dz / flat * pace) })
+        return
+    }
+    if !is_game_action(name) {
+        // Not one of ours: the host game finds it in the log and does it.
+        engine.game.note(now, "action", .Some(raw), .None, text)
+        return
+    }
+    match tree_action(name, arg) {
+        .Some(action) => if run_action(mut engine, action, .Some(id), .None) is .Some(problem) {
+            engine.game.note_problem(now, .Some(raw), "behavior tree action ${text}: ${problem}")
+        },
+        .None => engine.game.note_problem(now, .Some(raw), "behavior tree action ${text}: its arguments don't fit"),
+    }
+}
+
+/// Ticks the behavior tree of every entity whose `behavior_tree` data names one.
+priv fn run_trees(mut engine: Engine) {
+    if engine.trees.is_empty() {
+        return
+    }
+    let now = engine.world.tick
+    // Set aside while they run, because their actions change the engine.
+    let trees = std.mem.replace(mut engine.trees, [])
+    for id in cabal_core.query_by_data(engine.world, TREE_DATA_KEY) {
+        let raw = id.to_u64()
+        let .Some(given) = cabal_core.get_data(engine.world, id, TREE_DATA_KEY) else {
+            continue
+        }
+        let wanted = given.as_str() ?? ""
+        let found: Option<u64> = for i in 0u64..trees.len() {
+            if trees[i].name == wanted {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(at) = found else {
+            engine.game.note_problem(now, .Some(raw), "entity ${raw} wants behavior tree ${given.encode()}, which isn't registered")
+            continue
+        }
+        let board = engine.game.boards.remove(raw) ?? cabal_ai.Blackboard.new()
+        let here = place_of(engine.world, id)
+        board.set_num("self_x", here.x)
+        board.set_num("self_y", here.y)
+        board.set_num("self_z", here.z)
+        let was_moving = board.get_bool("moving") ?? false
+        let ticked = try cabal_ai.tick_tree_instance(trees[at], "${raw}", mut engine.bt_runtime, mut board)
+        let moving = false
+        if ticked is .Ok(result) {
+            moving = result.emitted_actions.any { a => a.starts_with("move_to:") }
+        }
+        board.set_bool("moving", moving)
+        let _ = engine.game.boards.insert(raw, move board)
+        if was_moving && !moving {
+            steer(mut engine, id, AxisVelocity { x: .Some(0.0), z: .Some(0.0) })
+        }
+        match ticked {
+            .Ok(result) => {
+                for topic in result.emitted_events {
+                    match (try topic.split_once(":")) {
+                        .Ok(pair) => engine.game.raise(pair.before, .Some(raw), pair.after),
+                        .Err(_) => engine.game.raise(topic, .Some(raw), ""),
+                    }
+                }
+                for action in result.emitted_actions {
+                    if cabal_core.is_alive(engine.world, id) {
+                        do_tree_action(mut engine, id, action)
+                    }
+                }
+            },
+            .Err(_) => engine.game.note_problem(now, .None, "too many entities run behavior trees; the rest stand still"),
+        }
+    }
+    engine.trees = trees
+}
+
+// --- Crowd ---
+
+/// Steers the crowd. An agent whose entity has a dynamic body gets a velocity; any other is moved.
+fn run_crowd(mut engine: Engine, dt: f64) {
+    if engine.crowd.is_empty() {
+        return
+    }
+    let .Some(nav) = std.mem.replace(mut engine.navmesh, .None) else {
+        return
+    }
+    for i in 0u64..engine.crowd.len() {
+        let id = cabal_core.EntityId.from_u64(engine.crowd[i].entity_id)
+        if cabal_core.is_alive(engine.world, id) {
+            let p = place_of(engine.world, id)
+            engine.crowd[i].position = cabal_ai.Vec3a { x: p.x, y: engine.crowd[i].position.y, z: p.z }
+        }
+    }
+    let _ = cabal_ai.step_crowd(nav, mut engine.crowd, dt)
+    engine.navmesh = .Some(nav)
+    for i in 0u64..engine.crowd.len() {
+        let id = cabal_core.EntityId.from_u64(engine.crowd[i].entity_id)
+        if !cabal_core.is_alive(engine.world, id) {
+            continue
+        }
+        if is_dynamic(engine.world, id) {
+            let v = engine.crowd[i].velocity
+            steer(mut engine, id, AxisVelocity { x: .Some(v.x), z: .Some(v.z) })
+        } else {
+            let to = engine.crowd[i].position
+            put_at(mut engine, id, cabal_core.Vec3Data.new(to.x, place_of(engine.world, id).y, to.z))
+        }
+    }
+}
+
+// --- The tick ---
+
+priv fn log_touches(mut engine: Engine, pairs: Vec<cabal_physics.TouchPair>, solid: str, trigger: str) {
+    let tick = engine.world.tick
+    for p in pairs {
+        if p.is_trigger {
+            engine.game.note(tick, trigger, .Some(p.entity_a), .Some(p.entity_b), "")
+        } else {
+            engine.game.note(tick, solid, .Some(p.entity_a), .Some(p.entity_b), "")
+        }
+    }
+}
+
+/// Drops what is remembered about entities that no longer exist.
+fn forget_dead(mut engine: Engine) {
+    let dead: Vec<u64> = []
+    engine.game.boards.for_each { raw, _ =>
+        if !cabal_core.is_alive(engine.world, cabal_core.EntityId.from_u64(raw)) {
+            dead.push(raw)
+        }
+    }
+    for raw in dead {
+        let _ = engine.game.boards.remove(raw)
+        for i in 0u64..engine.trees.len() {
+            let _ = cabal_ai.forget_tree_instance(mut engine.bt_runtime, engine.trees[i].name, "${raw}")
+        }
+    }
+}
+
+/// One tick, always in this order: clips, springs and animators; rules for start, tick, every and
+/// input; behavior trees; crowd; physics; rules for touches; particles; topics.
+priv fn run_tick(mut engine: Engine, mut sum: SimStepSummary) {
+    let now = cabal_core.advance_tick(mut engine.world)
+    engine.game.tick_seq = engine.game.next_seq
+    let _ = cabal_loom.expire_leases(mut engine.loom, now)
+
+    let samples = cabal_media.evaluate_at(engine.sequencer, engine.sequencer.advance_frames(1u64))
+    samples.append_move(run_animators(mut engine))
+    apply_property_samples(mut engine, samples)
+
+    run_early_rules(mut engine)
+    run_trees(mut engine)
+    run_crowd(mut engine, engine.fixed_dt)
+
+    push_ecs_changes(mut engine, true)
+    let rep = cabal_physics.step(mut engine.physics, engine.fixed_dt)
+    sync_physics_to_ecs(mut engine)
+    log_touches(mut engine, rep.began, "touch_began", "trigger_entered")
+    log_touches(mut engine, rep.ended, "touch_ended", "trigger_left")
+    run_touch_rules(mut engine, rep.began, "touch_began")
+    run_touch_rules(mut engine, rep.ended, "touch_ended")
+
+    if !engine.vfx.emitters.is_empty() {
+        let _ = cabal_vfx.step_all(mut engine.vfx, engine.fixed_dt)
+    }
+    run_topics(mut engine)
+    engine.game.last_inputs = engine.game.inputs.clone()
+    if now % 60 == 0 {
+        forget_dead(mut engine)
+    }
+
+    sum.total_kinetic_energy = rep.total_kinetic_energy
+    sum.contact_count += rep.contacts.len()
+    sum.trigger_count += rep.triggers.len()
+    for c in rep.contacts {
+        if sum.contacts.len() >= MAX_REPORTED_CONTACTS { break }
+        sum.contacts.push(c.clone())
+    }
+    for c in rep.triggers {
+        if sum.triggers.len() >= MAX_REPORTED_CONTACTS { break }
+        sum.triggers.push(c.clone())
+    }
+    for p in rep.began {
+        if sum.began.len() >= MAX_REPORTED_CONTACTS { break }
+        sum.began.push(p)
+    }
+    for p in rep.ended {
+        if sum.ended.len() >= MAX_REPORTED_CONTACTS { break }
+        sum.ended.push(p)
+    }
+}
+
+/// Advances the whole game by `ticks` fixed ticks. The same state and inputs always give the same
+/// result, however the ticks are split over calls.
+pub fn step_simulation(mut engine: Engine, ticks: u64) -> SimStepSummary {
+    let sum = SimStepSummary {
+        tick: engine.world.tick
+        ticks_executed: ticks
+        contacts: []
+        triggers: []
+        world_hash: ""
+        physics_hash: ""
+        total_kinetic_energy: 0.0
+    }
+    let first_new = engine.game.next_seq
+    sync_ecs_to_physics(mut engine)
+    for _ in 0..ticks {
+        run_tick(mut engine, mut sum)
+    }
+    if ticks == 0u64 {
+        for b in engine.physics.bodies {
+            if b.kind is .Dynamic && b.inv_mass > 0.0 {
+                sum.total_kinetic_energy += 0.5 * b.mass * b.velocity.length_sq()
+            }
+        }
+    } else {
+        // What rules changed after physics ran has to reach physics before its state is hashed.
+        sync_ecs_to_physics(mut engine)
+    }
+    for e in engine.game.log {
+        if e.seq >= first_new && e.kind == "problem" {
+            sum.problems.push(e.text.clone())
+        }
+    }
+    sum.tick = engine.world.tick
+    sum.last_event_seq = engine.game.next_seq - 1
+    sum.world_hash = cabal_core.snapshot_hash(engine.world)
+    sum.physics_hash = cabal_physics.state_hash(engine.physics)
+    sum
+}

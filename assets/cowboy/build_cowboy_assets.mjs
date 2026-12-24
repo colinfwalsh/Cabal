@@ -1,8 +1,16 @@
 // High Noon Cabal — AAA 3D Cowboy Asset Pipeline (Baku / Blender 5.3 Psychoscript)
 // Builds sculpted PBR models with exact (0,0,0) origins, exports clean Y-up GLBs,
 // verifies exact mm-level contact clearances, and renders 4-angle contact sheet + AAA Cycles Metal hero shot.
+//
+// Run from the repository root:
+//   ba script assets/cowboy/build_cowboy_assets.mjs --params "{\"assets_dir\":\"$PWD/assets/cowboy\"}"
 
-const ROOT = "/Users/colinwalsh/orca/workspaces/Cabal/seabass/assets/cowboy";
+// Absolute path of the directory to write the assets to. Required, because Baku runs this program in
+// its own process, where neither this file's location nor the caller's directory is known.
+const ROOT = typeof params === "undefined" ? undefined : params?.assets_dir;
+if (typeof ROOT !== "string" || !ROOT.startsWith("/")) {
+  throw new Error(`params.assets_dir must be the absolute path of assets/cowboy, got ${JSON.stringify(ROOT)}`);
+}
 
 await ba.session.reset({ width: 1280, height: 720, fps: 30 });
 

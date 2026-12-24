@@ -1,0 +1,196 @@
+namespace cabal_runtime
+
+// Who may write what while several agents share one engine. Every mutating method passes here once.
+//
+// A write is allowed when the caller holds a lease over the place or the subsystem it touches, or
+// when nobody does. So the holder of a region and the holder of `physics` may both set a rigid body
+// inside that region, and anyone else is refused. An unregistered name is refused outright, and a
+// caller without a name counts as a stranger. Each refusal tells both sides with one ConflictPulse.
+
+/// What a write to an entity touches.
+pub struct EntityWrite {
+    pub entity_id: cabal_core.EntityId
+    /// The children change too: a move, a new parent, a removal.
+    pub whole_subtree: bool = false
+    /// Where the entity ends up, when it moves.
+    pub destination: Option<cabal_core.Vec3Data> = .None
+    /// The entity that becomes its parent.
+    pub new_parent: Option<cabal_core.EntityId> = .None
+    pub subsystem: str = ""
+}
+
+priv fn point_box(p: cabal_core.Vec3Data) -> cabal_loom.WorldBox {
+    cabal_loom.WorldBox { min_x: p.x, min_y: p.y, min_z: p.z, max_x: p.x, max_y: p.y, max_z: p.z }
+}
+
+/// The parents above `start`, nearest first.
+priv fn ancestors_of(engine: Engine, start: cabal_core.EntityId) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let current = start
+    // The world refuses cycles, so this ends; the limit only guards a corrupted hierarchy.
+    let limit = cabal_core.entity_count(engine.world)
+    while ids.len() < limit {
+        let parent = match cabal_core.get_hierarchy(engine.world, current) {
+            .Some(h) => h.parent,
+            .None => Option<cabal_core.EntityId>.None,
+        }
+        let .Some(p) = parent else {
+            break
+        }
+        ids.push(p.to_u64())
+        current = p
+    }
+    ids
+}
+
+/// `start` and everything below it.
+pub fn subtree_of(engine: Engine, start: cabal_core.EntityId) -> Vec<cabal_core.EntityId> {
+    let found: Vec<cabal_core.EntityId> = [start]
+    let next: u64 = 0
+    while next < found.len() {
+        if cabal_core.get_hierarchy(engine.world, found[next]) is .Some(h) {
+            for child in h.children {
+                found.push(child)
+            }
+        }
+        next += 1
+    }
+    found
+}
+
+priv fn entity_write_footprint(engine: Engine, write: EntityWrite) -> cabal_loom.LeaseFootprint {
+    let root = write.entity_id
+    let members: Vec<cabal_core.EntityId> = if write.whole_subtree { subtree_of(engine, root) } else { [root] }
+    let ids: Vec<u64> = Vec.with_capacity(members.len())
+    let bounds: Vec<cabal_loom.WorldBox> = Vec.with_capacity(members.len() + 1)
+    let origin = cabal_core.compute_world_transform(engine.world, root).position
+    for m in members {
+        ids.push(m.to_u64())
+        let at = cabal_core.compute_world_transform(engine.world, m).position
+        bounds.push(point_box(at))
+        if write.destination is .Some(to) {
+            bounds.push(point_box(at.add(to.sub(origin))))
+        }
+    }
+    let ancestors = ancestors_of(engine, root)
+    if write.new_parent is .Some(parent) {
+        ancestors.push(parent.to_u64())
+        ancestors.append_move(ancestors_of(engine, parent))
+    }
+    cabal_loom.entity_footprint(root.to_u64(), ids, ancestors, bounds)
+}
+
+/// What `write` would be told, without telling anyone else.
+pub fn check_agent_write(
+    engine: Engine,
+    agent: str,
+    footprint: cabal_loom.LeaseFootprint,
+    subsystem: str,
+) fails { cabal_loom.WriteDenied } {
+    if agent.is_empty() && engine.loom.leases.is_empty() {
+        return
+    }
+    let now = engine.world.tick
+    if !agent.is_empty() && !subsystem.is_empty() {
+        let own = cabal_loom.region_footprint(.Subsystem { name: subsystem.clone() })
+        if (try cabal_loom.check_write(engine.loom, agent, own, now)) is .Ok(grant) {
+            if grant.basis is .OwnLease {
+                return
+            }
+        }
+    }
+    let place = cabal_loom.check_write(engine.loom, agent, footprint, now)?
+    if place.basis is .OwnLease {
+        return
+    }
+    if !subsystem.is_empty() {
+        let both = footprint.clone()
+        both.subsystems = [subsystem.clone()]
+        let _ = cabal_loom.check_write(engine.loom, agent, both, now)?
+    }
+}
+
+priv fn refuse(mut engine: Engine, agent: str, requested: cabal_loom.ScopeRegion, why: cabal_loom.WriteDenied) -> jsonrpc.RpcError {
+    match why {
+        .UnknownAgent { agent } => jsonrpc.RpcError.new(-32011i32, "loom_agent_not_found: ${agent}; call loom.register_agent first"),
+        .InvalidFootprint { detail } => jsonrpc.RpcError.invalid_params("invalid_scope: ${detail}"),
+        .StaleFence { .. } => jsonrpc.RpcError.with_data(-32010i32, "loom_scope_denied", why),
+        .OutsideLease { .. } => jsonrpc.RpcError.with_data(-32010i32, "loom_scope_denied", why),
+        .LeaseHeld { holder, lease, expires_tick, .. } => {
+            let detail = cabal_loom.ConflictDetail {
+                requester: agent.clone()
+                holder: holder.clone()
+                requested: requested.clone()
+                conflicting_lease: lease.clone()
+                remediation: "ask ${holder} to release the lease, submit a split bid, or work outside it"
+                expires_tick
+            }
+            let payload = std.json.encode(detail)
+            for target in [agent.clone(), holder.clone()] {
+                if !target.is_empty() {
+                    let _ = cabal_loom.send_direct(mut engine.loom, agent, target, requested, .ConflictPulse, "", payload)
+                }
+            }
+            jsonrpc.RpcError.with_data(-32010i32, "loom_scope_denied", detail)
+        },
+    }
+}
+
+priv fn gate(
+    mut engine: Engine,
+    agent: str,
+    footprint: cabal_loom.LeaseFootprint,
+    requested: cabal_loom.ScopeRegion,
+    subsystem: str,
+) fails { jsonrpc.RpcError } {
+    if (try check_agent_write(engine, agent, footprint, subsystem)) is .Err(why) {
+        fail refuse(mut engine, agent, requested, why)
+    }
+}
+
+/// Checks a write to a living entity.
+pub fn authorize_entity_write(mut engine: Engine, agent: Option<str>, write: EntityWrite) fails { jsonrpc.RpcError } {
+    let who = agent ?? ""
+    if who.is_empty() && engine.loom.leases.is_empty() {
+        return
+    }
+    let footprint = entity_write_footprint(engine, write)
+    let at = write.destination ?? cabal_core.compute_world_transform(engine.world, write.entity_id).position
+    gate(mut engine, who, footprint, point_scope(at), write.subsystem)?
+}
+
+/// Checks a write to a place, such as where something is about to be created.
+pub fn authorize_place_write(
+    mut engine: Engine,
+    agent: Option<str>,
+    at: cabal_core.Vec3Data,
+    subsystem: str,
+) fails { jsonrpc.RpcError } {
+    let scope = point_scope(at)
+    let footprint = cabal_loom.spatial_footprint(scope, [], [])
+    gate(mut engine, agent ?? "", footprint, scope, subsystem)?
+}
+
+/// Checks a change to a whole subsystem, such as the timeline or the clock.
+pub fn authorize_subsystem_write(mut engine: Engine, agent: Option<str>, subsystem: str) fails { jsonrpc.RpcError } {
+    let scope = cabal_loom.ScopeRegion.Subsystem { name: subsystem.clone() }
+    gate(mut engine, agent ?? "", cabal_loom.region_footprint(scope), scope, "")?
+}
+
+/// Checks Cabal Loom write authorization for an optional `agent` parameter.
+///
+/// Kept for callers outside the RPC layer: with `entity_id` it checks that entity, otherwise
+/// `target_scope`. A refusal is JSON-RPC error `-32010` (`-32011` for an unregistered agent).
+pub fn authorize_agent_write(
+    mut engine: Engine,
+    agent: Option<str>,
+    target_scope: cabal_loom.ScopeRegion,
+    entity_id: Option<cabal_core.EntityId>,
+    subsystem: Option<str>,
+) fails { jsonrpc.RpcError } {
+    if entity_id is .Some(id) {
+        authorize_entity_write(mut engine, agent, EntityWrite { entity_id: id, subsystem: subsystem.clone() ?? "" })?
+        return
+    }
+    gate(mut engine, agent ?? "", cabal_loom.region_footprint(target_scope), target_scope, subsystem ?? "")?
+}

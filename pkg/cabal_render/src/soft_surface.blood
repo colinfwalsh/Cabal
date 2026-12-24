@@ -1,0 +1,229 @@
+namespace cabal_render
+
+/// Marks a missing recipe or texture in the slot fields below.
+priv const NO_SURFACE_SLOT: u64 = std.u64.MAX
+
+/// Material values at one point, or averaged over a material.
+@derive(Copy)
+priv struct SurfaceSample {
+    color: RgbColor
+    roughness: f64
+    metallic: f64
+    ao: f64
+}
+
+/// Procedural material that instances refer to by slot.
+@derive(Copy)
+priv struct RecipeSurface {
+    recipe: materials.RecipeId
+    /// Average over one square metre, used where a pixel is too large to resolve the texture.
+    mean: SurfaceSample
+    has_detail: bool
+}
+
+priv struct CachedShaderTex {
+    size: u64
+    rgba: Vec<u8>
+}
+
+/// Procedural materials and shader textures needed by one frame, loaded once each.
+priv struct SurfaceCache {
+    recipe_slots: Map<str, u64>
+    recipes: Vec<RecipeSurface>
+    texture_slots: Map<str, u64>
+    textures: Vec<CachedShaderTex>
+    missing_materials: Vec<str>
+    missing_shaders: Vec<str>
+}
+
+priv fn new_surface_cache() -> SurfaceCache {
+    SurfaceCache {
+        recipe_slots: Map.new()
+        recipes: []
+        texture_slots: Map.new()
+        textures: []
+        missing_materials: []
+        missing_shaders: []
+    }
+}
+
+priv fn recipe_sample(recipe: materials.RecipeId, x_m: f64, y_m: f64) -> SurfaceSample {
+    let s = materials.eval_recipe(recipe, x_m.to_f32(), y_m.to_f32(), 0u32)
+    SurfaceSample {
+        color: RgbColor { r: s.color.r.to_f64(), g: s.color.g.to_f64(), b: s.color.b.to_f64() }
+        roughness: s.roughness.to_f64()
+        metallic: s.metallic.to_f64()
+        ao: s.ao.to_f64()
+    }
+}
+
+priv fn mean_recipe_sample(recipe: materials.RecipeId) -> SurfaceSample {
+    let side: u64 = 8
+    let k = 1.0 / (side * side).to_f64()
+    let m = SurfaceSample { color: RgbColor {}, roughness: 0.0, metallic: 0.0, ao: 0.0 }
+    for i in 0..side * side {
+        // An irregular step keeps the samples from locking on to a weave or plank period.
+        let s = recipe_sample(recipe, std.f64.fract(i.to_f64() * 0.7548776662), std.f64.fract(i.to_f64() * 0.5698402910))
+        m.color = RgbColor { r: m.color.r + s.color.r * k, g: m.color.g + s.color.g * k, b: m.color.b + s.color.b * k }
+        m.roughness += s.roughness * k
+        m.metallic += s.metallic * k
+        m.ao += s.ao * k
+    }
+    m
+}
+
+/// Slot of the procedural material `slug`, or `NO_SLOT` when it is empty or unknown.
+priv fn recipe_slot(mut cache: SurfaceCache, slug: str) -> u64 {
+    if slug.is_empty() { return NO_SURFACE_SLOT }
+    if cache.recipe_slots.get_view(slug) is .Some(found) { return found.to_owned() }
+    let slot = NO_SURFACE_SLOT
+    if materials.find(slug) is .Some(spec) {
+        slot = cache.recipes.len()
+        // A flat recipe has no texture of its own: the calibrated albedo is the whole material.
+        let has_detail = spec.recipe != materials.RecipeId.Flat
+        let mean = if has_detail {
+            mean_recipe_sample(spec.recipe)
+        } else {
+            SurfaceSample {
+                color: RgbColor { r: spec.albedo.r.to_f64(), g: spec.albedo.g.to_f64(), b: spec.albedo.b.to_f64() }
+                roughness: spec.roughness.to_f64()
+                metallic: spec.metallic.to_f64()
+                ao: 1.0
+            }
+        }
+        cache.recipes.push(RecipeSurface { recipe: spec.recipe, mean, has_detail })
+    } else {
+        cache.missing_materials.push(slug.clone())
+    }
+    cache.recipe_slots.insert(slug.clone(), slot)
+    slot
+}
+
+priv const SHADER_TEX_SIDE: u64 = 16
+
+/// Renders built-in shader `shader_id` to a small texture, or returns `.None` when it cannot.
+priv fn render_shader_texture(shader_id: str, time_sec: f64) -> Option<CachedShaderTex> {
+    let rgba: Vec<u8> = []
+    let ok = try {
+        let sh = shader.load(shader_id)?
+        let vals = shader.default_values(sh.schema)
+        sh.render_cpu(vals, SHADER_TEX_SIDE, SHADER_TEX_SIDE, time_sec.to_f32(), mut rgba)?
+        true
+    } catch {
+        shader.Error { .. } => false
+    }
+    if !ok || rgba.len() < SHADER_TEX_SIDE * SHADER_TEX_SIDE * 4u64 { return .None }
+    .Some(CachedShaderTex { size: SHADER_TEX_SIDE, rgba })
+}
+
+/// Slot of the shader texture `shader_id`, or `NO_SLOT` when it is empty, unknown or fails to run.
+priv fn texture_slot(mut cache: SurfaceCache, shader_id: str, time_sec: f64) -> u64 {
+    if shader_id.is_empty() { return NO_SURFACE_SLOT }
+    if cache.texture_slots.get_view(shader_id) is .Some(found) { return found.to_owned() }
+    let slot = NO_SURFACE_SLOT
+    if render_shader_texture(shader_id, time_sec) is .Some(tex) {
+        slot = cache.textures.len()
+        cache.textures.push(tex)
+    } else {
+        cache.missing_shaders.push(shader_id.clone())
+    }
+    cache.texture_slots.insert(shader_id.clone(), slot)
+    slot
+}
+
+priv fn sample_cached_shader(tex: CachedShaderTex, u: f64, v: f64) -> RgbColor {
+    let side = tex.size.to_f64()
+    let x = std.num.min(((u - std.f64.floor(u)) * side).to_u64(), tex.size - 1u64)
+    let y = std.num.min(((v - std.f64.floor(v)) * side).to_u64(), tex.size - 1u64)
+    let off = (y * tex.size + x) * 4u64
+    RgbColor {
+        r: tex.rgba[off].to_f64() / 255.0
+        g: tex.rgba[off + 1u64].to_f64() / 255.0
+        b: tex.rgba[off + 2u64].to_f64() / 255.0
+    }
+}
+
+priv fn mix(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Evaluates a procedural material at a surface point, in metres. `footprint_m` is the width one pixel
+/// covers there; texture finer than a pixel fades to the average instead of turning into noise.
+priv fn sample_recipe_filtered(r: RecipeSurface, x_m: f64, y_m: f64, footprint_m: f64) -> SurfaceSample {
+    let detail = std.f64.clamp((0.06 - footprint_m) / 0.05, 0.0, 1.0)
+    if !r.has_detail || !(detail > 0.0) { return r.mean }
+    let s = recipe_sample(r.recipe, x_m, y_m)
+    SurfaceSample {
+        color: RgbColor {
+            r: mix(r.mean.color.r, s.color.r, detail)
+            g: mix(r.mean.color.g, s.color.g, detail)
+            b: mix(r.mean.color.b, s.color.b, detail)
+        }
+        roughness: mix(r.mean.roughness, s.roughness, detail)
+        metallic: mix(r.mean.metallic, s.metallic, detail)
+        ao: mix(r.mean.ao, s.ao, detail)
+    }
+}
+
+/// Sky colour in the direction of unit vector `dir`.
+priv fn sky_color(dir: Vec3r, ambient: RgbColor) -> RgbColor {
+    let t = std.f64.clamp(0.5 * (dir.y + 1.0), 0.0, 1.0)
+    let low = RgbColor { r: 0.06 + ambient.r * 0.5, g: 0.08 + ambient.g * 0.5, b: 0.12 + ambient.b * 0.5 }
+    let high = RgbColor { r: 0.22 + ambient.r * 0.85, g: 0.34 + ambient.g * 0.85, b: 0.62 + ambient.b * 0.85 }
+    RgbColor {
+        r: std.f64.max(0.0, low.r + (high.r - low.r) * t)
+        g: std.f64.max(0.0, low.g + (high.g - low.g) * t)
+        b: std.f64.max(0.0, low.b + (high.b - low.b) * t)
+    }
+}
+
+/// How a surface splits light: `diffuse` is scattered in every direction, `specular` is mirrored.
+/// Metals only mirror, in their own colour. Everything else scatters, and mirrors about 4 %.
+@derive(Copy)
+priv struct Reflectance {
+    diffuse: RgbColor
+    specular: RgbColor
+    roughness: f64
+}
+
+priv fn reflectance(base: RgbColor, metallic: f64, roughness: f64) -> Reflectance {
+    let metal = std.f64.clamp(metallic, 0.0, 1.0)
+    let scatter = 0.96 * (1.0 - metal)
+    Reflectance {
+        diffuse: RgbColor { r: base.r * scatter, g: base.g * scatter, b: base.b * scatter }
+        specular: RgbColor { r: mix(0.04, base.r, metal), g: mix(0.04, base.g, metal), b: mix(0.04, base.b, metal) }
+        roughness: std.f64.clamp(roughness, 0.05, 1.0)
+    }
+}
+
+/// Strength of a light's mirror image, from the cosines between the half vector and the normal, and
+/// between the half vector and the light. A GGX lobe with the masking and Fresnel terms folded into one
+/// factor. The ceiling keeps the tiny highlight of a polished surface from turning into a white blot.
+priv fn highlight(s: Reflectance, n_dot_h: f64, l_dot_h: f64) -> f64 {
+    let a = s.roughness * s.roughness
+    let a2 = a * a
+    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
+    std.f64.min(a2 / (d * d * std.f64.max(0.1, l_dot_h * l_dot_h) * (4.0 * a + 2.0)), 40.0)
+}
+
+/// Light arriving from direction `up` (the height of a unit vector) as a share of the scene's ambient
+/// light: a bright sky above a darker ground, with a horizon that `blur` widens.
+priv fn surroundings(up: f64, blur: f64) -> f64 {
+    let t = std.f64.clamp(0.5 + 0.5 * up / (0.08 + 0.92 * blur), 0.0, 1.0)
+    mix(0.8, 2.3, t * t * (3.0 - 2.0 * t))
+}
+
+/// Light that a surface sends to the viewer from the sky and the ground around it.
+priv fn sky_light(s: Reflectance, normal: Vec3r, to_viewer: Vec3r, ambient: RgbColor) -> RgbColor {
+    let facing = std.f64.clamp(normal.dot(to_viewer), 0.0, 1.0)
+    let mirrored_up = 2.0 * facing * normal.y - to_viewer.y
+    let grazing = 1.0 - facing
+    let rim = grazing * grazing * grazing * grazing * grazing * (1.0 - s.roughness)
+    let scattered = surroundings(normal.y, 1.0)
+    let mirrored = surroundings(mirrored_up, s.roughness)
+    RgbColor {
+        r: ambient.r * (s.diffuse.r * scattered + mix(s.specular.r, 1.0, rim) * mirrored)
+        g: ambient.g * (s.diffuse.g * scattered + mix(s.specular.g, 1.0, rim) * mirrored)
+        b: ambient.b * (s.diffuse.b * scattered + mix(s.specular.b, 1.0, rim) * mirrored)
+    }
+}

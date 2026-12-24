@@ -1,0 +1,517 @@
+namespace cabal_loom
+
+/// `a + b`, or `u64::MAX` instead of a trap.
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn bump_epoch(mut mesh: LoomMesh) -> u64 {
+    mesh.epoch = sat_add(mesh.epoch, 1)
+    mesh.epoch
+}
+
+/// Effective time of a call: the mesh clock never runs backwards.
+priv fn effective_tick(mesh: LoomMesh, now_tick: u64) -> u64 {
+    if now_tick > mesh.clock_tick { now_tick } else { mesh.clock_tick }
+}
+
+priv fn lease_active_at(rec: LeaseRecord, tick: u64) -> bool {
+    match rec.expires_tick {
+        .Some(end) => tick < end,
+        .None => true,
+    }
+}
+
+priv fn find_lease_index(mesh: LoomMesh, agent: str, scope: ScopeRegion) -> Option<u64> {
+    for i in 0..mesh.leases.len() {
+        if mesh.leases[i].agent == agent && same_region(mesh.leases[i].footprint.scope, scope) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Meshes saved before leases had records carry regions only in `own_set`.
+priv fn has_unrecorded_leases(mesh: LoomMesh) -> bool {
+    let owned: u64 = 0
+    for m in mesh.membranes {
+        owned = sat_add(owned, m.own_set.len())
+    }
+    owned != mesh.leases.len()
+}
+
+/// First active lease that collides with `requested` and belongs to neither
+/// `skip_a` nor `skip_b`.
+priv fn first_conflicting_lease(
+    mesh: LoomMesh,
+    skip_a: str,
+    skip_b: str,
+    requested: LeaseFootprint,
+    tick: u64,
+) -> Option<LeaseRecord> {
+    for rec in mesh.leases {
+        if rec.agent == skip_a || rec.agent == skip_b || !lease_active_at(rec, tick) {
+            continue
+        }
+        if footprint_conflicts(rec.footprint, requested) {
+            return .Some(rec.clone())
+        }
+    }
+    if !has_unrecorded_leases(mesh) {
+        return .None
+    }
+    for m in mesh.membranes {
+        if m.agent == skip_a || m.agent == skip_b {
+            continue
+        }
+        for r in m.own_set {
+            if find_lease_index(mesh, m.agent, r) is .Some(_) {
+                continue
+            }
+            let held = region_footprint(r)
+            if footprint_conflicts(held, requested) {
+                return .Some(LeaseRecord { agent: m.agent.clone(), footprint: move held, fence: 0 })
+            }
+        }
+    }
+    .None
+}
+
+/// Adds or replaces the lease of `agent` on `footprint.region`, keeping the
+/// membrane's `own_set` in step. The caller has checked for conflicts.
+priv fn install_lease(
+    mut mesh: LoomMesh,
+    agent_idx: u64,
+    move footprint: LeaseFootprint,
+    fence: u64,
+    granted_tick: u64,
+    expires_tick: Option<u64>,
+) {
+    let agent = mesh.membranes[agent_idx].agent.clone()
+    let scope = footprint.scope.clone()
+    let present = loop (i: u64 = 0) {
+        if i >= mesh.membranes[agent_idx].own_set.len() {
+            break false
+        }
+        if same_region(mesh.membranes[agent_idx].own_set[i], scope) {
+            break true
+        }
+        continue(i + 1)
+    }
+    if !present {
+        mesh.membranes[agent_idx].own_set.push(scope.clone())
+    }
+    let rec = LeaseRecord {
+        agent: agent.clone(),
+        footprint: move footprint,
+        fence,
+        granted_tick,
+        expires_tick,
+    }
+    if find_lease_index(mesh, agent, scope) is .Some(idx) {
+        let _ = std.mem.replace(mut mesh.leases[idx], move rec)
+    } else {
+        mesh.leases.push(move rec)
+    }
+}
+
+/// Removes the lease of `agent` on `scope` from the records and the `own_set`.
+priv fn remove_lease(mut mesh: LoomMesh, agent: str, scope: ScopeRegion) -> bool {
+    if find_lease_index(mesh, agent, scope) is .Some(idx) {
+        let _ = mesh.leases.try_remove(idx)
+    }
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= mesh.membranes[agent_idx].own_set.len() {
+            break false
+        }
+        if same_region(mesh.membranes[agent_idx].own_set[i], scope) {
+            let _ = mesh.membranes[agent_idx].own_set.try_remove(i)
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn announce_lease_event(mut mesh: LoomMesh, action: str, agent: str, scope: ScopeRegion, epoch: u64) {
+    let payload = std.json.encode(LeaseEventPayload {
+        action: action.clone(),
+        agent: agent.clone(),
+        scope: scope.clone(),
+        epoch,
+    })
+    let _ = publish(mut mesh, agent, scope, MessageKind.LeaseEvent, "", payload)
+}
+
+/// TTL of the agent's last claim or heartbeat, for leases granted implicitly.
+priv fn lease_ttl_of(mesh: LoomMesh, agent: str) -> Option<u64> {
+    let .Some(idx) = find_membrane_index(mesh, agent) else {
+        return .None
+    }
+    mesh.membranes[idx].lease_ttl_ticks
+}
+
+priv fn expiry_after(tick: u64, ttl_ticks: Option<u64>) -> Option<u64> {
+    match ttl_ticks {
+        .Some(ttl) => .Some(sat_add(tick, ttl)),
+        .None => .None,
+    }
+}
+
+/// Claims an exclusive write lease on a world-resolved footprint.
+///
+/// The lease is active for ticks `now_tick..now_tick + ttl_ticks`; with
+/// `ttl_ticks: .None` it lasts until released. Leases of any agent that expired
+/// by `now_tick` are collected first. If another agent holds an overlapping
+/// lease, both sides receive a `ConflictPulse` and the call fails with
+/// `LoomError.LeaseConflict`; call `find_lease_conflict` for the exact lease.
+///
+/// Claiming a region the agent already holds replaces the stored facts and
+/// expiry and issues a new fencing token, which retires the previous one.
+pub fn claim_lease_footprint(
+    mut mesh: LoomMesh,
+    agent: str,
+    footprint: LeaseFootprint,
+    now_tick: u64,
+    ttl_ticks: Option<u64>,
+) -> LeaseReceipt fails { LoomError } {
+    if footprint_problem(footprint) is .Some(detail) {
+        fail LoomError.InvalidScope { detail }
+    }
+    if ttl_ticks is .Some(ttl) && (ttl == 0 || ttl > LOOM_MAX_LEASE_TTL_TICKS) {
+        fail LoomError.InvalidScope {
+            detail: "lease ttl_ticks must be in 1..=${LOOM_MAX_LEASE_TTL_TICKS}, got ${ttl}",
+        }
+    }
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        fail LoomError.AgentNotFound { agent: agent.clone() }
+    }
+    let _ = expire_leases(mut mesh, now_tick)
+    let tick = mesh.clock_tick
+    let wanted = canonical_footprint(footprint)
+    if first_conflicting_lease(mesh, agent, agent, wanted, tick) is .Some(held) {
+        let _ = bump_epoch(mut mesh)
+        let holder = held.agent.clone()
+        let conflict_payload = std.json.encode(ConflictDetail {
+            requester: agent.clone(),
+            holder: holder.clone(),
+            requested: wanted.scope.clone(),
+            conflicting_lease: held.footprint.scope.clone(),
+            remediation: "request sub-lease, widen watch_set, or rebase after handoff",
+            expires_tick: held.expires_tick,
+        })
+        let _ = send_direct(
+            mut mesh,
+            agent,
+            agent,
+            wanted.scope,
+            MessageKind.ConflictPulse,
+            "",
+            conflict_payload,
+        )
+        let _ = send_direct(
+            mut mesh,
+            agent,
+            holder,
+            wanted.scope,
+            MessageKind.ConflictPulse,
+            "",
+            conflict_payload,
+        )
+        fail LoomError.LeaseConflict { holder, requested: wanted.scope.clone() }
+    }
+    let already_held = find_lease_index(mesh, agent, wanted.scope) is .Some(_)
+    if !already_held && mesh.membranes[agent_idx].own_set.len() >= LOOM_MAX_LEASES_PER_AGENT {
+        fail LoomError.InvalidScope {
+            detail: "agent '${agent}' already holds the maximum of ${LOOM_MAX_LEASES_PER_AGENT} leases",
+        }
+    }
+    let epoch = bump_epoch(mut mesh)
+    let expires_tick = expiry_after(tick, ttl_ticks)
+    let scope = wanted.scope.clone()
+    install_lease(mut mesh, agent_idx, move wanted, epoch, tick, expires_tick)
+    mesh.membranes[agent_idx].last_seen_tick = tick
+    if ttl_ticks is .Some(_) {
+        mesh.membranes[agent_idx].lease_ttl_ticks = ttl_ticks
+    }
+    announce_lease_event(mut mesh, "claimed", agent, scope, epoch)
+    LeaseReceipt { agent: agent.clone(), scope: move scope, epoch, expires_tick }
+}
+
+/// The active lease of another agent that would refuse `agent` this footprint.
+///
+/// Read-only: sends no `ConflictPulse`. Use it to tell a caller whom to
+/// negotiate with, over which region, and when the lease runs out.
+pub fn find_lease_conflict(
+    mesh: LoomMesh,
+    agent: str,
+    footprint: LeaseFootprint,
+    now_tick: u64,
+) -> Option<LeaseRecord> {
+    if footprint_problem(footprint) is .Some(_) {
+        return .None
+    }
+    first_conflicting_lease(
+        mesh,
+        agent,
+        agent,
+        canonical_footprint(footprint),
+        effective_tick(mesh, now_tick),
+    )
+}
+
+priv fn deny_if_leased(
+    mesh: LoomMesh,
+    agent: str,
+    wanted: LeaseFootprint,
+    tick: u64,
+) fails { WriteDenied } {
+    if first_conflicting_lease(mesh, agent, agent, wanted, tick) is .Some(held) {
+        fail WriteDenied.LeaseHeld {
+            holder: held.agent.clone(),
+            lease: held.footprint.scope.clone(),
+            requested: wanted.scope.clone(),
+            fence: held.fence,
+            expires_tick: held.expires_tick,
+        }
+    }
+}
+
+/// Decides whether `agent` may write what `footprint` touches at `now_tick`.
+///
+/// Policy, to be applied to every mutating request:
+/// - a named agent must be registered (`WriteDenied.UnknownAgent`);
+/// - an active lease of anyone else that overlaps the footprint denies the
+///   write (`WriteDenied.LeaseHeld` names holder, lease, region and expiry);
+/// - an anonymous caller (`agent == ""`) may write only where no active lease
+///   overlaps.
+///
+/// Read-only and deterministic. A lease that expired by `now_tick` does not
+/// count, even if `expire_leases` has not collected it yet.
+pub fn check_write(
+    mesh: LoomMesh,
+    agent: str,
+    footprint: LeaseFootprint,
+    now_tick: u64,
+) -> WriteGrant fails { WriteDenied } {
+    if footprint_problem(footprint) is .Some(detail) {
+        fail WriteDenied.InvalidFootprint { detail }
+    }
+    if agent != "" && find_membrane_index(mesh, agent) is .None {
+        fail WriteDenied.UnknownAgent { agent: agent.clone() }
+    }
+    let tick = effective_tick(mesh, now_tick)
+    let wanted = canonical_footprint(footprint)
+    // No agent can be registered as "", so an anonymous caller skips no lease.
+    deny_if_leased(mesh, agent, wanted, tick)?
+    if agent == "" {
+        return WriteGrant { agent: "", basis: WriteBasis.Anonymous }
+    }
+    for rec in mesh.leases {
+        if rec.agent == agent && lease_active_at(rec, tick) && footprint_covers(rec.footprint, wanted) {
+            return WriteGrant {
+                agent: agent.clone(),
+                basis: WriteBasis.OwnLease,
+                fence: .Some(rec.fence),
+            }
+        }
+    }
+    WriteGrant { agent: agent.clone(), basis: WriteBasis.Unclaimed }
+}
+
+/// `check_write` for a caller that presents the fencing token (`epoch` of its
+/// `LeaseReceipt`) under which it prepared the write.
+///
+/// `check_write` alone would accept a paused agent whose lease expired and whose
+/// region is free again, although someone else may have changed it in between.
+/// Here such a write fails with `WriteDenied.StaleFence`.
+pub fn check_write_fenced(
+    mesh: LoomMesh,
+    agent: str,
+    footprint: LeaseFootprint,
+    now_tick: u64,
+    fence: u64,
+) -> WriteGrant fails { WriteDenied } {
+    let grant = check_write(mesh, agent, footprint, now_tick)?
+    let tick = effective_tick(mesh, now_tick)
+    let wanted = canonical_footprint(footprint)
+    let outside: Option<ScopeRegion> = .None
+    for rec in mesh.leases {
+        if rec.agent != agent || rec.fence != fence || !lease_active_at(rec, tick) {
+            continue
+        }
+        if footprint_conflicts(rec.footprint, wanted) {
+            return WriteGrant { agent: agent.clone(), basis: grant.basis, fence: .Some(fence) }
+        }
+        outside = .Some(rec.footprint.scope.clone())
+    }
+    if outside is .Some(lease) {
+        fail WriteDenied.OutsideLease {
+            agent: agent.clone(),
+            lease,
+            requested: wanted.scope.clone(),
+        }
+    }
+    fail WriteDenied.StaleFence { agent: agent.clone(), presented: fence }
+}
+
+/// Extends one lease to `now_tick + ttl_ticks`, keeping its fencing token.
+///
+/// An expired lease cannot be renewed, because another agent may have used the
+/// region since: the call fails with `LeaseRenewError.NotHeld`.
+pub fn renew_lease(
+    mut mesh: LoomMesh,
+    agent: str,
+    scope: ScopeRegion,
+    fence: u64,
+    now_tick: u64,
+    ttl_ticks: u64,
+) -> LeaseReceipt fails { LeaseRenewError } {
+    if ttl_ticks == 0 || ttl_ticks > LOOM_MAX_LEASE_TTL_TICKS {
+        fail LeaseRenewError.InvalidTtl { ttl_ticks, max_ticks: LOOM_MAX_LEASE_TTL_TICKS }
+    }
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        fail LeaseRenewError.UnknownAgent { agent: agent.clone() }
+    }
+    let _ = expire_leases(mut mesh, now_tick)
+    let tick = mesh.clock_tick
+    let .Some(idx) = find_lease_index(mesh, agent, scope) else {
+        fail LeaseRenewError.NotHeld { agent: agent.clone(), scope: scope.clone() }
+    }
+    let current = mesh.leases[idx].fence
+    if current != fence {
+        fail LeaseRenewError.StaleFence { agent: agent.clone(), presented: fence, current }
+    }
+    let expires_tick = expiry_after(tick, .Some(ttl_ticks))
+    mesh.leases[idx].expires_tick = expires_tick
+    mesh.membranes[agent_idx].last_seen_tick = tick
+    mesh.membranes[agent_idx].lease_ttl_ticks = .Some(ttl_ticks)
+    LeaseReceipt {
+        agent: agent.clone(),
+        scope: mesh.leases[idx].footprint.scope.clone(),
+        epoch: current,
+        expires_tick,
+    }
+}
+
+/// Extends every expiring lease that `agent` still holds to
+/// `now_tick + ttl_ticks`. Leases without expiry stay as they are.
+///
+/// `lost` lists regions whose lease had run out by `now_tick`; the agent must
+/// re-read them and claim again.
+pub fn heartbeat(
+    mut mesh: LoomMesh,
+    agent: str,
+    now_tick: u64,
+    ttl_ticks: u64,
+) -> HeartbeatReceipt fails { LeaseRenewError } {
+    if ttl_ticks == 0 || ttl_ticks > LOOM_MAX_LEASE_TTL_TICKS {
+        fail LeaseRenewError.InvalidTtl { ttl_ticks, max_ticks: LOOM_MAX_LEASE_TTL_TICKS }
+    }
+    let .Some(agent_idx) = find_membrane_index(mesh, agent) else {
+        fail LeaseRenewError.UnknownAgent { agent: agent.clone() }
+    }
+    let expired = expire_leases(mut mesh, now_tick)
+    let tick = mesh.clock_tick
+    let lost: Vec<ScopeRegion> = []
+    for rec in expired {
+        if rec.agent == agent {
+            lost.push(rec.footprint.scope.clone())
+        }
+    }
+    let renewed: u64 = 0
+    for i in 0..mesh.leases.len() {
+        if mesh.leases[i].agent == agent && mesh.leases[i].expires_tick is .Some(_) {
+            mesh.leases[i].expires_tick = expiry_after(tick, .Some(ttl_ticks))
+            renewed += 1
+        }
+    }
+    mesh.membranes[agent_idx].last_seen_tick = tick
+    mesh.membranes[agent_idx].lease_ttl_ticks = .Some(ttl_ticks)
+    HeartbeatReceipt { agent: agent.clone(), tick, renewed, lost: move lost }
+}
+
+/// Collects every lease that has expired by `now_tick` and returns the records.
+///
+/// Watchers of the region and the former holder receive a `LeaseEvent` with
+/// action `"expired"`. Queued work that no remaining lease of the holder covers
+/// moves to `mesh.unassigned`, where the next split bid or `rebalance_all` picks
+/// it up. Call once per simulation tick; every other call that takes a tick does
+/// it implicitly, except the read-only checks.
+pub fn expire_leases(mut mesh: LoomMesh, now_tick: u64) -> Vec<LeaseRecord> {
+    let tick = effective_tick(mesh, now_tick)
+    mesh.clock_tick = tick
+    let expired: Vec<LeaseRecord> = []
+    for rec in mesh.leases {
+        if !lease_active_at(rec, tick) {
+            expired.push(rec.clone())
+        }
+    }
+    for rec in expired {
+        let _ = remove_lease(mut mesh, rec.agent, rec.footprint.scope)
+    }
+    for rec in expired {
+        orphan_uncovered_work(mut mesh, rec)
+        let epoch = bump_epoch(mut mesh)
+        announce_lease_event(mut mesh, "expired", rec.agent, rec.footprint.scope, epoch)
+        let payload = std.json.encode(LeaseEventPayload {
+            action: "expired",
+            agent: rec.agent.clone(),
+            scope: rec.footprint.scope.clone(),
+            epoch,
+        })
+        let _ = send_direct(
+            mut mesh,
+            rec.agent,
+            rec.agent,
+            rec.footprint.scope,
+            MessageKind.LeaseEvent,
+            "",
+            payload,
+        )
+    }
+    expired
+}
+
+/// Footprint to re-lease `scope` with, reusing the facts of `lease` if it was
+/// taken for exactly this region. Those facts may be stale by then, so the
+/// result is marked unresolved and compared conservatively.
+priv fn footprint_from_lease(scope: ScopeRegion, lease: LeaseFootprint) -> LeaseFootprint {
+    if same_region(scope, lease.scope) {
+        let out = lease.clone()
+        out.resolved = false
+        return out
+    }
+    LeaseFootprint {
+        scope: scope.clone(),
+        components: lease.components.clone(),
+        ticks: lease.ticks,
+    }
+}
+
+/// Moves work of `lost.agent` that lay under `lost` and that no remaining lease
+/// of the agent covers to the unassigned queue.
+priv fn orphan_uncovered_work(mut mesh: LoomMesh, lost: LeaseRecord) {
+    let .Some(f_idx) = find_frontier_index(mesh, lost.agent) else {
+        return
+    }
+    let kept: Vec<WorkItem> = []
+    let items = std.mem.replace(mut mesh.frontiers[f_idx].items, [])
+    for item in move items {
+        let under_lost = region_contains(lost.footprint.scope, item.scope)
+        if under_lost && !authorize_write(mesh, lost.agent, item.scope) {
+            let footprint = footprint_from_lease(item.scope, lost.footprint)
+            mesh.unassigned.push(UnassignedWork {
+                item: move item,
+                footprint: move footprint,
+                previous_agent: lost.agent.clone(),
+                since_tick: mesh.clock_tick,
+            })
+        } else {
+            kept.push(move item)
+        }
+    }
+    mesh.frontiers[f_idx].items = move kept
+}

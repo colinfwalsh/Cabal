@@ -1,0 +1,373 @@
+namespace cabal_net
+
+test "a late input for a predicted tick asks for a rollback even if a later tick is already simulated" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    record_local_input(mut sess, 0, "a")
+    receive_remote_input(mut sess, 2, 0, "x")
+    record_local_input(mut sess, 1, "a")
+    record_local_input(mut sess, 2, "a")
+    record_local_input(mut sess, 3, "a")
+
+    // Tick 2 arrives before tick 1, and matches the prediction.
+    assert !receive_remote_input(mut sess, 2, 2, "x").needed
+    // Tick 1 differs, so 1 and everything after it is wrong.
+    let plan = receive_remote_input(mut sess, 2, 1, "y")
+    assert plan.needed
+    assert plan.rollback_to_tick == 1
+    assert plan.resimulate_ticks == 3
+}
+
+test "an input that changes only later predictions asks for a rollback to the first of them" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    record_local_input(mut sess, 0, "a")
+    receive_remote_input(mut sess, 2, 0, "x")
+    // Ticks 2 and 3 were predicted by hand, tick 1 never was.
+    record_predicted_input(mut sess, 2, 2)
+    record_predicted_input(mut sess, 2, 3)
+    let plan = receive_remote_input(mut sess, 2, 1, "z")
+    assert plan.needed
+    assert plan.rollback_to_tick == 2
+    assert predict_input(sess, 2, 3).input_json == "z"
+    // The new guess was right, so the real inputs change nothing.
+    assert !receive_remote_input(mut sess, 2, 2, "z").needed
+    assert !receive_remote_input(mut sess, 2, 3, "z").needed
+}
+
+test "an unknown peer is refused and does not hold back the confirmed tick" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    record_local_input(mut sess, 0, "a")
+    assert (try submit_remote_input(mut sess, 99, 0, "x")) is .Err(RollbackError.UnknownPeer { peer_id: 99 })
+    assert (try submit_remote_input(mut sess, 1, 0, "x")) is .Err(RollbackError.LocalPeer { peer_id: 1 })
+
+    let plan = receive_remote_input(mut sess, 99, 0, "x")
+    assert !plan.needed
+    assert plan.reason.contains("UnknownPeer")
+    record_predicted_input(mut sess, 99, 0)
+    assert sess.peer_ids == [1u32, 2u32]
+
+    receive_remote_input(mut sess, 2, 0, "x")
+    record_local_input(mut sess, 1, "a")
+    receive_remote_input(mut sess, 2, 1, "x")
+    assert sess.confirmed_tick == 1
+}
+
+test "an input older than the window is a typed error and changes nothing" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 4)
+    for t in 1u64..=50 {
+        record_local_input(mut sess, t, "a")
+        save_checkpoint(mut sess, t, "h", "{}")?
+    }
+    let before = sess.clone()
+    let refused = try submit_remote_input(mut sess, 2, 1, "x")
+    assert refused is .Err(RollbackError.OutsideWindow { peer_id: 2, tick: 1, oldest_tick: 48 })
+    assert sess == before
+    // The oldest tick that is accepted still has the checkpoint it needs.
+    let plan = submit_remote_input(mut sess, 2, 48, "x")?
+    assert plan.rollback_to_tick == 48
+    assert load_checkpoint(sess, 47)? is .Some(_)
+    assert load_checkpoint(sess, 46)? is .None
+}
+
+test "a remote input is bounded in lead, size and number" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    for t in 0..ROLLBACK_MAX_INPUT_LEAD {
+        submit_remote_input(mut sess, 2, t * 1000, "x")?
+    }
+    assert (try submit_remote_input(mut sess, 2, std.u64.MAX, "x")) is .Err(RollbackError.TooFarAhead { .. })
+
+    let late = RollbackSession.new(1, [1u32, 2u32], 8)
+    record_local_input(mut late, 5, "a")
+    submit_remote_input(mut late, 2, 5 + ROLLBACK_MAX_INPUT_LEAD, "x")?
+    assert (try submit_remote_input(mut late, 2, 6 + ROLLBACK_MAX_INPUT_LEAD, "x")) is .Err(RollbackError.TooFarAhead { newest_tick: 1029, .. })
+    let huge = "x".repeat(ROLLBACK_MAX_INPUT_BYTES + 1)
+    assert (try submit_remote_input(mut late, 2, 6, huge)) is .Err(RollbackError.InputTooLarge { bytes: 65537, .. })
+}
+
+test "a settled input cannot be replaced but may be repeated" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    record_local_input(mut sess, 1, "a")
+    submit_remote_input(mut sess, 2, 1, "x")?
+    submit_remote_input(mut sess, 2, 2, "x")?
+    assert !submit_remote_input(mut sess, 2, 2, "x")?.needed
+    assert (try submit_remote_input(mut sess, 2, 2, "y")) is .Err(RollbackError.ConflictingInput { peer_id: 2, tick: 2 })
+}
+
+test "the history of a long session stays bounded" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    for t in 1u64..=2000 {
+        record_local_input(mut sess, t, "a")
+        submit_remote_input(mut sess, 2, t, "x")?
+    }
+    assert sess.confirmed_tick == 2000
+    assert sess.input_history.len() < 60
+}
+
+test "session limits: window, number of peers" {
+    let ids: Vec<u32> = []
+    for i in 1u32..=200 {
+        ids.push(i)
+    }
+    let sess = RollbackSession.new(150, ids, std.u64.MAX)
+    assert sess.max_rollback_window == ROLLBACK_MAX_WINDOW
+    assert sess.peer_ids.len() == ROLLBACK_MAX_PEERS
+    assert sess.peer_ids.contains(150)
+}
+
+// ---------------------------------------------------------------------------
+// Whole sessions with a toy world
+// ---------------------------------------------------------------------------
+
+@derive(Eq, std.Json)
+struct ToyWorld {
+    tick: u64 = 0
+    mix: u64 = 7
+    steps: Vec<u64> = []
+}
+
+priv fn toy_step(mut w: ToyWorld, inputs: Vec<InputFrame>) {
+    w.tick += 1
+    for i in 0..inputs.len() {
+        w.mix = w.mix.wrapping_mul(1099511628211).wrapping_add(inputs[i].peer_id.to_u64())
+        for b in std.bytes.of_str(inputs[i].input_json) {
+            w.mix = w.mix.wrapping_mul(1099511628211).wrapping_add(b.to_u64())
+        }
+        if i >= w.steps.len() {
+            w.steps.push(0)
+        }
+        w.steps[i] = w.steps[i].wrapping_add(w.mix % 17)
+    }
+}
+
+/// Inputs are held for a few ticks, as a player would, so that predictions are
+/// sometimes right.
+priv fn toy_input(seed: u64, peer: u32, tick: u64) -> str {
+    let hold = 1 + (seed + peer.to_u64()) % 5
+    let state = seed.wrapping_mul(31).wrapping_add(peer.to_u64() * 1000003).wrapping_add(tick / hold)
+    "{\"b\":${splitmix64_next(mut state) % 3}}"
+}
+
+@derive(Eq)
+struct ToySession {
+    peers: u32 = 2
+    ticks: u64 = 60
+    window: u64 = 8
+    seed: u64 = 1
+    net: NetSimConfig
+    /// Percentage of frames that a peer sleeps through.
+    sleep: u64 = 0
+}
+
+@derive(Eq)
+struct ToyOutcome {
+    problem: str = ""
+    rollbacks: u64 = 0
+    replayed: u64 = 0
+    refused: u64 = 0
+    frames: u64 = 0
+}
+
+/// Lockstep hashes: what every peer must arrive at for each tick.
+priv fn toy_truth(cfg: ToySession) -> Vec<str> {
+    let w = ToyWorld {}
+    let out: Vec<str> = [blake3_hex(std.json.encode(w))]
+    for t in 1u64..=cfg.ticks {
+        let inputs: Vec<InputFrame> = []
+        for p in 1u32..=cfg.peers {
+            inputs.push(InputFrame { tick: t, peer_id: p, input_json: toy_input(cfg.seed, p, t), predicted: false })
+        }
+        toy_step(mut w, inputs)
+        out.push(blake3_hex(std.json.encode(w)))
+    }
+    out
+}
+
+/// Runs the simulation up to the present, as the runtime would.
+priv fn toy_advance(mut sess: RollbackSession, mut w: ToyWorld, mut out: ToyOutcome) fails { RollbackError, NetError, std.json.Bad } {
+    loop {
+        match next_sim_step(mut sess)? {
+            .Restore { tick, state_hash, state_json } => {
+                w = std.json.decode(state_json)?
+                if w.tick != tick || blake3_hex(state_json) != state_hash {
+                    out.problem = "restored the wrong state"
+                }
+                out.rollbacks += 1
+            }
+            .Simulate { tick, inputs, replay } => {
+                if tick != w.tick + 1 {
+                    out.problem = "asked for tick $tick after ${w.tick}"
+                }
+                toy_step(mut w, inputs)
+                let state = std.json.encode(w)
+                save_checkpoint(mut sess, tick, blake3_hex(state), state)?
+                if replay {
+                    out.replayed += 1
+                }
+            }
+            .Idle => break
+        }
+    }
+}
+
+priv fn run_toy_session(cfg: ToySession) -> ToyOutcome fails { RollbackError, NetError, std.json.Bad, std.Malformed } {
+    let truth = toy_truth(cfg)
+    let ch = SimNetChannel.new(cfg.net)
+    let out = ToyOutcome {}
+    let ids: Vec<u32> = []
+    for p in 1u32..=cfg.peers {
+        ids.push(p)
+    }
+    let sessions: Vec<RollbackSession> = []
+    let worlds: Vec<ToyWorld> = []
+    for id in ids {
+        let sess = RollbackSession.new(id, ids, cfg.window)
+        let start = ToyWorld {}
+        save_checkpoint(mut sess, 0, truth[0], std.json.encode(start))?
+        sessions.push(move sess)
+        worlds.push(move start)
+    }
+    let rng = cfg.seed
+    for frame in 1u64..=(cfg.ticks * 40 + 2000) {
+        for pkt in move poll_delivered(mut ch, frame) {
+            let me = pkt.to_peer.to_u64() - 1
+            let packet: InputPacket = std.json.decode(std.text.from_utf8_slice(pkt.payload)?)?
+            let receipt = apply_input_packet(mut sessions[me], packet)?
+            if receipt.desync is .Some(d) {
+                out.problem = "peer ${pkt.to_peer} reports a desync at tick ${d.tick}"
+            }
+        }
+        let done: u64 = 0
+        for me in 0..sessions.len() {
+            if splitmix64_next(mut rng) % 100 < cfg.sleep {
+                continue
+            }
+            let tick = sessions[me].current_tick + 1
+            if tick <= cfg.ticks {
+                match (try submit_local_input(mut sessions[me], tick, toy_input(cfg.seed, ids[me], tick))) {
+                    .Ok(_) => {}
+                    .Err(RollbackError.AheadOfPeers { .. }) => { out.refused += 1 }
+                    .Err(e) => fail e
+                }
+            }
+            toy_advance(mut sessions[me], mut worlds[me], mut out)?
+            for to in ids {
+                if to != ids[me] {
+                    let packet = build_input_packet(sessions[me], to)?
+                    send_packet(mut ch, ids[me], to, frame, std.bytes.of_str(std.json.encode(packet)))
+                }
+            }
+            // Everything a peer calls settled must be what lockstep gives.
+            if settled_checkpoint(sessions[me]) is .Some(newest) {
+                for i in 0..=newest {
+                    let t = sessions[me].checkpoints[i].tick
+                    if sessions[me].checkpoints[i].state_hash != truth[t] {
+                        out.problem = "peer ${ids[me]} settled tick $t with a wrong state"
+                    }
+                }
+                if sessions[me].checkpoints[newest].tick == cfg.ticks {
+                    done += 1
+                }
+            }
+        }
+        if out.problem != "" {
+            return out
+        }
+        if done == sessions.len() {
+            out.frames = frame
+            return out
+        }
+    }
+    out.problem = "not settled after many frames"
+    out
+}
+
+test "two peers with latency, jitter and loss roll back and end in the same state" {
+    let out = run_toy_session(ToySession {
+        ticks: 300,
+        window: 12,
+        seed: 42,
+        net: NetSimConfig { latency_ticks: 3, jitter_ticks: 4, drop_rate_bp: 2500, seed: 9 },
+    })?
+    assert out.problem == ""
+    assert out.rollbacks > 20
+    assert out.replayed > out.rollbacks
+}
+
+test "every session of two to four peers settles on the lockstep states" {
+    verify.property(verify.TrialOptions { trials: 120, name: "rollback_equals_lockstep" }) { mut t =>
+        let cfg = ToySession {
+            peers: t.uint_span(2, 4).to_u32(),
+            ticks: t.uint_span(1, 80),
+            window: t.uint_span(2, 20),
+            seed: t.uint_span(1, 1000000),
+            net: NetSimConfig {
+                latency_ticks: t.uint_span(0, 9),
+                jitter_ticks: t.uint_span(0, 9),
+                drop_rate_bp: t.uint_span(0, 5000).to_u32(),
+                seed: t.uint_span(1, 1000000),
+            },
+            sleep: t.uint_span(0, 60),
+        }
+        let out: Option<ToyOutcome> = try run_toy_session(cfg)
+        out is .Some(o) && o.problem == ""
+    }
+}
+
+test "a peer without news from the others stalls instead of losing the states it may need" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 5)
+    let w = ToyWorld {}
+    let out = ToyOutcome {}
+    save_checkpoint(mut sess, 0, "start", std.json.encode(w))?
+    let tick: u64 = 1
+    while (try submit_local_input(mut sess, tick, "a")) is .Ok(_) {
+        toy_advance(mut sess, mut w, mut out)?
+        tick += 1
+    }
+    assert tick == 5
+    assert (try submit_local_input(mut sess, 5, "a")) is .Err(RollbackError.AheadOfPeers { tick: 5, confirmed_tick: 0, .. })
+    // The very first input still can be applied.
+    assert submit_remote_input(mut sess, 2, 1, "late")?.needed
+    toy_advance(mut sess, mut w, mut out)?
+    assert out.rollbacks == 1
+    assert out.replayed == 4
+    submit_local_input(mut sess, 5, "a")?
+}
+
+test "different states for the same settled tick are reported" {
+    let a = RollbackSession.new(1, [1u32, 2u32], 8)
+    let b = RollbackSession.new(2, [1u32, 2u32], 8)
+    save_checkpoint(mut a, 0, "s", "{}")?
+    save_checkpoint(mut b, 0, "s", "{}")?
+    submit_local_input(mut a, 1, "a")?
+    submit_local_input(mut b, 1, "b")?
+    apply_input_packet(mut a, build_input_packet(b, 1)?)?
+    apply_input_packet(mut b, build_input_packet(a, 2)?)?
+    assert next_sim_step(mut a)? is .Simulate { tick: 1, .. }
+    assert next_sim_step(mut b)? is .Simulate { tick: 1, .. }
+    save_checkpoint(mut a, 1, "one", "{}")?
+    save_checkpoint(mut b, 1, "two", "{}")?
+    let receipt = apply_input_packet(mut a, build_input_packet(b, 1)?)?
+    assert receipt.desync == .Some(DesyncReport { peer_id: 2, tick: 1, local_hash: "one", remote_hash: "two" })
+}
+
+test "the driver names what the caller got wrong" {
+    let sess = RollbackSession.new(1, [1u32, 2u32], 8)
+    assert next_sim_step(mut sess)? is .Idle
+    assert (try submit_local_input(mut sess, 1, "a")) is .Err(RollbackError.MissingCheckpoint { tick: 0 })
+    assert (try submit_local_input(mut sess, 0, "a")) is .Err(RollbackError.LocalTickOutOfOrder { .. })
+    save_checkpoint(mut sess, 0, "s", "{}")?
+    submit_local_input(mut sess, 1, "a")?
+    assert (try submit_local_input(mut sess, 3, "a")) is .Err(RollbackError.LocalTickOutOfOrder { tick: 3, expected: 2 })
+    submit_local_input(mut sess, 2, "a")?
+    assert next_sim_step(mut sess)? is .Simulate { tick: 1, replay: false, .. }
+    // No checkpoint was saved for tick 1.
+    assert (try next_sim_step(mut sess)) is .Err(RollbackError.MissingCheckpoint { tick: 1 })
+
+    assert (try build_input_packet(sess, 3)) is .Err(RollbackError.UnknownPeer { peer_id: 3 })
+    assert (try apply_input_packet(mut sess, InputPacket { from_peer: 2, to_peer: 3 })) is .Err(RollbackError.WrongRecipient { .. })
+    assert (try apply_input_packet(mut sess, InputPacket { from_peer: 3, to_peer: 1 })) is .Err(RollbackError.UnknownPeer { peer_id: 3 })
+    assert (try apply_input_packet(mut sess, InputPacket { from_peer: 2, to_peer: 1, first_tick: std.u64.MAX, inputs: ["a"] })) is .Err(RollbackError.InvalidPacket { .. })
+    assert (try apply_input_packet(mut sess, InputPacket { from_peer: 2, to_peer: 1, ack_tick: 3 })) is .Err(RollbackError.InvalidPacket { .. })
+
+    let narrow = RollbackSession.new(1, [1u32, 2u32], 1)
+    assert (try submit_local_input(mut narrow, 1, "a")) is .Err(RollbackError.WindowTooSmall { window: 1 })
+}

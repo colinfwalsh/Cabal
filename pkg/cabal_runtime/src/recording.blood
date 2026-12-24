@@ -1,0 +1,196 @@
+namespace cabal_runtime
+
+// A recording is a game file plus every call that changed the game after it. Playing it back gives
+// the same game again, so a bug report, a playtest or a regression test is one JSON document.
+
+pub const RECORDING_FORMAT: str = "cabal.recording"
+pub const RECORDING_VERSION: u32 = 1
+pub const RECORDING_MAX_COMMANDS: u64 = 100_000
+
+@derive(Eq, std.Json)
+pub struct RecordedCall {
+    pub tick: u64
+    pub method: str
+    pub params: std.json.Value
+    /// The world hash after a call that ran ticks. Playback compares it.
+    pub world_hash: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Recording {
+    pub format: str
+    pub version: u32
+    pub engine_version: str = ""
+    pub start: GameFile
+    pub calls: Vec<RecordedCall> = []
+    pub end_tick: u64 = 0
+    pub end_hash: str = ""
+    /// False when there were more calls than a recording holds.
+    pub complete: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReplayResult {
+    /// Whether playback gave the recorded game.
+    pub ok: bool
+    pub calls_run: u64
+    pub end_tick: u64
+    pub expected_hash: str
+    pub actual_hash: str
+    /// The first call after which the game was not as recorded.
+    pub diverged_at_call: Option<u64> = .None
+    pub detail: str = ""
+}
+
+/// The methods that decide how the game goes on. Agents, assets, networking and builds don't.
+priv fn is_recorded(method: str) -> bool {
+    for part in ["loom.", "assets.", "net.", "build."] {
+        if method.starts_with(part) {
+            return false
+        }
+    }
+    // The calls inside a batch are recorded one by one.
+    method != "sim.start_recording" && method != "sim.stop_recording" && method != "sim.replay" && method != "tx.batch"
+}
+
+/// Drops the calls a failed batch had added.
+fn forget_calls_after(mut engine: Engine, count: u64) {
+    let .Some(rec) = std.mem.replace(mut engine.recording, .None) else {
+        return
+    }
+    rec.calls.truncate(count)
+    engine.recording = .Some(rec)
+}
+
+/// `sim.expect` with `rewind` puts everything back, so it leaves nothing to play.
+priv fn left_no_trace(method: str, given: std.json.Value) -> bool {
+    if method != "sim.expect" {
+        return false
+    }
+    match given.get_view("rewind") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// Adds a call that succeeded. Whether its agent was allowed to make it is settled, so playback
+/// doesn't ask again and the agent is left out.
+fn record_call(mut engine: Engine, method: str, given: std.json.Value) {
+    if engine.recording is .None || !is_recorded(method) || left_no_trace(method, given) {
+        return
+    }
+    let hash = if method == "sim.step" || method == "sim.expect" { cabal_core.snapshot_hash(engine.world) } else { "" }
+    let tick = engine.world.tick
+    // `is .Some(rec)` would bind a copy, so take the recording out and put it back.
+    let .Some(rec) = std.mem.replace(mut engine.recording, .None) else {
+        return
+    }
+    if rec.calls.len() >= RECORDING_MAX_COMMANDS {
+        rec.complete = false
+    } else {
+        let params = std.json.object()
+        if given is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if keys[i] != "agent" {
+                    params.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        }
+        rec.calls.push(RecordedCall { tick, method: method.clone(), params: params.finish(), world_hash: hash })
+    }
+    engine.recording = .Some(rec)
+}
+
+/// Starts from a freshly loaded copy of the game, because that is what playback starts from too.
+fn start_recording(mut engine: Engine) fails { jsonrpc.RpcError } {
+    if engine.recording is .Some(_) {
+        fail jsonrpc.RpcError.new(-32009i32, "already_recording: call sim.stop_recording first")
+    }
+    if engine.active_tx is .Some(_) {
+        fail jsonrpc.RpcError.new(-32005i32, "transaction_already_active: finish it before recording")
+    }
+    let start = save_game(engine, "recording")
+    load_game(mut engine, start.clone())?
+    engine.recording = .Some(Recording {
+        format: RECORDING_FORMAT.clone()
+        version: RECORDING_VERSION
+        engine_version: version()
+        start
+    })
+}
+
+fn stop_recording(mut engine: Engine) -> Recording fails { jsonrpc.RpcError } {
+    let .Some(rec) = std.mem.replace(mut engine.recording, .None) else {
+        fail jsonrpc.RpcError.new(-32009i32, "not_recording: call sim.start_recording first")
+    }
+    rec.end_tick = engine.world.tick
+    rec.end_hash = cabal_core.snapshot_hash(engine.world)
+    rec
+}
+
+priv fn play(mut engine: Engine, move rec: Recording) -> ReplayResult fails { jsonrpc.RpcError } {
+    let result = ReplayResult { ok: true, calls_run: 0, end_tick: 0, expected_hash: rec.end_hash.clone(), actual_hash: "" }
+    load_game(mut engine, move rec.start)?
+    for i in 0u64..rec.calls.len() {
+        let method = rec.calls[i].method.clone()
+        if !is_recorded(method) {
+            fail jsonrpc.RpcError.invalid_params("calls[${i}]: ${method} is not part of a recording")
+        }
+        if (try dispatch_method(mut engine, method, .Some(rec.calls[i].params.encode()))) is .Err(e) {
+            if e.message.starts_with("limit_exceeded") {
+                fail e
+            }
+            result.ok = false
+            result.diverged_at_call = .Some(i)
+            result.detail = "${method} was accepted when recorded, and now: ${e.message}"
+            break
+        }
+        result.calls_run += 1
+        if !rec.calls[i].world_hash.is_empty() {
+            let now = cabal_core.snapshot_hash(engine.world)
+            if now != rec.calls[i].world_hash {
+                result.ok = false
+                result.diverged_at_call = .Some(i)
+                result.detail = "the world is different after ${method} on tick ${engine.world.tick}"
+                break
+            }
+        }
+    }
+    result.end_tick = engine.world.tick
+    result.actual_hash = cabal_core.snapshot_hash(engine.world)
+    if result.ok && !rec.end_hash.is_empty() && result.actual_hash != rec.end_hash {
+        result.ok = false
+        result.detail = "the world is different at the end"
+    }
+    result
+}
+
+/// Plays a recording. The running game comes back afterwards unless `keep` is set.
+fn replay(mut engine: Engine, document: std.json.Value, keep: bool) -> ReplayResult fails { jsonrpc.RpcError } {
+    if engine.recording is .Some(_) {
+        fail jsonrpc.RpcError.new(-32009i32, "already_recording: call sim.stop_recording first")
+    }
+    let text = if document is .Str { value } { value.clone() } else { document.encode() }
+    let rec = try {
+        std.json.decode<Recording>(text)?
+    } catch {
+        e => fail invalid_scene("not a recording: ${e.format_in(text)}"),
+    }
+    if rec.format != RECORDING_FORMAT || rec.version == 0 || rec.version > RECORDING_VERSION {
+        fail invalid_scene("expected ${RECORDING_FORMAT} version 1 to ${RECORDING_VERSION}, found ${rec.format} version ${rec.version}")
+    }
+    // Leases guard the shared game. Playback happens apart from it, so it runs without them.
+    let before = capture_state(engine)
+    let loom = std.mem.replace(mut engine.loom, cabal_loom.LoomMesh.new())
+    let tx = std.mem.replace(mut engine.active_tx, .None)
+    let outcome = try play(mut engine, move rec)
+    engine.loom = loom
+    engine.active_tx = tx
+    if !keep || outcome.is_err() {
+        let _ = restore_state(mut engine, move before)
+    }
+    match move outcome {
+        .Ok(result) => result,
+        .Err(e) => fail e,
+    }
+}
