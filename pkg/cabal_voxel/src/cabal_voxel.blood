@@ -1,0 +1,352 @@
+namespace cabal_voxel
+
+// Destructible worlds made of small cubes. This package holds the data and the integer algorithms, and
+// knows nothing of entities, bodies or drawing. The other packages may read it as they read `math`.
+//
+//     world      volumes in the order of their ids, and a table of materials
+//     volume     a box of chunks, all with one voxel size. Volume 0 is the level
+//     chunk      4 x 4 x 4 bricks, so 32 voxels a side
+//     brick      8 x 8 x 8 voxels, one byte of material each; 0 is air
+//
+// A chunk or brick of one material is only a number below 256 and needs no storage. Everything else sits
+// in pools, counted by reference, and is copied when it changes while somebody else still uses it
+// (`store.blood`). That makes a mark of the whole world a list of numbers (`marks.blood`).
+//
+// Coordinates belong to a volume: its low corner is the origin, y points up. Metres are rounded once to
+// 1/1024 of a voxel (`shapes.blood`). After that there are only integers, visited in the order z, y, x.
+
+/// Chunk places of all volumes together: 1024 x 256 x 1024 m at 10 cm, for example.
+pub const MAX_VOXEL_WORLD_CHUNKS: u64 = 8_192_000
+/// Chunks along one side of a volume. Keeps squares of distances inside 64 bits.
+pub const MAX_VOXEL_VOLUME_SIDE: u64 = 1024
+pub const MAX_VOXEL_VOLUMES: u64 = 4096
+/// Bricks in storage, with those that only a mark still uses. 512 MiB of voxels, and as much again if
+/// all of them are damaged.
+pub const MAX_VOXEL_BRICKS: u64 = 1_048_576
+/// Chunks in storage, with those that only a mark still uses.
+pub const MAX_VOXEL_STORED_CHUNKS: u64 = 524_288
+/// Pages of 64 chunk places in storage, with those that only a mark still uses.
+pub const MAX_VOXEL_STORED_PAGES: u64 = 262_144
+/// Bricks that one edit may touch. A chunk of one material that the edit covers whole counts as one.
+pub const MAX_VOXEL_EDIT_BRICKS: u64 = 8192
+/// Chunks in the box around the shape of one edit.
+pub const MAX_VOXEL_EDIT_CHUNKS: u64 = 131_072
+/// Radius of an explosion in voxels.
+pub const MAX_VOXEL_BLAST_RADIUS: u64 = 128
+/// Power of an explosion, and hardness of a material: a voxel this hard never breaks.
+pub const MAX_VOXEL_POWER: u64 = 16_383
+/// Material 0 is air, so a byte leaves this many.
+pub const MAX_VOXEL_MATERIALS: u64 = 255
+pub const MAX_VOXEL_MATERIAL_NAME_BYTES: u64 = 64
+/// Osmium, the densest element, has 22,590 kg/m³.
+pub const MAX_VOXEL_DENSITY: u64 = 30_000
+pub const MAX_VOXEL_STRENGTH_KPA: u64 = 100_000_000
+pub const MAX_VOXEL_FRAGMENT_MM: u64 = 10_000
+/// Marks that are held at the same time. Rollback alone may keep 256 checkpoints, and transactions and
+/// `sim.expect` come on top.
+pub const MAX_VOXEL_MARKS: u64 = 1024
+/// Voxels along one side of a loose part whose mass can be summed up without overflow.
+pub const MAX_VOXEL_PIECE_SIDE: u64 = 512
+/// Loose parts that one search lists, and bricks in all of them. It counts the parts after that.
+pub const MAX_VOXEL_LOOSE_PARTS: u64 = 65_536
+pub const MAX_VOXEL_LOOSE_BRICKS: u64 = 524_288
+/// Bricks in the box of one `filled_in_box`, with those of air.
+pub const MAX_VOXEL_QUERY_BRICKS: u64 = 32_768
+/// Voxels along one side of a slice printed as text.
+pub const MAX_VOXEL_SLICE_SIDE: u64 = 256
+
+/// Voxel sizes in millimetres. Each is twice the one before, so masses stay whole numbers.
+pub const VOXEL_SIZES_MM: [u32; 3] = [50, 100, 200]
+
+pub const AIR: u8 = 0
+
+priv const CHUNK_VOXELS: u64 = 32
+priv const BRICK_VOXELS: u64 = 8
+
+/// Why a call was refused. Nothing has changed then.
+@derive(Eq)
+pub enum VoxelError {
+    UnknownVolume { volume: u32 }
+    BadVolume { detail: str }
+    TooManyVolumes { max: u64 }
+    WorldTooLarge { chunks: u64, max: u64 }
+    BadMaterial { detail: str }
+    UnknownMaterial { material: u32, count: u64 }
+    BadShape { detail: str }
+    BadBlast { detail: str }
+    BadStamp { detail: str }
+    BadQuery { detail: str }
+    EditTooLarge { max_bricks: u64 }
+    ShapeTooWide { chunks: u64, max: u64 }
+    StoreFull { what: str, needed: u64, free: u64 }
+    TooManyMarks { max: u64 }
+    UnknownMark { mark: u64 }
+}
+
+/// The refusal in words, with what would be right.
+pub fn VoxelError.message(e: VoxelError) -> str {
+    match e {
+        .UnknownVolume { volume } => "volume $volume doesn't exist; add_volume returns the ids",
+        .BadVolume { detail } => detail.clone(),
+        .TooManyVolumes { max } => "there are already $max volumes; remove one first",
+        .WorldTooLarge { chunks, max } => "size: the volumes would have $chunks chunks together, at most $max are possible; use fewer chunks or larger voxels",
+        .BadMaterial { detail } => detail.clone(),
+        .UnknownMaterial { material, count } => if count == 0 {
+            "material $material doesn't exist, and neither does any other; call add_material first"
+        } else {
+            "material $material doesn't exist; use 1 to $count"
+        },
+        .BadShape { detail } => detail.clone(),
+        .BadBlast { detail } => detail.clone(),
+        .BadStamp { detail } => detail.clone(),
+        .BadQuery { detail } => detail.clone(),
+        .EditTooLarge { max_bricks } => "the edit touches more than $max_bricks bricks of 8 x 8 x 8 voxels; make it smaller or split it into several",
+        .ShapeTooWide { chunks, max } => "the box around the shape has $chunks chunks, at most $max are possible; split the edit into several",
+        .StoreFull { what, needed, free } => "the edit may need $needed new $what and only $free are left; release marks that are no longer needed, or simplify the world",
+        .TooManyMarks { max } => "there are already $max marks; release one first",
+        .UnknownMark { mark } => "mark $mark doesn't exist or was released; mark() returns a new one",
+    }
+}
+
+/// What one kind of voxel is like.
+@derive(Eq)
+pub struct Material {
+    pub name: str
+    pub density_kg_m3: u32
+    /// Power that a blast needs to break it. A metre of it takes `BLAST_SHIELD_PER_METRE` times as much
+    /// off the blast behind it.
+    pub hardness: u32
+    pub tension_kpa: u32 = 0
+    pub compression_kpa: u32 = 0
+    pub shear_kpa: u32 = 0
+    /// Typical size of its fragments.
+    pub fragment_mm: u32 = 200
+}
+
+/// Size of a volume, in chunks of 32 voxels.
+@derive(Copy, Eq)
+pub struct VolumeSpec {
+    pub voxel_mm: u32 = 100
+    pub chunks_x: u32
+    pub chunks_y: u32
+    pub chunks_z: u32
+    /// The lowest layer of voxels stands on the ground, which holds it.
+    pub grounded: bool = false
+}
+
+/// A place in a volume, in metres from its low corner.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn Point.new(x: f64, y: f64, z: f64) -> Point {
+    Point { x, y, z }
+}
+
+/// A voxel of a volume.
+@derive(Copy, Eq)
+pub struct Voxel {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+/// Everything that a mark has to remember.
+struct Version {
+    /// Numbers in `Store.volumes`, ordered by volume id.
+    volumes: Vec<u32> = []
+    next_volume: u32 = 0
+    /// Number in `Store.tables`.
+    table: u32 = 0
+}
+
+struct SavedVersion {
+    id: u64
+    version: Version
+}
+
+/// A world of volumes. It can't be copied; use `mark` and `rewind`.
+pub struct VoxelWorld {
+    now: Version
+    /// Ordered by id.
+    marks: Vec<SavedVersion>
+    next_mark: u64
+    store: Store
+    uniform: UniformHashes
+    /// The parts of a chunk that is solid all through.
+    solid_chunk: ChunkJoin
+}
+
+/// An empty world: no volumes, no materials.
+pub fn VoxelWorld.new() -> VoxelWorld {
+    let store = Store {}
+    store.tables.push(MaterialTable { refs: 1, list: [] })
+    VoxelWorld {
+        now: Version {}
+        marks: []
+        next_mark: 1
+        store
+        uniform: uniform_hashes()
+        solid_chunk: join_of_solid_chunk()
+    }
+}
+
+/// Place of a volume in `now.volumes`.
+fn volume_slot(w: VoxelWorld, id: u32) -> u64 fails { VoxelError } {
+    let lo: u64 = 0
+    let hi = w.now.volumes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let found = w.store.volumes[w.now.volumes[mid]].id
+        if found == id {
+            return mid
+        }
+        if found < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    fail VoxelError.UnknownVolume { volume: id }
+}
+
+/// Number of a volume in `Store.volumes`.
+fn volume_node(w: VoxelWorld, id: u32) -> u64 fails { VoxelError } {
+    w.now.volumes[volume_slot(w, id)?].to_u64()
+}
+
+/// Adds an empty volume and returns its id. The first one, 0, is the level.
+pub fn add_volume(mut w: VoxelWorld, spec: VolumeSpec) -> u32 fails { VoxelError } {
+    if !(VOXEL_SIZES_MM[0] == spec.voxel_mm || VOXEL_SIZES_MM[1] == spec.voxel_mm || VOXEL_SIZES_MM[2] == spec.voxel_mm) {
+        fail VoxelError.BadVolume { detail: "voxel_mm is ${spec.voxel_mm}; use 50, 100 or 200" }
+    }
+    let sides: [(str, u32); 3] = [("chunks_x", spec.chunks_x), ("chunks_y", spec.chunks_y), ("chunks_z", spec.chunks_z)]
+    for (name, side) in sides {
+        if side == 0 || side > MAX_VOXEL_VOLUME_SIDE {
+            fail VoxelError.BadVolume { detail: "$name is $side; use 1 to ${MAX_VOXEL_VOLUME_SIDE} chunks of 32 voxels" }
+        }
+    }
+    if w.now.volumes.len() >= MAX_VOXEL_VOLUMES || w.now.next_volume == std.u32.MAX {
+        fail VoxelError.TooManyVolumes { max: MAX_VOXEL_VOLUMES }
+    }
+    let places = spec.chunks_x.to_u64() * spec.chunks_y.to_u64() * spec.chunks_z.to_u64()
+    let total = places
+    for node in w.now.volumes {
+        total += w.store.volumes[node].places()
+    }
+    if total > MAX_VOXEL_WORLD_CHUNKS {
+        fail VoxelError.WorldTooLarge { chunks: total, max: MAX_VOXEL_WORLD_CHUNKS }
+    }
+    let id = w.now.next_volume
+    let node = w.store.add_volume_node(VolumeNode {
+        refs: 1
+        id
+        spec
+        pages: std.Vec.filled((places + PAGE_CHUNKS - 1) / PAGE_CHUNKS, 0u32)
+        content: Hash128.ZERO
+    })
+    w.now.volumes.push(node)
+    w.now.next_volume += 1
+    id
+}
+
+/// Takes a volume and everything in it out of the world. Its id is not used again.
+pub fn remove_volume(mut w: VoxelWorld, id: u32) fails { VoxelError } {
+    let slot = volume_slot(w, id)?
+    let node = w.now.volumes[slot]
+    let kept: Vec<u32> = []
+    for i in 0u64..w.now.volumes.len() {
+        if i != slot {
+            kept.push(w.now.volumes[i])
+        }
+    }
+    w.now.volumes = kept
+    w.store.drop_volume(node)
+}
+
+/// Ids of the volumes, in order.
+pub fn volume_ids(w: VoxelWorld) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for node in w.now.volumes {
+        out.push(w.store.volumes[node].id)
+    }
+    out
+}
+
+pub fn volume_spec(w: VoxelWorld, id: u32) -> VolumeSpec fails { VoxelError } {
+    w.store.volumes[volume_node(w, id)?].spec
+}
+
+priv fn check_material(m: Material) fails { VoxelError } {
+    let bytes = m.name.len()
+    if bytes == 0 || bytes > MAX_VOXEL_MATERIAL_NAME_BYTES {
+        fail VoxelError.BadMaterial { detail: "name has $bytes bytes; use 1 to ${MAX_VOXEL_MATERIAL_NAME_BYTES}" }
+    }
+    let values: [(str, u32, u64, u64); 6] = [
+        ("density_kg_m3", m.density_kg_m3, 1, MAX_VOXEL_DENSITY)
+        ("hardness", m.hardness, 1, MAX_VOXEL_POWER)
+        ("tension_kpa", m.tension_kpa, 0, MAX_VOXEL_STRENGTH_KPA)
+        ("compression_kpa", m.compression_kpa, 0, MAX_VOXEL_STRENGTH_KPA)
+        ("shear_kpa", m.shear_kpa, 0, MAX_VOXEL_STRENGTH_KPA)
+        ("fragment_mm", m.fragment_mm, 1, MAX_VOXEL_FRAGMENT_MM)
+    ]
+    for (name, value, min, max) in values {
+        if value < min || value > max {
+            fail VoxelError.BadMaterial { detail: "$name of '${m.name}' is $value; use $min to $max" }
+        }
+    }
+}
+
+/// Adds a material and returns its number, from 1 up.
+pub fn add_material(mut w: VoxelWorld, material: Material) -> u8 fails { VoxelError } {
+    check_material(material)?
+    let list = w.store.tables[w.now.table].list.clone()
+    if list.len() >= MAX_VOXEL_MATERIALS {
+        fail VoxelError.BadMaterial { detail: "there are already ${MAX_VOXEL_MATERIALS} materials; change one with set_material" }
+    }
+    for i in 0u64..list.len() {
+        if list[i].name == material.name {
+            fail VoxelError.BadMaterial { detail: "material ${i + 1} is already called '${material.name}'; choose another name, or change it with set_material" }
+        }
+    }
+    list.push(material.clone())
+    let number = list.len().to_u8()
+    replace_materials(mut w, move list)
+    number
+}
+
+/// Changes a material everywhere.
+pub fn set_material(mut w: VoxelWorld, number: u8, material: Material) fails { VoxelError } {
+    known_material(w, number)?
+    check_material(material)?
+    let list = w.store.tables[w.now.table].list.clone()
+    for i in 0u64..list.len() {
+        if i + 1 != number.to_u64() && list[i].name == material.name {
+            fail VoxelError.BadMaterial { detail: "material ${i + 1} is already called '${material.name}'; choose another name" }
+        }
+    }
+    list[number.to_u64() - 1] = material.clone()
+    replace_materials(mut w, move list)
+}
+
+priv fn replace_materials(mut w: VoxelWorld, move list: Vec<Material>) {
+    let old = w.now.table
+    w.now.table = w.store.add_table(move list)
+    w.store.drop_table(old)
+}
+
+/// Material 1 is the first of the list.
+pub fn materials(w: VoxelWorld) -> Vec<Material> {
+    w.store.tables[w.now.table].list.clone()
+}
+
+/// Refuses air and numbers that no material has.
+fn known_material(w: VoxelWorld, number: u8) fails { VoxelError } {
+    let count = w.store.tables[w.now.table].list.len()
+    if number == AIR || number.to_u64() > count {
+        fail VoxelError.UnknownMaterial { material: number.to_u32(), count }
+    }
+}

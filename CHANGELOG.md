@@ -19,6 +19,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
 - **`cabal_crew`,** a package that spreads work over several CPU cores and gives the same bits with every number of threads. Nothing uses it yet; the simulation still runs on one thread.
+- **`cabal_voxel`,** a library for destructible voxel worlds: edits, explosions, undo, a hash, loose parts and rays. Nothing in the engine uses it yet; see [the architecture](docs/ARCHITECTURE.md#voxels).
 - **The MIT license.**
 - **A physics benchmark,** `cabal_bench`: speed scenes, correctness scenes with limits, and the effect of a late input. The results are in [the status](docs/STATUS.md#physics-in-detail).
 - **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.

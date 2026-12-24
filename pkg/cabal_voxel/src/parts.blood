@@ -1,0 +1,1009 @@
+namespace cabal_voxel
+
+// What hangs together. Voxels are connected through their faces. That is worked out in three steps, and
+// the first two are kept until the brick or chunk changes:
+//
+//   1. the connected parts of a brick, with a flood over its 512 bits,
+//   2. the connected parts of a chunk, by joining those of its bricks over the faces between them,
+//   3. a search from chunk to chunk, that stops when it reaches something that is held.
+//
+// So an edit costs the chunks that it changed and the way from there to the ground. Nothing here is part
+// of the state of the world, and the order of the results doesn't depend on what was known before.
+
+/// The connected parts of a chunk.
+struct ChunkJoin {
+    known: bool = false
+    /// The parts of brick i are `labels[first[i]]` up to `labels[first[i + 1]]`: the chunk's part that each
+    /// of them belongs to.
+    first: Vec<u32> = []
+    labels: Vec<u16> = []
+    /// Part p of the chunk consists of `members[begin[p]]` up to `members[begin[p + 1]]`: a brick times 256
+    /// plus the number of the brick's part.
+    begin: Vec<u32> = []
+    members: Vec<u16> = []
+    /// For each part of the chunk: `HAS_FIXED` and `HAS_BOTTOM`.
+    flags: Vec<u8> = []
+}
+
+/// A voxel of the part is marked as fixed.
+priv const HAS_FIXED: u8 = 1
+/// The part has a voxel in the lowest layer of the chunk.
+priv const HAS_BOTTOM: u8 = 2
+
+fn ChunkJoin.count(j: ChunkJoin) -> u64 {
+    j.flags.len()
+}
+
+fn join_of_solid_chunk() -> ChunkJoin {
+    let j = ChunkJoin { known: true, begin: [0, 64], flags: [HAS_BOTTOM] }
+    for i in 0u64..64 {
+        j.first.push(i.to_u32())
+        j.labels.push(0)
+        j.members.push((i * 256).to_u16())
+    }
+    j.first.push(64)
+    j
+}
+
+// Bricks
+
+priv const NOT_X0: u64 = 0xfefefefefefefefe
+priv const NOT_X7: u64 = 0x7f7f7f7f7f7f7f7f
+
+/// Everything in `solid` that is connected to `seed`.
+priv fn flood(solid: [u64; 8], seed: [u64; 8]) -> [u64; 8] {
+    let out = seed
+    let growing = true
+    while growing {
+        growing = false
+        // Up and down again, so that most shapes need one round and one to see that nothing follows.
+        for step in 0u64..16 {
+            let z = if step < 8 { step } else { 15 - step }
+            let now = out[z]
+            if z > 0 {
+                now = now | out[z - 1]
+            }
+            if z < 7 {
+                now = now | out[z + 1]
+            }
+            now = now & solid[z]
+            while true {
+                let next = (now | ((now << 1) & NOT_X0) | ((now >> 1) & NOT_X7) | (now << 8) | (now >> 8)) & solid[z]
+                if next == now {
+                    break
+                }
+                now = next
+            }
+            if now != out[z] {
+                out[z] = now
+                growing = true
+            }
+        }
+    }
+    out
+}
+
+/// The connected parts of a brick, in the order of their first voxels.
+fn split_brick(solid: [u64; 8]) -> Vec<[u64; 8]> {
+    let out: Vec<[u64; 8]> = []
+    let left = solid
+    for z in 0u64..8 {
+        while left[z] != 0 {
+            let seed: [u64; 8] = [0u64; 8]
+            seed[z] = left[z] & (~left[z]).wrapping_add(1)
+            let part = flood(left, seed)
+            for k in 0u64..8 {
+                left[k] = left[k] & ~part[k]
+            }
+            out.push(part)
+        }
+    }
+    out
+}
+
+/// Number of connected parts of a brick, found once.
+priv fn Store.count_parts(mut s: Store, brick: u32) -> u64 {
+    if brick < STORED {
+        return if brick == 0 { 0 } else { 1 }
+    }
+    let i = brick - STORED
+    if s.brick_parts[i] == 0 {
+        s.brick_parts[i] = split_brick(s.solid[i]).len().to_u32()
+    }
+    s.brick_parts[i].to_u64()
+}
+
+/// The voxels of part `part` of a brick. Remembers the last brick that had to be split.
+struct Splitter {
+    brick: u32 = 0
+    parts: Vec<[u64; 8]> = []
+}
+
+fn Splitter.mask(mut t: Splitter, s: Store, brick: u32, part: u64) -> [u64; 8] {
+    if brick < STORED || s.brick_parts[brick - STORED] == 1 {
+        return s.solid_of(brick)
+    }
+    if t.brick != brick {
+        t.brick = brick
+        t.parts = split_brick(s.solid[brick - STORED])
+    }
+    t.parts[part]
+}
+
+/// A side of a voxel, brick or chunk.
+@derive(Copy, Eq, Show)
+pub enum Side {
+    Up
+    PlusZ
+    MinusZ
+    PlusX
+    MinusX
+    Down
+}
+
+/// In the order in which the search puts them aside: it looks down first.
+priv const SIDES: [Side; 6] = [.Up, .PlusZ, .MinusZ, .PlusX, .MinusX, .Down]
+
+fn Side.opposite(s: Side) -> Side {
+    match s {
+        .Up => .Down,
+        .Down => .Up,
+        .PlusZ => .MinusZ,
+        .MinusZ => .PlusZ,
+        .PlusX => .MinusX,
+        .MinusX => .PlusX,
+    }
+}
+
+/// The voxels on one side of a brick as 64 bits. Two bricks touch where the bits of facing sides meet.
+fn face_bits(mask: [u64; 8], side: Side) -> u64 {
+    match side {
+        .MinusZ => mask[0],
+        .PlusZ => mask[7],
+        .Down => y_face(mask, 0),
+        .Up => y_face(mask, 56),
+        .MinusX => x_face(mask, 0),
+        .PlusX => x_face(mask, 7),
+    }
+}
+
+@inline
+priv fn y_face(mask: [u64; 8], shift: u64) -> u64 {
+    let out: u64 = 0
+    for z in 0u64..8 {
+        out = out | (((mask[z] >> shift) & 255) << (z * 8))
+    }
+    out
+}
+
+@inline
+priv fn x_face(mask: [u64; 8], shift: u64) -> u64 {
+    let out: u64 = 0
+    for z in 0u64..8 {
+        out = out | (((((mask[z] >> shift) & EVERY_BYTE).wrapping_mul(0x0102040810204080)) >> 56) << (z * 8))
+    }
+    out
+}
+
+/// Is brick `i` on this side of its chunk?
+@inline
+priv fn on_side(i: u64, side: Side) -> bool {
+    match side {
+        .MinusX => i & 3 == 0,
+        .PlusX => i & 3 == 3,
+        .Down => (i >> 2) & 3 == 0,
+        .Up => (i >> 2) & 3 == 3,
+        .MinusZ => i >> 4 == 0,
+        .PlusZ => i >> 4 == 3,
+    }
+}
+
+/// The brick beside brick `i`, in the next chunk if `i` is on this side of its own.
+@inline
+priv fn beside(i: u64, side: Side) -> u64 {
+    match side {
+        .MinusX => (i & ~3) | ((i + 3) & 3),
+        .PlusX => (i & ~3) | ((i + 1) & 3),
+        .Down => (i & ~12) | ((i + 12) & 12),
+        .Up => (i & ~12) | ((i + 4) & 12),
+        .MinusZ => (i + 48) & 63,
+        .PlusZ => (i + 16) & 63,
+    }
+}
+
+// Chunks
+
+priv fn root_of(mut up: Vec<u32>, i: u64) -> u64 {
+    let at = i
+    while up[at].to_u64() != at {
+        up[at] = up[up[at]]
+        at = up[at].to_u64()
+    }
+    at
+}
+
+priv fn unite(mut up: Vec<u32>, a: u64, b: u64) {
+    let x = root_of(mut up, a)
+    let y = root_of(mut up, b)
+    if x < y {
+        up[y] = x.to_u32()
+    } else {
+        up[x] = y.to_u32()
+    }
+}
+
+/// Finds the connected parts of a stored chunk, unless they are known.
+fn Store.join_chunk(mut s: Store, chunk: u32) {
+    if chunk < STORED || s.chunks[chunk - STORED].join.known {
+        return
+    }
+    let bricks = s.chunks[chunk - STORED].bricks
+    let first: Vec<u32> = std.Vec.with_capacity(65)
+    let masks: Vec<[u64; 8]> = std.Vec.with_capacity(64)
+    let bits: Vec<u8> = std.Vec.with_capacity(64)
+    for i in 0u64..64 {
+        first.push(masks.len().to_u32())
+        let count = s.count_parts(bricks[i])
+        if count == 1 {
+            masks.push(s.solid_of(bricks[i]))
+        } else if count > 1 {
+            masks.append_copy(split_brick(s.solid_of(bricks[i])))
+        }
+        for p in first[i].to_u64()..masks.len() {
+            let mask = masks[p]
+            let flags: u8 = 0
+            if on_side(i, .Down) && face_bits(mask, .Down) != 0 {
+                flags = flags | HAS_BOTTOM
+            }
+            if s.has_fixed(bricks[i], mask) {
+                flags = flags | HAS_FIXED
+            }
+            bits.push(flags)
+        }
+    }
+    first.push(masks.len().to_u32())
+
+    let up: Vec<u32> = std.Vec.with_capacity(masks.len())
+    for p in 0u64..masks.len() {
+        up.push(p.to_u32())
+    }
+    let facing: Vec<(u64, u64)> = []
+    let forward: [Side; 3] = [.PlusX, .Up, .PlusZ]
+    for i in 0u64..64 {
+        for side in forward {
+            if on_side(i, side) || first[i] == first[i + 1] {
+                continue
+            }
+            let j = beside(i, side)
+            facing.clear()
+            for q in first[j].to_u64()..first[j + 1].to_u64() {
+                let face = face_bits(masks[q], side.opposite())
+                if face != 0 {
+                    facing.push((q, face))
+                }
+            }
+            if facing.len() == 0 {
+                continue
+            }
+            for p in first[i].to_u64()..first[i + 1].to_u64() {
+                let face = face_bits(masks[p], side)
+                if face == 0 {
+                    continue
+                }
+                for (q, other) in facing {
+                    if face & other != 0 {
+                        unite(mut up, p, q)
+                    }
+                }
+            }
+        }
+    }
+
+    // A root is the lowest of its parts, so numbering in order meets it first.
+    let j = ChunkJoin { known: true }
+    let sizes: Vec<u32> = []
+    for p in 0u64..masks.len() {
+        let root = root_of(mut up, p)
+        let label = if root == p {
+            sizes.push(0)
+            j.flags.push(0)
+            (sizes.len() - 1).to_u16()
+        } else {
+            j.labels[root]
+        }
+        j.labels.push(label)
+        sizes[label] += 1
+        j.flags[label] = j.flags[label] | bits[p]
+    }
+    let sum: u32 = 0
+    for size in sizes {
+        j.begin.push(sum)
+        sum += size
+    }
+    j.begin.push(sum)
+    let next = j.begin.clone()
+    j.members = std.Vec.filled(masks.len(), 0u16)
+    for i in 0u64..64 {
+        for p in first[i].to_u64()..first[i + 1].to_u64() {
+            let label = j.labels[p]
+            j.members[next[label]] = (i * 256 + p - first[i].to_u64()).to_u16()
+            next[label] += 1
+        }
+    }
+    j.first = first
+    s.chunks[chunk - STORED].join = j
+}
+
+/// Is one of these voxels marked as fixed?
+priv fn Store.has_fixed(s: Store, brick: u32, mask: [u64; 8]) -> bool {
+    if brick < STORED {
+        return false
+    }
+    let e = s.brick_extra[brick - STORED]
+    if e == 0 {
+        return false
+    }
+    for k in 0u64..64 {
+        let marked = filled_bits(s.extras[e - 1][k] & (FIXED_BIT * EVERY_BYTE))
+        if marked & row_bits(mask, k) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+// The search
+
+/// Voxels and densities added up over a loose part. Whole numbers, so two parts of a body give exactly
+/// the sums of the body. Positions are those of the voxels' low corners, in voxels from `LoosePart.min`.
+/// `mass_of` makes kilograms and metres of them.
+@derive(Copy, Eq, Show)
+pub struct MassSums {
+    /// Sum of the densities in kg/m³.
+    pub mass: i64 = 0
+    /// Sums of density times position.
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub z: i64 = 0
+    /// Sums of density times the product of two positions.
+    pub xx: i64 = 0
+    pub yy: i64 = 0
+    pub zz: i64 = 0
+    pub xy: i64 = 0
+    pub xz: i64 = 0
+    pub yz: i64 = 0
+}
+
+/// Voxels that nothing holds any more.
+@derive(Copy, Eq)
+pub struct LoosePart {
+    /// The first voxel in the order z, y, x. It names the part: no other one has it.
+    pub first: Voxel
+    /// Lowest and highest voxel of the box around it, both included.
+    pub min: Voxel
+    pub max: Voxel
+    pub voxels: u64
+    /// Missing if a side of the box is longer than `MAX_VOXEL_PIECE_SIDE`. Such a part has no bricks in
+    /// the list, either.
+    pub sums: Option<MassSums>
+    /// Its bricks in `LooseParts.bricks`: where they begin, and how many.
+    pub first_brick: u64
+    pub brick_count: u64
+}
+
+/// Some of the voxels of a brick.
+@derive(Copy, Eq)
+pub struct BrickMask {
+    /// In bricks: eight times this is the brick's lowest voxel.
+    pub brick: Voxel
+    /// Bit x + 8 y of word z.
+    pub mask: [u64; 8]
+}
+
+/// Loose parts in the order of their first voxels (z, y, x), and the bricks of each in the same order.
+@derive(Eq)
+pub struct LooseParts {
+    pub parts: Vec<LoosePart>
+    pub bricks: Vec<BrickMask>
+    /// Parts after these, which didn't fit into `MAX_VOXEL_LOOSE_PARTS` or `MAX_VOXEL_LOOSE_BRICKS`. Take
+    /// the listed ones out of the volume and search again.
+    pub more: u64
+}
+
+/// A connected part of a chunk.
+@derive(Copy, Eq)
+priv struct Node {
+    place: u32
+    part: u32
+}
+
+/// Loose parts as ranges of `nodes`.
+struct Search {
+    volume: u64
+    nx: u64
+    ny: u64
+    nz: u64
+    grounded: bool
+    /// Where the chunks of a page begin in `starts`, and those of a chunk in `seen`, plus 1. 0 for a page
+    /// or chunk that the search hasn't come to.
+    pages: Vec<u32>
+    starts: Vec<u32> = []
+    /// The seed whose search came to a part, counted from 1.
+    seen: Vec<u32> = []
+    seed: u32 = 0
+    stack: Vec<Node> = []
+    nodes: Vec<Node> = []
+    /// End of each loose part in `nodes`.
+    ends: Vec<u64> = []
+    splitter: Splitter = Splitter {}
+}
+
+fn VoxelWorld.part_count(w: VoxelWorld, chunk: u32) -> u64 {
+    if chunk < STORED { 1 } else { w.store.chunks[chunk - STORED].join.count() }
+}
+
+/// Place in `seen` of a chunk's first part. Finds the chunk's parts if need be.
+priv fn Search.slot(mut s: Search, mut w: VoxelWorld, place: u64, chunk: u32) -> u64 {
+    let page = place / PAGE_CHUNKS
+    if s.pages[page] == 0 {
+        s.pages[page] = s.starts.len().to_u32() + 1
+        for _i in 0u64..PAGE_CHUNKS {
+            s.starts.push(0)
+        }
+    }
+    let at = s.pages[page].to_u64() - 1 + place % PAGE_CHUNKS
+    if s.starts[at] == 0 {
+        w.store.join_chunk(chunk)
+        s.starts[at] = s.seen.len().to_u32() + 1
+        for _i in 0u64..w.part_count(chunk) {
+            s.seen.push(0)
+        }
+    }
+    s.starts[at].to_u64() - 1
+}
+
+/// Comes to a part. Returns true if that shows that the present seed is held.
+priv fn Search.reach(mut s: Search, w: VoxelWorld, place: u64, chunk: u32, part: u64, slot: u64) -> bool {
+    let before = s.seen[slot + part]
+    if before == s.seed {
+        return false
+    }
+    if before != 0 {
+        // A loose part is complete when its search ends, so an earlier seed that touches this one is held.
+        return true
+    }
+    s.seen[slot + part] = s.seed
+    let flags = if chunk < STORED { HAS_BOTTOM } else { w.store.chunks[chunk - STORED].join.flags[part] }
+    if flags & HAS_FIXED != 0 {
+        return true
+    }
+    // y is the middle coordinate of a place.
+    if s.grounded && flags & HAS_BOTTOM != 0 && (place / s.nx) % s.ny == 0 {
+        return true
+    }
+    let node = Node { place: place.to_u32(), part: part.to_u32() }
+    s.stack.push(node)
+    s.nodes.push(node)
+    false
+}
+
+/// Follows everything that is connected to a part of a chunk. Keeps it in `nodes` if nothing holds it.
+priv fn Search.follow(mut s: Search, mut w: VoxelWorld, place: u64, chunk: u32, part: u64) {
+    let slot = s.slot(mut w, place, chunk)
+    if s.seen[slot + part] != 0 {
+        return
+    }
+    s.seed += 1
+    let begin = s.nodes.len()
+    s.stack.clear()
+    let held = s.reach(w, place, chunk, part, slot)
+    while !held {
+        if s.stack.try_pop() is .Some(node) {
+            held = s.spread(mut w, node)
+        } else {
+            break
+        }
+    }
+    if held {
+        s.nodes.truncate(begin)
+    } else {
+        s.ends.push(s.nodes.len())
+    }
+}
+
+/// Goes from a part of a chunk to all parts of other chunks that touch it.
+priv fn Search.spread(mut s: Search, mut w: VoxelWorld, node: Node) -> bool {
+    let place = node.place.to_u64()
+    let chunk = w.store.chunk_at(s.volume, place)
+    let x = place % s.nx
+    let y = (place / s.nx) % s.ny
+    let z = place / (s.nx * s.ny)
+    for side in SIDES {
+        let inside = match side {
+            .MinusX => x > 0,
+            .PlusX => x + 1 < s.nx,
+            .Down => y > 0,
+            .Up => y + 1 < s.ny,
+            .MinusZ => z > 0,
+            .PlusZ => z + 1 < s.nz,
+        }
+        if !inside {
+            continue
+        }
+        let next_place = match side {
+            .MinusX => place - 1,
+            .PlusX => place + 1,
+            .Down => place - s.nx,
+            .Up => place + s.nx,
+            .MinusZ => place - s.nx * s.ny,
+            .PlusZ => place + s.nx * s.ny,
+        }
+        let next = w.store.chunk_at(s.volume, next_place)
+        if next == 0 {
+            continue
+        }
+        let slot = s.slot(mut w, next_place, next)
+        let single = w.part_count(next) == 1
+        if single && s.seen[slot] == s.seed {
+            continue
+        }
+        if s.cross(w, node, chunk, side, next_place, next, slot, single) {
+            return true
+        }
+    }
+    false
+}
+
+/// Goes over one side of a chunk.
+priv fn Search.cross(mut s: Search, w: VoxelWorld, node: Node, chunk: u32, side: Side, next_place: u64, next: u32, slot: u64, single: bool) -> bool {
+    let (from, to) = members_of(w, chunk, node.part.to_u64())
+    for m in from..to {
+        let (i, p) = member(w, chunk, m)
+        if !on_side(i, side) {
+            continue
+        }
+        let j = beside(i, side)
+        let other = w.store.brick_of(next, j)
+        if other == 0 {
+            continue
+        }
+        let mask = s.splitter.mask(w.store, w.store.brick_of(chunk, i), p)
+        let face = face_bits(mask, side)
+        if face & face_bits(w.store.solid_of(other), side.opposite()) == 0 {
+            continue
+        }
+        if single {
+            return s.reach(w, next_place, next, 0, slot)
+        }
+        let first = w.store.chunks[next - STORED].join.first[j].to_u64()
+        let end = w.store.chunks[next - STORED].join.first[j + 1].to_u64()
+        for q in first..end {
+            let part = w.store.chunks[next - STORED].join.labels[q].to_u64()
+            if s.seen[slot + part] == s.seed {
+                continue
+            }
+            let touches = end == first + 1 || face & face_bits(s.splitter.mask(w.store, other, q - first), side.opposite()) != 0
+            if touches && s.reach(w, next_place, next, part, slot) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Range of the members of a chunk's part.
+@inline
+priv fn members_of(w: VoxelWorld, chunk: u32, part: u64) -> (u64, u64) {
+    if chunk < STORED {
+        return (0, 64)
+    }
+    let i = chunk - STORED
+    (w.store.chunks[i].join.begin[part].to_u64(), w.store.chunks[i].join.begin[part + 1].to_u64())
+}
+
+/// A member of a chunk's part: the brick, and which of the brick's parts.
+@inline
+priv fn member(w: VoxelWorld, chunk: u32, m: u64) -> (u64, u64) {
+    if chunk < STORED {
+        return (m, 0)
+    }
+    let v = w.store.chunks[chunk - STORED].join.members[m].to_u64()
+    (v >> 8, v & 255)
+}
+
+priv fn new_search(w: VoxelWorld, node: u64) -> Search {
+    let v = w.store.volumes[node]
+    Search {
+        volume: node
+        nx: v.spec.chunks_x.to_u64()
+        ny: v.spec.chunks_y.to_u64()
+        nz: v.spec.chunks_z.to_u64()
+        grounded: v.spec.grounded
+        pages: std.Vec.filled(v.pages.len(), 0u32)
+    }
+}
+
+/// Finds everything in a volume that neither stands on the ground nor hangs on a fixed voxel. In a volume
+/// that isn't grounded and has no fixed voxels that is everything there is: one part if it holds together.
+///
+/// `w` is `mut` because it keeps what it learns about chunks for the next search. Its state and its hash
+/// stay the same.
+pub fn loose_parts(mut w: VoxelWorld, volume: u32) -> LooseParts fails { VoxelError } {
+    let node = volume_node(w, volume)?
+    let s = new_search(w, node)
+    for page in 0u64..w.store.volumes[node].pages.len() {
+        if w.store.volumes[node].pages[page] == 0 {
+            continue
+        }
+        for i in 0u64..PAGE_CHUNKS {
+            s.follow_chunk(mut w, page * PAGE_CHUNKS + i)
+        }
+    }
+    s.results(w)
+}
+
+/// Finds the loose parts with a voxel in one of these chunks or in a chunk beside one. If nothing was
+/// loose before an edit, then `EditReport.chunks` is enough to find all that the edit has cut off.
+pub fn loose_parts_near(mut w: VoxelWorld, volume: u32, chunks: Vec<u32>) -> LooseParts fails { VoxelError } {
+    let node = volume_node(w, volume)?
+    let places = w.store.volumes[node].places()
+    if chunks.len() > MAX_VOXEL_EDIT_CHUNKS {
+        fail VoxelError.BadQuery { detail: "chunks has ${chunks.len()} entries; use up to ${MAX_VOXEL_EDIT_CHUNKS}, or search the whole volume with loose_parts" }
+    }
+    for place in chunks {
+        if place >= places {
+            fail VoxelError.BadQuery { detail: "chunks: $place isn't in volume $volume, whose last chunk is ${places - 1}; use the numbers from an edit's report" }
+        }
+    }
+    let s = new_search(w, node)
+    for place32 in chunks {
+        let place = place32.to_u64()
+        let x = place % s.nx
+        let y = (place / s.nx) % s.ny
+        let z = place / (s.nx * s.ny)
+        s.follow_chunk(mut w, place)
+        if x > 0 { s.follow_chunk(mut w, place - 1) }
+        if x + 1 < s.nx { s.follow_chunk(mut w, place + 1) }
+        if y > 0 { s.follow_chunk(mut w, place - s.nx) }
+        if y + 1 < s.ny { s.follow_chunk(mut w, place + s.nx) }
+        if z > 0 { s.follow_chunk(mut w, place - s.nx * s.ny) }
+        if z + 1 < s.nz { s.follow_chunk(mut w, place + s.nx * s.ny) }
+    }
+    s.results(w)
+}
+
+/// Starts from every part of a chunk.
+priv fn Search.follow_chunk(mut s: Search, mut w: VoxelWorld, place: u64) {
+    if place >= s.nx * s.ny * s.nz {
+        // The last page may have more places than the volume.
+        return
+    }
+    let chunk = w.store.chunk_at(s.volume, place)
+    if chunk == 0 {
+        return
+    }
+    let _slot = s.slot(mut w, place, chunk)
+    for part in 0u64..w.part_count(chunk) {
+        s.follow(mut w, place, chunk, part)
+    }
+}
+
+// The results
+
+/// What is known of a loose part before its bricks are listed.
+@derive(Copy)
+priv struct Outline {
+    /// Its nodes.
+    from: u64
+    to: u64
+    /// Position of its first voxel in the order z, y, x.
+    first: u64
+    voxels: u64
+    min: V3
+    max: V3
+}
+
+/// Position of a voxel in the order z, y, x. No side has more than 2^15 voxels.
+@inline
+priv fn voxel_order(x: i64, y: i64, z: i64) -> u64 {
+    ((z << 40) | (y << 20) | x).to_u64()
+}
+
+priv fn voxel_of_order(order: u64) -> Voxel {
+    Voxel { x: (order & 0xfffff).to_u32(), y: ((order >> 20) & 0xfffff).to_u32(), z: (order >> 40).to_u32() }
+}
+
+priv fn Search.chunk_corner(s: Search, place: u64) -> V3 {
+    V3 {
+        x: (place % s.nx).to_i64() * 32
+        y: ((place / s.nx) % s.ny).to_i64() * 32
+        z: (place / (s.nx * s.ny)).to_i64() * 32
+    }
+}
+
+priv fn Search.outline(mut s: Search, w: VoxelWorld, from: u64, to: u64) -> Outline {
+    let o = Outline {
+        from
+        to
+        first: std.u64.MAX
+        voxels: 0
+        min: V3 { x: std.i64.MAX, y: std.i64.MAX, z: std.i64.MAX }
+        max: V3 { x: 0, y: 0, z: 0 }
+    }
+    for n in from..to {
+        let node = s.nodes[n]
+        let chunk = w.store.chunk_at(s.volume, node.place.to_u64())
+        let corner = s.chunk_corner(node.place.to_u64())
+        if chunk < STORED {
+            o.first = std.num.min(o.first, voxel_order(corner.x, corner.y, corner.z))
+            o.voxels += CHUNK_VOXELS * CHUNK_VOXELS * CHUNK_VOXELS
+            o.widen(corner, V3 { x: corner.x + 31, y: corner.y + 31, z: corner.z + 31 })
+            continue
+        }
+        let (begin, end) = members_of(w, chunk, node.part.to_u64())
+        for m in begin..end {
+            let (i, p) = member(w, chunk, m)
+            let mask = s.splitter.mask(w.store, w.store.brick_of(chunk, i), p)
+            let at = brick_at(corner, i)
+            // All layers on top of each other, and the first and last layer with something in it.
+            let merged: u64 = 0
+            let z0: u64 = 8
+            let z1: u64 = 0
+            for z in 0u64..8 {
+                if mask[z] != 0 {
+                    merged = merged | mask[z]
+                    o.voxels += mask[z].popcount()
+                    z0 = std.num.min(z0, z)
+                    z1 = z
+                }
+            }
+            let start = mask[z0].trailing_zeros()
+            o.first = std.num.min(o.first, voxel_order(at.x + (start & 7).to_i64(), at.y + (start >> 3).to_i64(), at.z + z0.to_i64()))
+            let columns = merged | (merged >> 32)
+            columns = columns | (columns >> 16)
+            columns = (columns | (columns >> 8)) & 255
+            o.widen(
+                V3 { x: at.x + columns.trailing_zeros().to_i64(), y: at.y + (merged.trailing_zeros() >> 3).to_i64(), z: at.z + z0.to_i64() }
+                V3 { x: at.x + 63 - columns.leading_zeros().to_i64(), y: at.y + ((63 - merged.leading_zeros()) >> 3).to_i64(), z: at.z + z1.to_i64() }
+            )
+        }
+    }
+    o
+}
+
+priv fn Outline.widen(mut o: Outline, lo: V3, hi: V3) {
+    o.min = V3 { x: std.num.min(o.min.x, lo.x), y: std.num.min(o.min.y, lo.y), z: std.num.min(o.min.z, lo.z) }
+    o.max = V3 { x: std.num.max(o.max.x, hi.x), y: std.num.max(o.max.y, hi.y), z: std.num.max(o.max.z, hi.z) }
+}
+
+priv fn Outline.fits(o: Outline) -> bool {
+    let side = MAX_VOXEL_PIECE_SIDE.to_i64()
+    o.max.x - o.min.x < side && o.max.y - o.min.y < side && o.max.z - o.min.z < side
+}
+
+/// Some voxels of a part, to be put in order.
+@derive(Copy)
+priv struct Piece {
+    order: u64
+    brick: u32
+    mask: [u64; 8]
+}
+
+priv fn Search.results(mut s: Search, w: VoxelWorld) -> LooseParts {
+    let outlines: Vec<Outline> = []
+    let from: u64 = 0
+    for k in 0u64..s.ends.len() {
+        let to = s.ends[k]
+        outlines.push(s.outline(w, from, to))
+        from = to
+    }
+    outlines.sort_unstable_by { a, b => a.first.cmp(b.first) }
+
+    let out = LooseParts { parts: [], bricks: [], more: 0 }
+    let list = w.store.tables[w.now.table].list
+    let density: [i64; 256] = [0i64; 256]
+    for i in 0u64..list.len() {
+        density[i + 1] = list[i].density_kg_m3.to_i64()
+    }
+    let pieces: Vec<Piece> = []
+    for k in 0u64..outlines.len() {
+        let o = outlines[k]
+        let begin = out.bricks.len()
+        let sums: Option<MassSums> = .None
+        let full = k >= MAX_VOXEL_LOOSE_PARTS
+        if !full && o.fits() {
+            s.pieces_of(w, o, mut pieces)
+            full = begin + pieces.len() > MAX_VOXEL_LOOSE_BRICKS
+            if !full {
+                sums = .Some(add_up(w.store, pieces, o.min, density))
+                for piece in pieces {
+                    out.bricks.push(BrickMask { brick: voxel_of_order(piece.order), mask: piece.mask })
+                }
+            }
+        }
+        if full {
+            out.more = outlines.len() - k
+            break
+        }
+        out.parts.push(LoosePart {
+            first: voxel_of_order(o.first)
+            min: Voxel { x: o.min.x.to_u32(), y: o.min.y.to_u32(), z: o.min.z.to_u32() }
+            max: Voxel { x: o.max.x.to_u32(), y: o.max.y.to_u32(), z: o.max.z.to_u32() }
+            voxels: o.voxels
+            sums
+            first_brick: begin
+            brick_count: out.bricks.len() - begin
+        })
+    }
+    out
+}
+
+/// The bricks of a loose part in the order z, y, x, each of them once.
+priv fn Search.pieces_of(mut s: Search, w: VoxelWorld, o: Outline, mut pieces: Vec<Piece>) {
+    let found: Vec<Piece> = []
+    let order: Vec<(u64, u32)> = []
+    for n in o.from..o.to {
+        let node = s.nodes[n]
+        let chunk = w.store.chunk_at(s.volume, node.place.to_u64())
+        let corner = s.chunk_corner(node.place.to_u64())
+        let (begin, end) = members_of(w, chunk, node.part.to_u64())
+        for m in begin..end {
+            let (i, p) = member(w, chunk, m)
+            let brick = w.store.brick_of(chunk, i)
+            let at = brick_at(corner, i)
+            let place = voxel_order(at.x >> 3, at.y >> 3, at.z >> 3)
+            order.push((place, found.len().to_u32()))
+            found.push(Piece { order: place, brick, mask: s.splitter.mask(w.store, brick, p) })
+        }
+    }
+    order.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    pieces.clear()
+    for (place, i) in order {
+        let last = pieces.len()
+        if last > 0 && pieces[last - 1].order == place {
+            // Two parts of one brick that are connected somewhere else.
+            for z in 0u64..8 {
+                pieces[last - 1].mask[z] = pieces[last - 1].mask[z] | found[i].mask[z]
+            }
+        } else {
+            pieces.push(found[i])
+        }
+    }
+}
+
+// Sums
+
+/// Bits x + 8 y with bit 0, 1 or 2 of x set, and the same for y.
+priv const X_BITS: [u64; 3] = [0xaaaaaaaaaaaaaaaa, 0xcccccccccccccccc, 0xf0f0f0f0f0f0f0f0]
+priv const Y_BITS: [u64; 3] = [0xff00ff00ff00ff00, 0xffff0000ffff0000, 0xffffffff00000000]
+
+/// Sums over the voxels of a brick, each with the weight 1 and positions from 0 to 7.
+priv fn sums_of_mask(mask: [u64; 8]) -> MassSums {
+    let s = MassSums {}
+    for layer in 0u64..8 {
+        let m = mask[layer]
+        if m == 0 {
+            continue
+        }
+        let z = layer.to_i64()
+        let n = m.popcount().to_i64()
+        let x: i64 = 0
+        let y: i64 = 0
+        for a in 0u64..3 {
+            let mx = m & X_BITS[a]
+            let my = m & Y_BITS[a]
+            x += (mx.popcount() << a).to_i64()
+            y += (my.popcount() << a).to_i64()
+            for b in 0u64..3 {
+                s.xx += ((mx & X_BITS[b]).popcount() << (a + b)).to_i64()
+                s.yy += ((my & Y_BITS[b]).popcount() << (a + b)).to_i64()
+                s.xy += ((mx & Y_BITS[b]).popcount() << (a + b)).to_i64()
+            }
+        }
+        s.mass += n
+        s.x += x
+        s.y += y
+        s.z += n * z
+        s.zz += n * z * z
+        s.xz += x * z
+        s.yz += y * z
+    }
+    s
+}
+
+/// Adds a brick's sums with a density, moved to where the brick lies. A side has at most 512 voxels and a
+/// density is below 2^15, so nothing gets larger than 2^60.
+priv fn MassSums.add(mut s: MassSums, b: MassSums, density: i64, at: V3) {
+    s.mass += density * b.mass
+    s.x += density * (b.x + at.x * b.mass)
+    s.y += density * (b.y + at.y * b.mass)
+    s.z += density * (b.z + at.z * b.mass)
+    s.xx += density * (b.xx + 2 * at.x * b.x + at.x * at.x * b.mass)
+    s.yy += density * (b.yy + 2 * at.y * b.y + at.y * at.y * b.mass)
+    s.zz += density * (b.zz + 2 * at.z * b.z + at.z * at.z * b.mass)
+    s.xy += density * (b.xy + at.x * b.y + at.y * b.x + at.x * at.y * b.mass)
+    s.xz += density * (b.xz + at.x * b.z + at.z * b.x + at.x * at.z * b.mass)
+    s.yz += density * (b.yz + at.y * b.z + at.z * b.y + at.y * at.z * b.mass)
+}
+
+priv fn add_up(s: Store, pieces: Vec<Piece>, min: V3, density: [i64; 256]) -> MassSums {
+    let sums = MassSums {}
+    for piece in pieces {
+        let v = voxel_of_order(piece.order)
+        let at = V3 { x: v.x.to_i64() * 8 - min.x, y: v.y.to_i64() * 8 - min.y, z: v.z.to_i64() * 8 - min.z }
+        if piece.brick < STORED {
+            sums.add(sums_of_mask(piece.mask), density[piece.brick], at)
+            continue
+        }
+        let left = piece.mask
+        for z in 0u64..8 {
+            while left[z] != 0 {
+                // All voxels of the material that comes first.
+                let i = left[z].trailing_zeros()
+                let material = (s.rows[piece.brick - STORED][z * 8 + (i >> 3)] >> ((i & 7) * 8)) & 255
+                let same = left
+                for layer in z..8u64 {
+                    let bits: u64 = 0
+                    if left[layer] != 0 {
+                        for y in 0u64..8 {
+                            let differs = filled_bits(s.rows[piece.brick - STORED][layer * 8 + y] ^ material.wrapping_mul(EVERY_BYTE))
+                            bits = bits | ((differs ^ 255) << (y * 8))
+                        }
+                    }
+                    same[layer] = left[layer] & bits
+                    left[layer] = left[layer] & ~bits
+                }
+                sums.add(sums_of_mask(same), density[material], at)
+            }
+        }
+    }
+    sums
+}
+
+/// Mass, centre of mass and inertia in kilograms and metres.
+@derive(Copy, Eq, Show)
+pub struct MassProperties {
+    pub kg: f64
+    /// Metres from the low corner of the voxel `LoosePart.min`.
+    pub center_x: f64
+    pub center_y: f64
+    pub center_z: f64
+    /// Moments of inertia about axes through the centre of mass, in kg m².
+    pub ixx: f64
+    pub iyy: f64
+    pub izz: f64
+    /// Sums of mass times two coordinates, seen from the centre of mass. They stand in the inertia matrix
+    /// with a minus sign.
+    pub pxy: f64
+    pub pxz: f64
+    pub pyz: f64
+}
+
+pub fn mass_of(sums: MassSums, voxel_mm: u32) -> MassProperties {
+    let side = voxel_mm.to_f64() / 1000.0
+    let density = sums.mass.to_f64()
+    if density <= 0.0 {
+        return MassProperties { kg: 0.0, center_x: 0.0, center_y: 0.0, center_z: 0.0, ixx: 0.0, iyy: 0.0, izz: 0.0, pxy: 0.0, pxz: 0.0, pyz: 0.0 }
+    }
+    let kg = density * (side * side * side)
+    let x = sums.x.to_f64() / density
+    let y = sums.y.to_f64() / density
+    let z = sums.z.to_f64() / density
+    // Mean squares and products around the centre, in voxels. A cube adds 1/12 of its side squared.
+    let xx = sums.xx.to_f64() / density - x * x + 1.0 / 12.0
+    let yy = sums.yy.to_f64() / density - y * y + 1.0 / 12.0
+    let zz = sums.zz.to_f64() / density - z * z + 1.0 / 12.0
+    let scale = kg * side * side
+    MassProperties {
+        kg
+        center_x: (x + 0.5) * side
+        center_y: (y + 0.5) * side
+        center_z: (z + 0.5) * side
+        ixx: (yy + zz) * scale
+        iyy: (xx + zz) * scale
+        izz: (xx + yy) * scale
+        pxy: (sums.xy.to_f64() / density - x * y) * scale
+        pxz: (sums.xz.to_f64() / density - x * z) * scale
+        pyz: (sums.yz.to_f64() / density - y * z) * scale
+    }
+}
