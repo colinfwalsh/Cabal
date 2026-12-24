@@ -169,12 +169,13 @@ A frame for a GPU is a list of passes that Blood builds and checks, so tests nee
 | Part | What it does |
 | --- | --- |
 | `cabal_host.SharedEngine` | the engine behind a lock. The window takes it for its ticks, HTTP calls take it between them. Whoever plays goes first: a client that calls without a pause delays a picture by one call at most |
-| `cabal_play` | what a person's game needs and a test can check: how many ticks are due (`TickClock`), controls to inputs (`PlayerInput`), the free camera, and what moves between two ticks (`GameView`) |
+| `cabal_play` | what a person's game needs and a test can check: how many ticks are due (`TickClock`), controls to inputs (`PlayerInput`), the free camera, what moves between two ticks (`GameView`), and which button of an interface the pointer or the keys are at (`ScreenTouch`) |
 | `cabal_metal` | `GpuDevice` with up to three frames on their way, `GpuScreen` with the window, its events and the display |
 | `cabal_speakers` | a thread of its own that mixes what the ticks said (`SoundLine`), for the sound card or a stand-in with a clock |
 | `play_commands.blood` and `play_sound.blood` in the command line | the loop, the measuring, and what is written at the end |
 
 - **The simulation doesn't notice.** Whatever a person does becomes `sim.set_input` before a tick, the same call that an agent makes, so recordings, undo and hashes need nothing new. The free camera isn't part of the world.
+- **The interface gets a click or a key first,** and the game only what the interface doesn't use. A press becomes `ui.press` before the next tick. What the pointer is over, which button has the focus and the menu behind Escape (`overlay.blood`) are known to the window alone.
 - **When the computer can't keep up, the game gets slower.** At most four ticks run between two pictures, and the time that is left over is dropped.
 - **A picture lies between the last two ticks,** and on a display with 60 pictures a second it shows the last one as it is. Jumps aren't smoothed: what a call moved, what is new, and everything after a rewind is at its new place at once.
 - **What moved is known from the tick.** Nobody compares all instances for a picture.

@@ -87,7 +87,7 @@ build/cabal_cli play examples/mill/mill.game.json                               
 build/cabal_cli play examples/orb_run/orb_run.game.json --http 8787 --record my.json   # with agents in the same game
 ```
 
-It prints which keys, mouse buttons and gamepad controls the game has. A game says so itself with `sim.set_controls`, which is saved in the game file; without that, inputs with usual names such as `move_x`, `jump` or `fire` get the usual keys. A game without a player has a free camera: click, then fly with the mouse, W A S D, Q and E. Escape lets go of the mouse, F1 shows the frame time, F2 stops the game and lets it go on, F3 is the free camera.
+It prints which keys, mouse buttons and gamepad controls the game has. A game says so itself with `sim.set_controls`, which is saved in the game file; without that, inputs with usual names such as `move_x`, `jump` or `fire` get the usual keys. A game without a player has a free camera: click, then fly with the mouse, W A S D, Q and E. Escape opens a menu with go on, start again, volume and quit. F1 shows the frame time and the last error, F2 stops the game and lets it go on, F3 is the free camera. Where a game has buttons, click them, or choose with the arrow keys or the gamepad and press Enter or A; Tab gives the keys to the buttons and back to the game.
 
 - **`--http PORT`** lets agents call the same game while you play, with the token and the rules of `serve --http`. They see what you do, and you see at once what they change.
 - **`--record FILE.json`** writes what happened, and `cabal replay FILE.json` plays it to the same state hash. It holds 100,000 commands, about 14 minutes of steering with the mouse; then it is saved and the game goes on.
