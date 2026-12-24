@@ -18,7 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | a voxel library: edits, explosions, undo, hash, loose parts, rays. Agents can't reach it yet | methods, saving, drawing, collision, fragments and falling parts as bodies |
+| Destructible worlds | a voxel library: edits, explosions, undo, hash, loose parts, rays. The software renderer can draw it. Agents can't reach it yet | methods, saving, collision, fragments and falling parts as bodies |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |

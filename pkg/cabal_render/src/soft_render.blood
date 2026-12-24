@@ -59,6 +59,8 @@ priv struct DrawItem {
     /// Position in the entity report.
     entity: u64
     mesh: u64
+    /// Place in `VoxelGeometry.volumes` of an item that is a volume of voxels, else `NO_VOLUME`.
+    volume: u64 = NO_VOLUME
     to_world: Affine3
     to_view: Affine3
     normal_to_world: Affine3
@@ -92,7 +94,7 @@ priv struct PreparedLight {
 /// Running visibility totals of one entity.
 priv struct EntityTally {
     entity_id: u64
-    /// First instance of the entity in the scene.
+    /// First instance of the entity in the scene; volumes count on after the instances.
     instance: u64
     silhouette: u64
     visible: u64
@@ -113,9 +115,15 @@ priv struct PreparedFrame {
     projection: Projection
     camera: CameraFrame
     items: Vec<DrawItem>
+    /// Chunks of voxels in view.
+    chunks: Vec<DrawnChunk>
     casters: Vec<ShadowCaster>
+    /// Boxes around the casters.
+    caster_tree: Bvh
     lights: Vec<PreparedLight>
     surfaces: SurfaceCache
+    /// Voxel materials by number; empty for a scene without voxels.
+    looks: Vec<VoxelSurface>
     target: RasterTarget
 }
 
@@ -125,6 +133,7 @@ pub struct SoftDrawing {
     frame: PreparedFrame
     tallies: Vec<EntityTally>
     unresolved: Vec<UnresolvedMesh>
+    missing_volumes: Vec<UnresolvedVolume>
     skipped_lights: Vec<SkippedLight>
     submitted: u64
     background: u64
@@ -219,6 +228,21 @@ priv fn instance_scale(inst: SoftInstance, mesh: SoftMesh) -> (Vec3r, f64) {
     (s, shaft)
 }
 
+/// Turns world space into view space.
+priv fn view_rotation(cam: CameraFrame) -> Affine3 {
+    Affine3 {
+        xx: cam.right.x
+        xy: cam.right.y
+        xz: cam.right.z
+        yx: cam.up.x
+        yy: cam.up.y
+        yz: cam.up.z
+        zx: cam.forward.x
+        zy: cam.forward.y
+        zz: cam.forward.z
+    }
+}
+
 /// Places an instance relative to the camera, or returns `.None` when its transform is unusable.
 priv fn place_instance(
     inst: SoftInstance,
@@ -235,17 +259,6 @@ priv fn place_instance(
     let (scale, shaft) = instance_scale(inst, mesh)
     if !is_usable_vec3(scale) { return .None }
     let to_world = affine_from_trs(inst.position.sub(cam.origin), inst.rotation.normalize(), scale)
-    let view_rotation = Affine3 {
-        xx: cam.right.x
-        xy: cam.right.y
-        xz: cam.right.z
-        yx: cam.up.x
-        yy: cam.up.y
-        yz: cam.up.z
-        zx: cam.forward.x
-        zy: cam.forward.y
-        zz: cam.forward.z
-    }
     // Bounding sphere: the smaller of the scaled sphere and the sphere around the scaled box.
     let unit = Vec3r.new(scale.x.abs(), scale.y.abs(), scale.z.abs())
     let half = mesh.bounds_max.sub(mesh.bounds_min).scale(0.5)
@@ -256,7 +269,7 @@ priv fn place_instance(
     .Some(DrawItem {
         entity
         mesh: mesh_index
-        to_view: affine_mul(view_rotation, to_world)
+        to_view: affine_mul(view_rotation(cam), to_world)
         normal_to_world: affine_normal_matrix(to_world)
         unit_m: unit
         shaft
@@ -336,10 +349,12 @@ priv fn validate_options(options: SoftRenderOptions) fails { SoftRenderError } {
 /// resolved with an exact top-left fill rule and an `f64` depth buffer. Lighting is per pixel with
 /// smooth normals; every caster, on screen or not, throws hard ray-traced shadows. The same input
 /// always gives the same bytes. A `mesh_asset` that `library` cannot resolve is drawn as a box and
-/// listed in `SoftFrame.report.unresolved_meshes`.
+/// listed in `SoftFrame.report.unresolved_meshes`. The volumes of `scene.volumes` show the voxels that
+/// `library.voxels` holds.
 ///
-/// Fails when a side is outside `1..=2048` or the camera is unusable. One bad instance or light does
-/// not fail the frame: it is left out and explained in the report.
+/// Fails when a side is outside `1..=2048`, the camera is unusable, or there are more voxel volumes than
+/// `MAX_SCENE_VOLUMES` and `MAX_SCENE_CHUNKS` allow. One bad instance or light does not fail the frame: it
+/// is left out and explained in the report.
 pub fn render_soft_scene(
     scene: SoftScene,
     library: MeshLibrary,
@@ -366,6 +381,7 @@ pub fn SoftDrawing.place(
         fail SoftRenderError.InvalidSize { width, height, max_side: MAX_SOFT_RENDER_SIDE }
     }
     validate_options(options)?
+    check_volumes(scene, library.voxels)?
     let camera = camera_frame(scene.camera)?
     let projection = new_projection(width, height, scene.camera.fov_y_deg, scene.camera.near, scene.camera.far)
 
@@ -379,20 +395,57 @@ pub fn SoftDrawing.place(
     }
 
     // Drawing in entity order groups each entity's instances and makes depth ties deterministic.
-    let order: Vec<u64> = Vec.with_capacity(scene.instances.len())
-    for i in 0..scene.instances.len() { order.push(i) }
+    // Volumes count on after the instances.
+    let instances = scene.instances.len()
+    let order: Vec<u64> = Vec.with_capacity(instances + scene.volumes.len())
+    for i in 0..instances + scene.volumes.len() { order.push(i) }
     order.sort_by { a, b =>
-        let ia = scene.instances[a].entity_id
-        let ib = scene.instances[b].entity_id
+        let ia = if a < instances { scene.instances[a].entity_id } else { scene.volumes[a - instances].entity_id }
+        let ib = if b < instances { scene.instances[b].entity_id } else { scene.volumes[b - instances].entity_id }
         if ia == ib { a.cmp(b) } else { ia.cmp(ib) }
     }
 
     let surfaces = new_surface_cache(options.procedural_materials)
+    let looks: Vec<VoxelSurface> = if scene.volumes.len() > 0 { prepare_looks(mut surfaces, scene.voxel_looks) } else { [] }
+    let missing_volumes: Vec<UnresolvedVolume> = []
     let items: Vec<DrawItem> = []
     let casters: Vec<ShadowCaster> = []
     let tallies: Vec<EntityTally> = []
     let unresolved: Vec<UnresolvedMesh> = []
     for index in order {
+        if index >= instances {
+            let vol: view SoftVolume = scene.volumes[index - instances]
+            if tallies.len() == 0u64 || tallies[tallies.len() - 1u64].entity_id != vol.entity_id {
+                tallies.push(new_tally(vol.entity_id, index, projection))
+            }
+            let entity = tallies.len() - 1u64
+            let .Some(place) = library.voxels.volume_index(vol.volume) else {
+                note_missing_volume(mut missing_volumes, vol.volume, vol.entity_id)
+                continue
+            }
+            if !vol.visible { continue }
+            tallies[entity].any_shown = true
+            if !is_usable_volume(vol) {
+                tallies[entity].any_invalid = true
+                continue
+            }
+            let item = place_volume(vol, place, library.voxels.volumes[place], camera, entity)
+            if item.radius == 0.0 { continue }
+            if vol.cast_shadows && affine_inverse(item.to_world) is .Some(to_local) {
+                casters.push(ShadowCaster {
+                    item: items.len()
+                    mesh: item.mesh
+                    volume: place
+                    shape: ShadowShape.Triangles
+                    shaft: 0.0
+                    to_local
+                    center: item.center
+                    radius: item.radius
+                })
+            }
+            items.push(item)
+            continue
+        }
         let inst: view SoftInstance = scene.instances[index]
         if tallies.len() == 0u64 || tallies[tallies.len() - 1u64].entity_id != inst.entity_id {
             tallies.push(new_tally(inst.entity_id, index, projection))
@@ -425,10 +478,12 @@ pub fn SoftDrawing.place(
 
     let target = new_raster_target(projection)
     let pixels = projection.width * projection.height
+    let caster_tree = build_caster_tree(casters)
     SoftDrawing {
-        frame: PreparedFrame { projection, camera, items, casters, lights, surfaces, target }
+        frame: PreparedFrame { projection, camera, items, chunks: [], casters, caster_tree, lights, surfaces, looks, target }
         tallies
         unresolved
+        missing_volumes
         skipped_lights
         submitted: 0
         background: 0
@@ -438,17 +493,22 @@ pub fn SoftDrawing.place(
     }
 }
 
-/// Second stage: finds the triangle in front at every pixel.
+/// Second stage: finds the triangle or the voxel face in front at every pixel.
 pub fn SoftDrawing.draw(mut d: SoftDrawing, library: MeshLibrary) {
     // Local copies: the compiler would otherwise read them again after every pixel written.
     let projection = d.frame.projection
     let scratch = RasterScratch { verts: [], poly: [], clipped: [] }
     let target = std.mem.replace(mut d.frame.target, empty_raster_target())
+    let chunks: Vec<DrawnChunk> = []
+    let first_chunk_tag = d.frame.items.len().to_u32() + 1u32
     for item_index in 0..d.frame.items.len() {
         let item: view DrawItem = d.frame.items[item_index]
         let mesh: view SoftMesh = library.meshes[item.mesh]
-        if sphere_outside_view(projection, affine_point(item.to_view, mesh.center), item.radius) { continue }
-        d.submitted += mesh.indices.len() / 3u64
+        let is_volume = item.volume != NO_VOLUME
+        if !is_volume {
+            if sphere_outside_view(projection, affine_point(item.to_view, mesh.center), item.radius) { continue }
+            d.submitted += mesh.indices.len() / 3u64
+        }
         target.silhouette = 0
         target.saw_front = false
         target.saw_back = false
@@ -462,13 +522,20 @@ pub fn SoftDrawing.draw(mut d: SoftDrawing, library: MeshLibrary) {
             double_sided: false
             mirrored: item.mirrored
         }
-        raster_mesh(mut target, mut scratch, projection, mesh, to_view, item.shaft, key)
+        if is_volume {
+            key.item_tag = first_chunk_tag
+            let faces = raster_volume(mut target, mut chunks, projection, d.frame.camera, library.voxels, item, item_index, key)
+            d.submitted += faces * 2u64
+        } else {
+            raster_mesh(mut target, mut scratch, projection, mesh, to_view, item.shaft, key)
+        }
         d.tallies[entity].silhouette += target.silhouette
         d.tallies[entity].saw_front = d.tallies[entity].saw_front || target.saw_front
         d.tallies[entity].saw_back = d.tallies[entity].saw_back || target.saw_back
         d.tallies[entity].saw_edge_on = d.tallies[entity].saw_edge_on || target.saw_edge_on
     }
     d.frame.target = target
+    d.frame.chunks = chunks
     d.background = resolve_visibility(d.frame, mut d.tallies, mut d.depth, mut d.entity_ids)
 }
 
@@ -495,6 +562,7 @@ pub fn SoftDrawing.finish(
         entities: build_entity_reports(scene, d.tallies, d.frame.projection)
         background_pixels: d.background
         unresolved_meshes: std.mem.replace(mut d.unresolved, [])
+        unresolved_volumes: std.mem.replace(mut d.missing_volumes, [])
         unresolved_materials: std.mem.replace(mut d.frame.surfaces.missing_materials, [])
         unresolved_shaders: std.mem.replace(mut d.frame.surfaces.missing_shaders, [])
         skipped_lights: std.mem.replace(mut d.skipped_lights, [])
@@ -583,13 +651,13 @@ priv fn resolve_visibility(
     for y in 0..f.projection.height {
         for x in 0..f.projection.width {
             let i = y * f.projection.width + x
-            let tag = f.target.item[i].to_u64()
-            if tag == 0u64 {
+            let tag = f.target.item[i]
+            if tag == 0u32 {
                 background += 1u64
                 continue
             }
             let z = 1.0 / f.target.inv_depth[i]
-            let e = f.items[tag - 1u64].entity
+            let e = f.items[item_of_tag(f, tag)].entity
             depth[i] = z.to_f32()
             entity_ids[i] = tallies[e].entity_id
             tallies[e].visible += 1u64
@@ -627,7 +695,7 @@ priv fn build_entity_reports(scene: SoftScene, tallies: [EntityTally], p: Projec
         let seen = t.visible > 0u64
         out.push(EntityReport {
             entity_id: t.entity_id
-            mesh_asset: scene.instances[t.instance].mesh_asset.clone()
+            mesh_asset: if t.instance < scene.instances.len() { scene.instances[t.instance].mesh_asset.clone() } else { VOXEL_ASSET.clone() }
             visibility: classify_visibility(t)
             visible_pixels: t.visible
             silhouette_pixels: t.silhouette
@@ -737,12 +805,13 @@ priv struct SurfaceHit {
 priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame, px: u64, py: u64) -> SurfaceHit {
     let i = py * f.projection.width + px
     let tag = f.target.item[i]
+    let dir = pixel_direction(f.camera, f.projection, px, py)
+    if tag.to_u64() > f.items.len() { return voxel_surface_hit(f, library, i, dir) }
     let item: view DrawItem = f.items[tag.to_u64() - 1u64]
     let mesh: view SoftMesh = library.meshes[item.mesh]
     if t.item_tag != tag || t.triangle != f.target.triangle[i] {
         load_triangle_frame(mut t, item, mesh, tag, f.target.triangle[i])
     }
-    let dir = pixel_direction(f.camera, f.projection, px, py)
     let z = 1.0 / f.target.inv_depth[i]
     let rel = dir.scale(z).sub(t.p0)
     // Pixels on a snapped edge can fall just outside the true triangle; pull them back in.
@@ -852,20 +921,65 @@ priv struct TileScratch {
     stack: Vec<u32>
 }
 
+/// Boxes around the bounding spheres of all casters.
+priv fn build_caster_tree(casters: [ShadowCaster]) -> Bvh {
+    let boxes: Vec<Aabb> = Vec.with_capacity(casters.len())
+    for c in casters {
+        let r = Vec3r.new(c.radius, c.radius, c.radius)
+        boxes.push(aabb_grow(aabb_grow(aabb_empty(), c.center.sub(r)), c.center.add(r)))
+    }
+    build_bvh(boxes)
+}
+
 /// Lists casters that could block `light` from any point within `radius` of `center`.
-priv fn gather_casters(f: PreparedFrame, light: PreparedLight, center: Vec3r, radius: f64, mut out: Vec<u32>) {
+priv fn gather_casters(
+    f: PreparedFrame,
+    light: PreparedLight,
+    center: Vec3r,
+    radius: f64,
+    mut out: Vec<u32>,
+    mut stack: Vec<u32>,
+) {
     out.truncate(0)
+    if f.casters.len() == 0u64 { return }
     let (dir, len) = if light.kind == SoftLightKind.Directional {
         (light.axis, std.f64.INFINITY)
     } else {
         let d = light.position.sub(center)
         (d.normalize(), d.length())
     }
-    for i in 0..f.casters.len() {
-        let w = f.casters[i].center.sub(center)
-        let t = std.f64.clamp(w.dot(dir), 0.0, len)
-        let reach = f.casters[i].radius + radius
-        if w.sub(dir.scale(t)).length_sq() <= reach * reach { out.push(i.to_u32()) }
+    let ray = bvh_ray(center, dir, 0.0, len)
+    stack[0] = 0u32
+    let depth: u64 = 1
+    while depth > 0u64 {
+        depth -= 1u64
+        let node = f.caster_tree.nodes[stack[depth].to_u64()]
+        // A box that is wider by the radius holds every point that is as near to the box.
+        let n = BvhNode {
+            min_x: node.min_x - radius
+            min_y: node.min_y - radius
+            min_z: node.min_z - radius
+            max_x: node.max_x + radius
+            max_y: node.max_y + radius
+            max_z: node.max_z + radius
+            first: node.first
+            count: node.count
+        }
+        if !ray_hits_node(n, ray) { continue }
+        if node.count == 0u32 {
+            stack[depth] = node.first + 1u32
+            stack[depth + 1u64] = node.first
+            depth += 2u64
+            continue
+        }
+        let first = node.first.to_u64()
+        for k in first..first + node.count.to_u64() {
+            let i = f.caster_tree.order[k].to_u64()
+            let w = f.casters[i].center.sub(center)
+            let t = std.f64.clamp(w.dot(dir), 0.0, len)
+            let reach = f.casters[i].radius + radius
+            if w.sub(dir.scale(t)).length_sq() <= reach * reach { out.push(i.to_u32()) }
+        }
     }
 }
 
@@ -889,7 +1003,7 @@ priv fn is_shadowed(
         let ci = casters[k].to_u64()
         let caster: view ShadowCaster = f.casters[ci]
         if caster.item == hit.item && caster.shape != ShadowShape.Triangles { continue }
-        if caster_blocks(caster, library.meshes[caster.mesh], origin, dir, dist - eps, mut stack) {
+        if caster_blocks(caster, library, origin, dir, dist - eps, mut stack) {
             // Neighbouring pixels are usually blocked by the same caster: try it first next time.
             let first = casters[0]
             casters[0] = casters[k]
@@ -941,7 +1055,7 @@ priv fn add_light(
         if !(ndotl > 0.0) { continue }
         if test_shadows {
             if !gathered {
-                gather_casters(f, light, center, radius, mut tile.casters)
+                gather_casters(f, light, center, radius, mut tile.casters, mut tile.stack)
                 gathered = true
             }
             if is_shadowed(f, library, hit, dir, dist, bias, mut tile.casters, mut tile.stack) { continue }

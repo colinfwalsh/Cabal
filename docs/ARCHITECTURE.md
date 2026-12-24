@@ -13,14 +13,14 @@ runtime   cabal_runtime ─────────────┴────�
              │  methods, checks, transactions, game rules, the tick, recordings
 systems   core  crew  physics  render  media  ai  vfx  net  assets  loom
              │
-data      voxel  (nothing uses it yet)
+data      voxel  (render draws it)
              │
 Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  audio  lz4  jsonrpc  http
 ```
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
-- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. So far only its tests and its benchmark use it.
+- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. So far only `cabal_render` uses it.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -137,7 +137,7 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 
 ## Voxels
 
-`cabal_voxel` holds destructible worlds. No method reaches it yet, and it isn't part of the engine's state, of scenes or of recordings.
+`cabal_voxel` holds destructible worlds, and `cabal_render` can draw them. No method reaches it yet, and it isn't part of the engine's state, of scenes or of recordings.
 
 | | |
 | --- | --- |
@@ -162,6 +162,13 @@ A copy of an engine state doesn't tell anyone when it goes away. Whoever puts vo
 **Explosions.** The strength falls with the distance and with the material in between. That shield is found along lines from the centre to the corners of the bricks and interpolated inside a brick. It can begin up to a brick too early, so a thin wall in the middle of a brick weakens the blast on its own front a little. What withstands is damaged and breaks more easily next time.
 
 **Loose parts.** Voxels hang together through their faces. Parts are found per brick, joined per chunk, and both are kept until the chunk changes. `loose_parts_near` starts at the chunks of an edit and stops at the ground or at fixed voxels, so its cost follows the edit and the way to the ground. It names the parts; it doesn't cut them out or make bodies of them.
+
+**Drawing.** `VoxelGeometry` is a copy for renderers that follows a world: `update` looks only at the chunks that changed. It holds two forms of the same voxels, and tests compare them pixel by pixel:
+
+- **Rectangles** for the software renderer. Neighbouring faces of one material are merged, 8 bytes for each rectangle. A long edge may meet the corner of a smaller rectangle in its middle. Triangles leave gaps there. `fill_face` in `soft_voxel.blood` calculates each edge from the two planes that meet in it, so both sides decide every pixel the same way.
+- **Bits,** one for each voxel, for rays: shadows, light and the path tracer. They need no triangles.
+
+A `SoftVolume` places a volume anywhere, at any angle. The looks of the materials belong to the scene, not to `cabal_voxel`.
 
 `apps/cabal_voxel_bench` measures all this in a house of 1.3 million voxels.
 

@@ -93,7 +93,7 @@ build/cabal_cli describe --category physics            # methods with their para
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
 | `pkg/cabal_assets` | content-addressed assets and their dependencies |
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
-| `pkg/cabal_voxel` | destructible voxel worlds, as a library that nothing uses yet |
+| `pkg/cabal_voxel` | destructible voxel worlds, as a library that no method uses yet |
 | `pkg/cabal_runtime` | the engine: game rules, transactions, recordings and the JSON-RPC methods |
 | `pkg/cabal_host`, `pkg/cabal_web` | project files, test runner, MCP, HTTP and its guards |
 | `pkg/cabal_arena`, `pkg/cabal_cowboy` | the logic of the two demo games |
