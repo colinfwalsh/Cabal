@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1213 unit and property tests | every package |
+| 1217 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 395 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -37,18 +37,18 @@ CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
 
 ## Speed
 
-Measured on a 14-core Apple silicon Mac, release build, one thread.
+Measured on a 14-core Apple silicon Mac, release build, one thread unless it says otherwise.
 
 | What | Time |
 | --- | --- |
-| Physics tick, 1,000 boxes in stacks | nothing asleep, 0.5 ms at rest but awake, 0.8 ms at worst while landing |
-| Physics tick, 2,000 boxes in one heap | 5.2 ms falling, 2.6 ms after 5 s, nothing once asleep |
-| Physics tick, a wall of 10,000 bricks breaking | 16 ms, 18 ms at worst |
+| Physics tick, 1,000 boxes in stacks | nothing asleep, 0.5 ms at rest but awake, 0.7 ms at worst while landing |
+| Physics tick, 2,000 boxes in one heap | 4.8 ms falling, 2.4 ms after 5 s, nothing once asleep |
+| Physics tick, a wall of 10,000 bricks breaking | 13 ms, 16 ms at worst; 5.5 and 7.3 ms with 8 threads |
 | `sim.step` of one tick, 5,000 entities without physics | 0.5 ms |
 | `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | 1.5 ms |
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
-| Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.0 ms at worst |
+| Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.1 ms at worst |
 | Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
 | Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
 | Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
@@ -70,7 +70,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 0.8 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | in the west 2.4 ms, 13 ms at worst, for 32 s; in the east 4.0 ms, 14 ms at worst, for 20 s ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 3.3 ms, 12 ms at worst, for 22 s; in the east 3.6 ms, 16 ms at worst, for 21 s. With 8 threads 1.6 and 1.8 ms, 3.8 and 5.1 ms at worst ** |
 | The same with a state stored for `sim.rewind` at every tick | 0.1 to 0.3 ms more, and 1.3 to 1.4 MB each ** |
 | `sim.rewind` into the middle of it | 0.4 ms ** |
 | The mill standing, per tick | 0.02 ms, 3.8 ms once, when its loads are calculated for the first time ** |
@@ -83,7 +83,7 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 
 \*\*\* The first four rows `cabal_sound_bench`, best and median of 5 runs. "At worst" is the slowest tick when each counts with its best run, because other programs interrupted some (load 10 to 15 on 14 cores); with the interruptions the last of the four took 1.4 ms, and 2 to 4 ms at a load of 20. The row about `audio.listen` is measured from outside, best of 3 to 5 runs, at a load of 16.
 
-A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The software renderer doesn't fit play at all, and isn't meant to.
+A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a third of that, and a breaking wall of 10,000 bricks nearly all of it, or a third with 8 threads. The software renderer doesn't fit play at all, and isn't meant to.
 
 ### A game in a window
 
@@ -118,48 +118,49 @@ blood run --release cabal_bench.main -- voxels    # about 20 seconds; bodies mad
 
 ### Time per tick
 
-One thread, best of 5 runs, on a Mac that other programs were using (load 28 before, 25 after). Physics only, without the rest of the engine's tick. "Limit" is what the plan asks.
+One thread, best of 5 runs, on a Mac that other programs were using (load 7). Physics only, without the rest of the engine's tick. "Limit" is what the plan asks.
 
 | Scene | Ticks | Average | Worst | Limit |
 | --- | --- | --- | --- | --- |
-| Pyramid of 5,050 boxes, sleeping off | 20 | 9.2 ms | 11.9 ms | average 9.5 ms |
-| 196 pyramids, 10,780 boxes, sleeping off | 12 | 17.1 ms | 26.8 ms | average 20 ms |
-| Net of 10,000 balls, 19,800 joints, sleeping off | 20 | 10.4 ms | 14.2 ms | average 14 ms |
-| 1,000 boxes in stacks, landing | 60 | 0.5 ms | 0.8 ms | worst 2 ms |
+| Pyramid of 5,050 boxes, sleeping off | 20 | 6.7 ms | 10.3 ms | average 9.5 ms |
+| 196 pyramids, 10,780 boxes, sleeping off | 12 | 13.4 ms | 22.1 ms | average 20 ms |
+| Net of 10,000 balls, 19,800 joints, sleeping off | 20 | 5.7 ms | 9.1 ms | average 14 ms |
+| 1,000 boxes in stacks, landing | 60 | 0.4 ms | 0.7 ms | worst 2 ms |
 | The same after 5 s, kept awake | 60 | 0.5 ms | 0.5 ms | average 0.7 ms |
 | The same after 5 s, all asleep | 60 | under 0.01 ms | under 0.01 ms | |
 | 50,000 boxes, all asleep | 3 | under 0.01 ms | 0.01 ms | 0.2 ms |
-| Wall of 10,000 bricks, hit by a 2 t ball | 12 | 15.7 ms | 18.2 ms | average 4 ms, worst 8 ms, on 8 threads |
-| Creating 5,000 pieces in one tick | | 0.4 ms | | 2 ms |
-| The first tick with these pieces | 1 | 71 ms | | |
-| Copy of the world and 8 ticks, 1,500 boxes landing | 8 | 6.3 ms in all | | 8 ms on 8 threads |
-| The same at rest, kept awake | 8 | 6.1 ms in all | | 8 ms on 8 threads |
-| Heap of 2,000 boxes, falling | 120 | 5.2 ms | 7.3 ms | |
-| The same after 5 s, kept awake | 30 | 2.6 ms | 2.8 ms | |
+| Wall of 10,000 bricks, hit by a 2 t ball | 12 | 13.0 ms | 15.8 ms | average 4 ms, worst 8 ms, on 8 threads |
+| Creating 5,000 pieces in one tick | | 0.3 ms | | 2 ms |
+| The first tick with these pieces | 1 | 42 ms | | |
+| Copy of the world and 8 ticks, 1,500 boxes landing | 8 | 5.8 ms in all | | 8 ms on 8 threads |
+| The same at rest, kept awake | 8 | 5.7 ms in all | | 8 ms on 8 threads |
+| Heap of 2,000 boxes, falling | 120 | 4.8 ms | 6.7 ms | |
+| The same after 5 s, kept awake | 30 | 2.4 ms | 2.6 ms | |
 | The same after 15 s, sleeping on | 30 | under 0.01 ms | under 0.01 ms | |
 
 - **Only what is awake takes time.** The heap of 2,000 is completely asleep after 10 s.
-- **Many new bodies at once are slow.** The first tick with 5,000 pieces finds 27,000 pairs that touch, and takes more than one frame even with 8 threads.
-- **The wall misses its average limit** with 8 threads, by 1.6 ms. Its worst tick is within its limit.
-- A step makes 9 memory allocations with 1,000 boxes awake, 13 with 10,000, and none when all sleep.
-- The four largest scenes run for fewer ticks than the plan says. With all of its ticks (`--full`, 100 to 200, load 25 to 18) the averages were 7.9, 16.2, 10.2 and 15.3 ms.
+- **Many new bodies at once are slow.** The first tick with 5,000 pieces finds 27,000 pairs that touch. With one thread it takes longer than two frames, with 8 threads most of one.
+- **The wall misses its average limit** with 8 threads, by 1.5 ms. Its worst tick is within its limit.
+- With one thread a step makes 1 memory allocation with 1,000 boxes awake, 4 to 7 with 5,000 to 10,000, and none when all sleep. With 8 threads it makes about 20, and 90 to 150.
+- The four largest scenes run for fewer ticks than the plan says. With all of its ticks (`--full`, 100 to 200) the averages were 6.3, 12.3, 5.3 and 12.7 ms.
 - Convex hulls and triangle meshes are left out, because the solver doesn't have them.
 
-**With several threads** (`--threads N`) a step gives the same result to the last bit. Best of 5 runs, load 6 to 8, average and worst tick:
+**With several threads** (`--threads N`) a step gives the same result to the last bit. Average and worst tick, best of 5 runs that waited until at least 62 % of the processor was idle (load 7 to 18):
 
 | Scene | 1 thread | 2 | 4 | 8 |
 | --- | --- | --- | --- | --- |
-| Pyramid of 5,050 boxes | 6.7, 11.5 ms | 4.3, 7.9 ms | 2.8, 5.5 ms | 2.5, 5.1 ms |
-| 196 pyramids | 13.2, 23.2 ms | 8.5, 16.3 ms | 5.4, 11.4 ms | 4.1, 9.4 ms |
-| Net of 10,000 balls | 8.1, 11.5 ms | 5.4, 8.7 ms | 3.4, 6.3 ms | 2.7, 5.8 ms |
-| 1,000 boxes, kept awake | 0.47, 0.49 ms | 0.38, 0.49 ms | 0.33, 0.46 ms | 0.37, 0.47 ms |
-| Wall of 10,000 bricks | 12.9, 15.5 ms | 8.6, 10.4 ms | 6.2, 7.9 ms | 5.6, 7.5 ms |
-| The first tick with 5,000 pieces | 44 ms | 30 ms | 21 ms | 19 ms |
-| The mill falls to the west, whole ticks | 2.2, 11.1 ms | 1.7, 6.9 ms | 1.5, 4.8 ms | 1.4, 3.8 ms |
+| Pyramid of 5,050 boxes | 6.7, 10.9 ms | 4.2, 7.6 ms | 2.9, 5.3 ms | 2.4, 4.7 ms |
+| 196 pyramids | 13.3, 22.8 ms | 8.4, 15.4 ms | 5.2, 10.2 ms | 3.9, 8.5 ms |
+| Net of 10,000 balls | 5.5, 9.2 ms | 3.8, 7.1 ms | 2.7, 5.7 ms | 2.4, 5.6 ms |
+| 1,000 boxes, kept awake | 0.46, 0.48 ms | 0.37, 0.48 ms | 0.32, 0.45 ms | 0.36, 0.47 ms |
+| Wall of 10,000 bricks | 12.9, 15.3 ms | 8.6, 10.4 ms | 6.0, 7.4 ms | 5.5, 7.3 ms |
+| The first tick with 5,000 pieces | 41 ms | 29 ms | 18 ms | 14 ms, or 11 ms if the program has done it before |
+| The mill falls to the west, whole ticks | 3.3, 11.8 ms | 2.4, 7.3 ms | 1.8, 5.0 ms | 1.6, 3.8 ms |
+| The mill falls to the east, whole ticks | 3.6, 16.0 ms | 2.6, 9.6 ms | 2.1, 6.5 ms | 1.8, 5.1 ms |
 
 ### Correctness
 
-All 32 numbers with a limit are within it. The closest ones:
+All 33 numbers with a limit are within it. The closest ones:
 
 | Test | Measured | Limit |
 | --- | --- | --- |
@@ -189,16 +190,16 @@ What the limits don't show:
 
 ### Bodies made of voxels
 
-One thread, 5 runs, the average of the fastest and of the middle one, with a load of 12 before and 20 after, for the two rows of the mill 13 and 12. Without the edits and the calculation of the loads. The limits are those of [the plan](research/voxels-and-destruction.md).
+One thread, 5 runs, the average of the fastest and of the middle one, at a load of 7 to 13. Without the edits and the calculation of the loads. The limits are those of [the plan](research/voxels-and-destruction.md).
 
 | Scene | Fastest | Middle | Worst tick | Limit |
 | --- | --- | --- | --- | --- |
-| 1,000 boxes land on a floor that is one box | 0.49 ms | 0.51 ms | 0.7 ms | |
-| The same on a floor of voxels | 0.56 ms | 0.57 ms | 1.2 ms | 1.5 times the row above |
-| The mill comes down in 87 pieces, 306 ticks | 0.32 ms | 0.32 ms | 1.7 ms | average 4 ms, worst 8 ms |
-| The mill under 20 explosions, 256 of 1,461 pieces as bodies, 632 ticks | 1.2 ms | 1.2 ms | 4.0 ms | average 4 ms, worst 8 ms |
+| 1,000 boxes land on a floor that is one box | 0.45 ms | 0.45 ms | 0.6 ms | |
+| The same on a floor of voxels | 0.54 ms | 0.54 ms | 1.2 ms | 1.5 times the row above |
+| The mill comes down in 87 pieces, 295 ticks | 0.36 ms | 0.36 ms | 1.7 ms | average 4 ms, worst 8 ms |
+| The mill under 20 explosions, 256 of 1,461 pieces as bodies, 1,986 ticks | 1.2 ms | 1.2 ms | 4.1 ms | average 4 ms, worst 8 ms |
 | 64 pieces out of a wall: making the bodies and the first tick | 1.1 ms | 1.2 ms | | 2 ms |
-| A small edit far away from 2,500 boxes asleep on the same floor | 0.45 ms | 0.50 ms | | 2 ms |
+| A small edit far away from 2,500 boxes asleep on the same floor | 0.38 ms | 0.39 ms | | 2 ms |
 
 - **A box of voxels behaves like a `Box`:** it rests, slides, topples and stacks within 3 mm of one.
 - **Nothing catches on inner edges.** Balls, boxes and capsules slide 10 m over voxels, along the grid and turned by 30° to it, and leave their line by less than 1 mm.
