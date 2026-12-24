@@ -126,7 +126,7 @@ priv struct PreparedFrame {
 }
 
 /// A picture between two stages of `render_soft_scene`, for callers that want to time each stage:
-/// `SoftDrawing.place`, then `draw`, `shade` and `finish`, always in this order.
+/// `SoftDrawing.place`, then `draw`, `light`, `shade` and `finish`, always in this order.
 pub struct SoftDrawing {
     frame: PreparedFrame
     tallies: Vec<EntityTally>
@@ -139,6 +139,8 @@ pub struct SoftDrawing {
     entity_ids: Vec<u64>
     /// Linear light, three numbers for each pixel; empty for views without light.
     hdr: Vec<f64>
+    /// Light between surfaces, from `light`.
+    field: LightField
 }
 
 /// The part of the light that `shade_hdr` adds up.
@@ -147,7 +149,7 @@ priv enum LightPart {
     All
     /// Lamps, glowing surfaces and the background, without light from the sky.
     Lamps
-    /// Only light that surfaces scatter from the sky.
+    /// Only light that surfaces scatter from the sky and from other surfaces.
     ScatteredSky
 }
 
@@ -362,6 +364,7 @@ pub fn render_soft_scene(
 ) -> SoftFrame fails { SoftRenderError } {
     let drawing = SoftDrawing.place(scene, library, width, height, options)?
     drawing.draw(library)
+    drawing.light(library, options)
     drawing.shade(scene, library, options)
     SoftDrawing.finish(move drawing, scene, library, options)
 }
@@ -489,6 +492,7 @@ pub fn SoftDrawing.place(
         depth: Vec.filled(pixels, std.f64.INFINITY.to_f32())
         entity_ids: Vec.filled(pixels, NO_ENTITY)
         hdr: []
+        field: open_field()
     }
 }
 
@@ -538,11 +542,26 @@ pub fn SoftDrawing.draw(mut d: SoftDrawing, library: MeshLibrary) {
     d.background = resolve_visibility(d.frame, mut d.tallies, mut d.depth, mut d.entity_ids)
 }
 
-/// Third stage: linear light for every pixel, with shadows, textures and the sky. Views that show
+/// Third stage: sends rays to find the light that the sky and other surfaces send to what is in the picture,
+/// if `options` ask for it.
+pub fn SoftDrawing.light(mut d: SoftDrawing, library: MeshLibrary, options: SoftRenderOptions) {
+    let is_traced = options.view == SoftViewMode.Shaded && options.indirect == IndirectLight.Traced && options.post.shadows_enabled
+    if is_traced {
+        make_ready(mut d.frame.rays, library, d.frame.casters, d.frame.lights)
+        d.field = gather_light(d.frame, library)
+    }
+}
+
+/// What it took to find the light between surfaces, complete after `shade`.
+pub fn SoftDrawing.light_work(d: SoftDrawing) -> LightWork { d.field.work }
+
+/// Fourth stage: linear light for every pixel, with shadows, textures and the sky. Views that show
 /// something else than light skip it.
 pub fn SoftDrawing.shade(mut d: SoftDrawing, scene: SoftScene, library: MeshLibrary, options: SoftRenderOptions) {
     if options.view != SoftViewMode.Shaded && options.view != SoftViewMode.Unlit { return }
-    d.hdr = shade_hdr(scene, library, d.frame, options, LightPart.All)
+    let (hdr, checks) = shade_hdr(scene, library, d.frame, d.field, options, LightPart.All)
+    d.hdr = hdr
+    d.field.work.checks += checks
     if options.grid is .Some(g) { overlay_grid(mut d.hdr, d.frame, g) }
 }
 
@@ -599,9 +618,9 @@ pub fn LightLayers.total(layers: LightLayers) -> Vec<f64> {
     out
 }
 
-/// The light in the picture that `render_soft_scene` draws, by the way it took. The software renderer
-/// has no bounced light: its `bounced` and `reflections` hold what it puts in their place, the light of
-/// an open sky that nothing hides. Fails as `render_soft_scene` does.
+/// The light in the picture that `render_soft_scene` draws, by the way it took. With `IndirectLight.Open` there
+/// is no bounced light: `bounced` and `reflections` hold what stands in its place, the light of an open sky
+/// that nothing hides. Fails as `render_soft_scene` does.
 pub fn soft_light_layers(
     scene: SoftScene,
     library: MeshLibrary,
@@ -612,9 +631,10 @@ pub fn soft_light_layers(
     let lit = SoftRenderOptions { view: SoftViewMode.Shaded, grid: .None, ..options.clone() }
     let drawing = SoftDrawing.place(scene, library, width, height, lit)?
     drawing.draw(library)
-    let direct = shade_hdr(scene, library, drawing.frame, lit, LightPart.Lamps)
-    let bounced = shade_hdr(scene, library, drawing.frame, lit, LightPart.ScatteredSky)
-    let reflections = shade_hdr(scene, library, drawing.frame, lit, LightPart.All)
+    drawing.light(library, lit)
+    let (direct, _) = shade_hdr(scene, library, drawing.frame, drawing.field, lit, LightPart.Lamps)
+    let (bounced, _) = shade_hdr(scene, library, drawing.frame, drawing.field, lit, LightPart.ScatteredSky)
+    let (reflections, _) = shade_hdr(scene, library, drawing.frame, drawing.field, lit, LightPart.All)
     for i in 0..reflections.len() { reflections[i] -= direct[i] + bounced[i] }
     LightLayers { width, height, direct, bounced, reflections }
 }
@@ -801,14 +821,22 @@ priv struct SurfaceHit {
     ao: f64
 }
 
-/// Evaluates position, normal and material at pixel `(px, py)`, whose visibility entry must be set.
-priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame, px: u64, py: u64) -> SurfaceHit {
-    let i = py * f.projection.width + px
+/// Place and direction of a surface, with what its material needs to know of the triangle.
+@derive(Copy)
+priv struct SurfaceShape {
+    position: Vec3r
+    normal: Vec3r
+    face: Vec3r
+    z: f64
+    /// Weights of the triangle's corners.
+    corners: (f64, f64, f64)
+    local_n: Vec3r
+}
+
+/// Finds the surface at pixel `i`, which shows a triangle. `dir` is the direction through the pixel.
+@inline(always)
+priv fn triangle_shape(f: PreparedFrame, item: DrawItem, mesh: SoftMesh, mut t: TriangleFrame, i: u64, dir: Vec3r) -> SurfaceShape {
     let tag = f.target.item[i]
-    let dir = pixel_direction(f.camera, f.projection, px, py)
-    if tag.to_u64() > f.rays.items.len() { return voxel_surface_hit(f, library, i, dir) }
-    let item: view DrawItem = f.rays.items[tag.to_u64() - 1u64]
-    let mesh: view SoftMesh = library.meshes[item.mesh]
     if t.item_tag != tag || t.triangle != f.target.triangle[i] {
         load_triangle_frame(mut t, item, mesh, tag, f.target.triangle[i])
     }
@@ -832,20 +860,32 @@ priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame
         face = face.scale(-1.0)
         normal = normal.scale(-1.0)
     }
+    SurfaceShape { position: t.p0.add(t.e1.scale(b1)).add(t.e2.scale(b2)), normal, face, z, corners: (b0, b1, b2), local_n }
+}
 
+/// Evaluates position, normal and material at pixel `(px, py)`, whose visibility entry must be set.
+priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame, px: u64, py: u64) -> SurfaceHit {
+    let i = py * f.projection.width + px
+    let tag = f.target.item[i]
+    let dir = pixel_direction(f.camera, f.projection, px, py)
+    if tag.to_u64() > f.rays.items.len() { return voxel_surface_hit(f, library, i, dir) }
+    let item: view DrawItem = f.rays.items[tag.to_u64() - 1u64]
+    let mesh: view SoftMesh = library.meshes[item.mesh]
+    let shape = triangle_shape(f, item, mesh, mut t, i, dir)
     let sub: view SoftSubmesh = mesh.submeshes[t.submesh]
     let s = mesh_material(sub)
     if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
+        let (b0, b1, b2) = shape.corners
         let local = blend3(t.l0, t.l1, t.l2, b0, b1, b2)
-        s = textured_material(f.rays.surfaces, item, mesh, s, local, local_n, z * f.projection.tan_y / f.projection.half_h)
+        s = textured_material(f.rays.surfaces, item, mesh, s, local, shape.local_n, shape.z * f.projection.tan_y / f.projection.half_h)
     }
     let base = RgbColor { r: s.color.r * item.tint.r, g: s.color.g * item.tint.g, b: s.color.b * item.tint.b }
     SurfaceHit {
         pixel: i
         item: tag.to_u64() - 1u64
-        position: t.p0.add(t.e1.scale(b1)).add(t.e2.scale(b2))
-        normal
-        face
+        position: shape.position
+        normal: shape.normal
+        face: shape.face
         to_viewer: dir.normalize().scale(-1.0)
         base
         metallic: item.metallic ?? s.metallic
@@ -914,10 +954,16 @@ priv fn blend3(a: Vec3r, b: Vec3r, c: Vec3r, wa: f64, wb: f64, wc: f64) -> Vec3r
     }
 }
 
+priv const NO_HIT: u32 = std.u32.MAX
+
 /// Buffers reused from tile to tile.
 priv struct TileScratch {
     hits: Vec<SurfaceHit>
+    /// Place of each of the tile's pixels in `hits`, `NO_HIT` for the background.
+    places: Vec<u32>
     lobes: Vec<PathLobes>
+    arriving: Vec<Arriving>
+    rays: PathScratch
     lit: Vec<RgbColor>
     casters: Vec<u32>
     stack: Vec<u32>
@@ -1068,90 +1114,133 @@ priv fn add_light(
     }
 }
 
-/// Linear RGB for the `Shaded` and `Unlit` views, or one part of the light in the `Shaded` view.
+/// Computes linear light for every pixel: three numbers each. Also returns the number of short rays that
+/// asked which probes a pixel sees.
 priv fn shade_hdr(
     scene: SoftScene,
     library: MeshLibrary,
     f: PreparedFrame,
+    field: LightField,
     options: SoftRenderOptions,
     part: LightPart,
-) -> Vec<f64> {
+) -> (Vec<f64>, u64) {
+    let hdr: Vec<f64> = Vec.filled(f.projection.width * f.projection.height * 3u64, 0.0)
+    let checks = shade_tiles(scene, library, f, field, options, part, 0, tiles_along(f.projection.height, TILE_SIDE), mut hdr)
+    (hdr, checks)
+}
+
+/// Shades the rows `first..end` of tiles. A pixel does not depend on which others are shaded with it.
+priv fn shade_tiles(
+    scene: SoftScene,
+    library: MeshLibrary,
+    f: PreparedFrame,
+    field: LightField,
+    options: SoftRenderOptions,
+    part: LightPart,
+    first: u64,
+    end: u64,
+    mut hdr: Vec<f64>,
+) -> u64 {
     let w = f.projection.width
     let h = f.projection.height
-    let hdr: Vec<f64> = Vec.filled(w * h * 3u64, 0.0)
     let tri = empty_triangle_frame()
     let tile = TileScratch {
         hits: []
+        places: []
         lobes: []
+        arriving: []
+        rays: new_path_scratch()
         lit: []
         casters: []
         stack: Vec.filled(BVH_STACK_SIZE * 2u64, 0u32)
     }
     let is_lit = options.view == SoftViewMode.Shaded
-    for ty in 0..(h + TILE_SIDE - 1u64) / TILE_SIDE {
-        for tx in 0..(w + TILE_SIDE - 1u64) / TILE_SIDE {
+    for ty in first..end {
+        for tx in 0..tiles_along(w, TILE_SIDE) {
             tile.hits.truncate(0)
-            tile.lobes.truncate(0)
-            tile.lit.truncate(0)
-            let bounds = aabb_empty()
-            for py in ty * TILE_SIDE..std.num.min((ty + 1u64) * TILE_SIDE, h) {
-                for px in tx * TILE_SIDE..std.num.min((tx + 1u64) * TILE_SIDE, w) {
-                    let i = py * w + px
-                    if f.target.item[i] == 0u32 {
-                        if part == LightPart.ScatteredSky { continue }
-                        let c = match scene.background {
-                            .Sky => sky_color(pixel_direction(f.camera, f.projection, px, py).normalize(), scene.ambient)
-                            .Solid { color } => color
-                        }
-                        hdr[i * 3u64] = c.r
-                        hdr[i * 3u64 + 1u64] = c.g
-                        hdr[i * 3u64 + 2u64] = c.b
-                        continue
+            tile.places.truncate(0)
+            for k in 0..TILE_SIDE * TILE_SIDE {
+                let px = tx * TILE_SIDE + k % TILE_SIDE
+                let py = ty * TILE_SIDE + k / TILE_SIDE
+                tile.places.push(NO_HIT)
+                if px >= w || py >= h { continue }
+                let i = py * w + px
+                if f.target.item[i] == 0u32 {
+                    if part == LightPart.ScatteredSky { continue }
+                    let c = match scene.background {
+                        .Sky => sky_color(pixel_direction(f.camera, f.projection, px, py).normalize(), scene.ambient)
+                        .Solid { color } => color
                     }
-                    let hit = surface_hit(f, library, mut tri, px, py)
-                    if is_lit {
-                        let lobes = path_lobes(hit.normal, hit.to_viewer, hit.base, hit.metallic, hit.roughness, true)
-                        let c = match part {
-                            .All => sky_light(lobes, scene.ambient)
-                            .ScatteredSky => scale_color(tint_color(lobes.scatter_total, scene.ambient), surroundings(hit.normal.y, 1.0))
-                            .Lamps => RgbColor {}
-                        }
-                        c = scale_color(c, hit.ao)
-                        if part != LightPart.ScatteredSky { c = add_color(c, hit.emissive) }
-                        tile.lit.push(c)
-                        tile.lobes.push(lobes)
-                        bounds = aabb_grow(bounds, hit.position)
-                    } else {
-                        tile.lit.push(RgbColor {
-                            r: hit.base.r + hit.emissive.r
-                            g: hit.base.g + hit.emissive.g
-                            b: hit.base.b + hit.emissive.b
-                        })
-                    }
-                    tile.hits.push(hit)
+                    set_light(mut hdr, i, c)
+                    continue
                 }
+                tile.places[k] = tile.hits.len().to_u32()
+                tile.hits.push(surface_hit(f, library, mut tri, px, py))
             }
             if tile.hits.len() == 0u64 { continue }
-            if is_lit && part != LightPart.ScatteredSky {
-                let lo = Vec3r.new(bounds.min_x, bounds.min_y, bounds.min_z)
-                let hi = Vec3r.new(bounds.max_x, bounds.max_y, bounds.max_z)
-                // The slack covers the shadow bias, which moves ray origins off the surface.
-                let radius = hi.sub(lo).length() * 0.5 + 0.01 + std.f64.max(options.post.shadow_bias, 0.0)
-                let center = lo.add(hi).scale(0.5)
-                for li in 0..f.lights.len() {
-                    if is_out_of_reach(f.lights[li], center, radius) { continue }
-                    add_light(f, library, f.lights[li], options.post, center, radius, mut tile)
-                }
-            }
+            if is_lit { light_hits(scene, library, f, field, options, part, mut tile) }
             for k in 0..tile.hits.len() {
-                let i = tile.hits[k].pixel * 3u64
-                hdr[i] = tile.lit[k].r
-                hdr[i + 1u64] = tile.lit[k].g
-                hdr[i + 2u64] = tile.lit[k].b
+                let hit: view SurfaceHit = tile.hits[k]
+                set_light(mut hdr, hit.pixel, if is_lit { tile.lit[k] } else { add_color(hit.base, hit.emissive) })
             }
         }
     }
-    hdr
+    tile.rays.checks
+}
+
+@inline(always)
+priv fn set_light(mut hdr: Vec<f64>, pixel: u64, c: RgbColor) {
+    hdr[pixel * 3u64] = c.r
+    hdr[pixel * 3u64 + 1u64] = c.g
+    hdr[pixel * 3u64 + 2u64] = c.b
+}
+
+/// Fills `tile.lit` with the light that the surfaces of a tile send to the viewer.
+priv fn light_hits(
+    scene: SoftScene,
+    library: MeshLibrary,
+    f: PreparedFrame,
+    field: LightField,
+    options: SoftRenderOptions,
+    part: LightPart,
+    mut tile: TileScratch,
+) {
+    let is_traced = field.columns > 0u64
+    if is_traced && part != LightPart.Lamps { light_tile(field, f.rays, library, f.projection.width, mut tile) }
+    tile.lobes.truncate(0)
+    tile.lit.truncate(0)
+    let bounds = aabb_empty()
+    for k in 0..tile.hits.len() {
+        let hit: view SurfaceHit = tile.hits[k]
+        let lobes = path_lobes(hit.normal, hit.to_viewer, hit.base, hit.metallic, hit.roughness, true)
+        let c = RgbColor {}
+        if part != LightPart.Lamps {
+            if is_traced {
+                let a = tile.arriving[k]
+                c = scattered_by(lobes, a, field)
+                if part == LightPart.All { c = add_color(c, mirrored_by(lobes, a, field)) }
+            } else if part == LightPart.All {
+                c = sky_light(lobes, scene.ambient)
+            } else {
+                c = scale_color(tint_color(lobes.scatter_total, scene.ambient), surroundings(hit.normal.y, 1.0))
+            }
+            c = scale_color(c, hit.ao)
+        }
+        if part != LightPart.ScatteredSky { c = add_color(c, hit.emissive) }
+        tile.lit.push(c)
+        tile.lobes.push(lobes)
+        bounds = aabb_grow(bounds, hit.position)
+    }
+    if part == LightPart.ScatteredSky { return }
+    let lo = Vec3r.new(bounds.min_x, bounds.min_y, bounds.min_z)
+    let hi = Vec3r.new(bounds.max_x, bounds.max_y, bounds.max_z)
+    // The slack covers the shadow bias, which moves ray origins off the surface.
+    let radius = hi.sub(lo).length() * 0.5 + 0.01 + std.f64.max(options.post.shadow_bias, 0.0)
+    let center = lo.add(hi).scale(0.5)
+    for li in 0..f.lights.len() {
+        if is_out_of_reach(f.lights[li], center, radius) { continue }
+        add_light(f, library, f.lights[li], options.post, center, radius, mut tile)
+    }
 }
 
 /// Blends grid lines over `hdr` wherever the grid plane is not hidden behind a surface.
