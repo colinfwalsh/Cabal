@@ -523,9 +523,17 @@ class PropertyRun:
     def record_and_replay(self):
         self.needed(self.do("sim.start_recording", {}), "recording-refused")
         self.some_calls()
-        recording = self.needed(self.do("sim.stop_recording", {}), "recording-refused")
+        answer = self.do("sim.stop_recording", {})
+        if "voxels, and an answer holds at most" in answer.get("error", {}).get("message", ""):
+            # Too long for an answer. It has to go on until it is written to a file, as the error says.
+            path = f"recording-{self.rng.getrandbits(64):016x}.json"
+            self.needed(self.do("project.save_recording", {"path": path}), "recording-refused")
+            self.report.count("recordings in files")
+            replay = "project.replay", {"path": path}
+        else:
+            replay = "sim.replay", {"recording": self.needed(answer, "recording-refused")}
         before = self.engine.state()
-        outcome = self.needed(self.do("sim.replay", {"recording": recording}), "replay-refused")
+        outcome = self.needed(self.do(*replay), "replay-refused")
         if not outcome["ok"]:
             raise Violation("replay-diverged", outcome)
         self.same(before, "replay-changed-the-game")

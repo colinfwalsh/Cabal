@@ -20,7 +20,7 @@ Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  aud
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
-- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes but hands them to neither yet, so in the engine nobody sees or touches the voxels of an entity.
+- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer, but not to physics yet, so nothing touches the voxels of an entity.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -64,9 +64,9 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays one session through every subsystem and compares 348 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays one session through every subsystem and compares 374 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 129 answers are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md). The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 155 answers are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
@@ -155,7 +155,7 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 
 ## Voxels
 
-`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. `cabal_render` can draw them and `cabal_physics` can collide with them, but the engine hands them to neither yet: screenshots don't show them, bodies pass through them, and what comes off a building stays in the air; see [the roadmap](ROADMAP.md).
+`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. Screenshots show them. `cabal_physics` can collide with them, but the engine doesn't hand them over yet: bodies pass through them, and what comes off a building stays in the air; see [the roadmap](ROADMAP.md).
 
 | | |
 | --- | --- |
@@ -200,7 +200,11 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 - **Rectangles** for the software renderer. Neighbouring faces of one material are merged, 8 bytes for each rectangle. A long edge may meet the corner of a smaller rectangle in its middle. Triangles leave gaps there. `fill_face` in `soft_voxel.blood` calculates each edge from the two planes that meet in it, so both sides decide every pixel the same way.
 - **Bits,** one for each voxel, for rays: shadows, light and the path tracer. They need no triangles.
 
-A `SoftVolume` places a volume anywhere, at any angle. The looks of the materials belong to the scene, not to `cabal_voxel`.
+A `SoftVolume` places a volume anywhere, at any angle.
+
+The engine updates this copy just before a picture (`show_voxels` in `voxel_picture.blood`), so a game that takes none builds no surface. The copy belongs to `Engine.meshes` and not to the state: undo, transactions and rewinding neither copy nor reset it. It compares contents, so the next picture is right whatever happened in between. After the last picture it stays in memory.
+
+What a material looks like is its `look` (`appearance.blood`), which agents give with `voxel.set_material`. It is stored with the material, so undo, saving, loading and the hash have it, and `cabal_voxel` itself does nothing with it. What a look leaves out comes from the material's name, or from a colour for its number (`voxel_picture.blood`). Bricks and boards are drawn by `voxel_pattern.blood`, in metres of the volume.
 
 **Collapse.** With `voxel.set_collapse` on, or after a rule's action `set_collapse`, every tick lets buildings carry their weight, after physics and before the topics, so that rules hear of it in the same tick (`voxel_collapse.blood`). It is off at first, because pieces don't fall yet.
 
