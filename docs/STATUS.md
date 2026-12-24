@@ -67,15 +67,15 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.4 to 0.5 ms while it collapses, below 2 ms at worst, 3 ms in the first tick after it was built * |
 | 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.8 ms, nothing below 1 m/s * |
 | The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.8 ms at worst * |
-| The mill collapsing in the running engine, per tick, one and ten at once | 1.6 and 3.6 ms, 3 and 13 ms at worst; it takes 12 and 90 s of play until the last joint holds * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 2.4 and 3.6 ms, 6 and 13 ms at worst; it takes 6 and 50 s of play until the last joint holds * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 0.8 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 4.1 ms, 14 ms at worst, for 21 s; in the east 3.7 ms, 13 ms at worst, for 26 s. With 8 threads 2.0 and 1.9 ms, 4.6 and 4.5 ms at worst ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 2.6 ms, 9 ms at worst, for 17 s; in the east 2.9 ms, 7.4 ms at worst, for 14 s. With 8 threads 1.6 and 1.7 ms, 6 ms at worst ** |
 | The same with a state stored for `sim.rewind` at every tick | 0.2 ms more, and 1.7 to 2.0 MB each ** |
-| `sim.rewind` into the middle of it | 0.4 ms ** |
-| The mill standing, per tick | 0.03 ms, 3.4 ms once, when its loads are calculated for the first time ** |
+| `sim.rewind` into the middle of it | 0.5 ms ** |
+| The mill standing, per tick | 0.03 ms, 3.5 ms once, when its loads are calculated for the first time ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
