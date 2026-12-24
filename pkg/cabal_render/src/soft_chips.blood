@@ -1,0 +1,392 @@
+namespace cabal_render
+
+// Chips that fly off where something breaks: small boxes that go along a curve with drag, turn on the way, hop once
+// when they land and then lie there until they are gone.
+//
+// A chip comes to rest on whatever lies below at the moment of the picture. A ray finds that out anew for each
+// picture, so a chip never hangs in the air where the rubble below it has moved on: it lies on the next thing
+// down. The ray starts a little above the ground that the puff knows, not where the chip flew off, or a slab that
+// falls past would pick up the chips below it. A chip within something is not drawn.
+
+/// Most chips of one puff.
+pub const MAX_PUFF_CHIPS: u64 = 64
+
+/// Drag of a chip, as a part of its speed each second, and gravity in metres a second squared.
+priv const CHIP_DRAG: f64 = 0.4
+priv const CHIP_FALL: f64 = 9.81
+
+/// Most pixels that chips and their shadows are looked for in, in whole pictures. Right in the middle of a spray, the
+/// farthest chips are left out.
+priv const MAX_CHIP_PICTURES: u64 = 4
+
+/// How far down a chip looks for something to lie on, in metres.
+priv const CHIP_SIGHT: f64 = 80.0
+
+/// How high above the ground a chip can lie on something, in metres. Each chip has its own height up to this.
+priv const CHIP_PILE: f64 = 2.5
+
+/// Seconds that the hop after landing takes, and for how long a chip shrinks at the end.
+priv const HOP_SEC: f64 = 0.22
+priv const SHRINK_SEC: f64 = 1.5
+
+/// A chip as it is drawn. Places are relative to the camera.
+priv struct Chip {
+    center: Vec3r
+    /// Its own axes in the world, with half of its size along each.
+    axes: [Vec3r; 3]
+    half: Vec3r
+    /// Radius of the ball around it.
+    radius: f64
+    /// Light that its sides send out, two for each axis: the one toward the axis first.
+    sides: [RgbColor; 6]
+    /// How far it is in front of the camera.
+    depth: f64
+    /// How much of what is behind it hides. Chips smaller than a pixel are drawn larger and thinner.
+    cover: f64
+    /// Where it may be in the picture.
+    box: PixelBox
+    shade: Option<ChipShade>
+}
+
+/// The dark spot next to a chip that lies on something.
+@derive(Copy)
+priv struct ChipShade {
+    /// Height of what it lies on, and the direction to the light that it keeps away.
+    height: f64
+    toward: Vec3r
+    box: PixelBox
+}
+
+/// Where a chip comes to rest.
+@derive(Copy)
+priv struct ChipRest {
+    /// Seconds after it flew off.
+    after: f64
+    place: Vec3r
+    /// Something else is in that place.
+    buried: bool
+}
+
+/// The curve on which a chip flies.
+priv struct ChipCurve {
+    start: Vec3r
+    speed: Vec3r
+}
+
+/// Way of something that has the speed 1 at first and loses `drag` of it each second.
+priv fn way_with_drag(drag: f64, t: f64) -> f64 { (1.0 - faded(drag * t)) / drag }
+
+priv fn ChipCurve.at(c: ChipCurve, t: f64) -> Vec3r {
+    let way = way_with_drag(CHIP_DRAG, t)
+    let sink = CHIP_FALL / CHIP_DRAG
+    Vec3r { x: c.start.x + c.speed.x * way, y: c.start.y + (c.speed.y + sink) * way - sink * t, z: c.start.z + c.speed.z * way }
+}
+
+/// When a chip comes down to `height`, at most 60 seconds after it flew off.
+priv fn ChipCurve.lands_at(c: ChipCurve, height: f64) -> f64 {
+    let (above, below) = (0.0f64, 0.5f64)
+    while below < 60.0 && c.at(below).y > height {
+        above = below
+        below *= 2.0
+    }
+    for _ in 0..20u64 {
+        let middle = 0.5 * (above + below)
+        if c.at(middle).y > height { above = middle } else { below = middle }
+    }
+    below
+}
+
+/// Where a chip comes to rest, or nothing if there is nothing below. `pile` is how high above the ground it can lie
+/// on something.
+priv fn ChipCurve.rest(
+    c: ChipCurve,
+    f: PreparedFrame,
+    library: MeshLibrary,
+    floor: Option<f64>,
+    pile: f64,
+    mut room: WayRoom,
+) -> Option<ChipRest> {
+    let top = if floor is .Some(y) { lesser(c.start.y, y + pile) } else { c.start.y }
+    // First where it would come down on the ground, then where it does on what the ray finds there.
+    let after = c.lands_at(floor ?? c.start.y - 0.5 * CHIP_SIGHT)
+    let found: Option<ChipRest> = .None
+    for _ in 0..2u64 {
+        let over = c.at(after)
+        let .Some(way) = way_down(f, library, Vec3r { x: over.x, y: top, z: over.z }, CHIP_SIGHT, mut room) else { return .None }
+        after = c.lands_at(top - way)
+        found = .Some(ChipRest { after, place: Vec3r { x: over.x, y: top - way, z: over.z }, buried: way == 0.0 })
+    }
+    found
+}
+
+/// How many chips fly off.
+priv fn chips_of(p: SoftPuff) -> u64 {
+    if !(p.chips > 0.0) || !(p.volume > 0.0) || !(p.chip_size > 0.0) || p.age_sec >= p.chips_sec { return 0 }
+    let many = lesser(p.chips, 1.0) * (8.0 + 110.0 * std.f64.sqrt(p.volume))
+    std.f64.floor(lesser(many + 0.5, MAX_PUFF_CHIPS.to_f64())).to_u64()
+}
+
+/// The most that a place in the box from `low` to `high` has along `n`.
+@inline(always)
+priv fn farthest_along(n: Vec3r, low: Vec3r, high: Vec3r) -> f64 {
+    greater(n.x * low.x, n.x * high.x) + greater(n.y * low.y, n.y * high.y) + greater(n.z * low.z, n.z * high.z)
+}
+
+/// Whether a ball of `radius` anywhere in a box may be in view and larger than a dot. Places are relative to the
+/// camera.
+priv fn may_show(f: PreparedFrame, low: Vec3r, high: Vec3r, radius: f64) -> bool {
+    let cam: view CameraFrame = f.camera
+    let p: view Projection = f.projection
+    let nearest = -farthest_along(cam.forward.scale(-1.0), low, high)
+    // As small as in `set_up_chips`, where it isn't drawn.
+    if nearest > p.near && radius * p.half_h * 5.0 < 0.8 * p.tan_y * nearest { return false }
+    if farthest_along(cam.forward, low, high) + radius <= p.near { return false }
+    let (wide, tall) = (std.f64.sqrt(1.0 + p.tan_x * p.tan_x), std.f64.sqrt(1.0 + p.tan_y * p.tan_y))
+    for (side, tan, long) in [(cam.right, p.tan_x, wide), (cam.right.scale(-1.0), p.tan_x, wide), (cam.up, p.tan_y, tall), (cam.up.scale(-1.0), p.tan_y, tall)] {
+        // Outside of one side of what the camera sees.
+        if farthest_along(cam.forward.scale(tan).sub(side), low, high) < -5.0 * radius * long { return false }
+    }
+    true
+}
+
+/// Whether surfaces hide a ball in all pixels of its box.
+priv fn is_chip_hidden(f: PreparedFrame, box: PixelBox, begins: f64) -> bool {
+    for py in box.top..box.bottom {
+        for px in box.left..box.right {
+            let front = front_at(f.target, px, py)
+            if front.item == 0u32 || begins * front.inv_depth < 1.0 { return false }
+        }
+    }
+    true
+}
+
+/// Axes of something that has turned by `turns` about the unit vector `axis`.
+priv fn turned_axes(axis: Vec3r, turns: f64) -> [Vec3r; 3] {
+    let (cos, sin) = turned_by(turns)
+    let out: [Vec3r; 3] = [Vec3r { x: 1.0, y: 0.0, z: 0.0 }, Vec3r { x: 0.0, y: 1.0, z: 0.0 }, Vec3r { x: 0.0, y: 0.0, z: 1.0 }]
+    for i in 0..3u64 {
+        let v = out[i]
+        out[i] = v.scale(cos).add(axis.cross(v).scale(sin)).add(axis.scale(axis.dot(v) * (1.0 - cos))).normalize()
+    }
+    out
+}
+
+/// The chips of a puff that are in view.
+priv fn set_up_chips(f: PreparedFrame, library: MeshLibrary, p: SoftPuff, shadows: bool, mut room: WayRoom, mut out: Vec<Chip>) {
+    let look: view VoxelSurface = f.rays.looks[p.material.to_u64()]
+    let middle = p.position.sub(f.camera.origin)
+    let floor: Option<f64> = if p.floor is .Some(y) { .Some(y - f.camera.origin.y) } else { .None }
+    let push = p.push.length()
+    for i in 0..chips_of(p) {
+        let d = throw_dice(p.seed, i + 1u64)
+        let life = p.chips_sec * roll_between(mut d, 0.45, 1.0)
+        let width = p.chip_size * (0.08 + 0.45 * roll(mut d) * roll(mut d))
+        let length = width * roll_between(mut d, 1.0, 1.4) * (1.0 + (p.chip_stretch - 1.0) * roll_between(mut d, 0.2, 0.7))
+        let half = Vec3r { x: 0.5 * length, y: 0.5 * width * roll_between(mut d, 0.4, 0.8), z: 0.5 * width }
+        let from = middle.add(roll_within_ball(mut d).scale(0.8 * p.radius))
+        let away = roll_within_ball(mut d).scale(1.2 + 0.35 * push)
+        let along = p.push.scale(roll_between(mut d, 0.35, 1.25))
+        let curve = ChipCurve { start: from, speed: Vec3r { x: away.x + along.x, y: away.y + along.y + roll_between(mut d, 0.3, 1.8), z: away.z + along.z } }
+        let axis = roll_within_ball(mut d).add(Vec3r { x: 0.001, y: 0.002, z: 0.003 }).normalize()
+        let (first, spin) = (roll(mut d), roll_between(mut d, 0.6, 3.5))
+        let (bright, worn, pile) = (roll_between(mut d, 0.75, 1.15), roll(mut d) < 0.8, roll_between(mut d, 0.2, CHIP_PILE))
+        if p.age_sec >= life { continue }
+        let left = lesser((life - p.age_sec) / SHRINK_SEC, 1.0)
+        let half = half.scale(left)
+
+        let center = curve.at(p.age_sec)
+        // It is on its curve or, if it has landed, above the place that the curve goes to.
+        let low = Vec3r { x: lesser(from.x, center.x), y: center.y, z: lesser(from.z, center.z) }
+        let high = Vec3r { x: greater(from.x, center.x), y: greater(greater(from.y, center.y), (floor ?? from.y) + CHIP_PILE) + 0.2, z: greater(from.z, center.z) }
+        if !may_show(f, low, high, half.length()) { continue }
+        let axes = turned_axes(axis, first + spin * p.age_sec)
+        let ground: Option<f64> = .None
+        // Until it comes down below the place where it started, nothing can be under it.
+        if center.y < from.y {
+            if curve.rest(f, library, floor, pile, mut room) is .Some(rest) && p.age_sec >= rest.after {
+                if rest.buried { continue }
+                let since = p.age_sec - rest.after
+                ground = .Some(rest.place.y)
+                center = Vec3r { x: rest.place.x, y: rest.place.y + half.y, z: rest.place.z }
+                if since < HOP_SEC {
+                    let u = since / HOP_SEC
+                    center.y += 0.35 * u * (1.0 - u)
+                } else {
+                    axes = turned_axes(Vec3r { x: 0.0, y: 1.0, z: 0.0 }, first)
+                }
+            }
+        }
+
+        let radius = half.length()
+        let depth = center.dot(f.camera.forward)
+        if depth <= f.projection.near { continue }
+        // In pixels. What is smaller than one would come and go with the pixels' middles.
+        let seen = radius / depth * f.projection.half_h / f.projection.tan_y
+        let grown = lesser(greater(0.8 / greater(seen, 1.0e-6), 1.0), 5.0)
+        if grown == 5.0 { continue }
+        let .Some(box) = pixels_of_ball(f.camera, f.projection, center, radius * grown) else { continue }
+        // Its shadow is next to it, but where the chip can't be seen it isn't missed.
+        if is_chip_hidden(f, box, depth - radius * grown) { continue }
+
+        let albedo = scale_color(if worn { look.inside.color } else { look.outside.color }, bright)
+        let (sides, sun) = lit_sides(f, library, center, axes, albedo, shadows, mut room)
+        out.push(Chip {
+            center
+            axes
+            half: half.scale(grown)
+            radius: radius * grown
+            sides
+            depth
+            cover: 1.0 / (grown * grown)
+            box
+            shade: if ground is .Some(height) && sun is .Some(toward) {
+                // As far as its shadow can reach on level ground.
+                match pixels_of_ball(f.camera, f.projection, center, radius * grown * (1.0 + 1.0 / toward.y)) {
+                    .Some(box) => .Some(ChipShade { height, toward, box }),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        })
+    }
+}
+
+/// Light that the sides of a chip send out, and the direction to the strongest light far away that reaches it.
+priv fn lit_sides(
+    f: PreparedFrame,
+    library: MeshLibrary,
+    center: Vec3r,
+    axes: [Vec3r; 3],
+    albedo: RgbColor,
+    shadows: bool,
+    mut room: WayRoom,
+) -> ([RgbColor; 6], Option<Vec3r>) {
+    let up = Vec3r { x: 0.0, y: 1.0, z: 0.0 }
+    let above = Vec3r { x: center.x, y: center.y + 0.05, z: center.z }
+    let sky = if !shadows || is_way_open(f, library, above, up, CHIP_SIGHT, mut room) { 1.0 } else { 0.3 }
+    let sides: [RgbColor; 6] = [RgbColor {}; 6]
+    for i in 0..6u64 {
+        let n = if i % 2u64 == 0u64 { axes[i / 2u64].y } else { -axes[i / 2u64].y }
+        sides[i] = scale_color(tint_color(albedo, f.rays.ambient), surroundings(n, 1.0) * sky)
+    }
+    let sun: Option<Vec3r> = .None
+    let strongest = 0.0
+    for light in f.lights {
+        let (strength, dir, dist) = light_at(light, center)
+        if !(strength > 0.0) { continue }
+        if shadows && light.cast_shadows && !is_way_open(f, library, above, dir, dist, mut room) { continue }
+        let arriving = scale_color(light.color, strength)
+        for i in 0..6u64 {
+            let n = axes[i / 2u64].dot(dir)
+            if i % 2u64 == 1u64 { n = -n }
+            if n > 0.0 { sides[i] = add_color(sides[i], scale_color(tint_color(albedo, arriving), n)) }
+        }
+        let power = arriving.r + arriving.g + arriving.b
+        if light.kind == SoftLightKind.Directional && light.cast_shadows && dir.y > 0.15 && power > strongest {
+            strongest = power
+            sun = .Some(dir)
+        }
+    }
+    (sides, sun)
+}
+
+// --- Drawing ---
+
+/// Where a ray through the camera's place meets a chip: how far along `dir`, and which side. `from` is where the
+/// ray starts, relative to the middle of the chip.
+@inline(always)
+priv fn meet_chip(c: Chip, from: Vec3r, dir: Vec3r) -> Option<(f64, u64)> {
+    let near = -std.f64.MAX
+    let far = std.f64.MAX
+    let side: u64 = 0
+    let half = [c.half.x, c.half.y, c.half.z]
+    for i in 0..3u64 {
+        let o = from.dot(c.axes[i])
+        let d = dir.dot(c.axes[i])
+        // A ray along a side is moved by a hair, so that nothing is divided by 0.
+        if d.abs() < 1.0e-12 { d = 1.0e-12 }
+        let a = (-half[i] - o) / d
+        let b = (half[i] - o) / d
+        let first = lesser(a, b)
+        if first > near {
+            near = first
+            side = i * 2u64 + if d > 0.0 { 1u64 } else { 0u64 }
+        }
+        far = lesser(far, greater(a, b))
+    }
+    if near <= far && far > 0.0 { .Some((near, side)) } else { .None }
+}
+
+/// Places within a pixel, from its middle, at which a chip is looked for.
+priv const CHIP_SAMPLES: [(f64, f64); 4] = [(-0.125, -0.375), (0.375, -0.125), (-0.375, 0.125), (0.125, 0.375)]
+
+/// The view direction at any place in the picture, in pixels from its top left corner; see `pixel_direction`.
+@inline(always)
+priv fn direction_at(f: PreparedFrame, x: f64, y: f64) -> Vec3r {
+    let u = (x / f.projection.half_w - 1.0) * f.projection.tan_x
+    let v = (1.0 - y / f.projection.half_h) * f.projection.tan_y
+    let cam: view CameraFrame = f.camera
+    Vec3r {
+        x: cam.forward.x + cam.right.x * u + cam.up.x * v
+        y: cam.forward.y + cam.right.y * u + cam.up.y * v
+        z: cam.forward.z + cam.right.z * u + cam.up.z * v
+    }
+}
+
+/// How dark the ground gets where a chip keeps the sun away.
+priv const CHIP_SHADE: f64 = 0.5
+
+/// Darkens the ground next to a chip that lies on it. `light` holds whole rows from row `first` on.
+priv fn shade_ground(mut light: Vec<f64>, first: u64, f: PreparedFrame, c: Chip) {
+    let .Some(s) = c.shade else { return }
+    let w = f.projection.width
+    for py in std.num.max(s.box.top, first)..std.num.min(s.box.bottom, first + light.len() / (w * 3u64)) {
+        for px in s.box.left..s.box.right {
+            let front = front_at(f.target, px, py)
+            if front.item == 0u32 { continue }
+            let hidden: f64 = 0.0
+            for (sx, sy) in CHIP_SAMPLES {
+                let dir = direction_at(f, px.to_f64() + 0.5 + sx, py.to_f64() + 0.5 + sy)
+                if dir.y.abs() < 1.0e-6 { continue }
+                let t = s.height / dir.y
+                // Only the ground itself, not what stands on it or in front of it.
+                if !(t > 0.0) || (t * front.inv_depth - 1.0).abs() > 0.01 { continue }
+                if meet_chip(c, dir.scale(t).sub(c.center), s.toward) is .Some(_) { hidden += 0.25 }
+            }
+            if hidden == 0.0 { continue }
+            let k = ((py - first) * w + px) * 3u64
+            let left = 1.0 - CHIP_SHADE * hidden * c.cover
+            light[k] *= left
+            light[k + 1u64] *= left
+            light[k + 2u64] *= left
+        }
+    }
+}
+
+/// Draws a chip over `light`, with the dust that is in front of it.
+priv fn draw_chip(mut light: Vec<f64>, first: u64, f: PreparedFrame, haze: Haze, c: Chip) {
+    let w = f.projection.width
+    let from = c.center.scale(-1.0)
+    for py in std.num.max(c.box.top, first)..std.num.min(c.box.bottom, first + light.len() / (w * 3u64)) {
+        for px in c.box.left..c.box.right {
+            let front = front_at(f.target, px, py)
+            let hits: f64 = 0.0
+            let sum = RgbColor {}
+            for (sx, sy) in CHIP_SAMPLES {
+                let dir = direction_at(f, px.to_f64() + 0.5 + sx, py.to_f64() + 0.5 + sy)
+                let .Some((t, side)) = meet_chip(c, from, dir) else { continue }
+                if t < f.projection.near || t * front.inv_depth >= 1.0 { continue }
+                hits += 0.25
+                sum = add_color(sum, scale_color(c.sides[side], 0.25))
+            }
+            if hits == 0.0 { continue }
+            let h = haze_at(haze, px, py, c.depth)
+            let k = ((py - first) * w + px) * 3u64
+            let left = 1.0 - hits * c.cover
+            light[k] = light[k] * left + (sum.r * h.clear + h.light.r * hits) * c.cover
+            light[k + 1u64] = light[k + 1u64] * left + (sum.g * h.clear + h.light.g * hits) * c.cover
+            light[k + 2u64] = light[k + 2u64] * left + (sum.b * h.clear + h.light.b * hits) * c.cover
+        }
+    }
+}
