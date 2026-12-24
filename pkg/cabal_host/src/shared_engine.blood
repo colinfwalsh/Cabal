@@ -1,0 +1,78 @@
+namespace cabal_host
+
+// A window and the clients of the HTTP server in one engine. Whoever has the lock has the whole engine:
+// a call runs between two pictures and never inside a tick. Both sides come in quick succession, and a lock
+// alone doesn't say whose turn it is, so the window can ask for the next one.
+
+/// The engine behind a lock, and whether the window is waiting for it.
+pub struct SharedEngine {
+    server: std.sync.Shared<std.sync.Mutex<McpServer>>
+    window_waits: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// A call lets the window go first for this long and then goes anyway: the window may be gone.
+priv const WINDOW_FIRST_NS: u64 = 100_000_000
+priv const TURN_POLL_NS: i64 = 50_000
+
+pub fn SharedEngine.new(move host: Host) -> SharedEngine fails { cabal_runtime.ApiNotationError } {
+    SharedEngine {
+        server: shared_server(move host)?
+        window_waits: std.sync.Shared.new_atomic<bool>(false)
+    }
+}
+
+pub fn SharedEngine.close(move e: SharedEngine) {
+    std.sync.Shared.release_mutex(move e.server)
+    std.sync.Shared.release_atomic(move e.window_waits)
+}
+
+/// Another hold on the same engine, for [[EngineDesk]].
+pub fn SharedEngine.for_desk(e: SharedEngine) -> std.sync.Shared<std.sync.Mutex<McpServer>> { e.server.share() }
+
+/// Another hold on the same turn, for [[WindowFirst]].
+pub fn SharedEngine.for_turns(e: SharedEngine) -> std.sync.Shared<std.sync.Atomic<bool>> { e.window_waits.share() }
+
+/// Runs `work` with the engine as soon as no call has it, and gives up after `patience_ns`. The calls that
+/// come after that wait until the window has had its turn, so a client that calls without a pause delays
+/// the game by one call at most.
+pub fn SharedEngine.take_turn<R>(e: SharedEngine, patience_ns: u64, work: |mut McpServer| -> R) -> Option<R> needs { std.sys.Clock } {
+    let begin = std.sys.Clock.now()
+    loop {
+        let done = std.sync.Shared.try_with_mutex(e.server, work)
+        if done.is_some() {
+            std.sync.Shared.with(e.window_waits) { w => w.store(false, .SeqCst) }
+            return done
+        }
+        std.sync.Shared.with(e.window_waits) { w => w.store(true, .SeqCst) }
+        if std.sys.Clock.now() - begin >= patience_ns { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns: TURN_POLL_NS })
+    }
+}
+
+/// Lets the window take the engine before the next call does.
+pub layer WindowFirst(move window_waits: std.sync.Shared<std.sync.Atomic<bool>>): cabal_web.WebDesk needs { cabal_web.WebDesk, std.sys.Clock } {
+    fn refuse_early(req: http.Request) -> Option<http.Response> { cabal_web.WebDesk.refuse_early(req) }
+
+    fn answer(mut req: http.Request) -> http.Response {
+        let begin = std.sys.Clock.now()
+        while std.sync.Shared.with(window_waits, { w => w.load(.SeqCst) }) && std.sys.Clock.now() - begin < WINDOW_FIRST_NS {
+            std.sys.Clock.sleep(std.time.Duration { ns: TURN_POLL_NS })
+        }
+        cabal_web.WebDesk.answer(mut req)
+    }
+
+    fn csp() -> str { cabal_web.WebDesk.csp() }
+}
+
+/// Serves the engine on `port` while `body` runs on this thread. `.None` when the port can't be served.
+pub fn serve_http_beside<R>(port: u16, body: || -> R) -> Option<R> needs {
+    http.App,
+    cabal_web.WebDesk,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    cabal_web.serve_beside(port, "cabal", body, MAX_BODY_BYTES)
+}
