@@ -1,8 +1,14 @@
-// Systems without Metal: every call says so.
+// Systems without Metal 4: every call says so. `metal4_mac.m` includes this file with a reason of its own
+// when a Mac's SDK is too old.
 #include "cabal_metal.h"
 #include <string.h>
 
-static const char REASON[] = "GPU pictures need a Mac with Apple silicon; use the software renderer here";
+#ifndef CABAL_METAL_REASON
+#define CABAL_METAL_REASON "GPU pictures need a Mac with Apple silicon; use the software renderer here"
+#define CABAL_METAL_NOWHERE 1
+#endif
+
+static const char REASON[] = CABAL_METAL_REASON;
 
 static uint64_t put(uint8_t *out, size_t out_len) {
     size_t n = sizeof(REASON) - 1;
@@ -11,6 +17,17 @@ static uint64_t put(uint8_t *out, size_t out_len) {
     return n;
 }
 
+uint64_t cabal_metal_gpu_open(const uint8_t *s, size_t n) { (void)s; (void)n; return 1; }
+void cabal_metal_gpu_close(void) {}
+uint64_t cabal_metal_gpu_error(uint8_t *out, size_t out_len) { return put(out, out_len); }
+uint64_t cabal_metal_gpu_name(uint8_t *out, size_t out_len) { (void)out; (void)out_len; return 0; }
+uint64_t cabal_metal_gpu_run(const uint32_t *w, size_t wn, const uint32_t *s, size_t sn) { (void)w; (void)wn; (void)s; (void)sn; return 1; }
+uint64_t cabal_metal_gpu_read_bytes(uint64_t from, uint8_t *out, size_t n) { (void)from; (void)out; (void)n; return 1; }
+uint64_t cabal_metal_gpu_read_words(uint64_t from, uint32_t *out, size_t n) { (void)from; (void)out; (void)n; return 1; }
+uint64_t cabal_metal_gpu_read_floats(uint64_t from, float *out, size_t n) { (void)from; (void)out; (void)n; return 1; }
+uint64_t cabal_metal_gpu_times(uint64_t *out, size_t n) { (void)out; (void)n; return 0; }
+
+#ifdef CABAL_METAL_NOWHERE
 uint64_t cabal_metal_open(const uint8_t *s, size_t n) { (void)s; (void)n; return 1; }
 void cabal_metal_close(void) {}
 uint64_t cabal_metal_error(uint8_t *out, size_t out_len) { return put(out, out_len); }
@@ -44,3 +61,4 @@ uint64_t cabal_metal_window_poll(uint32_t *e, size_t n) { (void)e; (void)n; retu
 uint64_t cabal_metal_window_size(void) { return 0; }
 uint64_t cabal_metal_now_ns(void) { return 0; }
 void cabal_metal_sleep_ms(uint32_t ms) { (void)ms; }
+#endif
