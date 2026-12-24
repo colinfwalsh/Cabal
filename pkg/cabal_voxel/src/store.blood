@@ -21,9 +21,15 @@ struct ChunkNode {
     refs: u32
     /// Different for any two chunks that ever differed. Not part of the state.
     stamp: u64
+    /// Different for any two chunks whose bricks ever differed; wear doesn't count. Not part of the state.
+    form: u64
     bricks: [u32; 64]
+    /// 0 while all joints are sound, or the entry in `Store.wears` plus 1. This one is state.
+    wear: u32 = 0
+    /// Sum over the bricks, and the wear.
     content: Hash128
     join: ChunkJoin = ChunkJoin {}
+    frame: Frame = Frame {}
 }
 
 struct PageNode {
@@ -41,6 +47,8 @@ struct VolumeNode {
     content: Hash128
     /// 0, or the entry in `Store.recipes` plus 1.
     recipe: u32 = 0
+    /// What the last look at the loads found if nothing gave way. Not part of the state.
+    settled: Settled = Settled {}
 }
 
 /// What a volume was built with, for `volume_recipe`. Not part of the state.
@@ -60,8 +68,19 @@ struct RecipeNode {
     counted: u64 = 0
 }
 
+/// A volume with this content and these materials carries its load.
+@derive(Copy)
+struct Settled {
+    known: bool = false
+    content: Hash128 = Hash128.ZERO
+    table: u64 = 0
+    peak: u64 = 0
+}
+
 struct MaterialTable {
     refs: u32
+    /// Different for any two tables that ever differed. Not part of the state.
+    stamp: u64
     list: Vec<Material>
 }
 
@@ -76,12 +95,18 @@ struct Store {
     brick_extra: Vec<u32> = []
     /// Number of connected parts, or 0 when nobody has asked yet.
     brick_parts: Vec<u32> = []
+    /// 0 when nobody has asked yet, or 1 plus the material if all voxels have the same and none is damaged,
+    /// or `MIXED`.
+    brick_plain: Vec<u16> = []
     free_bricks: Vec<u32> = []
     /// One byte per voxel, laid out like `rows`: `FIXED_BIT` and damage.
     extras: Vec<[u64; 64]> = []
     free_extras: Vec<u32> = []
     chunks: Vec<ChunkNode> = []
     free_chunks: Vec<u32> = []
+    /// One byte per joint of a chunk; see `wear.blood`.
+    wears: Vec<[u64; 24]> = []
+    free_wears: Vec<u32> = []
     pages: Vec<PageNode> = []
     free_pages: Vec<u32> = []
     volumes: Vec<VolumeNode> = []
@@ -105,6 +130,8 @@ pub struct StoreStats {
     /// Bricks with damaged or fixed voxels, which take twice the space.
     pub bricks_with_extra: u64
     pub chunks: u64
+    /// Chunks with worn joints.
+    pub worn_chunks: u64
     pub pages: u64
     pub volumes: u64
     /// Allocated, in use or not.
@@ -119,6 +146,7 @@ pub fn store_stats(w: VoxelWorld) -> StoreStats {
         bricks: s.rows.len() - s.free_bricks.len()
         bricks_with_extra: s.extras.len() - s.free_extras.len()
         chunks: s.chunks.len() - s.free_chunks.len()
+        worn_chunks: s.wears.len() - s.free_wears.len()
         pages: s.pages.len() - s.free_pages.len()
         volumes: s.volumes.len() - s.free_volumes.len()
         brick_slots: s.rows.len()
@@ -240,6 +268,7 @@ fn Store.drop_brick(mut s: Store, brick: u32) {
         s.brick_extra[i] = 0
     }
     s.brick_parts[i] = 0
+    s.brick_plain[i] = 0
     s.free_bricks.push(i)
 }
 
@@ -263,6 +292,7 @@ fn Store.drop_chunk(mut s: Store, chunk: u32) {
         s.drop_brick(brick)
     }
     s.chunks[i].join = ChunkJoin {}
+    s.drop_wear(i.to_u64())
     s.free_chunks.push(i)
 }
 
@@ -329,7 +359,9 @@ fn Store.add_volume_node(mut s: Store, move node: VolumeNode) -> u32 {
 }
 
 fn Store.add_table(mut s: Store, move list: Vec<Material>) -> u32 {
-    let table = MaterialTable { refs: 1, list }
+    let stamp = s.next_stamp
+    s.next_stamp += 1
+    let table = MaterialTable { refs: 1, stamp, list }
     if s.free_tables.try_pop() is .Some(i) {
         s.tables[i] = table
         return i
@@ -390,6 +422,7 @@ priv fn Store.keep_new_brick(mut s: Store, rows: [u64; 64], hash: Hash128, extra
     s.brick_refs.push(1)
     s.brick_extra.push(extra)
     s.brick_parts.push(0)
+    s.brick_plain.push(0)
     (s.rows.len() - 1).to_u32() + STORED
 }
 
@@ -411,11 +444,12 @@ priv fn Store.add_chunk(mut s: Store, move node: ChunkNode) -> u32 {
     (s.chunks.len() - 1).to_u32() + STORED
 }
 
-/// A chunk of these bricks, which it refers to as well. The caller owns the reference.
-fn VoxelWorld.make_chunk(mut w: VoxelWorld, bricks: [u32; 64]) -> u32 {
+/// A chunk of these bricks, which it refers to as well, and with this wear. Joints of air must be sound.
+/// The caller owns the reference.
+fn VoxelWorld.make_chunk(mut w: VoxelWorld, bricks: [u32; 64], wear: [u64; 24]) -> u32 {
     let first = bricks[0]
-    let same = first < STORED
-    let content = Hash128.ZERO
+    let same = first < STORED && wear == NO_WEAR
+    let content = hash_wear(wear)
     for k in 0u64..64 {
         same = same && bricks[k] == first
         content = content.plus(w.brick_hash(bricks[k]).placed(k))
@@ -428,7 +462,8 @@ fn VoxelWorld.make_chunk(mut w: VoxelWorld, bricks: [u32; 64]) -> u32 {
     }
     let stamp = w.store.next_stamp
     w.store.next_stamp += 1
-    w.store.add_chunk(ChunkNode { refs: 1, stamp, bricks, content })
+    let plane = w.store.add_wear(wear)
+    w.store.add_chunk(ChunkNode { refs: 1, stamp, form: stamp, bricks, wear: plane, content })
 }
 
 // Changing
@@ -514,8 +549,15 @@ fn VoxelWorld.put_bricks(mut w: VoxelWorld, slot: u64, place: u64, bricks: [u32;
     if changed == 0 {
         return
     }
+    let wear = w.store.wear_of(w.store.chunk_at(w.now.volumes[slot].to_u64(), place))
+    clean_wear(mut wear, bricks)
+    w.put_contents(slot, place, bricks, changed, wear)
+}
+
+/// `put_bricks` with the wear that the chunk has from now on. Joints of air must be sound.
+fn VoxelWorld.put_contents(mut w: VoxelWorld, slot: u64, place: u64, bricks: [u32; 64], changed: u64, wear: [u64; 24]) {
     let first = bricks[0]
-    let same = first < STORED
+    let same = first < STORED && wear == NO_WEAR
     for k in 1u64..64 {
         same = same && bricks[k] == first
     }
@@ -524,7 +566,8 @@ fn VoxelWorld.put_bricks(mut w: VoxelWorld, slot: u64, place: u64, bricks: [u32;
         return
     }
     let old = w.store.chunk_at(w.now.volumes[slot].to_u64(), place)
-    let content = w.chunk_hash(old)
+    let old_wear = w.store.wear_of(old)
+    let content = w.chunk_hash(old).plus(hash_wear(wear)).minus(hash_wear(old_wear))
     let rest = changed
     while rest != 0 {
         let k = rest.trailing_zeros()
@@ -548,8 +591,19 @@ fn VoxelWorld.put_bricks(mut w: VoxelWorld, slot: u64, place: u64, bricks: [u32;
             w.store.drop_brick(before)
         }
         w.store.chunks[old - STORED].stamp = stamp
+        if changed != 0 {
+            w.store.chunks[old - STORED].form = stamp
+            w.store.chunks[old - STORED].frame = Frame {}
+        }
         w.store.chunks[old - STORED].content = content
-        w.store.chunks[old - STORED].join = ChunkJoin {}
+        if wear != old_wear {
+            w.store.drop_wear((old - STORED).to_u64())
+            let plane = w.store.add_wear(wear)
+            w.store.chunks[old - STORED].wear = plane
+        }
+        if changed != 0 || !same_cracks(wear, old_wear) {
+            w.store.chunks[old - STORED].join = ChunkJoin {}
+        }
         return
     }
     rest = ~changed
@@ -558,6 +612,17 @@ fn VoxelWorld.put_bricks(mut w: VoxelWorld, slot: u64, place: u64, bricks: [u32;
         rest = rest.clear_lowest()
         w.store.keep_brick(bricks[k])
     }
-    let chunk = w.store.add_chunk(ChunkNode { refs: 1, stamp, bricks, content })
+    let plane = w.store.add_wear(wear)
+    let form = if changed == 0 && old >= STORED { w.store.chunks[old - STORED].form } else { stamp }
+    // What the loads know about a chunk goes with it. A mark may keep hundreds of versions of a building that
+    // collapses, and each frame takes more room than the wear that differs.
+    let frame = Frame {}
+    if old >= STORED {
+        let known = std.mem.replace(mut w.store.chunks[old - STORED].frame, Frame {})
+        if form != stamp {
+            frame = known
+        }
+    }
+    let chunk = w.store.add_chunk(ChunkNode { refs: 1, stamp, form, bricks, wear: plane, content, frame })
     w.put_chunk(slot, place, chunk)
 }

@@ -1,0 +1,326 @@
+namespace cabal_voxel
+
+// An explosion that leaves pieces. `shatter` breaks the same voxels as `explode`, but only near the centre
+// do they turn to dust. Farther out, up to where the blast is too weak to break anything, they come off in
+// lumps. So a hole has a rim of lumps that fly away and behind it a layer that is only damaged.
+//
+// The lumps are the cells around points that are scattered over a grid, one point for each square of it.
+// The width of a square comes from the material. Timber stretches it along the grain. A voxel belongs to
+// the nearest of the eight points around it, where each point has a random head start: that makes some
+// cells large and their neighbours small. All of it follows from the seed, the material and the place, so
+// two chunks agree on a cell without knowing of each other.
+//
+// Nothing is removed between two lumps, and no gap of a voxel shows. They part because each of them belongs
+// to a volume of its own from now on, or is reported as a fragment.
+//
+// A cell at the rim, partly broken and partly just damaged, comes off if at least half of it is broken. It
+// comes off whole, so the rim is as rough as the cells are large.
+
+/// Most pieces that one explosion makes.
+pub const MAX_VOXEL_BLAST_PIECES: u64 = 64
+
+/// Voxels turn to dust where the blast is this many times stronger than what breaks them.
+priv const CRUSH: i64 = 3
+/// Cells are at least as wide as the radius divided by this. It keeps their number in bounds.
+priv const CELLS_IN_RADIUS: i64 = 24
+/// How far a point may be from the middle of its square, and how much of a head start it may have, in
+/// 1024ths of the square's width and of its square.
+priv const JITTER: i64 = 384
+priv const HEAD_START: i64 = 400
+
+@derive(Eq)
+pub struct ShatterReport {
+    /// Voxels that turned to dust, by material.
+    pub dust: Vec<MaterialCount> = []
+    /// Lumps that broke off, together with what is loose now that they and the dust are gone. `chunks` has
+    /// all chunks of the volume with a changed voxel, also those that are only damaged. In a volume that
+    /// nothing holds `stays` is always there, unless `empty` is true.
+    pub split: SplitReport = SplitReport {}
+    /// The blast left nothing of a volume that nothing holds. It can be removed.
+    pub empty: bool = false
+}
+
+/// Explodes, and makes volumes of the largest pieces and fragments of the others. The same world, blast
+/// and seed always give the same pieces.
+pub fn shatter(mut w: VoxelWorld, volume: u32, blast: Blast, seed: u64, options: SplitOptions) -> ShatterReport fails { VoxelError } {
+    if options.max_pieces > MAX_VOXEL_BLAST_PIECES {
+        fail VoxelError.BadSplit { detail: "max_pieces is ${options.max_pieces}; use up to ${MAX_VOXEL_BLAST_PIECES} for one explosion" }
+    }
+    check_options(options)?
+    let slot = volume_slot(w, volume)?
+    let node = w.now.volumes[slot].to_u64()
+    let force = force_of(w, node, blast)?
+    let cells = Cells.new(w, force, seed)
+    for m in 1u64..256 {
+        force.crush[m] = if cells.width[m] > 0 { CRUSH } else { 1 }
+    }
+    let plan = plan_edit(w, node, force.reach, false, false)?
+    let before = w.hold()
+    let tally = Tally {}
+    let broken = w.run_blast(slot, force, plan, mut tally)
+    let blasted = w.hold()
+    let report = ShatterReport {}
+    let done = try w.break_off(volume, slot, before.volumes[slot].to_u64(), blasted.volumes[slot].to_u64(), cells, broken, tally.chunks, options, mut report)
+    w.let_go(move blasted)
+    match done {
+        .Ok(_ok) => {
+            w.let_go(move before)
+            report.dust = tally.report().removed
+            report
+        },
+        .Err(e) => {
+            w.go_back(move before)
+            fail e
+        },
+    }
+}
+
+/// The steps after the blast. `intact` is the entry of the volume before it, `blasted` the one after it.
+priv fn VoxelWorld.break_off(mut w: VoxelWorld, volume: u32, slot: u64, intact: u64, blasted: u64, cells: Cells, broken: Vec<Broken>, damaged: Vec<u32>, options: SplitOptions, mut report: ShatterReport) fails { VoxelError } {
+    let l = Lumps {}
+    cells.lumps(w, intact, blasted, broken, mut l)
+    let out = l.all_shares()
+    w.check_take_out(slot, out)?
+    let chunks = damaged.clone()
+    w.take_out(slot, out, mut chunks)
+    chunks.sort_unstable_by { a, b => a.cmp(b) }
+    chunks.dedup()
+
+    let node = w.now.volumes[slot].to_u64()
+    let begin: u64 = 0
+    let held = w.is_held(node)
+    let s = new_search(w, node)
+    if held { s.follow_near(mut w, chunks) } else { s.follow_all(mut w) }
+    let found = s.outlines(w)
+    largest_first(mut found)
+    if !held {
+        report.empty = found.len() == 0
+        if found.len() > 0 {
+            report.split.stays = .Some(s.staying(w, volume, found[0]))
+            begin = 1
+        }
+    }
+    let loose = Lumps {}
+    loose.add_loose(w, mut s, found, begin, mut report.split)
+    let rest = loose.all_shares()
+    let shift = l.shares.len()
+    l.shares.append_copy(loose.shares)
+    for o in loose.lumps {
+        let moved = o
+        moved.from = o.from + shift
+        moved.to = o.to + shift
+        l.lumps.push(moved)
+    }
+    separate(mut w, slot, blasted, mut l, rest, options, mut report.split)?
+    // `take_out` has listed only the chunks of loose parts.
+    report.split.chunks.append_copy(chunks)
+    report.split.chunks.sort_unstable_by { a, b => a.cmp(b) }
+    report.split.chunks.dedup()
+}
+
+/// How space is divided into cells.
+struct Cells {
+    seed: u64
+    /// By material, in 1024ths of a voxel. 0 for what turns to dust.
+    width: [i64; 256]
+    stretch: [i64; 256]
+}
+
+priv fn Cells.new(w: VoxelWorld, force: Force, seed: u64) -> Cells {
+    let c = Cells { seed, width: [0i64; 256], stretch: [1i64; 256] }
+    let radius = (force.rr.to_u64().isqrt()).to_i64()
+    let list = w.store.tables[w.now.table].list
+    for i in 0u64..list.len() {
+        let mm = list[i].fragment_mm.to_i64()
+        if mm * 2 >= force.voxel_mm {
+            c.width[i + 1] = std.num.max(std.num.max(mm * UNIT / force.voxel_mm, radius / CELLS_IN_RADIUS), UNIT)
+            c.stretch[i + 1] = list[i].fragment_stretch.to_i64()
+        }
+    }
+    c
+}
+
+/// The voxels of one cell in one brick.
+@derive(Copy)
+struct CellPart {
+    cell: u64
+    key: u64
+    mask: [u64; 8]
+    broken: u32
+    voxels: u32
+    /// Has a voxel that is fixed.
+    fixed: bool
+}
+
+/// Finds the cells of the voxels that the blast has reached, and adds those that come off.
+priv fn Cells.lumps(c: Cells, w: VoxelWorld, intact: u64, blasted: u64, broken: Vec<Broken>, mut out: Lumps) {
+    let parts: Vec<CellPart> = std.Vec.with_capacity(broken.len() * 4)
+    for hit in broken {
+        c.divide(w, intact, blasted, hit, mut parts)
+    }
+    let order: Vec<(u64, u32)> = std.Vec.with_capacity(parts.len())
+    for i in 0u64..parts.len() {
+        order.push((parts[i].cell, i.to_u32()))
+    }
+    order.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let off: Vec<bool> = std.Vec.filled(parts.len(), false)
+    let i: u64 = 0
+    while i < order.len() {
+        let end = i
+        let voxels: u32 = 0
+        let count: u32 = 0
+        let fixed = false
+        while end < order.len() && order[end].0 == order[i].0 {
+            let part = parts[order[end].1]
+            voxels += part.voxels
+            count += part.broken
+            fixed = fixed || part.fixed
+            end += 1
+        }
+        if count > 0 && 2 * count >= voxels && !fixed {
+            for k in i..end {
+                off[order[k].1] = true
+            }
+        }
+        i = end
+    }
+    let shares: Vec<Share> = []
+    let of: Vec<u64> = []
+    for k in 0u64..parts.len() {
+        if off[k] {
+            shares.push(Share { key: parts[k].key, mask: parts[k].mask })
+            of.push(parts[k].cell)
+        }
+    }
+    out.add_connected(w, blasted, shares, of)
+}
+
+/// Divides the voxels of one brick among their cells.
+priv fn Cells.divide(c: Cells, w: VoxelWorld, intact: u64, blasted: u64, hit: Broken, mut parts: Vec<CellPart>) {
+    let begin = parts.len()
+    let at = w.store.volumes[blasted].corner_of(hit.key)
+    let brick = w.brick_of_key(blasted, hit.key)
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    w.store.read_brick(brick, mut rows, mut extra)
+    let grid = Grid {}
+    let material: u64 = 0
+    let last = begin
+    for k in 0u64..64 {
+        let bits = row_bits(hit.touched, k)
+        let hurt = row_bits(hit.broken, k)
+        while bits != 0 {
+            let x = bits.trailing_zeros()
+            bits = bits.clear_lowest()
+            let m = (rows[k] >> (x * 8)) & 255
+            if m != material {
+                material = m
+                let axis = if c.stretch[m] > 1 { w.grain(intact, hit.key, m) } else { 0 }
+                grid = c.grid(at, m, axis)
+            }
+            let cell = grid.cell(x, k & 7, k >> 3)
+            if last >= parts.len() || parts[last].cell != cell {
+                last = begin
+                while last < parts.len() && parts[last].cell != cell {
+                    last += 1
+                }
+                if last == parts.len() {
+                    parts.push(CellPart { cell, key: hit.key, mask: [0u64; 8], broken: 0, voxels: 0, fixed: false })
+                }
+            }
+            parts[last].mask[k >> 3] = parts[last].mask[k >> 3] | (1u64 << ((k & 7) * 8 + x))
+            parts[last].voxels += 1
+            parts[last].broken += ((hurt >> x) & 1).to_u32()
+            if (extra[k] >> (x * 8)) & FIXED_BIT != 0 {
+                parts[last].fixed = true
+            }
+        }
+    }
+}
+
+/// The direction in which most voxels of a material lie next to each other within a brick: 0 for x, 1 for
+/// y, 2 for z. Of equal ones x comes before z and z before y, because boards and beams lie more often than
+/// they stand.
+priv fn VoxelWorld.grain(w: VoxelWorld, node: u64, key: u64, material: u64) -> u64 {
+    let kinds: Vec<(u64, [u64; 8])> = []
+    let brick = w.brick_of_key(node, key)
+    w.store.by_material(brick, w.store.solid_of(brick), mut kinds)
+    let (x, y, z) = (0u64, 0u64, 0u64)
+    for (m, mask) in kinds {
+        if m != material {
+            continue
+        }
+        for i in 0u64..8 {
+            x += (mask[i] & (mask[i] >> 1) & 0x7f7f7f7f7f7f7f7f).popcount()
+            y += (mask[i] & (mask[i] >> 8)).popcount()
+            z += if i < 7 { (mask[i] & mask[i + 1]).popcount() } else { 0 }
+        }
+    }
+    if x >= y && x >= z { 0 } else if z >= y { 2 } else { 1 }
+}
+
+/// The squares around one brick, for one material.
+@derive(Copy)
+struct Grid {
+    seed: u64 = 0
+    /// Material and direction of the grain.
+    kind: u64 = 0
+    /// For each axis and voxel: the square whose middle is the last one before the voxel, and how far the
+    /// voxel is behind it, in 1024ths of the square's width.
+    square: [[i64; 8]; 3] = [[0i64; 8]; 3]
+    behind: [[i64; 8]; 3] = [[0i64; 8]; 3]
+}
+
+priv fn Cells.grid(c: Cells, at: V3, material: u64, axis: u64) -> Grid {
+    let g = Grid { seed: c.seed, kind: material * 4 + axis }
+    let corner: [i64; 3] = [at.x, at.y, at.z]
+    for a in 0u64..3 {
+        let width = c.width[material] * if a == axis { c.stretch[material] } else { 1 }
+        for i in 0u64..8 {
+            // From the middle of square -1, so that nothing is negative.
+            let from = (corner[a] + i.to_i64()) * UNIT + UNIT / 2 + width / 2
+            g.square[a][i] = from / width - 1
+            g.behind[a][i] = (from % width) * 1024 / width
+        }
+    }
+    g
+}
+
+/// The cell that a voxel belongs to: material, grain and square in one number.
+@inline
+priv fn Grid.cell(g: Grid, x: u64, y: u64, z: u64) -> u64 {
+    let nearest = std.i64.MAX
+    let best: u64 = 0
+    for corner in 0u64..8 {
+        let ix = (corner & 1).to_i64()
+        let iy = ((corner >> 1) & 1).to_i64()
+        let iz = (corner >> 2).to_i64()
+        // Squares go from -1 to the length of the longest volume, which is 2^15.
+        let id = (g.kind << 51) | ((g.square[2][z] + iz + 1).to_u64() << 34) | ((g.square[1][y] + iy + 1).to_u64() << 17) | (g.square[0][x] + ix + 1).to_u64()
+        let dice = mix(g.seed, id)
+        let dx = g.behind[0][x] - ix * 1024 - jitter(dice)
+        let dy = g.behind[1][y] - iy * 1024 - jitter(dice >> 16)
+        let dz = g.behind[2][z] - iz * 1024 - jitter(dice >> 32)
+        let distance = dx * dx + dy * dy + dz * dz - ((dice >> 48) & 1023).to_i64() * HEAD_START
+        if distance < nearest {
+            nearest = distance
+            best = id
+        }
+    }
+    best
+}
+
+/// A number from -`JITTER` to `JITTER` out of 10 bits.
+@inline
+priv fn jitter(bits: u64) -> i64 {
+    (((bits & 1023).to_i64() * 2 - 1023) * JITTER) / 1023
+}
+
+/// A random number that follows from two others.
+@inline
+priv fn mix(seed: u64, id: u64) -> u64 {
+    let a = (seed ^ 0x9e3779b97f4a7c15).wrapping_mul(0xbf58476d1ce4e5b9) ^ id
+    let b = (a ^ (a >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let c = (b ^ (b >> 27)).wrapping_mul(0x94d049bb133111eb)
+    c ^ (c >> 31)
+}

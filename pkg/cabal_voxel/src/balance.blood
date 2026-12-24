@@ -1,0 +1,569 @@
+namespace cabal_voxel
+
+// The best way to carry a load.
+//
+// `carry_weight` finds one way to carry a structure, and there are many: wherever ways part or two of them
+// meet, a force or a moment can go round without upsetting the balance. This file looks for the state in
+// which the sum of the squares of all loads, each divided by its limit, is smallest. That is the principle
+// of least work, with joints that give way the more the weaker they are.
+//
+// The method is that of conjugate gradients on the forces that go round. Each step changes only them, so
+// every state on the way there is in balance, and each step goes exactly as far as it helps. Rounding can
+// make a step less useful, but it can neither upset the balance nor make the sum larger.
+//
+// A step takes two passes from joint to joint: `find_change` from the ground outwards finds what to change,
+// `flow` towards the ground finds what that does to every joint. Then sums say how far to go.
+
+/// Steps for a large structure. A building with floors changes little after that, a tall and crooked one still
+/// does.
+priv const LEAST_STEPS: u64 = 12
+/// Small structures get more, as long as steps times joints stay below this. It is what a mill of 11,000 joints
+/// needs for its 12.
+priv const STEP_WORK: u64 = 1 << 17
+priv const MOST_STEPS: u64 = 128
+/// One limit, for loads divided by theirs.
+priv const WHOLE_BITS: i64 = 16
+/// Loads count up to 512 limits.
+priv const MOST_LOAD: i64 = 1 << 25
+/// Bits of the largest load in a direction, so that sums of squares fit.
+priv const LOAD_BITS: i64 = 20
+/// Bits of the largest change in a direction.
+priv const CHANGE_BITS: i64 = 30
+/// With fewer bits, no change is worth a step. A change by a 4000th of a middling limit has about 22.
+priv const LEAST_BITS: i64 = 22
+/// Bits of `Balance.inverse` for a joint of middling strength, and at most.
+priv const MIDDLE_BITS: i64 = 14
+priv const MOST_INVERSE: i64 = 1 << 22
+/// How much a node gives way at most, so that products fit.
+priv const MOST_GIVE: i64 = 1 << 46
+
+/// A force and two moments, or something for each of them.
+@derive(Copy)
+struct Effort {
+    push: i64 = 0
+    x: i64 = 0
+    z: i64 = 0
+}
+
+/// The same in few bits: loads divided by their limits, or `2^scale` over a limit.
+@derive(Copy)
+struct Load {
+    push: i32 = 0
+    x: i32 = 0
+    z: i32 = 0
+}
+
+/// What can go round. For a way two moments about x and z, for another joint a force and the moment that
+/// bends it.
+@derive(Copy)
+struct Round {
+    one: i64 = 0
+    two: i64 = 0
+}
+
+/// A way, or a joint that no way uses, with what the passes need. Nodes are numbered from far to near.
+@derive(Copy)
+struct Strut {
+    /// The two nodes, of a way only the one that it leads to, as `b`. `NONE` for the ground.
+    a: u32
+    b: u32
+    /// From the nodes to the joint.
+    ax: i32
+    az: i32
+    bx: i32
+    bz: i32
+    /// Parts of the weight and the moments of its node, in 65536ths. For other joints 0.
+    part: i32 = 0
+    part_x: i32 = 0
+    part_z: i32 = 0
+    /// Whether a joint that no way uses bends about x. If not, it bends about z.
+    bends_x: bool = false
+    /// `2^scale` over its limits.
+    inverse: Load = Load {}
+    soft: Soft = Soft {}
+}
+
+/// What changes at a joint from step to step.
+@derive(Copy)
+priv struct Work {
+    /// Its loads in 65536ths of their limits.
+    now: Load
+    /// What has gone round so far.
+    total: Round = Round {}
+    /// The new direction: what goes round, and what that does to the joint, which `divide` divides by limits.
+    change: Round = Round {}
+    effort: Effort = Effort {}
+    /// The direction of the last step and the loads that it makes, in a scale of their own.
+    last: Round = Round {}
+    last_load: Load = Load {}
+}
+
+/// How far a node gives way to a force, to moments, and to one of them if the other acts. Moments count in
+/// units of half a brick here, so that all of these have a similar size.
+@derive(Copy)
+priv struct Give {
+    push: i64 = 0
+    x: i64 = 0
+    z: i64 = 0
+    push_x: i64 = 0
+    push_z: i64 = 0
+}
+
+/// How far a joint or a ring gives way to what goes round, and what follows from that.
+@derive(Copy)
+struct Soft {
+    one: i64 = 1
+    two: i64 = 1
+    /// Of a way: its parts of what has to add up to nothing, in 65536ths. Of another joint: the moment that
+    /// goes with each unit of force, so that the two don't disturb each other, in 65536ths of half a brick.
+    with_one: i64 = 0
+    with_two: i64 = 0
+}
+
+struct Balance {
+    /// Where the ways of each node begin in `struts`, and where the last ones end.
+    begin: Vec<u32>
+    ways: u64
+    struts: Vec<Strut>
+    scale: i64
+    /// For each node the mean distance of its ways about x and z, in 65536ths.
+    far: Vec<(i64, i64)>
+}
+
+/// A slope or a force with a lever in 65536ths of half a brick.
+@inline
+priv fn levered(x: i64, lever: i64) -> i64 {
+    if x.unsigned_abs() < 1u64 << 38 { (x * lever) >> 10 } else { (x >> 10).wrapping_mul(lever) }
+}
+
+/// Minus a slope, divided by how much a unit changes it, times 2^up.
+@inline
+priv fn change_for(slope: i64, soft: i64, up: i64) -> i64 {
+    let k = quotient(-within(slope, 1 << 62), soft)
+    within(Quotient { q: k.q, e: k.e - up }.times(1), 1 << 44)
+}
+
+/// What is left of a limit: wear takes off up to half.
+@inline
+priv fn left_of(limit: i64, wear: u8) -> i64 {
+    std.num.max(1, limit * (512 - wear.to_i64()) / 512)
+}
+
+/// Limits of a worn joint. No moment counts as smaller than a 64th of the force, so that a joint without any
+/// strength against bending doesn't outweigh all others. 0 stays 0.
+fn Effort.worn(e: Effort, wear: u8) -> Effort {
+    let least = e.push / 64
+    Effort {
+        push: left_of(e.push, wear)
+        x: if e.x == 0 { 0 } else { left_of(std.num.max(e.x, least), wear) }
+        z: if e.z == 0 { 0 } else { left_of(std.num.max(e.z, least), wear) }
+    }
+}
+
+/// Prepares the passes. `limits` belong to `struts`.
+fn balance(move begin: Vec<u32>, ways: u64, move struts: Vec<Strut>, limits: Vec<Effort>) -> Balance {
+    // The scale follows the middling joint. A much weaker one counts as less weak than it is.
+    let sum: i64 = 0
+    for e in limits {
+        sum += bits_of(e.push)
+    }
+    let scale = MIDDLE_BITS + (if limits.len() == 0 { 2 } else { std.num.max(2, sum / limits.len().to_i64()) })
+    let whole: i64 = 1 << scale
+    for k in 0u64..limits.len() {
+        let e = limits[k]
+        struts[k].inverse = Load { push: over(whole, e.push), x: over(whole, e.x), z: over(whole, e.z) }
+    }
+    let out = Balance { begin, ways, struts, scale, far: [] }
+    out.find_soft()
+    out
+}
+
+@inline
+priv fn over(whole: i64, limit: i64) -> i32 {
+    if limit == 0 { 0 } else { std.num.max(1i64, std.num.min(whole / limit, MOST_INVERSE)).to_i32() }
+}
+
+/// Loads in 65536ths of their limits.
+fn Balance.load_of(b: Balance, k: u64, e: Effort) -> Load {
+    let own = b.struts[k].inverse
+    Load { push: b.divided(e.push, own.push), x: b.divided(e.x, own.x), z: b.divided(e.z, own.z) }
+}
+
+@inline
+priv fn Balance.divided(b: Balance, load: i64, inverse: i32) -> i32 {
+    let down = b.scale - WHOLE_BITS
+    let i = inverse.to_i64()
+    let x = if load.abs() < 1i64 << 40 { (load * i) >> down } else { within(load >> down, 1 << 40) * i }
+    within(x, MOST_LOAD).to_i32()
+}
+
+/// How far every joint that no way uses has to give way, and every ring. For the ways of one node this is
+/// exact, where several nodes lean on one it leaves out what they do to each other.
+priv fn Balance.find_soft(mut b: Balance) {
+    let gives: Vec<Give> = std.Vec.filled(b.begin.len(), Give {})
+    b.far = std.Vec.filled(b.begin.len(), (0i64, 0i64))
+    let h = b.begin.len() - 1
+    while h > 0 {
+        h -= 1
+        let from = b.begin[h].to_u64()
+        let to = b.begin[h + 1].to_u64()
+        // Mean distance of the ways from the node.
+        let far_x: i64 = 0
+        let far_z: i64 = 0
+        for e in from..to {
+            let s = b.struts[e]
+            far_x += s.ax.to_i64() * s.part.to_i64()
+            far_z += s.az.to_i64() * s.part.to_i64()
+        }
+        b.far[h] = (far_x, far_z)
+        far_x = far_x >> 6
+        far_z = far_z >> 6
+        let give = Give {}
+        let sum_x: i64 = 0
+        let sum_z: i64 = 0
+        for e in from..to {
+            let s = b.struts[e]
+            let own = s.inverse.wide()
+            let next = if s.b == NONE { Give {} } else { gives[s.b] }
+            let own_x = (own.x * own.x) >> 4
+            let own_z = (own.z * own.z) >> 4
+            let x = std.num.max(1, own_x + next.x)
+            let z = std.num.max(1, own_z + next.z)
+            b.struts[e].soft = Soft { one: x, two: z }
+            sum_x += MOST_GIVE / x
+            sum_z += MOST_GIVE / z
+            // Moments that a unit of force on this node makes on the next one.
+            let u = times_part(s.bz.to_i64() << 10, s.part.to_i64()) - times_part(far_z, s.part_x.to_i64())
+            let w = times_part(far_x, s.part_z.to_i64()) - times_part(s.bx.to_i64() << 10, s.part.to_i64())
+            let bend_x = times_square(own_x, s.part_x.to_i64())
+            let bend_z = times_square(own_z, s.part_z.to_i64())
+            give.x += times_square(x, s.part_x.to_i64())
+            give.z += times_square(z, s.part_z.to_i64())
+            give.push_x += times_part(times_part(next.push_x, s.part.to_i64()) + times_part(next.x, u), s.part_x.to_i64()) - times_part(bend_x, far_z)
+            give.push_z += times_part(times_part(next.push_z, s.part.to_i64()) + times_part(next.z, w), s.part_z.to_i64()) + times_part(bend_z, far_x)
+            give.push += times_square(((own.push * own.push) >> 16) + next.push, s.part.to_i64())
+            give.push += times_square(bend_x, far_z) + times_square(bend_z, far_x) + times_square(next.x, u) + times_square(next.z, w)
+            give.push += 2 * times_part(times_part(next.push_x, u) + times_part(next.push_z, w), s.part.to_i64())
+        }
+        gives[h] = Give {
+            push: std.num.max(0, std.num.min(give.push, MOST_GIVE << 12))
+            x: std.num.min(give.x, MOST_GIVE)
+            z: std.num.min(give.z, MOST_GIVE)
+            push_x: within(give.push_x, MOST_GIVE << 6)
+            push_z: within(give.push_z, MOST_GIVE << 6)
+        }
+        for e in from..to {
+            b.struts[e].soft.with_one = part_of(MOST_GIVE / b.struts[e].soft.one, sum_x)
+            b.struts[e].soft.with_two = part_of(MOST_GIVE / b.struts[e].soft.two, sum_z)
+        }
+    }
+    for k in b.ways..b.struts.len() {
+        let s = b.struts[k]
+        let own = s.inverse.wide()
+        let push = (own.push * own.push) >> 16
+        let turn = (own.x * own.x + own.z * own.z) >> 4
+        let both: i64 = 0
+        for side in [(s.a, s.ax.to_i64() << 10, s.az.to_i64() << 10), (s.b, s.bx.to_i64() << 10, s.bz.to_i64() << 10)] {
+            let (node, x, z) = side
+            if node == NONE {
+                continue
+            }
+            let n = gives[node]
+            push += n.push + times_square(n.x, z) + times_square(n.z, x) + 2 * (times_part(n.push_x, z) - times_part(n.push_z, x))
+            if s.bends_x {
+                turn += n.x
+                both += n.push_x + times_part(n.x, z)
+            } else {
+                turn += n.z
+                both += n.push_z - times_part(n.z, x)
+            }
+        }
+        turn = std.num.max(1, turn)
+        let lever = within(quotient(-both, turn).times(1 << 16), 1 << 22)
+        let left = std.num.max(1, std.num.max(push >> 8, push + times_part(both, lever)))
+        b.struts[k].soft = Soft { one: left, two: turn, with_one: lever }
+    }
+}
+
+@inline
+priv fn Load.wide(e: Load) -> Effort {
+    Effort { push: e.push.to_i64(), x: e.x.to_i64(), z: e.z.to_i64() }
+}
+
+@inline
+priv fn Effort.shifted(e: Effort, by: i64) -> Effort {
+    Effort { push: e.push >> by, x: e.x >> by, z: e.z >> by }
+}
+
+/// Products of loads whose squares fit.
+@inline
+priv fn Effort.times(e: Effort, f: Effort) -> i64 {
+    e.push.wrapping_mul(f.push).wrapping_add(e.x.wrapping_mul(f.x)).wrapping_add(e.z.wrapping_mul(f.z))
+}
+
+/// What has to go round to make up for the loads, if every joint and every ring were alone. Returns the bits
+/// of the largest change.
+///
+/// From the ground outwards this adds up how the sum of the squares changes with every force and moment. It
+/// only gives the direction of a step, so it may wrap around in structures that no material could carry.
+priv fn Balance.find_change(b: Balance, mut work: Vec<Work>, mut nodes: Vec<Effort>) -> i64 {
+    let size: i64 = 0
+    let h = b.begin.len() - 1
+    let to = b.begin[h].to_u64()
+    while h > 0 {
+        h -= 1
+        let from = b.begin[h].to_u64()
+        let several = to > from + 1
+        let push: i64 = 0
+        let x: i64 = 0
+        let z: i64 = 0
+        let mean = Round {}
+        for e in from..to {
+            let s = b.struts[e]
+            let own = s.inverse.wide()
+            let load = work[e].now.wide()
+            let turn_x = load.x.wrapping_mul(own.x)
+            let turn_z = load.z.wrapping_mul(own.z)
+            let down = load.push.wrapping_mul(own.push)
+            if s.b != NONE {
+                let next = nodes[s.b]
+                turn_x = turn_x.wrapping_add(next.x)
+                turn_z = turn_z.wrapping_add(next.z)
+                down = down.wrapping_add(next.push).wrapping_add(s.bz.to_i64().wrapping_mul(next.x)).wrapping_sub(s.bx.to_i64().wrapping_mul(next.z))
+            }
+            push = push.wrapping_add(part_wrapping(down, s.part.to_i64()))
+            x = x.wrapping_add(part_wrapping(turn_x, s.part_x.to_i64()))
+            z = z.wrapping_add(part_wrapping(turn_z, s.part_z.to_i64()))
+            if several {
+                let soft = s.soft
+                work[e].change = Round { one: turn_x, two: turn_z }
+                mean.one = mean.one.wrapping_add(part_wrapping(turn_x, soft.with_one))
+                mean.two = mean.two.wrapping_add(part_wrapping(turn_z, soft.with_two))
+            }
+        }
+        // The force acts at the node, the ways are beside it.
+        let (far_x, far_z) = b.far[h]
+        push = push.wrapping_add(part_wrapping(z, far_x)).wrapping_sub(part_wrapping(x, far_z))
+        nodes[h] = Effort { push, x, z }
+        if several {
+            // What goes round adds up to nothing.
+            let sum = Round {}
+            for e in from..to - 1 {
+                let soft = b.struts[e].soft
+                let one = change_for(work[e].change.one.wrapping_sub(mean.one), soft.one, 28)
+                let two = change_for(work[e].change.two.wrapping_sub(mean.two), soft.two, 28)
+                work[e].change = Round { one, two }
+                sum.one += one
+                sum.two += two
+                size = size | one.abs() | two.abs()
+            }
+            work[to - 1].change = Round { one: -sum.one, two: -sum.two }
+            size = size | sum.one.abs() | sum.two.abs()
+        }
+        to = from
+    }
+    for k in b.ways..b.struts.len() {
+        let s = b.struts[k]
+        let own = s.inverse.wide()
+        let load = work[k].now.wide()
+        let down = load.push.wrapping_mul(own.push)
+        // One of the two is 0.
+        let turn = load.x.wrapping_mul(own.x).wrapping_add(load.z.wrapping_mul(own.z))
+        if s.a != NONE {
+            let n = nodes[s.a]
+            down = down.wrapping_add(n.push).wrapping_add(s.az.to_i64().wrapping_mul(n.x)).wrapping_sub(s.ax.to_i64().wrapping_mul(n.z))
+            turn = turn.wrapping_add(if s.bends_x { n.x } else { n.z })
+        }
+        if s.b != NONE {
+            let n = nodes[s.b]
+            down = down.wrapping_sub(n.push).wrapping_sub(s.bz.to_i64().wrapping_mul(n.x)).wrapping_add(s.bx.to_i64().wrapping_mul(n.z))
+            turn = turn.wrapping_sub(if s.bends_x { n.x } else { n.z })
+        }
+        let soft = s.soft
+        let one = change_for(down.wrapping_add(levered(turn, soft.with_one)), soft.one, 16)
+        let two = change_for(turn, soft.two, 28) + levered(one, soft.with_one)
+        work[k].change = Round { one, two }
+        size = size | one.abs() | two.abs()
+    }
+    bits_of(size)
+}
+
+/// What the changes, shifted down, do to every joint. `nodes` is all zeros before and after. Returns the bits
+/// of the largest effort.
+priv fn Balance.flow(b: Balance, by: i64, mut work: Vec<Work>, mut nodes: Vec<Effort>) -> i64 {
+    let size: i64 = 0
+    for k in b.ways..b.struts.len() {
+        let s = b.struts[k]
+        let c = work[k].change
+        let push = c.one >> by
+        let m = c.two >> by
+        let x = if s.bends_x { m } else { 0 }
+        let z = m - x
+        work[k].effort = Effort { push, x, z }
+        if s.a != NONE {
+            let n = nodes[s.a]
+            nodes[s.a] = Effort { push: n.push + push, x: n.x + x + s.az.to_i64() * push, z: n.z + z - s.ax.to_i64() * push }
+        }
+        if s.b != NONE {
+            let n = nodes[s.b]
+            nodes[s.b] = Effort { push: n.push - push, x: n.x - x - s.bz.to_i64() * push, z: n.z - z + s.bx.to_i64() * push }
+        }
+    }
+    let from: u64 = 0
+    for h in 0u64..b.begin.len() - 1 {
+        let to = b.begin[h + 1].to_u64()
+        let n = nodes[h]
+        nodes[h] = Effort {}
+        let (far_x, far_z) = b.far[h]
+        n.x -= part_wrapping(n.push, far_z)
+        n.z += part_wrapping(n.push, far_x)
+        for e in from..to {
+            let s = b.struts[e]
+            let c = work[e].change
+            let push = part_wrapping(n.push, s.part.to_i64())
+            let x = part_wrapping(n.x, s.part_x.to_i64()) + (c.one >> by)
+            let z = part_wrapping(n.z, s.part_z.to_i64()) + (c.two >> by)
+            work[e].effort = Effort { push, x, z }
+            size = size | push.abs() | x.abs() | z.abs()
+            if s.b != NONE {
+                let m = nodes[s.b]
+                nodes[s.b] = Effort { push: m.push + push, x: m.x + x + s.bz.to_i64() * push, z: m.z + z - s.bx.to_i64() * push }
+            }
+        }
+        from = to
+    }
+    std.num.max(CHANGE_BITS, bits_of(size))
+}
+
+/// Divides the efforts of a direction by their limits. Returns the bits of the largest result, and k: the
+/// results are `2^k` times those of `load_of`.
+priv fn Balance.divide(b: Balance, bits: i64, mut work: Vec<Work>) -> (i64, i64) {
+    let down = std.num.max(0, bits - 40)
+    let size: i64 = 0
+    let k: u64 = 0
+    for w in mut work {
+        let own = b.struts[k].inverse.wide()
+        let e = w.effort
+        let push = (e.push >> down).wrapping_mul(own.push)
+        let x = (e.x >> down).wrapping_mul(own.x)
+        let z = (e.z >> down).wrapping_mul(own.z)
+        w.effort = Effort { push, x, z }
+        size = size | push.abs() | x.abs() | z.abs()
+        k += 1
+    }
+    (bits_of(size), b.scale - WHOLE_BITS - down)
+}
+
+/// Changes what goes round until the sum of the squares of the loads, given in 65536ths of their limits, is
+/// small. Returns the changes.
+fn Balance.descend(b: Balance, loads: Vec<Load>) -> Vec<Round> {
+    let work: Vec<Work> = std.Vec.with_capacity(loads.len())
+    for now in loads {
+        work.push(Work { now })
+    }
+    let slopes: Vec<Effort> = std.Vec.filled(b.begin.len(), Effort {})
+    let flows = slopes.clone()
+    // The last direction has loads that are 2^last_scale times the real ones, and their squares add up to
+    // last_square. The others are bits of the largest change and loads.
+    let last_scale: i64 = 0
+    let last_square: i64 = 0
+    let last_bits: i64 = 0
+    let last_load_bits: i64 = 0
+    let now_bits = bits_of(MOST_LOAD)
+    let steps = std.num.max(LEAST_STEPS, std.num.min(MOST_STEPS, STEP_WORK / std.num.max(1u64, loads.len())))
+    for _step in 0u64..steps {
+        let found = b.find_change(mut work, mut slopes)
+        if found < LEAST_BITS {
+            break
+        }
+        let by = std.num.max(0, found - CHANGE_BITS)
+        let bits = b.flow(by, mut work, mut flows)
+        let (size, scale) = b.divide(bits, mut work)
+        let more = std.num.max(0, size - LOAD_BITS)
+        scale -= more
+        // How the new direction, the last one and the loads of the structure lie to each other.
+        let down = std.num.max(0, now_bits - LOAD_BITS)
+        let square: i64 = 0
+        let both: i64 = 0
+        let along: i64 = 0
+        let along_last: i64 = 0
+        for w in work {
+            let e = w.effort.shifted(more)
+            let f = w.last_load.wide()
+            let g = w.now.wide().shifted(down)
+            square = square.wrapping_add(e.times(e))
+            both = both.wrapping_add(e.times(f))
+            along = along.wrapping_add(e.times(g))
+            along_last = along_last.wrapping_add(f.times(g))
+        }
+        // Some of the last direction goes with the new one, so that this step doesn't undo the last one.
+        let back = if last_square > 0 { quotient(-both, last_square) } else { Quotient { q: 0, e: 0 } }
+        square += back.of(both)
+        along += back.of(along_last)
+        if square <= 0 || along >= 0 {
+            break
+        }
+        let far = quotient(-along, square)
+        far.e -= down
+        let back_change = Quotient { q: back.q, e: back.e - last_scale + scale }
+        // Shifts so that the sums of both fit.
+        let less = std.num.max(0, last_bits + back_change.bits() - CHANGE_BITS)
+        let less_load = std.num.max(0, last_load_bits + back.bits() - LOAD_BITS)
+        let of_last = back_change.factor(less, CHANGE_BITS + 1)
+        let of_last_load = back.factor(less_load, LOAD_BITS + 1)
+        let far_change = Quotient { q: far.q, e: far.e - scale }.factor(-less, CHANGE_BITS + 1)
+        let far_load = far.factor(-less_load, LOAD_BITS + 1)
+        by += less
+        more += less_load
+        last_square = 0
+        last_bits = 0
+        last_load_bits = 0
+        now_bits = 0
+        for w in mut work {
+            let one = (w.change.one >> by).wrapping_add(of_last.times(w.last.one))
+            let two = (w.change.two >> by).wrapping_add(of_last.times(w.last.two))
+            last_bits = last_bits | one.abs() | two.abs()
+            w.last = Round { one, two }
+            w.total.one += within(far_change.times(one), 1 << 50)
+            w.total.two += within(far_change.times(two), 1 << 50)
+            let e = w.effort.shifted(more)
+            let f = w.last_load.wide()
+            let push = e.push.wrapping_add(of_last_load.times(f.push))
+            let x = e.x.wrapping_add(of_last_load.times(f.x))
+            let z = e.z.wrapping_add(of_last_load.times(f.z))
+            last_load_bits = last_load_bits | push.abs() | x.abs() | z.abs()
+            last_square = last_square.wrapping_add(push.wrapping_mul(push)).wrapping_add(x.wrapping_mul(x)).wrapping_add(z.wrapping_mul(z))
+            w.last_load = Load { push: push.to_i32(), x: x.to_i32(), z: z.to_i32() }
+            let g = w.now.wide()
+            let to_push = within(g.push.wrapping_add(far_load.times(push)), MOST_LOAD)
+            let to_x = within(g.x.wrapping_add(far_load.times(x)), MOST_LOAD)
+            let to_z = within(g.z.wrapping_add(far_load.times(z)), MOST_LOAD)
+            now_bits = now_bits | to_push.abs() | to_x.abs() | to_z.abs()
+            w.now = Load { push: to_push.to_i32(), x: to_x.to_i32(), z: to_z.to_i32() }
+        }
+        last_bits = bits_of(last_bits)
+        last_load_bits = bits_of(last_load_bits)
+        now_bits = bits_of(now_bits)
+        last_scale = scale + less - less_load
+    }
+    b.tame(work)
+}
+
+/// What has gone round, shifted down until the sums can't make the solver overflow. Only a structure that is
+/// far from standing needs that. A part of a change keeps the balance as well as all of it.
+priv fn Balance.tame(b: Balance, work: Vec<Work>) -> Vec<Round> {
+    let push: i64 = 0
+    let turn: i64 = 0
+    let k: u64 = 0
+    for w in work {
+        if k < b.ways { turn += w.total.one.abs() >> 20 } else { push += w.total.one.abs() >> 20 }
+        turn += w.total.two.abs() >> 20
+        k += 1
+    }
+    let by = std.num.max(0, std.num.max(bits_of(push) + 20 - 44, bits_of(turn) + 20 - 56))
+    let out: Vec<Round> = std.Vec.with_capacity(work.len())
+    for w in work {
+        out.push(Round { one: w.total.one >> by, two: w.total.two >> by })
+    }
+    out
+}

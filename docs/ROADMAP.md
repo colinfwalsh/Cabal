@@ -29,7 +29,7 @@ An item is done when its checks pass in CI, its methods are described in `engine
 
 | | Outcome | Basis |
 | --- | --- | --- |
-| 2.1 | **A renderer that measures itself:** time per pass, picture difference, a slow path tracer as the truth | [rendering](research/rendering.md), step 1 |
+| 2.1 | **A renderer that measures itself:** time per pass, picture difference, a slow path tracer as the truth. Done for the software renderer; the new GPU driver has to join the same tables | [rendering](research/rendering.md), step 1 |
 | 2.2 | **A new GPU driver** on Metal 4 with a render graph, and the test of how fast rays cross the voxel grid | [rendering](research/rendering.md), steps 2 and 3 |
 | 2.3 | **Player.** `cabal play GAME.json` opens a window with keyboard, mouse and gamepad | [gpu-renderer](specs/gpu-renderer.md#the-player) |
 | 2.4 | **Physics on several cores.** 10,000 awake bodies in 4 ms on 8 threads, with the same bits as on one | [core](research/core-performance.md), steps 4 and 5 |
