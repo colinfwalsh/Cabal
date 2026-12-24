@@ -90,6 +90,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - A game that was saved after an entity had been removed forgot, when loaded, to report that its touches had ended.
 - A moving building kept its old weight when the density of its material changed.
 - If a moving building was cut, or its material became denser or lighter, before its first tick, the result depended on whether somebody had called `engine.status` in between. A replay of such a session could differ from the original.
+- Rough pieces of voxels that were stuck in each other took up to 190 ms per tick. A search for contacts looks at no more than 16,384 pairs of voxel blocks now (`physics_voxel_block_pairs_per_search`).
 - Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
 - `procedural_materials: false` did nothing in the software renderer. It now draws materials in their average colour, and `capture_preview_draft`, which asks for it, takes less than half the time in a picture full of materials.
