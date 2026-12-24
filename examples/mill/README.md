@@ -11,7 +11,7 @@ python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json 
 
 The mill holds 980,808 voxels of 10 cm and weighs 1,497 t. It carries itself with a reserve of 140 %: the joint with the most load, a timber beam, carries 41.5 % of what it could.
 
-What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 35 of 36 tries it lay still after 14 to 33 seconds, half of them within 27, and in one it still trembled after 50. The same tick always gives the same collapse.
+What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 64 tries it lay still after 14 to 49 seconds, half of them within 23. The same tick always gives the same collapse.
 
 - `west`: the tower tilts, sinks into the building and tears it apart, and half of the mill ends as a heap of brick, timber and iron on the yard, with a clock face in it. On one side three or four storeys of wall often stay up.
 - `east`: for some seconds the mill looks almost whole from outside. Then the tower falls through the floors and takes most of a wall with it. The other walls have come off the ground floor too, but as large pieces that stand on one another like blocks without mortar.

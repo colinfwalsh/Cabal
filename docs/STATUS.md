@@ -287,7 +287,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
-- Rubble can take long to come to rest. A wall that rocks on a narrow foot gains a little energy with each swing, and a jammed heap can tremble for more than a minute. When a collapse rests depends on the tick in which it began: 14 to 33 s in 35 of 36 runs of [the mill](../examples/mill/README.md).
+- Rubble can take long to come to rest: some walls fall late, and slabs that lie across each other seesaw slowly. When a collapse rests depends on the tick in which it began: after 14 to 49 s in 64 runs of [the mill](../examples/mill/README.md), half of them within 23.
 - What a loose piece carries never breaks it, however long it sticks out. Only blows do.
 - An explosion has no bang of its own. What it breaks is heard, and a rule adds the bang with `play_sound`, as in [the powder house](../examples/powder_house/README.md).
 - `audio.listen` doesn't hear a `voxel.explode` that a call makes between two ticks. One that a rule makes is heard.
