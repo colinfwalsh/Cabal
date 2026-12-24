@@ -38,37 +38,9 @@ pub const PATH_NUMBERS: u64 = 12
 pub struct PathScene {
     projection: Projection
     camera: CameraFrame
-    items: Vec<DrawItem>
-    to_local: Vec<Affine3>
-    casts_shadow: Vec<bool>
-    /// Boxes of the items.
-    tree: Bvh
-    lamps: Vec<PreparedLight>
-    /// Lamps without a limit to their range come first; the tree holds the others.
-    endless_lamps: u64
-    lamp_tree: Bvh
-    surfaces: SurfaceCache
-    looks: Vec<VoxelSurface>
-    mirrors: MirrorTable
-    ambient: RgbColor
+    rays: RayScene
     background: SoftBackground
     options: PathOptions
-}
-
-/// Surface that a ray met.
-@derive(Copy)
-priv struct PathSurface {
-    /// Item to leave out for rays that start here, because a convex shape cannot meet itself.
-    skip: u64
-    /// Just above the surface.
-    origin: Vec3r
-    normal: Vec3r
-    face: Vec3r
-    base: RgbColor
-    metallic: f64
-    roughness: f64
-    emissive: RgbColor
-    ao: f64
 }
 
 /// A traced picture with a measure of its noise.
@@ -98,47 +70,11 @@ pub fn PathScene.new(
         }
     }
     let drawing = SoftDrawing.place(scene, library, width, height, SoftRenderOptions {})?
-    let placed = std.mem.replace(mut drawing.frame.items, [])
-    let casts = Vec.filled(placed.len(), false)
-    for c in drawing.frame.casters { casts[c.item] = true }
-
-    let items: Vec<DrawItem> = []
-    let to_local: Vec<Affine3> = []
-    let casts_shadow: Vec<bool> = []
-    let boxes: Vec<Aabb> = []
-    for i in 0..placed.len() {
-        // A flattened item has no inside to change into, and nothing of it can be seen.
-        let .Some(inverse) = affine_inverse(placed[i].to_world) else { continue }
-        boxes.push(item_bounds(placed[i], library))
-        items.push(placed[i].clone())
-        to_local.push(inverse)
-        casts_shadow.push(casts[i])
-    }
-
-    let lamps: Vec<PreparedLight> = []
-    for l in drawing.frame.lights { if !(l.range < std.f64.INFINITY) || l.kind == SoftLightKind.Directional { lamps.push(l.clone()) } }
-    let endless_lamps = lamps.len()
-    let reach: Vec<Aabb> = []
-    for l in drawing.frame.lights {
-        if !(l.range < std.f64.INFINITY) || l.kind == SoftLightKind.Directional { continue }
-        let r = Vec3r.new(l.range, l.range, l.range)
-        reach.push(aabb_grow(aabb_grow(aabb_empty(), l.position.sub(r)), l.position.add(r)))
-        lamps.push(l.clone())
-    }
+    make_ready(mut drawing.frame.rays, library, drawing.frame.casters, drawing.frame.lights)
     PathScene {
         projection: drawing.frame.projection
         camera: drawing.frame.camera.clone()
-        items
-        to_local
-        casts_shadow
-        tree: build_bvh(boxes)
-        lamps
-        endless_lamps
-        lamp_tree: build_bvh(reach)
-        surfaces: std.mem.replace(mut drawing.frame.surfaces, new_surface_cache(true))
-        looks: std.mem.replace(mut drawing.frame.looks, [])
-        mirrors: build_mirror_table()
-        ambient: scene.ambient
+        rays: std.mem.replace(mut drawing.frame.rays, new_ray_scene([], new_surface_cache(true), [], RgbColor {}))
         background: scene.background
         options
     }
@@ -213,21 +149,21 @@ priv fn spread_pair(pixel: u64, sample: u64, lobe: u64) -> (f64, f64) {
 priv fn trace_pixel(p: PathScene, library: MeshLibrary, pixel: u64, mut out: Vec<f64>, mut scratch: PathScratch) {
     let dir = pixel_direction(p.camera, p.projection, pixel % p.projection.width, pixel / p.projection.width)
     let origin = Vec3r {}
-    let hit = nearest_hit(p, library, origin, dir, p.projection.near, p.projection.far, NO_ITEM, true, mut scratch)
+    let hit = nearest_hit(p.rays, library, origin, dir, p.projection.near, p.projection.far, NO_ITEM, true, mut scratch)
     let black = RgbColor {}
     if hit.item == NO_ITEM {
         let c = match p.background {
-            .Sky => sky_color(dir.normalize(), p.ambient)
+            .Sky => sky_color(dir.normalize(), p.rays.ambient)
             .Solid { color } => color
         }
         for part in [c, black, black, c] { push_light(mut out, part) }
         return
     }
     let footprint = hit.t * p.projection.tan_y / p.projection.half_h
-    let s = path_surface(p, library, hit, origin, dir, footprint)
-    let lobes = path_lobes(p.mirrors, s.normal, dir.normalize().scale(-1.0), s.base, s.metallic, s.roughness, p.options.mirrors)
+    let s = path_surface(p.rays, library, hit, origin, dir, footprint)
+    let lobes = path_lobes(p.rays.mirrors, s.normal, dir.normalize().scale(-1.0), s.base, s.metallic, s.roughness, p.options.mirrors)
     // The camera always looks through the pixel's centre, so direct light needs no chance at all.
-    let direct = add_color(s.emissive, light_from_all_lamps(p, library, s, lobes, mut scratch))
+    let direct = add_color(s.emissive, light_from_all_lamps(p.rays, library, s, lobes, mut scratch))
 
     let samples = p.options.samples.to_u64()
     let scattered = [black, black]
@@ -237,7 +173,7 @@ priv fn trace_pixel(p: PathScene, library: MeshLibrary, pixel: u64, mut out: Vec
             let half = sample & 1u64
             if luminance(lobes.scatter_total) > 0.0 {
                 let (u1, u2) = spread_pair(pixel, sample, 8u64)
-                let (d, weight) = scatter_direction(p.mirrors, lobes, u1, u2)
+                let (d, weight) = scatter_direction(p.rays.mirrors, lobes, u1, u2)
                 let c = follow_path(p, library, s, d, scale_color(weight, s.ao), pixel, sample, 0u64, 1.0, 0.1, mut scratch)
                 scattered[half] = add_color(scattered[half], c)
             }
@@ -263,159 +199,13 @@ priv fn push_light(mut out: Vec<f64>, c: RgbColor) {
     out.push(c.b)
 }
 
-/// How far above a surface the rays start that leave it, so that they don't meet it again.
-priv fn path_lift(position: Vec3r) -> f64 {
-    1.0e-7 * std.f64.max(1.0, position.x.abs() + position.y.abs() + position.z.abs())
-}
-
-/// Position, normals and material where a ray met a surface.
-priv fn path_surface(
-    p: PathScene,
-    library: MeshLibrary,
-    hit: PathHit,
-    origin: Vec3r,
-    dir: Vec3r,
-    footprint: f64,
-) -> PathSurface {
-    let item: view DrawItem = p.items[hit.item]
-    if item.volume != NO_VOLUME { return voxel_path_surface(p, hit, origin, dir, footprint) }
-    let mesh: view SoftMesh = library.meshes[item.mesh]
-    let is_mesh = mesh.shape == ShadowShape.Triangles
-    let position = origin.add(dir.scale(hit.t))
-    let local = affine_point(p.to_local[hit.item], position)
-    let local_n = Vec3r {}
-    let face = Vec3r {}
-    let submesh: u64 = 0
-    if is_mesh {
-        let k = hit.triangle * 3u64
-        let v0 = mesh.indices[k].to_u64()
-        let v1 = mesh.indices[k + 1u64].to_u64()
-        let v2 = mesh.indices[k + 2u64].to_u64()
-        let b0 = 1.0 - hit.b1 - hit.b2
-        local_n = blend3(vec3_at(mesh.normals, v0), vec3_at(mesh.normals, v1), vec3_at(mesh.normals, v2), b0, hit.b1, hit.b2)
-        let p0 = vec3_at(mesh.positions, v0)
-        let flat = vec3_at(mesh.positions, v1).sub(p0).cross(vec3_at(mesh.positions, v2).sub(p0))
-        face = affine_vector(item.normal_to_world, flat).normalize()
-        submesh = submesh_of(mesh, hit.triangle)
-    } else {
-        local_n = shape_normal(mesh.shape, item.shaft, local)
-        face = affine_vector(item.normal_to_world, local_n).normalize()
-    }
-    let world_n = affine_vector(item.normal_to_world, local_n)
-    let normal = if world_n.length_sq() > 1.0e-60 { world_n.normalize() } else { face }
-    if face.dot(dir) > 0.0 {
-        face = face.scale(-1.0)
-        normal = normal.scale(-1.0)
-    }
-    // Where a smoothed normal turns away from the viewer, the true one takes its place.
-    if normal.dot(dir) > -1.0e-4 * dir.length() { normal = face }
-
-    let sub: view SoftSubmesh = mesh.submeshes[submesh]
-    let m = mesh_material(sub)
-    if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
-        m = textured_material(p.surfaces, item, mesh, m, local, local_n, footprint)
-    }
-    PathSurface {
-        skip: if is_mesh { NO_ITEM } else { hit.item }
-        origin: position.add(face.scale(path_lift(position)))
-        normal
-        face
-        base: tint_color(m.color, item.tint)
-        metallic: item.metallic ?? m.metallic
-        roughness: item.roughness ?? m.roughness
-        emissive: add_color(sub.emissive, item.emissive)
-        ao: m.ao
-    }
-}
-
-/// Light that one lamp sends to the eye by way of a surface, if nothing stands between.
-@derive(Copy)
-priv struct LampLight {
-    color: RgbColor
-    /// Unit direction toward the lamp and the distance to it.
-    dir: Vec3r
-    distance: f64
-}
-
-/// Light of `lamp` by way of `s`, without looking for shadows. Black when the lamp cannot reach it.
-priv fn lamp_light(p: PathScene, lamp: PreparedLight, s: PathSurface, lobes: PathLobes) -> LampLight {
-    let dir = lamp.axis
-    let distance = std.f64.INFINITY
-    let power = 1.0
-    let nothing = LampLight { color: RgbColor {}, dir, distance: 0.0 }
-    if lamp.kind != SoftLightKind.Directional {
-        let d = lamp.position.sub(s.origin)
-        distance = d.length()
-        if distance >= lamp.range || !(distance > 1.0e-9) { return nothing }
-        dir = d.scale(1.0 / distance)
-        power = (1.0 - distance / lamp.range) / (1.0 + 0.15 * distance * distance)
-        if lamp.kind == SoftLightKind.Spot {
-            let c = -dir.dot(lamp.axis)
-            if c <= lamp.cos_outer { return nothing }
-            if c < lamp.cos_inner { power *= (c - lamp.cos_outer) / (lamp.cos_inner - lamp.cos_outer) }
-        }
-    }
-    let nl = s.normal.dot(dir)
-    if !(nl > 0.0) || !(s.face.dot(dir) > 0.0) { return nothing }
-    LampLight { color: scale_color(tint_color(lobes_toward(p.mirrors, lobes, dir, nl), lamp.color), nl * power), dir, distance }
-}
-
-/// Fills `scratch.lamps` with every lamp whose range includes `point`.
-priv fn gather_lamps(p: PathScene, point: Vec3r, mut scratch: PathScratch) {
-    scratch.lamps.truncate(0)
-    for i in 0..p.endless_lamps { scratch.lamps.push(i.to_u32()) }
-    if p.lamp_tree.nodes.len() == 0u64 { return }
-    scratch.items[0] = 0u32
-    let depth: u64 = 1
-    while depth > 0u64 {
-        depth -= 1u64
-        let n = p.lamp_tree.nodes[scratch.items[depth].to_u64()]
-        let outside = point.x < n.min_x || point.x > n.max_x || point.y < n.min_y || point.y > n.max_y
-            || point.z < n.min_z || point.z > n.max_z
-        if outside { continue }
-        let first = n.first.to_u64()
-        if n.count == 0u32 {
-            scratch.items[depth] = n.first + 1u32
-            scratch.items[depth + 1u64] = n.first
-            depth += 2u64
-            continue
-        }
-        for k in first..first + n.count.to_u64() {
-            scratch.lamps.push(p.lamp_tree.order[k] + p.endless_lamps.to_u32())
-        }
-    }
-}
-
-priv fn is_lamp_hidden(
-    p: PathScene,
-    library: MeshLibrary,
-    lamp: u64,
-    s: PathSurface,
-    l: LampLight,
-    mut scratch: PathScratch,
-) -> bool {
-    p.lamps[lamp].cast_shadows && is_blocked(p, library, s.origin, l.dir, l.distance, s.skip, mut scratch)
-}
-
-priv fn light_from_all_lamps(p: PathScene, library: MeshLibrary, s: PathSurface, lobes: PathLobes, mut scratch: PathScratch) -> RgbColor {
-    let sum = RgbColor {}
-    gather_lamps(p, s.origin, mut scratch)
-    for k in 0..scratch.lamps.len() {
-        let lamp = scratch.lamps[k].to_u64()
-        let l = lamp_light(p, p.lamps[lamp], s, lobes)
-        if !(luminance(l.color) > 0.0) || is_lamp_hidden(p, library, lamp, s, l, mut scratch) { continue }
-        sum = add_color(sum, l.color)
-    }
-    sum
-}
-
 /// Up to this many lamps in reach are all asked at every bounce; of more, chance picks one.
 priv const LAMPS_ASKED: u64 = 3
 
 /// Like `light_from_all_lamps`, but where many lamps reach the surface, `u` picks one of them, the
 /// brighter ones more often, and it stands for all. Right on average.
 priv fn light_from_some_lamp(
-    p: PathScene,
+    p: RayScene,
     library: MeshLibrary,
     s: PathSurface,
     lobes: PathLobes,
@@ -478,20 +268,20 @@ priv fn follow_path(
     for bounce in 1..p.options.max_bounces.to_u64() + 1u64 {
         // A smoothed normal can send light into the surface, where it ends.
         if !(luminance(weight) > 0.0) || !(s.face.dot(dir) > 0.0) { return sum }
-        let hit = nearest_hit(p, library, s.origin, dir, 0.0, std.f64.INFINITY, s.skip, false, mut scratch)
+        let hit = nearest_hit(p.rays, library, s.origin, dir, 0.0, std.f64.INFINITY, s.skip, false, mut scratch)
         if hit.item == NO_ITEM {
-            return add_color(sum, scale_color(tint_color(weight, p.ambient), surroundings(dir.y, 0.0)))
+            return add_color(sum, scale_color(tint_color(weight, p.rays.ambient), surroundings(dir.y, 0.0)))
         }
-        if hit.from_behind && !is_two_sided(p, library, hit) { return sum }
+        if hit.from_behind && !is_two_sided(p.rays, library, hit) { return sum }
         width += hit.t * widening
-        s = path_surface(p, library, hit, s.origin, dir, width)
+        s = path_surface(p.rays, library, hit, s.origin, dir, width)
         sum = add_color(sum, tint_color(weight, s.emissive))
         let rough = std.f64.max(s.roughness, least_roughness)
-        let lobes = path_lobes(p.mirrors, s.normal, dir.scale(-1.0), s.base, s.metallic, rough, p.options.mirrors)
+        let lobes = path_lobes(p.rays.mirrors, s.normal, dir.scale(-1.0), s.base, s.metallic, rough, p.options.mirrors)
         let scatter = luminance(lobes.scatter_total)
         let mirror = luminance(lobes.mirror_total)
         if !(scatter + mirror > 0.0) { return sum }
-        let lamps = light_from_some_lamp(p, library, s, lobes, path_random(pixel, sample, bounce, lane), mut scratch)
+        let lamps = light_from_some_lamp(p.rays, library, s, lobes, path_random(pixel, sample, bounce, lane), mut scratch)
         sum = add_color(sum, tint_color(weight, lamps))
         if bounce == p.options.max_bounces.to_u64() { return sum }
 
@@ -506,7 +296,7 @@ priv fn follow_path(
             step = scale_color(w, 1.0 / mirror_share)
             least_roughness = lobes.roughness
         } else {
-            let (d, w) = scatter_direction(p.mirrors, lobes, u1, u2)
+            let (d, w) = scatter_direction(p.rays.mirrors, lobes, u1, u2)
             dir = d
             step = scale_color(w, 1.0 / (1.0 - mirror_share))
             least_roughness = 1.0
@@ -521,10 +311,4 @@ priv fn follow_path(
         }
     }
     sum
-}
-
-priv fn is_two_sided(p: PathScene, library: MeshLibrary, hit: PathHit) -> bool {
-    if p.items[hit.item].volume != NO_VOLUME { return false }
-    let mesh: view SoftMesh = library.meshes[p.items[hit.item].mesh]
-    mesh.submeshes[submesh_of(mesh, hit.triangle)].double_sided
 }
