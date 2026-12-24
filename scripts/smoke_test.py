@@ -18,6 +18,7 @@ import unittest
 BINARY = ""
 EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "orb_run")
 RUIN = os.path.join(os.path.dirname(EXAMPLE), "powder_house")
+MILL = os.path.join(os.path.dirname(EXAMPLE), "mill")
 MCP_VERSION = "2026-07-28"
 META = {"io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}
 FLOOR = {"name": "Floor", "position": {"x": 0, "y": -0.5, "z": 0},
@@ -55,7 +56,7 @@ class Commands(unittest.TestCase):
         self.assertIn("nam", done.stdout + done.stderr)
 
     def test_the_examples_pass_their_tests(self):
-        for folder in (EXAMPLE, RUIN):
+        for folder in (EXAMPLE, RUIN, MILL):
             done = cabal("test", "--project", folder)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 

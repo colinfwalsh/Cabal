@@ -18,7 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose pieces become entities; undo, saving, recordings. Screenshots show them | collision, bodies for fragments and pieces, a drawing on the GPU |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose pieces become entities; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them | collision, bodies for fragments and pieces, a drawing on the GPU |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -27,9 +27,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 878 unit and property tests | every package |
+| 905 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 338 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
+| `check_determinism.py` | 374 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -60,10 +60,13 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 1.0 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | 0.3 ms, 1.1 ms at worst ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
 \* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine` and the one above them `cabal_voxel_bench falling`, best and median of 5 runs, on a machine busy with other work.
+
+\*\* `cabal_voxel_bench game examples/mill/mill.game.json west`, without states stored for a rewind, on the same busy machine.
 
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The renderer doesn't fit play at all, and isn't meant to.
 

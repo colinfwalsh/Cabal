@@ -16,7 +16,9 @@ import random
 import subprocess
 import sys
 
-GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "determinism", "golden.json")
+HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+GOLDEN = os.path.join(HOME, "tests", "determinism", "golden.json")
+MILL = os.path.join(HOME, "examples", "mill")
 NS = 1_000_000_000
 
 
@@ -238,7 +240,24 @@ def collapse_session():
         ("sim.rewind", {"tick": 20}),
         ("sim.step", {"ticks": 40}),
         ("engine.status", {}),
-    ] + picture_session()
+    ] + mill_session() + picture_session()
+
+
+def mill_session():
+    """The example of the mill: blown up, rewound, blown up the same way, then on the other side. At last the
+    reinforced mill, which stands."""
+    def game(name):
+        with open(os.path.join(MILL, name)) as file:
+            return ("scene.load", {"scene": json.load(file)})
+
+    mill = {"entity_id": 1}
+    attack = [("sim.step", {"ticks": 100}), ("sim.step", {"ticks": 200}), ("sim.step", {"ticks": 200}),
+              ("voxel.describe", mill), ("engine.status", {})]
+    west, east = ([("sim.set_input", {"name": side, "value": 1})] + attack for side in ("west", "east"))
+    back = [("sim.rewind", {"tick": 30}), ("engine.status", {})]
+    return [game("mill.game.json"), ("voxel.check", mill), ("sim.keep_states", {"every": 30}), ("sim.step", {"ticks": 30}),
+            ("engine.status", {})] + west + back + west + back + east + [
+        game("mill_reinforced.game.json"), ("voxel.check", mill)] + west + [("voxel.check", mill)]
 
 
 def picture_session():
