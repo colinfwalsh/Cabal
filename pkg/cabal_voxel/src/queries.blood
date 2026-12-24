@@ -1,0 +1,420 @@
+namespace cabal_voxel
+
+/// One voxel with all that is known about it.
+@derive(Copy, Eq, Show)
+pub struct VoxelState {
+    /// `AIR` or the number of a material.
+    pub material: u8
+    /// 0 to 127. Damage lowers the hardness by damage/256.
+    pub damage: u8
+    pub fixed: bool
+}
+
+/// What is at a voxel. Outside of the volume there is air.
+pub fn voxel_at(w: VoxelWorld, volume: u32, at: VoxelOffset) -> VoxelState fails { VoxelError } {
+    let node = volume_node(w, volume)?
+    state_of(w, node, V3 { x: at.x.to_i64(), y: at.y.to_i64(), z: at.z.to_i64() })
+}
+
+priv fn state_of(w: VoxelWorld, node: u64, p: V3) -> VoxelState {
+    let brick = w.brick_near(node, p)
+    if brick < STORED {
+        return VoxelState { material: brick.to_u8(), damage: 0, fixed: false }
+    }
+    let k = ((p.y & 7) + 8 * (p.z & 7)).to_u64()
+    let shift = ((p.x & 7) * 8).to_u64()
+    let e = w.store.brick_extra[brick - STORED]
+    let marks = if e == 0 { 0u64 } else { (w.store.extras[e - 1][k] >> shift) & 255 }
+    VoxelState {
+        material: ((w.store.rows[brick - STORED][k] >> shift) & 255).to_u8()
+        damage: (marks & MAX_DAMAGE).to_u8()
+        fixed: marks & FIXED_BIT != 0
+    }
+}
+
+/// The voxel that holds a point, in metres.
+pub fn voxel_of_point(w: VoxelWorld, volume: u32, p: Point) -> VoxelOffset fails { VoxelError } {
+    let steps = point_steps("point", p, volume_spec(w, volume)?.voxel_mm)?
+    VoxelOffset { x: (steps.x >> 10).to_i32(), y: (steps.y >> 10).to_i32(), z: (steps.z >> 10).to_i32() }
+}
+
+/// Material at a point in metres. Outside of the volume there is air.
+pub fn material_at(w: VoxelWorld, volume: u32, p: Point) -> u8 fails { VoxelError } {
+    voxel_at(w, volume, voxel_of_point(w, volume, p)?)?.material
+}
+
+/// The filled voxels in a box, from `lo` up to but not including `hi`. Bricks without any are left out.
+/// The others come in the order z, y, x.
+pub fn filled_in_box(w: VoxelWorld, volume: u32, lo: VoxelOffset, hi: VoxelOffset) -> Vec<BrickMask> fails { VoxelError } {
+    let node = volume_node(w, volume)?
+    let spec = w.store.volumes[node].spec
+    let from = V3 { x: std.num.max(lo.x.to_i64(), 0), y: std.num.max(lo.y.to_i64(), 0), z: std.num.max(lo.z.to_i64(), 0) }
+    let to = V3 {
+        x: std.num.min(hi.x.to_i64(), spec.chunks_x.to_i64() * 32)
+        y: std.num.min(hi.y.to_i64(), spec.chunks_y.to_i64() * 32)
+        z: std.num.min(hi.z.to_i64(), spec.chunks_z.to_i64() * 32)
+    }
+    let out: Vec<BrickMask> = []
+    if to.x <= from.x || to.y <= from.y || to.z <= from.z {
+        return out
+    }
+    let end = V3 { x: (to.x + 7) >> 3, y: (to.y + 7) >> 3, z: (to.z + 7) >> 3 }
+    let count = ((end.x - (from.x >> 3)) * (end.y - (from.y >> 3)) * (end.z - (from.z >> 3))).to_u64()
+    if count > MAX_VOXEL_QUERY_BRICKS {
+        fail VoxelError.BadQuery { detail: "the box touches $count bricks of 8 x 8 x 8 voxels; use up to ${MAX_VOXEL_QUERY_BRICKS}, or ask for several smaller boxes" }
+    }
+    for z in (from.z >> 3)..end.z {
+        for y in (from.y >> 3)..end.y {
+            for x in (from.x >> 3)..end.x {
+                let brick = w.brick_near(node, V3 { x: x * 8, y: y * 8, z: z * 8 })
+                if brick == 0 {
+                    continue
+                }
+                let columns = bits_between(from.x - x * 8, to.x - x * 8)
+                let rows = bits_between(from.y - y * 8, to.y - y * 8)
+                let layers = bits_between(from.z - z * 8, to.z - z * 8)
+                // Bit x + 8 y is set if x is in the columns and y in the rows.
+                let window = columns.wrapping_mul(EVERY_BYTE) & spread_bits(rows)
+                let mask = w.store.solid_of(brick)
+                let any: u64 = 0
+                for k in 0u64..8 {
+                    mask[k] = if (layers >> k) & 1 == 1 { mask[k] & window } else { 0 }
+                    any = any | mask[k]
+                }
+                if any != 0 {
+                    out.push(BrickMask { brick: Voxel { x: x.to_u32(), y: y.to_u32(), z: z.to_u32() }, mask })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bits `lo` up to but not including `hi` of a byte. Both may lie outside.
+priv fn bits_between(lo: i64, hi: i64) -> u64 {
+    let a = std.num.max(lo, 0).to_u64()
+    let b = std.num.min(hi, 8).to_u64()
+    if a >= b { 0 } else { ((1u64 << b) - 1) & ~((1u64 << a) - 1) }
+}
+
+/// Number of voxels of each material in a volume, without air.
+pub fn count_materials(w: VoxelWorld, volume: u32) -> Vec<MaterialCount> fails { VoxelError } {
+    let node = volume_node(w, volume)?
+    let counts: [u64; 256] = [0u64; 256]
+    for place in 0u64..w.store.volumes[node].places() {
+        let chunk = w.store.chunk_at(node, place)
+        if chunk < STORED {
+            counts[chunk] += CHUNK_VOXELS * CHUNK_VOXELS * CHUNK_VOXELS
+            continue
+        }
+        for i in 0u64..64 {
+            let brick = w.store.brick_of(chunk, i)
+            if brick < STORED {
+                counts[brick] += 512
+                continue
+            }
+            for k in 0u64..64 {
+                let row = w.store.rows[brick - STORED][k]
+                if row != 0 {
+                    for x in 0u64..8 {
+                        counts[(row >> (x * 8)) & 255] += 1
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<MaterialCount> = []
+    for m in 1u64..256 {
+        if counts[m] > 0 {
+            out.push(MaterialCount { material: m.to_u8(), voxels: counts[m] })
+        }
+    }
+    out
+}
+
+// Rays
+
+/// The first filled voxel on a ray.
+@derive(Copy, Eq)
+pub struct RayHit {
+    pub voxel: Voxel
+    pub material: u8
+    /// The side that the ray came through. Missing if it starts inside of the voxel.
+    pub side: Option<Side>
+    /// Metres from the origin.
+    pub distance: f64
+}
+
+/// A ray in whole numbers: the origin in steps of 1/1024 voxel, the direction with 2^30 for its longest
+/// side. A point on it is origin + direction · t, and t is always the time of crossing a plane between
+/// voxels, so a fraction with |direction| of that axis below the line. Comparing two of them needs one
+/// multiplication each, below 2^58. Nothing is rounded on the way, so skipping a chunk of air leads to
+/// the same voxel as walking through it.
+struct Ray {
+    origin: [i64; 3]
+    direction: [i64; 3]
+    /// Present voxel.
+    at: [i64; 3]
+}
+
+priv const RAY_SCALE: f64 = 1_073_741_824.0
+
+/// The first filled voxel from `origin` in a direction, up to `max_distance` metres away. The origin may
+/// lie outside of the volume. A ray that runs through an edge passes the sides in the order x, y, z.
+pub fn cast_ray(w: VoxelWorld, volume: u32, origin: Point, direction: Point, max_distance: f64) -> Option<RayHit> fails { VoxelError } {
+    let node = volume_node(w, volume)?
+    let spec = w.store.volumes[node].spec
+    let start = point_steps("origin", origin, spec.voxel_mm)?
+    let longest = std.num.max(direction.x.abs(), std.num.max(direction.y.abs(), direction.z.abs()))
+    if longest == 0.0 || !direction.x.is_finite() || !direction.y.is_finite() || !direction.z.is_finite() {
+        fail VoxelError.BadQuery { detail: "direction is (${direction.x}, ${direction.y}, ${direction.z}); use finite numbers that aren't all 0" }
+    }
+    if !(max_distance >= 0.0) {
+        fail VoxelError.BadQuery { detail: "max_distance is $max_distance; use 0 or more metres" }
+    }
+    let ray = Ray {
+        origin: [start.x, start.y, start.z]
+        direction: [scaled(direction.x, longest), scaled(direction.y, longest), scaled(direction.z, longest)]
+        at: [start.x >> 10, start.y >> 10, start.z >> 10]
+    }
+    let sides: [i64; 3] = [spec.chunks_x.to_i64() * 32, spec.chunks_y.to_i64() * 32, spec.chunks_z.to_i64() * 32]
+    let metre = voxel_metres(spec.voxel_mm) / UNIT.to_f64() * ray.length()
+    let axis: u64 = 3
+    let distance: f64 = 0.0
+    if !ray.inside(sides) {
+        let (entry, steps) = ray.entry(sides)
+        if entry == 3 {
+            return .None
+        }
+        ray.cross(entry, steps)
+        axis = entry
+        distance = steps.to_f64() / ray.direction[entry].abs().to_f64() * metre
+    }
+    while distance <= max_distance && ray.inside(sides) {
+        let p = V3 { x: ray.at[0], y: ray.at[1], z: ray.at[2] }
+        let chunk = source_chunk(w, node, p)
+        let brick = w.brick_near(node, p)
+        let shift: i64 = 0
+        if chunk == 0 {
+            shift = 5
+        } else if brick == 0 {
+            shift = 3
+        } else {
+            let material = state_of(w, node, p).material
+            if material != AIR {
+                return .Some(RayHit {
+                    voxel: Voxel { x: p.x.to_u32(), y: p.y.to_u32(), z: p.z.to_u32() }
+                    material
+                    side: if axis == 3 { .None } else { .Some(ray.came_through(axis)) }
+                    distance
+                })
+            }
+        }
+        let (next, steps) = ray.way_out(shift)
+        ray.cross(next, steps)
+        axis = next
+        distance = steps.to_f64() / ray.direction[next].abs().to_f64() * metre
+    }
+    .None
+}
+
+priv fn voxel_metres(voxel_mm: u32) -> f64 {
+    voxel_mm.to_f64() / 1000.0
+}
+
+priv fn scaled(v: f64, longest: f64) -> i64 {
+    std.f64.floor(v / longest * RAY_SCALE + 0.5).to_i64()
+}
+
+priv fn Ray.length(r: Ray) -> f64 {
+    let x = r.direction[0].to_f64()
+    let y = r.direction[1].to_f64()
+    let z = r.direction[2].to_f64()
+    std.f64.sqrt(x * x + y * y + z * z)
+}
+
+priv fn Ray.inside(r: Ray, sides: [i64; 3]) -> bool {
+    r.at[0] >= 0 && r.at[1] >= 0 && r.at[2] >= 0 && r.at[0] < sides[0] && r.at[1] < sides[1] && r.at[2] < sides[2]
+}
+
+priv fn Ray.came_through(r: Ray, axis: u64) -> Side {
+    let forward = r.direction[axis] > 0
+    if axis == 0 {
+        if forward { .MinusX } else { .PlusX }
+    } else if axis == 1 {
+        if forward { .Down } else { .Up }
+    } else {
+        if forward { .MinusZ } else { .PlusZ }
+    }
+}
+
+/// Is a / |direction[i]| less than b / |direction[k]|?
+@inline
+priv fn Ray.sooner(r: Ray, a: i64, i: u64, b: i64, k: u64) -> bool {
+    a * r.direction[k].abs() < b * r.direction[i].abs()
+}
+
+/// The last of the planes that a ray from outside has to cross to get in, and the steps to it along that
+/// axis. The axis is 3 if it never gets in.
+priv fn Ray.entry(r: Ray, sides: [i64; 3]) -> (u64, i64) {
+    let axis: u64 = 3
+    let steps: i64 = 0
+    for i in 0u64..3 {
+        let here: i64 = -1
+        if r.at[i] < 0 {
+            if r.direction[i] <= 0 {
+                return (3, 0)
+            }
+            here = -r.origin[i]
+        } else if r.at[i] >= sides[i] {
+            if r.direction[i] >= 0 {
+                return (3, 0)
+            }
+            here = r.origin[i] - sides[i] * UNIT
+        }
+        if here >= 0 && (axis == 3 || !r.sooner(here, i, steps, axis)) {
+            axis = i
+            steps = here
+        }
+    }
+    (axis, steps)
+}
+
+/// The first plane on the way out of the cube of 2^shift voxels that the ray is in.
+priv fn Ray.way_out(r: Ray, shift: i64) -> (u64, i64) {
+    let axis: u64 = 3
+    let steps: i64 = 0
+    for i in 0u64..3 {
+        if r.direction[i] == 0 {
+            continue
+        }
+        let low = ((r.at[i] >> shift) << shift) * UNIT
+        let here = if r.direction[i] > 0 { low + (UNIT << shift) - r.origin[i] } else { r.origin[i] - low }
+        if axis == 3 || r.sooner(here, i, steps, axis) {
+            axis = i
+            steps = here
+        }
+    }
+    (axis, steps)
+}
+
+/// Goes to the voxel behind a plane that is `steps` away along `axis`.
+priv fn Ray.cross(mut r: Ray, axis: u64, steps: i64) {
+    let over = r.direction[axis].abs()
+    for i in 0u64..3 {
+        let d = r.direction[i]
+        if i == axis {
+            let plane = if d > 0 { r.origin[i] + steps } else { r.origin[i] - steps }
+            r.at[i] = if d > 0 { plane >> 10 } else { (plane >> 10) - 1 }
+        } else if d != 0 {
+            // Where the ray is on this axis when it crosses the plane, times `over`.
+            let where_times = r.origin[i] * over + d * steps
+            let unit = UNIT * over
+            let voxel = where_times.div_floor(unit)
+            if where_times == voxel * unit {
+                // Exactly between two voxels. It has crossed over if this axis comes first in the order.
+                let crossed = i < axis
+                if d > 0 && !crossed || d < 0 && crossed {
+                    voxel -= 1
+                }
+            }
+            // The ray never goes back. At its very beginning it may lie on a plane that it leaves.
+            r.at[i] = if d > 0 { std.num.max(r.at[i], voxel) } else { std.num.min(r.at[i], voxel) }
+        }
+    }
+}
+
+// Text
+
+/// Direction across a slice.
+@derive(Copy, Eq)
+pub enum SliceAxis {
+    X
+    Y
+    Z
+}
+
+/// A window on one layer of voxels. Seen along y, x goes to the right and z goes down the page. Seen
+/// along z, x goes to the right and y up; along x, z goes to the right and y up.
+@derive(Copy, Eq)
+pub struct Slice {
+    pub axis: SliceAxis
+    /// Number of the layer along the axis.
+    pub layer: u32
+    /// Lowest voxel to the right, and lowest voxel along the other direction.
+    pub from_across: u32 = 0
+    pub from_along: u32 = 0
+    pub width: u32
+    pub height: u32
+}
+
+priv const SLICE_LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+/// Draws one layer with a letter for each voxel, and says what the letters mean. Air is a dot. Materials
+/// get their letters by number; the 63rd and those after it share a `#`.
+pub fn slice_text(w: VoxelWorld, volume: u32, slice: Slice) -> str fails { VoxelError } {
+    let node = volume_node(w, volume)?
+    let spec = w.store.volumes[node].spec
+    let x = spec.chunks_x.to_u64() * 32
+    let y = spec.chunks_y.to_u64() * 32
+    let z = spec.chunks_z.to_u64() * 32
+    let (layers, across, along) = match slice.axis {
+        .X => (x, z, y),
+        .Y => (y, x, z),
+        .Z => (z, x, y),
+    }
+    if slice.layer >= layers {
+        fail VoxelError.BadQuery { detail: "layer is ${slice.layer}; volume $volume has 0 to ${layers - 1} along this axis" }
+    }
+    let sides: [(str, str, u32, u32, u64); 2] = [
+        ("width", "from_across", slice.width, slice.from_across, across)
+        ("height", "from_along", slice.height, slice.from_along, along)
+    ]
+    for (name, from_name, size, from, all) in sides {
+        if from >= all {
+            fail VoxelError.BadQuery { detail: "$from_name is $from; volume $volume has 0 to ${all - 1} in this direction" }
+        }
+        if size == 0 || size > MAX_VOXEL_SLICE_SIDE {
+            fail VoxelError.BadQuery { detail: "$name is $size; use 1 to ${MAX_VOXEL_SLICE_SIDE}" }
+        }
+    }
+    let width = std.num.min(slice.width.to_u64(), across - slice.from_across.to_u64())
+    let height = std.num.min(slice.height.to_u64(), along - slice.from_along.to_u64())
+    let used: [bool; 256] = [false; 256]
+    let out: str = ""
+    for line in 0u64..height {
+        // y goes up, so its highest line comes first.
+        let b = slice.from_along.to_u64() + (if slice.axis == .Y { line } else { height - 1 - line })
+        for column in 0u64..width {
+            let a = slice.from_across.to_u64() + column
+            let layer = slice.layer.to_i64()
+            let p = match slice.axis {
+                .X => V3 { x: layer, y: b.to_i64(), z: a.to_i64() },
+                .Y => V3 { x: a.to_i64(), y: layer, z: b.to_i64() },
+                .Z => V3 { x: a.to_i64(), y: b.to_i64(), z: layer },
+            }
+            let material = state_of(w, node, p).material
+            used[material] = true
+            out.push(slice_letter(material))
+        }
+        out.push("\n")
+    }
+    let list = w.store.tables[w.now.table].list
+    for m in 1u64..256 {
+        if used[m] {
+            out.push("${slice_letter(m.to_u8())} = ${list[m - 1].name} ($m)\n")
+        }
+    }
+    out
+}
+
+priv fn slice_letter(material: u8) -> str {
+    let m = material.to_u64()
+    if m == 0 {
+        return "."
+    }
+    if m > SLICE_LETTERS.len() {
+        return "#"
+    }
+    SLICE_LETTERS[m - 1..m]
+}

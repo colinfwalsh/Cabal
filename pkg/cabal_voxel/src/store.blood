@@ -1,0 +1,493 @@
+namespace cabal_voxel
+
+// Pools of bricks, chunks and pages. An entry counts who refers to it and is reused when nobody does:
+//
+//     version -> volume -> page (64 chunk numbers) -> chunk (64 brick numbers) -> brick
+//
+// An edit replaces the entries on the path to what it changes. An entry that only the present uses is
+// changed in place, except a brick: a stored brick never changes, so whoever has its number can rely on it.
+
+/// Numbers below this mean "all of this material". Entry `i` of a pool has the number `i + STORED`.
+const STORED: u32 = 256
+/// Chunks in a page: 64 that follow each other in the order x, y, z.
+const PAGE_CHUNKS: u64 = 64
+/// Times a byte: a word with that byte everywhere.
+const EVERY_BYTE: u64 = 0x0101010101010101
+/// In the extra plane: this voxel holds what is connected to it. The other seven bits are damage.
+const FIXED_BIT: u64 = 0x80
+const MAX_DAMAGE: u64 = 127
+
+struct ChunkNode {
+    refs: u32
+    /// Different for any two chunks that ever differed. Not part of the state.
+    stamp: u64
+    bricks: [u32; 64]
+    content: Hash128
+    join: ChunkJoin = ChunkJoin {}
+}
+
+struct PageNode {
+    refs: u32
+    chunks: [u32; 64]
+}
+
+struct VolumeNode {
+    refs: u32
+    id: u32
+    spec: VolumeSpec
+    /// 0 for a page of air, or the entry in `Store.pages` plus 1.
+    pages: Vec<u32>
+    /// Sum over the chunks.
+    content: Hash128
+}
+
+struct MaterialTable {
+    refs: u32
+    list: Vec<Material>
+}
+
+struct Store {
+    /// Voxels: `rows[y + 8 z]` holds eight of them, x from the lowest byte up.
+    rows: Vec<[u64; 64]> = []
+    /// One bit per filled voxel: `solid[z]`, bit `x + 8 y`.
+    solid: Vec<[u64; 8]> = []
+    brick_hash: Vec<Hash128> = []
+    brick_refs: Vec<u32> = []
+    /// 0, or the entry in `extras` plus 1. Air never has anything there, and a plane of zeros isn't kept.
+    brick_extra: Vec<u32> = []
+    /// Number of connected parts, or 0 when nobody has asked yet.
+    brick_parts: Vec<u32> = []
+    free_bricks: Vec<u32> = []
+    /// One byte per voxel, laid out like `rows`: `FIXED_BIT` and damage.
+    extras: Vec<[u64; 64]> = []
+    free_extras: Vec<u32> = []
+    chunks: Vec<ChunkNode> = []
+    free_chunks: Vec<u32> = []
+    pages: Vec<PageNode> = []
+    free_pages: Vec<u32> = []
+    volumes: Vec<VolumeNode> = []
+    free_volumes: Vec<u32> = []
+    tables: Vec<MaterialTable> = []
+    free_tables: Vec<u32> = []
+    next_stamp: u64 = 256
+}
+
+/// How much is in storage.
+@derive(Copy, Eq, Show)
+pub struct StoreStats {
+    /// In use, by the present or by a mark.
+    pub bricks: u64
+    /// Bricks with damaged or fixed voxels, which take twice the space.
+    pub bricks_with_extra: u64
+    pub chunks: u64
+    pub pages: u64
+    pub volumes: u64
+    /// Allocated, in use or not.
+    pub brick_slots: u64
+    pub chunk_slots: u64
+    pub page_slots: u64
+}
+
+pub fn store_stats(w: VoxelWorld) -> StoreStats {
+    let s = w.store
+    StoreStats {
+        bricks: s.rows.len() - s.free_bricks.len()
+        bricks_with_extra: s.extras.len() - s.free_extras.len()
+        chunks: s.chunks.len() - s.free_chunks.len()
+        pages: s.pages.len() - s.free_pages.len()
+        volumes: s.volumes.len() - s.free_volumes.len()
+        brick_slots: s.rows.len()
+        chunk_slots: s.chunks.len()
+        page_slots: s.pages.len()
+    }
+}
+
+/// Number of chunk places in the volume.
+fn VolumeNode.places(v: VolumeNode) -> u64 {
+    v.spec.chunks_x.to_u64() * v.spec.chunks_y.to_u64() * v.spec.chunks_z.to_u64()
+}
+
+fn VolumeNode.place(v: VolumeNode, cx: u64, cy: u64, cz: u64) -> u64 {
+    cx + v.spec.chunks_x.to_u64() * (cy + v.spec.chunks_y.to_u64() * cz)
+}
+
+// Bits and bytes
+
+/// One bit per filled voxel of a brick.
+fn solid_bits(rows: [u64; 64]) -> [u64; 8] {
+    let out: [u64; 8] = [0u64; 8]
+    for z in 0u64..8 {
+        let layer: u64 = 0
+        for y in 0u64..8 {
+            layer = layer | (filled_bits(rows[z * 8 + y]) << (y * 8))
+        }
+        out[z] = layer
+    }
+    out
+}
+
+/// Bit x is set when byte x isn't 0.
+@inline
+fn filled_bits(row: u64) -> u64 {
+    let high = ((row & 0x7f7f7f7f7f7f7f7f).wrapping_add(0x7f7f7f7f7f7f7f7f) | row) & 0x8080808080808080
+    (high >> 7).wrapping_mul(0x0102040810204080) >> 56
+}
+
+/// Byte x is 255 when bit x is set, and 0 otherwise.
+@inline
+fn spread_bits(bits: u64) -> u64 {
+    let picked = bits.wrapping_mul(EVERY_BYTE) & 0x8040201008040201
+    let high = ((picked & 0x7f7f7f7f7f7f7f7f).wrapping_add(0x7f7f7f7f7f7f7f7f) | picked) & 0x8080808080808080
+    (high >> 7).wrapping_mul(255)
+}
+
+/// Bits of a brick's layer `z` that belong to row `y`.
+@inline
+fn row_bits(mask: [u64; 8], row: u64) -> u64 {
+    (mask[row >> 3] >> ((row & 7) * 8)) & 255
+}
+
+// Reading
+
+/// Number of the chunk at a place of a volume.
+@inline
+fn Store.chunk_at(s: Store, volume: u64, place: u64) -> u32 {
+    let page = s.volumes[volume].pages[place / PAGE_CHUNKS]
+    if page == 0 { 0 } else { s.pages[page - 1].chunks[place % PAGE_CHUNKS] }
+}
+
+/// Number of brick `i` of a chunk.
+@inline
+fn Store.brick_of(s: Store, chunk: u32, i: u64) -> u32 {
+    if chunk < STORED { chunk } else { s.chunks[chunk - STORED].bricks[i] }
+}
+
+/// Copies the voxels of a brick, uniform or stored.
+fn Store.read_brick(s: Store, brick: u32, mut rows: [u64; 64], mut extra: [u64; 64]) {
+    if brick < STORED {
+        let word = brick.to_u64() * EVERY_BYTE
+        for k in 0u64..64 {
+            rows[k] = word
+            extra[k] = 0
+        }
+        return
+    }
+    let i = brick - STORED
+    rows = s.rows[i]
+    let e = s.brick_extra[i]
+    if e == 0 {
+        for k in 0u64..64 {
+            extra[k] = 0
+        }
+    } else {
+        extra = s.extras[e - 1]
+    }
+}
+
+/// One bit per filled voxel of a brick, uniform or stored.
+fn Store.solid_of(s: Store, brick: u32) -> [u64; 8] {
+    if brick >= STORED {
+        return s.solid[brick - STORED]
+    }
+    [if brick == 0 { 0u64 } else { std.u64.MAX }; 8]
+}
+
+// Counting references
+
+fn Store.keep_brick(mut s: Store, brick: u32) {
+    if brick >= STORED {
+        s.brick_refs[brick - STORED] += 1
+    }
+}
+
+fn Store.drop_brick(mut s: Store, brick: u32) {
+    if brick < STORED {
+        return
+    }
+    let i = brick - STORED
+    s.brick_refs[i] -= 1
+    if s.brick_refs[i] > 0 {
+        return
+    }
+    let e = s.brick_extra[i]
+    if e != 0 {
+        s.free_extras.push(e - 1)
+        s.brick_extra[i] = 0
+    }
+    s.brick_parts[i] = 0
+    s.free_bricks.push(i)
+}
+
+fn Store.keep_chunk(mut s: Store, chunk: u32) {
+    if chunk >= STORED {
+        s.chunks[chunk - STORED].refs += 1
+    }
+}
+
+fn Store.drop_chunk(mut s: Store, chunk: u32) {
+    if chunk < STORED {
+        return
+    }
+    let i = chunk - STORED
+    s.chunks[i].refs -= 1
+    if s.chunks[i].refs > 0 {
+        return
+    }
+    for k in 0u64..64 {
+        let brick = s.chunks[i].bricks[k]
+        s.drop_brick(brick)
+    }
+    s.chunks[i].join = ChunkJoin {}
+    s.free_chunks.push(i)
+}
+
+/// `page` is the entry plus 1, as in `VolumeNode.pages`.
+priv fn Store.drop_page(mut s: Store, page: u32) {
+    if page == 0 {
+        return
+    }
+    let i = page - 1
+    s.pages[i].refs -= 1
+    if s.pages[i].refs > 0 {
+        return
+    }
+    for k in 0u64..PAGE_CHUNKS {
+        let chunk = s.pages[i].chunks[k]
+        s.drop_chunk(chunk)
+    }
+    s.free_pages.push(i)
+}
+
+fn Store.drop_volume(mut s: Store, volume: u32) {
+    s.volumes[volume].refs -= 1
+    if s.volumes[volume].refs > 0 {
+        return
+    }
+    let pages = std.mem.replace(mut s.volumes[volume].pages, [])
+    for page in pages {
+        s.drop_page(page)
+    }
+    s.free_volumes.push(volume)
+}
+
+fn Store.drop_table(mut s: Store, table: u32) {
+    s.tables[table].refs -= 1
+    if s.tables[table].refs == 0 {
+        s.tables[table].list = []
+        s.free_tables.push(table)
+    }
+}
+
+// Adding
+
+fn Store.add_volume_node(mut s: Store, move node: VolumeNode) -> u32 {
+    if s.free_volumes.try_pop() is .Some(i) {
+        s.volumes[i] = node
+        return i
+    }
+    s.volumes.push(move node)
+    (s.volumes.len() - 1).to_u32()
+}
+
+fn Store.add_table(mut s: Store, move list: Vec<Material>) -> u32 {
+    let table = MaterialTable { refs: 1, list }
+    if s.free_tables.try_pop() is .Some(i) {
+        s.tables[i] = table
+        return i
+    }
+    s.tables.push(move table)
+    (s.tables.len() - 1).to_u32()
+}
+
+/// Stores a brick, unless all its voxels are the same and nothing is marked. The caller owns the reference.
+fn VoxelWorld.add_brick(mut w: VoxelWorld, rows: [u64; 64], extra: [u64; 64], has_extra: bool) -> u32 {
+    let word = (rows[0] & 255).wrapping_mul(EVERY_BYTE)
+    let different: u64 = 0
+    for k in 0u64..64 {
+        different = different | (rows[k] ^ word)
+    }
+    let marked: u64 = 0
+    if has_extra {
+        for k in 0u64..64 {
+            marked = marked | extra[k]
+        }
+    }
+    if different == 0 && marked == 0 {
+        return (rows[0] & 255).to_u32()
+    }
+    let e: u32 = 0
+    let hash = if marked == 0 {
+        hash_brick(rows)
+    } else {
+        e = w.store.add_extra(extra) + 1
+        hash_brick_extra(rows, extra)
+    }
+    w.store.keep_new_brick(rows, hash, e)
+}
+
+/// `extra` is 0 or the entry in `extras` plus 1.
+priv fn Store.keep_new_brick(mut s: Store, rows: [u64; 64], hash: Hash128, extra: u32) -> u32 {
+    if s.free_bricks.try_pop() is .Some(i) {
+        s.rows[i] = rows
+        s.solid[i] = solid_bits(rows)
+        s.brick_hash[i] = hash
+        s.brick_refs[i] = 1
+        s.brick_extra[i] = extra
+        return i + STORED
+    }
+    s.rows.push(rows)
+    s.solid.push(solid_bits(rows))
+    s.brick_hash.push(hash)
+    s.brick_refs.push(1)
+    s.brick_extra.push(extra)
+    s.brick_parts.push(0)
+    (s.rows.len() - 1).to_u32() + STORED
+}
+
+priv fn Store.add_extra(mut s: Store, extra: [u64; 64]) -> u32 {
+    if s.free_extras.try_pop() is .Some(i) {
+        s.extras[i] = extra
+        return i
+    }
+    s.extras.push(extra)
+    (s.extras.len() - 1).to_u32()
+}
+
+priv fn Store.add_chunk(mut s: Store, move node: ChunkNode) -> u32 {
+    if s.free_chunks.try_pop() is .Some(i) {
+        s.chunks[i] = node
+        return i + STORED
+    }
+    s.chunks.push(move node)
+    (s.chunks.len() - 1).to_u32() + STORED
+}
+
+// Changing
+
+/// Refuses an edit that may not find room, before it writes anything.
+fn VoxelWorld.check_room(w: VoxelWorld, bricks: u64, chunks: u64) fails { VoxelError } {
+    let free_bricks = MAX_VOXEL_BRICKS - w.store.rows.len() + w.store.free_bricks.len()
+    if bricks > free_bricks {
+        fail VoxelError.StoreFull { what: "bricks", needed: bricks, free: free_bricks }
+    }
+    let free_chunks = MAX_VOXEL_STORED_CHUNKS - w.store.chunks.len() + w.store.free_chunks.len()
+    if chunks > free_chunks {
+        fail VoxelError.StoreFull { what: "chunks", needed: chunks, free: free_chunks }
+    }
+    // Each chunk may lie in a page of its own.
+    let free_pages = MAX_VOXEL_STORED_PAGES - w.store.pages.len() + w.store.free_pages.len()
+    if chunks > free_pages {
+        fail VoxelError.StoreFull { what: "pages", needed: chunks, free: free_pages }
+    }
+}
+
+/// Makes sure that nothing but the present uses the volume at `slot`, and returns its number.
+priv fn VoxelWorld.own_volume(mut w: VoxelWorld, slot: u64) -> u32 {
+    let node = w.now.volumes[slot]
+    if w.store.volumes[node].refs == 1 {
+        return node
+    }
+    let old = w.store.volumes[node]
+    let copy = VolumeNode { refs: 1, id: old.id, spec: old.spec, pages: old.pages.clone(), content: old.content }
+    for page in copy.pages {
+        if page != 0 {
+            w.store.pages[page - 1].refs += 1
+        }
+    }
+    w.store.volumes[node].refs -= 1
+    let fresh = w.store.add_volume_node(move copy)
+    w.now.volumes[slot] = fresh
+    fresh
+}
+
+/// The same for one page of a volume that is already our own. Returns its entry.
+priv fn Store.own_page(mut s: Store, volume: u32, index: u64) -> u32 {
+    let page = s.volumes[volume].pages[index]
+    let copy = PageNode { refs: 1, chunks: [0u32; 64] }
+    if page != 0 {
+        if s.pages[page - 1].refs == 1 {
+            return page - 1
+        }
+        copy.chunks = s.pages[page - 1].chunks
+        for k in 0u64..PAGE_CHUNKS {
+            let chunk = copy.chunks[k]
+            s.keep_chunk(chunk)
+        }
+        s.pages[page - 1].refs -= 1
+    }
+    let i: u32 = 0
+    if s.free_pages.try_pop() is .Some(free) {
+        s.pages[free] = copy
+        i = free
+    } else {
+        s.pages.push(move copy)
+        i = (s.pages.len() - 1).to_u32()
+    }
+    s.volumes[volume].pages[index] = i + 1
+    i
+}
+
+/// Puts a chunk, whose reference the caller gives away, at a place of the volume at `slot`.
+fn VoxelWorld.put_chunk(mut w: VoxelWorld, slot: u64, place: u64, chunk: u32) {
+    let volume = w.own_volume(slot)
+    let page = w.store.own_page(volume, place / PAGE_CHUNKS)
+    let old = w.store.pages[page].chunks[place % PAGE_CHUNKS]
+    let change = w.chunk_hash(chunk).placed(place).minus(w.chunk_hash(old).placed(place))
+    w.store.volumes[volume].content = w.store.volumes[volume].content.plus(change)
+    w.store.pages[page].chunks[place % PAGE_CHUNKS] = chunk
+    w.store.drop_chunk(old)
+}
+
+/// Gives the chunk at a place new bricks: those whose bit is set in `changed`. The caller gives away the
+/// references to these bricks; the others in `bricks` must be the ones that are there now.
+fn VoxelWorld.put_bricks(mut w: VoxelWorld, slot: u64, place: u64, bricks: [u32; 64], changed: u64) {
+    if changed == 0 {
+        return
+    }
+    let first = bricks[0]
+    let same = first < STORED
+    for k in 1u64..64 {
+        same = same && bricks[k] == first
+    }
+    if same {
+        w.put_chunk(slot, place, first)
+        return
+    }
+    let old = w.store.chunk_at(w.now.volumes[slot].to_u64(), place)
+    let content = w.chunk_hash(old)
+    let rest = changed
+    while rest != 0 {
+        let k = rest.trailing_zeros()
+        rest = rest.clear_lowest()
+        content = content.plus(w.brick_hash(bricks[k]).placed(k)).minus(w.brick_hash(w.store.brick_of(old, k)).placed(k))
+    }
+    // The present alone uses the chunk only if it alone uses everything above it, too.
+    let volume = w.own_volume(slot)
+    let _page = w.store.own_page(volume, place / PAGE_CHUNKS)
+    let stamp = w.store.next_stamp
+    w.store.next_stamp += 1
+    if old >= STORED && w.store.chunks[old - STORED].refs == 1 {
+        let change = content.placed(place).minus(w.chunk_hash(old).placed(place))
+        w.store.volumes[volume].content = w.store.volumes[volume].content.plus(change)
+        rest = changed
+        while rest != 0 {
+            let k = rest.trailing_zeros()
+            rest = rest.clear_lowest()
+            let before = w.store.chunks[old - STORED].bricks[k]
+            w.store.chunks[old - STORED].bricks[k] = bricks[k]
+            w.store.drop_brick(before)
+        }
+        w.store.chunks[old - STORED].stamp = stamp
+        w.store.chunks[old - STORED].content = content
+        w.store.chunks[old - STORED].join = ChunkJoin {}
+        return
+    }
+    rest = ~changed
+    while rest != 0 {
+        let k = rest.trailing_zeros()
+        rest = rest.clear_lowest()
+        w.store.keep_brick(bricks[k])
+    }
+    let chunk = w.store.add_chunk(ChunkNode { refs: 1, stamp, bricks, content })
+    w.put_chunk(slot, place, chunk)
+}

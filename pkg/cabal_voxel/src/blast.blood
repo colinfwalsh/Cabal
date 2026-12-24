@@ -1,0 +1,306 @@
+namespace cabal_voxel
+
+// An explosion. At distance d from the centre of a blast of radius r and power p,
+//
+//     strength = p (1 - d²/r²) - shield
+//
+// The shield is what the material on the way has taken off: `BLAST_SHIELD_PER_METRE` times its hardness
+// for each metre. It is found with a line from the centre to every corner of the bricks in reach, and
+// interpolated between the eight corners of a brick. One value for a whole brick would give craters with
+// steps of 8 voxels. The price is that a shield begins up to a brick too early: a thin wall in the middle
+// of a brick takes a little off the blast on its own front.
+//
+// A voxel vanishes if the strength is greater than its hardness, which damage lowers by up to a half. One
+// that withstands more than half its hardness is damaged. Everything here is a whole number: the
+// comparisons are multiplied out, and no term gets larger than 2^62.
+
+/// A metre of material weakens a blast by this many times its hardness.
+pub const BLAST_SHIELD_PER_METRE: u64 = 4
+
+@derive(Copy, Eq)
+pub struct Blast {
+    /// Metres, in the frame of the volume.
+    pub center: Point
+    pub radius: f64
+    /// Strength at the centre. Compare it with the hardness of the materials.
+    pub power: u32
+}
+
+/// Breaks and damages what a blast reaches.
+pub fn explode(mut w: VoxelWorld, volume: u32, blast: Blast) -> EditReport fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    let node = w.now.volumes[slot].to_u64()
+    let mm = w.store.volumes[node].spec.voxel_mm
+    if blast.power == 0 || blast.power > MAX_VOXEL_POWER {
+        fail VoxelError.BadBlast { detail: "power is ${blast.power}; use 1 to ${MAX_VOXEL_POWER}, on the scale of the materials' hardness" }
+    }
+    let radius = radius_steps(blast.radius, mm)?
+    let max_radius = MAX_VOXEL_BLAST_RADIUS.to_i64() * UNIT
+    if radius > max_radius {
+        let metres = max_radius.to_f64() / steps_in_metre(mm)
+        fail VoxelError.BadBlast { detail: "radius is ${blast.radius}; use up to $metres m, which is ${MAX_VOXEL_BLAST_RADIUS} voxels of $mm mm" }
+    }
+    let solid = sphere_solid(point_steps("center", blast.center, mm)?, radius)
+    let plan = plan_edit(w, node, solid, false, false)?
+
+    let hardness: [i64; 256] = [0i64; 256]
+    let list = w.store.tables[w.now.table].list
+    for i in 0u64..list.len() {
+        hardness[i + 1] = list[i].hardness.to_i64()
+    }
+    let force = Force { center: solid.a, power: blast.power.to_i64(), rr: radius * radius, voxel_mm: mm.to_i64(), hardness }
+    let shields = Shields.around(solid)
+    let tally = Tally {}
+    // The lines must see the world as it was before the blast, so all shields come first.
+    for c in plan {
+        shields.find(w, node, force, c)
+    }
+    for c in plan {
+        blast_chunk(mut w, slot, c, force, shields, mut tally)
+    }
+    tally.report()
+}
+
+priv fn steps_in_metre(voxel_mm: u32) -> f64 {
+    1_024_000.0 / voxel_mm.to_f64()
+}
+
+/// A blast in steps.
+struct Force {
+    center: V3
+    power: i64
+    /// Radius squared.
+    rr: i64
+    voxel_mm: i64
+    /// By material.
+    hardness: [i64; 256]
+}
+
+/// What the lines to the corners of the bricks found.
+struct Shields {
+    /// Corner (0, 0, 0) of the table, in bricks, and its sides.
+    lo: V3
+    nx: i64
+    ny: i64
+    /// -1 where no line has gone yet.
+    at: Vec<i64>
+}
+
+fn Shields.around(s: Solid) -> Shields {
+    let lo = V3 { x: s.lo.x >> 13, y: s.lo.y >> 13, z: s.lo.z >> 13 }
+    // Bricks from lo to hi have one more corner than there are bricks.
+    let nx = (s.hi.x >> 13) - lo.x + 2
+    let ny = (s.hi.y >> 13) - lo.y + 2
+    let nz = (s.hi.z >> 13) - lo.z + 2
+    Shields { lo, nx, ny, at: std.Vec.filled((nx * ny * nz).to_u64(), -1i64) }
+}
+
+/// Place of a brick's corner in the table. `at` is the brick's lowest voxel.
+@inline
+fn Shields.slot(s: Shields, at: V3, corner: u64) -> u64 {
+    let x = (at.x >> 3) - s.lo.x + (corner & 1).to_i64()
+    let y = (at.y >> 3) - s.lo.y + ((corner >> 1) & 1).to_i64()
+    let z = (at.z >> 3) - s.lo.z + (corner >> 2).to_i64()
+    (x + s.nx * (y + s.ny * z)).to_u64()
+}
+
+fn Shields.find(mut s: Shields, w: VoxelWorld, node: u64, force: Force, c: PlannedChunk) {
+    let rest = c.touched
+    while rest != 0 {
+        let i = rest.trailing_zeros()
+        rest = rest.clear_lowest()
+        let at = brick_at(c.at, i)
+        for corner in 0u64..8 {
+            let slot = s.slot(at, corner)
+            if s.at[slot] < 0 {
+                let to = V3 {
+                    x: (at.x + (corner & 1).to_i64() * 8) * UNIT
+                    y: (at.y + ((corner >> 1) & 1).to_i64() * 8) * UNIT
+                    z: (at.z + (corner >> 2).to_i64() * 8) * UNIT
+                }
+                s.at[slot] = shield_on_line(w, node, force, to)
+            }
+        }
+    }
+}
+
+/// What the material between the centre and a point takes off the power, at most `MAX_VOXEL_POWER`.
+priv fn shield_on_line(w: VoxelWorld, node: u64, force: Force, to: V3) -> i64 {
+    let d = to.minus(force.center)
+    let longest = std.num.max(d.x.abs(), std.num.max(d.y.abs(), d.z.abs()))
+    if longest == 0 {
+        return 0
+    }
+    // At least one sample for each voxel along the longest side, each in the middle of its piece.
+    let n = (longest + UNIT - 1) >> 10
+    let sum: i64 = 0
+    let spec = w.store.volumes[node].spec
+    let side_x = spec.chunks_x.to_i64() * 32
+    let side_y = spec.chunks_y.to_i64() * 32
+    let side_z = spec.chunks_z.to_i64() * 32
+    let key: i64 = -1
+    let brick: u32 = 0
+    for i in 0i64..n {
+        let x = voxel_ahead(force.center.x + d.x * (2 * i + 1) / (2 * n), d.x)
+        let y = voxel_ahead(force.center.y + d.y * (2 * i + 1) / (2 * n), d.y)
+        let z = voxel_ahead(force.center.z + d.z * (2 * i + 1) / (2 * n), d.z)
+        if x < 0 || y < 0 || z < 0 || x >= side_x || y >= side_y || z >= side_z {
+            continue
+        }
+        let here = (x >> 3) | ((y >> 3) << 20) | ((z >> 3) << 40)
+        if here != key {
+            key = here
+            brick = w.brick_near(node, V3 { x, y, z })
+        }
+        if brick >= STORED {
+            let row = w.store.rows[brick - STORED][((y & 7) + 8 * (z & 7)).to_u64()]
+            sum += force.hardness[(row >> ((x & 7) * 8).to_u64()) & 255]
+        } else {
+            sum += force.hardness[brick]
+        }
+    }
+    let length = d.dot(d).to_u64().isqrt().to_i64()
+    let shield = BLAST_SHIELD_PER_METRE.to_i64() * sum * length * force.voxel_mm / (n * UNIT * 1000)
+    std.num.min(shield, MAX_VOXEL_POWER.to_i64())
+}
+
+/// The voxel a line is in. Exactly between two it is the one ahead, so that a blast in the middle of
+/// something symmetrical leaves something symmetrical.
+@inline
+priv fn voxel_ahead(step: i64, direction: i64) -> i64 {
+    if direction < 0 { (step - 1) >> 10 } else { step >> 10 }
+}
+
+priv fn blast_chunk(mut w: VoxelWorld, slot: u64, c: PlannedChunk, force: Force, shields: Shields, mut tally: Tally) {
+    let bricks = w.bricks_at(slot, c.place)
+    let changed: u64 = 0
+    let rest = c.touched
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    let corners: [i64; 8] = [0i64; 8]
+    while rest != 0 {
+        let i = rest.trailing_zeros()
+        rest = rest.clear_lowest()
+        let at = brick_at(c.at, i)
+        let weakest = std.i64.MAX
+        let strongest: i64 = 0
+        for corner in 0u64..8 {
+            let shield = shields.at[shields.slot(at, corner)]
+            corners[corner] = shield
+            weakest = std.num.min(weakest, shield)
+            strongest = std.num.max(strongest, shield)
+        }
+        let old = bricks[i]
+        let (nearest, farthest) = reach_of(force, at)
+        if force.power * nearest <= weakest * force.rr {
+            continue
+        }
+        if old < STORED {
+            let h = force.hardness[old]
+            if h < MAX_VOXEL_POWER.to_i64() && force.power * farthest > (strongest + h) * force.rr {
+                tally.changed_voxels += 512
+                tally.changed_bricks += 1
+                tally.removed[old] += 512
+                bricks[i] = 0
+                changed = changed | (1u64 << i)
+                continue
+            }
+        }
+        w.store.read_brick(old, mut rows, mut extra)
+        let voxels = blast_rows(force, at, corners, mut rows, mut extra, mut tally.removed)
+        if voxels > 0 {
+            tally.changed_voxels += voxels
+            tally.changed_bricks += 1
+            bricks[i] = w.add_brick(rows, extra, true)
+            changed = changed | (1u64 << i)
+        }
+    }
+    if changed != 0 {
+        tally.chunks.push(c.place.to_u32())
+        w.put_bricks(slot, c.place, bricks, changed)
+    }
+}
+
+/// Radius squared minus distance squared, for the voxels of a brick nearest to the centre and farthest
+/// from it. The first may be nearer than any voxel is.
+priv fn reach_of(force: Force, at: V3) -> (i64, i64) {
+    let near: i64 = force.rr
+    let far: i64 = force.rr
+    let pairs: [(i64, i64); 3] = [(at.x, force.center.x), (at.y, force.center.y), (at.z, force.center.z)]
+    for (voxel, center) in pairs {
+        let lo = voxel * UNIT + UNIT / 2 - center
+        let hi = lo + 7 * UNIT
+        let most = std.num.max(lo.abs(), hi.abs())
+        far -= most * most
+        if lo > 0 {
+            near -= lo * lo
+        } else if hi < 0 {
+            near -= hi * hi
+        }
+    }
+    (near, far)
+}
+
+/// Breaks and damages the voxels of one brick. Returns how many are different.
+priv fn blast_rows(force: Force, at: V3, corners: [i64; 8], mut rows: [u64; 64], mut extra: [u64; 64], mut removed: [u64; 256]) -> u64 {
+    let changed: u64 = 0
+    let x2: [i64; 8] = [0i64; 8]
+    for x in 0u64..8 {
+        let dx = (at.x + x.to_i64()) * UNIT + UNIT / 2 - force.center.x
+        x2[x] = dx * dx
+    }
+    for z in 0u64..8 {
+        let dz = (at.z + z.to_i64()) * UNIT + UNIT / 2 - force.center.z
+        // Distances to the corners in sixteenths of a brick: the weights of a voxel add up to 4,096.
+        let wz = 2 * z.to_i64() + 1
+        for y in 0u64..8 {
+            let k = z * 8 + y
+            let row = rows[k]
+            let bits = filled_bits(row)
+            if bits == 0 {
+                continue
+            }
+            let dy = (at.y + y.to_i64()) * UNIT + UNIT / 2 - force.center.y
+            let near = force.rr - dy * dy - dz * dz
+            if near <= 0 {
+                continue
+            }
+            let wy = 2 * y.to_i64() + 1
+            let left = (corners[0] * (16 - wy) + corners[2] * wy) * (16 - wz) + (corners[4] * (16 - wy) + corners[6] * wy) * wz
+            let right = (corners[1] * (16 - wy) + corners[3] * wy) * (16 - wz) + (corners[5] * (16 - wy) + corners[7] * wy) * wz
+            let marks = extra[k]
+            while bits != 0 {
+                let x = bits.trailing_zeros()
+                bits = bits.clear_lowest()
+                let wx = 2 * x.to_i64() + 1
+                // Strength times 4096 rr.
+                let net = force.power * 4096 * (near - x2[x]) - (left * (16 - wx) + right * wx) * force.rr
+                if net <= 0 {
+                    continue
+                }
+                let material = (row >> (x * 8)) & 255
+                let h = force.hardness[material]
+                if h == MAX_VOXEL_POWER.to_i64() {
+                    continue
+                }
+                let damage = ((marks >> (x * 8)) & MAX_DAMAGE).to_i64()
+                if net > h * (256 - damage) * 16 * force.rr {
+                    rows[k] = rows[k] & ~(255u64 << (x * 8))
+                    extra[k] = extra[k] & ~(255u64 << (x * 8))
+                    removed[material] += 1
+                    changed += 1
+                } else if 2 * net >= h * 4096 * force.rr {
+                    // From half the hardness to all of it: 1 to 127.
+                    let strength = net / (16 * force.rr)
+                    let more = std.num.max((2 * strength - 256 * h) * 127 / (256 * h), 1)
+                    let new = std.num.min(damage + more, MAX_DAMAGE.to_i64())
+                    if new != damage {
+                        extra[k] = (extra[k] & ~(MAX_DAMAGE << (x * 8))) | (new.to_u64() << (x * 8))
+                        changed += 1
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
