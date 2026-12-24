@@ -252,7 +252,22 @@ def play(binary):
     for (method, _), answer in zip(calls, answers):
         if "error" in answer:
             sys.exit(f"{method} was refused: {json.dumps(answer['error'])[:600]}")
-    return [(method, json.dumps(answer["result"])) for (method, _), answer in zip(calls, answers)]
+    return [(method, json.dumps(without_sizes(method, answer["result"])))
+            for (method, _), answer in zip(calls, answers)]
+
+
+# How many bytes a stored state takes depends on how its structures lie in memory. Every new field in the engine
+# changes that, and no game sees it. Which states are stored is compared.
+SIZES = ("bytes", "state_bytes", "undo_bytes")
+
+
+def without_sizes(method, result):
+    if method not in ("sim.keep_states", "sim.list_states"):
+        return result
+    kept = {key: value for key, value in result.items() if key not in SIZES}
+    if "states" in kept:
+        kept["states"] = [{key: value for key, value in state.items() if key not in SIZES} for state in kept["states"]]
+    return kept
 
 
 def main():
