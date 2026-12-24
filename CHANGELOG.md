@@ -121,6 +121,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - Pieces of voxels a hundred quadrillion metres away could never part, and searching them for contacts took up to 0.4 s per tick. Voxels touch nothing more than a million kilometres from the origin now (`voxel_touch_distance_m`).
 - A box as large as numbers go could touch another in a place that was no number, and the engine then refused the game that it had saved itself. Such a place is no contact now.
 - After `sim.rewind` or loading, a body that a rule pushed could get another `physics_hash` than when the game played on: the sign of a zero in its spin was lost. Physics now gets every zero without a sign. Some games have another `physics_hash` than before because of it, and `sim.replay` ends with `ok: false` for older recordings of them; `world_hash` and everything that moves are the same.
+- What a rule on a topic, a touch or a button moved went another way in one long `sim.step` than in many short ones, so a ball could fall through a lift in one of them and ride on it in the other. Physics now learns of it at the end of every tick, as it did at the end of every call. A kinematic body that such a rule moves jumps to its place; one that a rule on `tick` moves sweeps there and carries what stands on it.
+- `take_hash` read bodies in the middle of a tick, so the same collapse could get two hashes. It writes the hash at the end of the tick now.
 
 ### Removed
 
