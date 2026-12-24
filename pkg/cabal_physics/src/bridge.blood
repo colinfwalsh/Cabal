@@ -1,0 +1,230 @@
+namespace cabal_physics
+
+// Feeds the contacts of a step to the solver, one part of the step after the other.
+
+priv fn each_its_own(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(i.to_u32())
+    }
+    out
+}
+
+priv fn vec_of(n: u64, value: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0..n {
+        out.push(value)
+    }
+    out
+}
+
+/// Sets the flag of the island that the movable bodies of a pair belong to.
+priv fn mark_island(mut islands: Vec<u32>, sb: Vec<SolverBody>, ia: u64, ib: u64, mut flags: Vec<bool>) {
+    if sb[ia].inv_m > 0.0 {
+        flags[find_root(mut islands, ia.to_u32()).to_u64()] = true
+    }
+    if sb[ib].inv_m > 0.0 {
+        flags[find_root(mut islands, ib.to_u32()).to_u64()] = true
+    }
+}
+
+priv fn solve_step(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, parts: u32) {
+    s.results.clear()
+    for _i in 0..pw.contacts.len() {
+        s.results.push(ContactResult {})
+    }
+    let h = dt / parts.to_f64()
+    for part in 0..parts {
+        solve_part(mut pw, mut s, h, part + 1 == parts)
+    }
+    pw.last_dt = h
+}
+
+/// The points of a contact at the current poses.
+priv fn current_patch(r: ContactRecord, a: SolverBody, b: SolverBody, start_a: Mover, start_b: Mover, mut patch: Vec<PatchPoint>) {
+    patch.clear()
+    let n = r.normal.double()
+    let moved = b.x.sub(start_b.x).sub(a.x.sub(start_a.x))
+    let shift = center_offset(start_a, start_b).add(moved).sub(r.offset.double())
+    let turn_a = a.q.mul(r.spin_a.double().conjugate())
+    let turn_b = b.q.mul(r.spin_b.double().conjugate())
+    for k in 0..r.count.to_u64() {
+        let p = r.points.at[k]
+        let (core_a, core_b) = (p.core_a.double(), p.core_b.double())
+        let (arm_a, arm_b) = (turn_a.rotate(core_a), turn_b.rotate(core_b))
+        let sep = p.separation.to_f64() + shift.add(arm_b.sub(core_b)).sub(arm_a.sub(core_a)).dot(n)
+        if start_a.shape is .Plane { .. } {
+            let on_b = b.x.add(arm_b).sub(n.scale(r.radius_b.to_f64()))
+            patch.push(PatchPoint { on_a: on_b.sub(n.scale(sep)), on_b, separation: sep, feature: p.feature })
+        } else {
+            let on_a = a.x.add(arm_a).add(n.scale(r.radius_a.to_f64()))
+            patch.push(PatchPoint { on_a, on_b: on_a.add(n.scale(sep)), separation: sep, feature: p.feature })
+        }
+    }
+}
+
+priv fn write_back(mut pw: PhysicsWorld, mut sb: Vec<SolverBody>, s: Scratch, clear_forces: bool) {
+    for k in 0..s.active.len() {
+        let i = s.active[k].to_u64()
+        pw.bodies[i].grounded = false
+        if is_movable(pw.bodies[i]) {
+            sb[i].w = limit_length(carry_spin(sb[i]), MAX_ANGULAR_SPEED)
+            sb[i].v = limit_length(sb[i].v, MAX_LINEAR_SPEED)
+            let sound = sb[i].x.is_finite() && sb[i].v.is_finite() && sb[i].w.is_finite() && sb[i].q.is_finite()
+            if !sound {
+                // Values too large to compute with stop the body where it was.
+                sb[i].x = sb[i].x0
+                sb[i].q = sb[i].q0
+                sb[i].v = Vec3f.ZERO
+                sb[i].w = Vec3f.ZERO
+            }
+            pw.bodies[i].velocity = sb[i].v
+            pw.bodies[i].angular_velocity = sb[i].w
+            if clear_forces {
+                pw.bodies[i].force_accum = Vec3f.ZERO
+                pw.bodies[i].torque_accum = Vec3f.ZERO
+            }
+        } else if !is_driven(pw.bodies[i]) || !sb[i].x.is_finite() {
+            continue
+        }
+        pw.bodies[i].position = sb[i].x
+        pw.bodies[i].rotation = sb[i].q
+        pw.bodies[i].bounds = compute_rotated_bounds(sb[i].x, sb[i].q, pw.bodies[i].shape)
+    }
+}
+
+priv fn solve_part(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, last: bool) {
+    let n = pw.bodies.len()
+    let gravity = pw.config.gravity
+    let sb: Vec<SolverBody> = Vec.with_capacity(n + 1)
+    for i in 0..n {
+        sb.push(make_solver_body(pw.bodies[i], gravity, dt))
+        if is_idle(s.proxies[i].flags) {
+            freeze(mut sb[i])
+        }
+    }
+    // The last entry stands for the world in joints that have only one body.
+    sb.push(SolverBody {})
+
+    // Contacts, seeded with the impulses that the same points carried in the last step.
+    let warm_ratio = if pw.last_dt > 0.0 { clamp_f64(dt / pw.last_dt, 0.0, 2.0) } else { 0.0 }
+    let bounce_speed = gravity.length() * dt * 1.5
+    let solver_pairs: Vec<SolverPair> = []
+    let points: Vec<SolverPoint> = []
+    for c in 0..pw.contacts.len() {
+        let (ia, ib) = (first_of(s.ends[c]), second_of(s.ends[c]))
+        let r = pw.contacts[c]
+        current_patch(r, sb[ia], sb[ib], mover_at(pw, s, ia), mover_at(pw, s, ib), mut s.patch)
+        add_solver_pair(
+            ia,
+            ib,
+            pw.bodies[ia],
+            pw.bodies[ib],
+            r.normal.double(),
+            s.patch,
+            sb,
+            dt,
+            bounce_speed,
+            mut solver_pairs,
+            mut points,
+        )
+        let sum: f64 = 0.0
+        for k in 0..r.count.to_u64() {
+            sum += r.points.at[k].impulse.to_f64()
+        }
+        let pair = solver_pairs[c]
+        for k in 0..r.count.to_u64() {
+            let jn = r.points.at[k].impulse.to_f64()
+            let part = if sum > 0.0 { jn / sum * warm_ratio } else { 0.0 }
+            points[pair.first + k].jn = jn * warm_ratio
+            points[pair.first + k].jt1 = r.friction.double().dot(pair.t1) * part
+            points[pair.first + k].jt2 = r.friction.double().dot(pair.t2) * part
+        }
+    }
+
+    // Bodies that push on each other this step form an island: they conserve energy together.
+    let islands = each_its_own(n)
+    let driven = vec_of(n, false)
+    for p in 0..solver_pairs.len() {
+        let (ia, ib) = (solver_pairs[p].ia, solver_pairs[p].ib)
+        if sb[ia].inv_m > 0.0 && sb[ib].inv_m > 0.0 {
+            link_roots(mut islands, ia.to_u32(), ib.to_u32())
+        }
+    }
+    let joints: Vec<ActiveJoint> = []
+    for i in 0..s.links.len() {
+        let (ia, ib) = (s.links[i].ia, s.links[i].ib)
+        if sb[ia].inv_m > 0.0 && sb[ib].inv_m > 0.0 {
+            link_roots(mut islands, ia.to_u32(), ib.to_u32())
+        }
+        if sb[ia].inv_m > 0.0 || sb[ib].inv_m > 0.0 {
+            joints.push(prepare_joint(mut pw.joints[s.links[i].index], s.links[i].index, ia, ib, mut sb, warm_ratio))
+        }
+    }
+    for p in 0..solver_pairs.len() {
+        let (ia, ib) = (solver_pairs[p].ia, solver_pairs[p].ib)
+        if is_driven(pw.bodies[ia]) || is_driven(pw.bodies[ib]) {
+            mark_island(mut islands, sb, ia, ib, mut driven)
+        }
+        for k in solver_pairs[p].first..(solver_pairs[p].first + solver_pairs[p].count) {
+            push_apart(mut sb, solver_pairs[p], points[k])
+        }
+    }
+    for i in 0..joints.len() {
+        let (ia, ib) = (joints[i].ia, joints[i].ib)
+        let moved = is_driven(pw.bodies[ia]) || (ib < n && is_driven(pw.bodies[ib]))
+        if moved || drives(pw.joints[joints[i].index].desc) {
+            mark_island(mut islands, sb, ia, ib, mut driven)
+        }
+    }
+
+    for iter in 0..pw.config.solver_iterations {
+        for i in 0..joints.len() {
+            solve_joint_velocity(joints[i], mut pw.joints[joints[i].index], mut sb, dt)
+        }
+        solve_contacts(solver_pairs, mut points, mut sb, iter % 2 == 0)
+    }
+    let scales = limit_energy(mut sb, n, mut islands, driven)
+
+    // Move, then take out what overlap and joint drift is left.
+    for i in 0..n {
+        if sb[i].inv_m > 0.0 || is_driven(pw.bodies[i]) {
+            sb[i].x = sb[i].x.add(sb[i].v.scale(dt))
+            sb[i].q = integrate_rotation(sb[i].q, sb[i].w.scale(dt))
+        }
+    }
+    for _iter in 0..pw.config.position_iterations {
+        for i in 0..joints.len() {
+            solve_joint_position(joints[i], pw.joints[joints[i].index], mut sb)
+        }
+        let deepest = solve_contact_positions(solver_pairs, points, mut sb)
+        if joints.is_empty() && deepest >= -1.5 * LINEAR_SLOP {
+            break
+        }
+    }
+    write_back(mut pw, mut sb, s, last)
+
+    for p in 0..solver_pairs.len() {
+        let (ia, ib) = (solver_pairs[p].ia, solver_pairs[p].ib)
+        let share = scales[find_root(mut islands, (if sb[ia].inv_m > 0.0 { ia } else { ib }).to_u32()).to_u64()]
+        let out = s.results[p]
+        let start = mover_at(pw, s, ia).x
+        let friction = Vec3f.ZERO
+        out.at_end = false
+        for k in 0..solver_pairs[p].count {
+            let pt = points[solver_pairs[p].first + k]
+            let jn = pt.jn * share
+            friction = friction.add(solver_pairs[p].t1.scale(pt.jt1 * share)).add(solver_pairs[p].t2.scale(pt.jt2 * share))
+            pw.contacts[p].points.at[k].impulse = jn.to_f32()
+            if jn > 0.0 || pt.separation < 0.0 {
+                out.arms = out.arms.add(pt.ra).add(sb[ia].x0.sub(start))
+                out.touches += 1.0
+                out.penetration = max_f64(out.penetration, -pt.separation)
+                out.impulse += jn
+                out.at_end = true
+            }
+        }
+        pw.contacts[p].friction = friction.single()
+        s.results[p] = out
+    }
+}

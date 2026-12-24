@@ -1,0 +1,343 @@
+namespace cabal_physics
+
+/// A pair whose bodies move less than this against each other in a step is tested once, where the step begins.
+/// It is half the margin, so every contact that the step can bring is already within the margin.
+priv const SHORT_TRAVEL: f64 = 0.5 * SPECULATIVE_MARGIN
+/// How often a fast pair is moved ahead before the contact that was found last is taken.
+priv const MAX_ADVANCES: u32 = 8
+/// Overlap that a contact at rest can have. A pair that overlaps less along some direction on its whole path
+/// slides past, for example from one floor tile to the next.
+priv const GRAZE_DEPTH: f64 = 0.005
+/// Name of the only child of a body with a simple shape.
+priv const ONLY_CHILD: u32 = 0
+
+/// One point of a contact, relative to the centres of the two bodies at the pose of the last full test.
+@derive(Copy, Eq, std.Json)
+pub struct ContactPoint {
+    /// From the centre of A to the point on its core. The core of a ball is its centre, and that of a capsule
+    /// its axis, so that rolling does not carry the point away.
+    pub core_a: V3 = V3 {}
+    pub core_b: V3 = V3 {}
+    /// Distance between the two surfaces along the normal. Negative when they overlap.
+    pub separation: f32 = 0.0
+    /// Normal impulse at the end of the last step, in newton-seconds.
+    pub impulse: f32 = 0.0
+    /// The parts of the two shapes that meet here. The next step finds the point again by it.
+    pub feature: u32 = 0
+}
+
+/// Room for the points of one contact.
+@derive(Copy, Eq)
+pub struct ContactPoints {
+    pub at: [ContactPoint; 4]
+}
+
+/// How two bodies meet, kept from step to step with the impulses that hold them apart.
+/// `entity_a` is always smaller than `entity_b`.
+@derive(Copy, Eq, std.Json)
+pub struct ContactRecord {
+    pub entity_a: u64
+    pub entity_b: u64
+    /// Parts of the bodies. A body with a simple shape has only part 0.
+    pub child_a: u32
+    pub child_b: u32
+    pub count: u32
+    /// Whether the two touched at the end of the last step.
+    pub touched: bool
+    /// Points from A to B.
+    pub normal: V3
+    /// Friction impulses of the last step in world space: along the surface, and the twist around the normal.
+    pub friction: V3 = V3 {}
+    pub twist: f32 = 0.0
+    /// Radius around the cores.
+    pub radius_a: f32
+    pub radius_b: f32
+    /// The pose of the last full test: from the centre of A to that of B, and both rotations.
+    pub offset: V3
+    pub spin_a: Q4
+    pub spin_b: Q4
+    pub points: ContactPoints
+}
+
+const ContactPoints.NONE: ContactPoints = ContactPoints { at: [ContactPoint {}; 4] }
+
+priv fn four_points(list: Vec<ContactPoint>) -> ContactPoints fails { std.json.Bad } {
+    if list.len() != 4 {
+        fail std.json.Bad { at: 0, expected: "four contact points", found: std.json.Token.OpenList }
+    }
+    ContactPoints { at: [list[0], list[1], list[2], list[3]] }
+}
+
+impl std.Json for ContactPoints {
+    fn to_json(x: ContactPoints, mut out: [u8], mut at: u64) {
+        let list: Vec<ContactPoint> = [x.at[0], x.at[1], x.at[2], x.at[3]]
+        std.Json.to_json(list, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ContactPoints fails { std.json.Bad } {
+        let list: Vec<ContactPoint> = std.Json.from_json(bytes, mut at)?
+        four_points(list)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ContactPoints fails { std.json.Bad } {
+        let list: Vec<ContactPoint> = std.Json.from_json_at(bytes, mut at, depth)?
+        four_points(list)?
+    }
+    fn absent() -> ContactPoints fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "four contact points", found: std.json.Token.OpenList }
+    }
+}
+
+/// How a body moves during a step, as far as finding contacts is concerned.
+@derive(Copy)
+struct Mover {
+    x: Vec3f = Vec3f.ZERO
+    q: Quatf = Quatf.IDENTITY
+    /// Velocity after the forces of the step, before any contact.
+    v: Vec3f = Vec3f.ZERO
+    w: Vec3f = Vec3f.ZERO
+    shape: Shape = Shape.Sphere { radius: 0.0 }
+    /// Radius of the smallest ball around the centre that holds the body.
+    reach: f64 = 0.0
+}
+
+/// Where two bodies meet during a step. The points of the patch are relative to the centre of A.
+@derive(Copy)
+priv struct Meeting {
+    normal: Vec3f
+    /// From the centre of A to that of B when they meet.
+    offset: Vec3f
+}
+
+/// Radius that a shape has around its core.
+priv fn core_margin(shape: Shape) -> f64 {
+    match shape {
+        .Sphere { radius } => radius
+        .Capsule { radius, half_height: _ } => radius
+        .Box { .. } => 0.0
+        .Plane { .. } => 0.0
+    }
+}
+
+/// The shape as seen from `origin`. Only planes are stored in world coordinates.
+priv fn seen_from(shape: Shape, origin: Vec3f) -> Shape {
+    if shape is .Plane { normal, offset } {
+        Shape.Plane { normal, offset: offset - normal.dot(origin) }
+    } else {
+        shape
+    }
+}
+
+/// From the centre of A to that of B. A plane has no centre, so it takes that of the other body.
+priv fn center_offset(a: Mover, b: Mover) -> Vec3f {
+    if a.shape is .Plane { .. } || b.shape is .Plane { .. } { Vec3f.ZERO } else { b.x.sub(a.x) }
+}
+
+priv fn least_separation(patch: Vec<PatchPoint>) -> f64 {
+    let least = std.f64.INFINITY
+    for k in 0..patch.len() {
+        least = min_f64(least, patch[k].separation)
+    }
+    least
+}
+
+/// How far the corners of a body can come nearer to something in a step because the body turns.
+priv fn swing(m: Mover, dt: f64) -> f64 {
+    if m.shape is .Box { .. } || m.shape is .Capsule { .. } { min_f64(m.w.length() * dt, 1.0) * m.reach } else { 0.0 }
+}
+
+/// Finds the contact that two bodies have or will have within the step.
+///
+/// A fast pair is moved ahead along its path to where the two are about to touch, so that nothing is missed
+/// however far it goes. Rotation is taken as it is at the beginning of the step.
+priv fn meet(a: Mover, b: Mover, dt: f64, mut buffers: ClipBuffers, mut patch: Vec<PatchPoint>) -> Option<Meeting> {
+    let origin = if a.shape is .Plane { .. } { b.x } else { a.x }
+    let shape_a = seen_from(a.shape, origin)
+    let shape_b = seen_from(b.shape, origin)
+    let start = center_offset(a, b)
+    // A plane does not move, and as its place does not count, moving it would change nothing.
+    let plane_a = a.shape is .Plane { .. }
+    let plane_b = b.shape is .Plane { .. }
+    let travel = b.v.sub(a.v).scale(dt)
+    let length = travel.length()
+    let reached = SPECULATIVE_MARGIN + swing(a, dt) + swing(b, dt)
+    if !(length > SHORT_TRAVEL) {
+        let normal = collide(
+            Vec3f.ZERO, a.q, shape_a, start, b.q, shape_b, reached, mut buffers, mut patch
+        ) ?? Vec3f.ZERO
+        return if patch.is_empty() { .None } else { .Some(Meeting { normal, offset: start }) }
+    }
+    if plane_a || plane_b {
+        // Every point of a plane is alike, so its contact does not depend on how far the body has come.
+        let normal = collide(
+            Vec3f.ZERO, a.q, shape_a, start, b.q, shape_b, length + reached, mut buffers, mut patch
+        ) ?? Vec3f.ZERO
+        return if patch.is_empty() { .None } else { .Some(Meeting { normal, offset: start }) }
+    }
+    let part: f64 = 0.0
+    for round in 0..MAX_ADVANCES {
+        let offset = start.add(travel.scale(part))
+        let margin = (1.0 - part) * length + reached
+        let .Some(normal) = collide(
+            Vec3f.ZERO, a.q, shape_a, offset, b.q, shape_b, margin, mut buffers, mut patch
+        ) else {
+            return .None
+        }
+        let gap = least_separation(patch)
+        let closing = -travel.dot(normal)
+        if gap > reached && round + 1 < MAX_ADVANCES {
+            if closing * (1.0 - part) < gap - reached {
+                return .None
+            }
+            part = min_f64(part + (gap - 0.5 * SPECULATIVE_MARGIN) / closing, 1.0)
+            continue
+        }
+        if part > 0.0 && a.shape is .Box { .. } && b.shape is .Box { .. } {
+            if slide_past(a, b, start.add(travel), travel, mut buffers, mut patch) is .Some(m) {
+                return .Some(m)
+            }
+            let again = collide(Vec3f.ZERO, a.q, shape_a, offset, b.q, shape_b, margin, mut buffers, mut patch)
+            return if again is .Some(n) { .Some(Meeting { normal: n, offset }) } else { .None }
+        }
+        return .Some(Meeting { normal, offset })
+    }
+    .None
+}
+
+/// The contact at the end of the path of B, if the two stay apart along its normal on the whole path.
+priv fn slide_past(
+    a: Mover,
+    b: Mover,
+    end: Vec3f,
+    travel: Vec3f,
+    mut buffers: ClipBuffers,
+    mut patch: Vec<PatchPoint>,
+) -> Option<Meeting> {
+    let .Some(normal) = collide(
+        Vec3f.ZERO, a.q, a.shape, end, b.q, b.shape, SPECULATIVE_MARGIN, mut buffers, mut patch
+    ) else {
+        return .None
+    }
+    let gap = least_separation(patch)
+    if gap >= -GRAZE_DEPTH && gap - travel.dot(normal) >= -GRAZE_DEPTH {
+        .Some(Meeting { normal, offset: end })
+    } else {
+        .None
+    }
+}
+
+/// Writes down a contact that was just found, without impulses.
+priv fn record_meeting(id_a: u64, id_b: u64, a: Mover, b: Mover, m: Meeting, patch: Vec<PatchPoint>) -> ContactRecord {
+    let radius_a = core_margin(a.shape)
+    let radius_b = core_margin(b.shape)
+    let count = if patch.len() < 4 { patch.len() } else { 4 }
+    let points = ContactPoints.NONE
+    for k in 0..count {
+        points.at[k] = ContactPoint {
+            core_a: patch[k].on_a.sub(m.normal.scale(radius_a)).single(),
+            core_b: patch[k].on_b.sub(m.offset).add(m.normal.scale(radius_b)).single(),
+            separation: patch[k].separation.to_f32(),
+            feature: patch[k].feature,
+        }
+    }
+    ContactRecord {
+        entity_a: id_a,
+        entity_b: id_b,
+        child_a: ONLY_CHILD,
+        child_b: ONLY_CHILD,
+        count: count.to_u32(),
+        touched: false,
+        normal: m.normal.single(),
+        radius_a: radius_a.to_f32(),
+        radius_b: radius_b.to_f32(),
+        offset: m.offset.single(),
+        spin_a: a.q.single(),
+        spin_b: b.q.single(),
+        points,
+    }
+}
+
+/// Hands the impulses of the last step on to the points that are still there.
+///
+/// First by feature. When a corner slides over a side of the other face, the point between two edges gets
+/// another edge on one side, so a point that is left then takes over from one with which it shares an edge.
+priv fn take_impulses(mut to: ContactRecord, from: ContactRecord) {
+    to.touched = from.touched
+    to.friction = from.friction
+    to.twist = from.twist
+    let used: u32 = 0
+    let left: u32 = 0
+    for k in 0..to.count.to_u64() {
+        let o = find_point(from, used, to.points.at[k].feature, false)
+        if o < 4 {
+            to.points.at[k].impulse = from.points.at[o].impulse
+            used |= 1u32 << o.to_u32()
+        } else {
+            left |= 1u32 << k.to_u32()
+        }
+    }
+    if left == 0 {
+        return
+    }
+    for k in 0..to.count.to_u64() {
+        if (left & (1u32 << k.to_u32())) != 0 && to.points.at[k].feature < CORNER_FEATURE {
+            let o = find_point(from, used, to.points.at[k].feature, true)
+            if o < 4 {
+                to.points.at[k].impulse = from.points.at[o].impulse
+                used |= 1u32 << o.to_u32()
+            }
+        }
+    }
+}
+
+/// The unused point with this feature, or with one edge of it between the same two faces, else 4.
+priv fn find_point(r: ContactRecord, used: u32, feature: u32, by_edge: bool) -> u64 {
+    for o in 0..r.count.to_u64() {
+        if (used & (1u32 << o.to_u32())) != 0 {
+            continue
+        }
+        let other = r.points.at[o].feature
+        let apart = other ^ feature
+        if apart == 0 || (by_edge && apart >> 6 == 0 && ((apart & 7) == 0 || (apart & 56) == 0)) {
+            return o
+        }
+    }
+    4
+}
+
+/// Whether the points of a contact between two boxes still hold, because the two have hardly moved against
+/// each other since the last full test. Nothing that was too far away for a point then can touch now.
+/// The idea of keeping contacts for as long as the relative movement is small comes from Box3D by Erin Catto,
+/// https://github.com/erincatto/box3d.
+priv fn still_holds(r: ContactRecord, a: Mover, b: Mover, dt: f64) -> bool {
+    if !(a.shape is .Box { .. } && b.shape is .Box { .. }) {
+        return false
+    }
+    let travel = b.v.sub(a.v).length() * dt + swing(a, dt) + swing(b, dt)
+    if !(travel <= RECYCLE_TRAVEL) {
+        return false
+    }
+    // How far A has turned since then, and B as seen from A.
+    let turn_a = a.q.single().mul(r.spin_a.conjugate())
+    let turn_b = b.q.single().mul(r.spin_b.conjugate())
+    let turn = turn_a.conjugate().mul(turn_b)
+    let shift = turn_a.conjugate().rotate(b.x.sub(a.x).single()).sub(r.offset)
+    let turned = 2.0f32 * V3 { x: turn.x, y: turn.y, z: turn.z }.length()
+    shift.length() + turned * b.reach.to_f32() <= RECYCLE_DISTANCE && turn.w > 0.9f32
+}
+
+/// How far two boxes may have moved against each other since the last full test, and may move in this step.
+/// Together that stays below the margin.
+priv const RECYCLE_DISTANCE: f32 = 0.008
+priv const RECYCLE_TRAVEL: f64 = 0.008
+
+/// Order of contacts: by the bodies, then by their parts.
+priv fn compare_records(x: ContactRecord, y: ContactRecord) -> Ordering {
+    if x.entity_a != y.entity_a {
+        x.entity_a.cmp(y.entity_a)
+    } else if x.entity_b != y.entity_b {
+        x.entity_b.cmp(y.entity_b)
+    } else if x.child_a != y.child_a {
+        x.child_a.cmp(y.child_a)
+    } else {
+        x.child_b.cmp(y.child_b)
+    }
+}

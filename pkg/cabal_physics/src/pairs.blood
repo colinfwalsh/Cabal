@@ -1,0 +1,701 @@
+namespace cabal_physics
+
+// Which bodies take part in a step, and which pairs of them may meet.
+//
+// Everything in `Scratch` can be worked out from the state of the world. It only saves work, and must never
+// change a result: the trees and their enlarged boxes offer candidates, and each candidate is tested again
+// with boxes that depend on nothing but the state.
+
+/// The box of a moving body in the tree is larger by this, so that the tree stays valid for some steps.
+priv const FAT_MARGIN: f32 = 0.05
+/// Each box is larger by half the margin within which contacts are looked for.
+priv const TIGHT_MARGIN: f32 = 0.01
+/// Coordinates beyond this are cut off, so that sums and areas in the tree stay finite.
+priv const FARTHEST: f64 = 1e15
+
+/// What a body slot is, as bits of `BodyProxy.flags`.
+const IS_FIXED: u32 = 1
+const IS_PLANE: u32 = 2
+const IS_TRIGGER: u32 = 4
+const IS_MOVABLE: u32 = 8
+/// The body takes part in this step.
+const IS_ACTIVE: u32 = 16
+/// The pairs of the body have to be looked up again.
+const IS_STIRRED: u32 = 32
+
+/// What the search for pairs knows about the body in one slot.
+@derive(Copy)
+struct BodyProxy {
+    /// Box of everything the body can reach in this step.
+    tight: Box3
+    /// Box in the tree, never smaller than `tight`.
+    fat: Box3
+    leaf: u32 = NONE
+    flags: u32 = 0
+    /// Index in `Scratch.movers` while the body is active.
+    mover: u32 = NONE
+    /// Sleeping island that the body belongs to.
+    island: u32 = NONE
+}
+
+priv const EMPTY_BOX: Box3 = Box3 { lo: V3 {}, hi: V3 {} }
+
+/// Memory that a step reuses, and what it can keep from the step before.
+struct Scratch {
+    /// Whether the rest describes the world. Otherwise the next step starts anew.
+    ready: bool = false
+    allow_sleep: bool = false
+    /// IDs of bodies that were added, removed, moved, changed or woken since the last step.
+    changed: Vec<u64> = []
+    /// Bodies were added or removed, so that slots have shifted.
+    reshaped: bool = false
+    /// Joints were added, removed or changed.
+    rejoined: bool = false
+    /// Bodies fell asleep, so that some pairs have no active body any more.
+    thinned: bool = false
+    /// All touching pairs have to be looked at again, because it isn't known which contacts they came from.
+    recount: bool = false
+
+    ids: Vec<u64> = []
+    proxies: Vec<BodyProxy> = []
+    fixed: BoxTree = BoxTree {}
+    moving: BoxTree = BoxTree {}
+    planes: Vec<u32> = []
+    /// Slots of the bodies that take part, ascending.
+    active: Vec<u32> = []
+    movers: Vec<Mover> = []
+    /// Pairs of slots that may meet, ascending, with the smaller slot in the upper half.
+    pairs: Vec<u64> = []
+    trigger_pairs: Vec<u64> = []
+    links: Vec<JointLink> = []
+    /// Pairs held by a joint that lets them pass through each other.
+    joined: Vec<u64> = []
+
+    /// Touching pairs that must be checked at the end of the step, because their contact may have vanished.
+    doubtful: Vec<TouchPair> = []
+    /// The pair of slots behind each contact.
+    ends: Vec<u64> = []
+    results: Vec<ContactResult> = []
+    /// Trigger pairs that overlap at the end of the step.
+    inside: Vec<TouchPair> = []
+    /// An island woke up in this step.
+    roused: bool = false
+    /// Island of each active body, as an index into `active`, and marks of those islands.
+    parents: Vec<u32> = []
+    marks: Vec<u8> = []
+    members: Vec<u64> = []
+    keys: Vec<u64> = []
+    cuts: Vec<PathCut> = []
+    /// Contacts found in this step that did not exist before.
+    added: Vec<ContactRecord> = []
+    /// Contacts of islands that woke up.
+    woken: Vec<ContactRecord> = []
+    stirred: Vec<u32> = []
+    found: Vec<u64> = []
+    found_triggers: Vec<u64> = []
+    spare_pairs: Vec<u64> = []
+    spare_records: Vec<ContactRecord> = []
+    spare_proxies: Vec<BodyProxy> = []
+    slots: Vec<u32> = []
+    stack: Vec<u32> = []
+    hits: Vec<u32> = []
+    items: Vec<TreeItem> = []
+    leaf_of: Vec<u32> = []
+    buffers: ClipBuffers = ClipBuffers {}
+    patch: Vec<PatchPoint> = []
+}
+
+/// Written as a single zero, because it can be worked out from the rest.
+impl std.Json for Scratch {
+    fn to_json(_x: Scratch, mut out: [u8], mut at: u64) {
+        std.Json.to_json(0u8, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Scratch fails { std.json.Bad } {
+        let _: u8 = std.Json.from_json(bytes, mut at)?
+        Scratch {}
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Scratch fails { std.json.Bad } {
+        let _: u8 = std.Json.from_json_at(bytes, mut at, depth)?
+        Scratch {}
+    }
+    fn absent() -> Scratch fails { std.json.Bad } {
+        Scratch {}
+    }
+}
+
+/// Whether the groups and kinds of two bodies let them interact at all.
+priv fn should_pair_bodies(a: BodyState, b: BodyState) -> bool {
+    if a.kind is .Static && b.kind is .Static {
+        return false
+    }
+    if a.family is .Some(_) && a.family == b.family {
+        return false
+    }
+    (a.group & b.mask) != 0 && (b.group & a.mask) != 0
+}
+
+priv fn pair_key(a: u32, b: u32) -> u64 {
+    if a < b { a.to_u64() << 32 | b.to_u64() } else { b.to_u64() << 32 | a.to_u64() }
+}
+
+priv fn first_of(key: u64) -> u64 {
+    key >> 32
+}
+
+priv fn second_of(key: u64) -> u64 {
+    key & 0xffff_ffff
+}
+
+/// Binary search in a sorted list.
+priv fn contains_key(sorted: Vec<u64>, key: u64) -> bool {
+    find_key(sorted, key) is .Some(_)
+}
+
+priv fn find_key(sorted: Vec<u64>, key: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] == key {
+            return .Some(mid)
+        }
+        if sorted[mid] < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn within_reach(x: f64, otherwise: f64) -> f64 {
+    if x >= -FARTHEST && x <= FARTHEST {
+        x
+    } else if x > FARTHEST {
+        FARTHEST
+    } else if x < -FARTHEST {
+        -FARTHEST
+    } else {
+        otherwise
+    }
+}
+
+/// The box in single precision, never smaller, with half the contact margin around it.
+priv fn tight_box(b: Aabb3f) -> Box3 {
+    let lo = Vec3f {
+        x: within_reach(b.min.x, -FARTHEST),
+        y: within_reach(b.min.y, -FARTHEST),
+        z: within_reach(b.min.z, -FARTHEST),
+    }
+    let hi = Vec3f {
+        x: within_reach(b.max.x, FARTHEST),
+        y: within_reach(b.max.y, FARTHEST),
+        z: within_reach(b.max.z, FARTHEST),
+    }
+    Aabb3f { min: lo.sub(Vec3f.splat(TIGHT_MARGIN.to_f64())), max: hi.add(Vec3f.splat(TIGHT_MARGIN.to_f64())) }.single()
+}
+
+/// Bounds of everything that a body can reach within the step.
+priv fn swept_bounds(bounds: Aabb3f, m: Mover, dt: f64) -> Aabb3f {
+    let path = m.v.scale(dt)
+    // A turning body stays within its bounds grown by how far its corners travel.
+    let spin = if m.shape is .Sphere { .. } { 0.0 } else { min_f64(m.w.length() * dt, 1.0) * m.reach }
+    let pad = Vec3f.splat(spin)
+    Aabb3f {
+        min: bounds.min.add(path.min(Vec3f.ZERO)).sub(pad),
+        max: bounds.max.add(path.max(Vec3f.ZERO)).add(pad),
+    }
+}
+
+/// Whether a box reaches through a plane.
+priv fn box_meets_plane(box: Box3, normal: Vec3f, offset: f64) -> bool {
+    let lo = box.lo.double()
+    let hi = box.hi.double()
+    let center = lo.add(hi).scale(0.5)
+    let reach = hi.sub(lo).scale(0.5).dot(normal.abs())
+    // Rounding in single precision has already made the box larger.
+    center.dot(normal) - offset <= reach
+}
+
+/// How a body will move in this step if it touches nothing.
+priv fn mover_of(b: BodyState, gravity: Vec3f, dt: f64) -> Mover {
+    let (v, w) = if is_movable(b) {
+        velocity_after_forces(b, gravity, dt)
+    } else if b.kind is .Kinematic {
+        (b.velocity, b.angular_velocity)
+    } else {
+        (Vec3f.ZERO, Vec3f.ZERO)
+    }
+    Mover { x: b.position, q: b.rotation, v, w, shape: b.shape, reach: shape_reach(b.shape) }
+}
+
+/// A body that does not take part, as the others see it.
+priv fn still(b: BodyState) -> Mover {
+    Mover { x: b.position, q: b.rotation, shape: b.shape, reach: shape_reach(b.shape) }
+}
+
+priv fn shape_reach(shape: Shape) -> f64 {
+    match shape {
+        .Sphere { radius } => radius
+        .Capsule { radius, half_height } => radius + half_height
+        .Box { half_extents } => half_extents.length()
+        .Plane { .. } => 0.0
+    }
+}
+
+priv fn velocity_after_forces(b: BodyState, gravity: Vec3f, dt: f64) -> (Vec3f, Vec3f) {
+    let pull = if b.use_gravity { gravity.scale(b.gravity_scale) } else { Vec3f.ZERO }
+    let v = b.velocity.add(b.force_accum.scale(b.inv_mass).add(pull).scale(dt))
+    let w = if b.torque_accum == Vec3f.ZERO {
+        b.angular_velocity
+    } else {
+        b.angular_velocity.add(world_inverse_inertia(b.rotation, b.inv_inertia).mul_vec(b.torque_accum).scale(dt))
+    }
+    if b.linear_damping > 0.0 {
+        v = v.scale(1.0 / (1.0 + b.linear_damping * dt))
+    }
+    if b.angular_damping > 0.0 {
+        w = w.scale(1.0 / (1.0 + b.angular_damping * dt))
+    }
+    (limit_length(v, MAX_LINEAR_SPEED), limit_length(w, MAX_ANGULAR_SPEED))
+}
+
+/// Whether the state of a body lets it take part in the next step. New and moved obstacles do once,
+/// so that sleeping bodies notice them.
+priv fn takes_part(b: BodyState, allow_sleep: bool) -> bool {
+    if is_movable(b) { !b.sleeping || !allow_sleep } else { !b.sleeping || is_driven(b) }
+}
+
+priv fn kind_flags(b: BodyState) -> u32 {
+    (if b.kind is .Static { IS_FIXED } else { 0u32 }) |
+    (if b.shape is .Plane { .. } { IS_PLANE } else { 0u32 }) |
+    (if b.is_trigger { IS_TRIGGER } else { 0u32 }) |
+    (if is_movable(b) { IS_MOVABLE } else { 0u32 })
+}
+
+/// Brings the scratch memory up to date with everything that changed since the last step.
+priv fn sync_bodies(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
+    s.doubtful.clear()
+    s.woken.clear()
+    if !s.ready || s.allow_sleep != pw.config.allow_sleep || s.ids.is_empty() {
+        s = Scratch { ready: true, allow_sleep: pw.config.allow_sleep, recount: true, reshaped: true, rejoined: true }
+        for i in 0..pw.bodies.len() {
+            s.changed.push(pw.bodies[i].entity_id)
+        }
+        wake_broken_islands(mut pw, mut s)
+        shift_slots(pw, mut s)
+        mark_islands(pw, mut s)
+    } else {
+        s.changed.sort()
+        s.changed.dedup()
+        doubt_changed(pw.touching, mut s)
+        // Waking an island adds its other bodies to the list.
+        for i in 0..s.changed.len() {
+            if find_key(s.ids, s.changed[i]) is .Some(slot) {
+                let island = s.proxies[slot].island
+                if island != NONE {
+                    wake_island(mut pw, mut s, island.to_u64())
+                }
+            }
+        }
+        if s.reshaped {
+            shift_slots(pw, mut s)
+            s.rejoined = true
+        }
+    }
+    let many = s.changed.len() > 64 && s.changed.len() * 4 > s.ids.len()
+    for i in 0..s.changed.len() {
+        let (found, slot) = find_body_slot(pw, s.changed[i])
+        if found {
+            refresh_slot(pw, mut s, slot, dt, many)
+        }
+    }
+    if many || s.fixed.is_worn() {
+        build_tree(mut s, true)
+    }
+    if many || s.moving.is_worn() {
+        build_tree(mut s, false)
+    }
+    s.changed.clear()
+    s.active.sort()
+    s.active.dedup()
+    if s.rejoined {
+        link_joints(pw, mut s)
+    }
+    s.reshaped = false
+    s.rejoined = false
+}
+
+/// Notes the touching pairs of changed bodies for a check at the end of the step.
+priv fn doubt_changed(touching: Vec<TouchPair>, mut s: Scratch) {
+    if s.changed.is_empty() {
+        return
+    }
+    let least = s.changed[0]
+    let greatest = s.changed[s.changed.len() - 1]
+    for i in 0..touching.len() {
+        let t = touching[i]
+        if t.entity_b < least || t.entity_a > greatest {
+            continue
+        }
+        if contains_key(s.changed, t.entity_a) || contains_key(s.changed, t.entity_b) {
+            s.doubtful.push(t)
+        }
+    }
+}
+
+/// Moves everything that is stored by slot to the new slots, after bodies were added or removed.
+priv fn shift_slots(pw: PhysicsWorld, mut s: Scratch) {
+    let old = s.ids.len()
+    let n = pw.bodies.len()
+    s.spare_proxies.clear()
+    s.slots.clear()
+    let i: u64 = 0
+    for slot in 0..n {
+        let id = pw.bodies[slot].entity_id
+        while i < old && s.ids[i] < id {
+            drop_leaf(mut s, i)
+            s.slots.push(NONE)
+            i += 1
+        }
+        if i < old && s.ids[i] == id {
+            let p = s.proxies[i]
+            if p.leaf != NONE {
+                if (p.flags & IS_FIXED) != 0 {
+                    s.fixed.rename(p.leaf, slot.to_u32())
+                } else {
+                    s.moving.rename(p.leaf, slot.to_u32())
+                }
+            }
+            s.spare_proxies.push(p)
+            s.slots.push(slot.to_u32())
+            i += 1
+        } else {
+            s.spare_proxies.push(BodyProxy { tight: EMPTY_BOX, fat: EMPTY_BOX })
+        }
+    }
+    while i < old {
+        drop_leaf(mut s, i)
+        s.slots.push(NONE)
+        i += 1
+    }
+    std.mem.swap(mut s.proxies, mut s.spare_proxies)
+    s.ids.clear()
+    for slot in 0..n {
+        s.ids.push(pw.bodies[slot].entity_id)
+    }
+    shift_pairs(mut s.pairs, s.slots)
+    shift_pairs(mut s.trigger_pairs, s.slots)
+    shift_list(mut s.active, s.slots)
+    shift_list(mut s.planes, s.slots)
+    shift_list(mut s.stirred, s.slots)
+}
+
+priv fn drop_leaf(mut s: Scratch, slot: u64) {
+    let p = s.proxies[slot]
+    if p.leaf != NONE {
+        if (p.flags & IS_FIXED) != 0 {
+            s.fixed.remove(p.leaf)
+        } else {
+            s.moving.remove(p.leaf)
+        }
+        s.proxies[slot].leaf = NONE
+    }
+}
+
+priv fn shift_pairs(mut pairs: Vec<u64>, slots: Vec<u32>) {
+    let kept: u64 = 0
+    for i in 0..pairs.len() {
+        let a = slots[first_of(pairs[i])]
+        let b = slots[second_of(pairs[i])]
+        if a != NONE && b != NONE {
+            pairs[kept] = pair_key(a, b)
+            kept += 1
+        }
+    }
+    pairs.truncate(kept)
+}
+
+priv fn shift_list(mut list: Vec<u32>, slots: Vec<u32>) {
+    let kept: u64 = 0
+    for i in 0..list.len() {
+        let slot = slots[list[i].to_u64()]
+        if slot != NONE {
+            list[kept] = slot
+            kept += 1
+        }
+    }
+    list.truncate(kept)
+}
+
+/// Reads a body again after it was added, changed or woken. With `later`, both trees are built anew afterwards.
+priv fn refresh_slot(pw: PhysicsWorld, mut s: Scratch, slot: u64, dt: f64, later: bool) {
+    let old = s.proxies[slot]
+    let flags = kind_flags(pw.bodies[slot]) | (old.flags & IS_STIRRED)
+    if takes_part(pw.bodies[slot], pw.config.allow_sleep) {
+        flags |= IS_ACTIVE
+        s.active.push(slot.to_u32())
+    }
+    if (flags & IS_PLANE) != 0 {
+        drop_leaf(mut s, slot)
+        if !list_has(s.planes, slot.to_u32()) {
+            s.planes.push(slot.to_u32())
+        }
+        s.proxies[slot].flags = flags
+        if (flags & (IS_ACTIVE | IS_TRIGGER)) != 0 {
+            stir(mut s, slot)
+        }
+        return
+    }
+    if (old.flags & IS_PLANE) != 0 {
+        s.planes.retain { p => p.to_u64() != slot }
+    }
+    let was_fixed = (old.flags & IS_FIXED) != 0
+    let fixed = (flags & IS_FIXED) != 0
+    if old.leaf != NONE && was_fixed != fixed {
+        drop_leaf(mut s, slot)
+    }
+    s.proxies[slot].flags = flags
+    if (flags & (IS_ACTIVE | IS_TRIGGER)) != 0 {
+        stir(mut s, slot)
+    }
+    let bounds = pw.bodies[slot].bounds
+    let tight = if (flags & IS_ACTIVE) != 0 {
+        tight_box(swept_bounds(bounds, mover_of(pw.bodies[slot], pw.config.gravity, dt), dt))
+    } else {
+        tight_box(bounds)
+    }
+    s.proxies[slot].tight = tight
+    if s.proxies[slot].leaf != NONE && s.proxies[slot].fat.covers(tight) {
+        return
+    }
+    let fat = if fixed { tight } else { tight.grown(FAT_MARGIN) }
+    s.proxies[slot].fat = fat
+    if later {
+        return
+    }
+    place_leaf(mut s, slot, fat)
+}
+
+/// Has the pairs of a body looked up again.
+priv fn stir(mut s: Scratch, slot: u64) {
+    if (s.proxies[slot].flags & IS_STIRRED) == 0 {
+        s.proxies[slot].flags |= IS_STIRRED
+        s.stirred.push(slot.to_u32())
+    }
+}
+
+priv fn list_has(list: Vec<u32>, value: u32) -> bool {
+    for i in 0..list.len() {
+        if list[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Puts the box of a body into its tree, or changes the one that is there.
+priv fn place_leaf(mut s: Scratch, slot: u64, fat: Box3) {
+    let p = s.proxies[slot]
+    let fixed = (p.flags & IS_FIXED) != 0
+    if p.leaf == NONE {
+        s.proxies[slot].leaf = if fixed { s.fixed.insert(fat, slot.to_u32()) } else { s.moving.insert(fat, slot.to_u32()) }
+    } else if fixed {
+        s.fixed.set_box(p.leaf, fat)
+    } else {
+        s.moving.set_box(p.leaf, fat)
+    }
+}
+
+/// Builds the tree of fixed or of other bodies anew from their proxies.
+priv fn build_tree(mut s: Scratch, fixed: bool) {
+    s.items.clear()
+    s.leaf_of.clear()
+    for slot in 0..s.proxies.len() {
+        let p = s.proxies[slot]
+        s.leaf_of.push(NONE)
+        if (p.flags & IS_PLANE) == 0 && ((p.flags & IS_FIXED) != 0) == fixed {
+            s.items.push(TreeItem { box: p.fat, value: slot.to_u32() })
+        }
+    }
+    if fixed {
+        s.fixed.build(mut s.items, mut s.leaf_of)
+    } else {
+        s.moving.build(mut s.items, mut s.leaf_of)
+    }
+    for slot in 0..s.proxies.len() {
+        if s.leaf_of[slot] != NONE {
+            s.proxies[slot].leaf = s.leaf_of[slot]
+        }
+    }
+}
+
+/// Looks up the bodies of all joints. Pairs may have become joined or free, so all are looked up again.
+priv fn link_joints(pw: PhysicsWorld, mut s: Scratch) {
+    s.links.clear()
+    s.joined.clear()
+    for i in 0..pw.joints.len() {
+        let (found_a, ia) = find_body_slot(pw, pw.joints[i].desc.body_a)
+        let (found_b, ib) = if pw.joints[i].desc.body_b is .Some(b) {
+            find_body_slot(pw, b)
+        } else {
+            (true, pw.bodies.len())
+        }
+        if !found_a || !found_b || ia == ib {
+            continue
+        }
+        s.links.push(JointLink { index: i, ia, ib })
+        if ib < pw.bodies.len() && !pw.joints[i].desc.collide_connected {
+            s.joined.push(pair_key(ia.to_u32(), ib.to_u32()))
+        }
+    }
+    s.joined.sort()
+    for i in 0..s.active.len() {
+        stir(mut s, s.active[i].to_u64())
+    }
+}
+
+/// Works out how the active bodies from `from` on will move, and keeps the boxes in the tree around their paths.
+priv fn sweep_active(pw: PhysicsWorld, mut s: Scratch, from: u64, dt: f64) {
+    s.movers.truncate(from)
+    for i in from..s.active.len() {
+        let slot = s.active[i].to_u64()
+        let m = mover_of(pw.bodies[slot], pw.config.gravity, dt)
+        s.proxies[slot].mover = i.to_u32()
+        s.movers.push(m)
+        let p = s.proxies[slot]
+        if (p.flags & IS_PLANE) == 0 {
+            let tight = tight_box(swept_bounds(pw.bodies[slot].bounds, m, dt))
+            s.proxies[slot].tight = tight
+            if !p.fat.covers(tight) {
+                let fat = tight.grown(FAT_MARGIN)
+                s.proxies[slot].fat = fat
+                stir(mut s, slot)
+                place_leaf(mut s, slot, fat)
+            }
+        }
+    }
+}
+
+/// Looks up the pairs of all stirred bodies, and drops solid pairs without an active body.
+priv fn update_pairs(pw: PhysicsWorld, mut s: Scratch) {
+    if s.stirred.is_empty() && !s.thinned {
+        return
+    }
+    s.thinned = false
+    s.found.clear()
+    s.found_triggers.clear()
+    for i in 0..s.stirred.len() {
+        find_pairs_of(pw, mut s, s.stirred[i])
+    }
+    s.found.sort()
+    s.found_triggers.sort()
+    // Trigger pairs that touched and aren't found again have ended.
+    for i in 0..s.trigger_pairs.len() {
+        let (a, b) = (first_of(s.trigger_pairs[i]), second_of(s.trigger_pairs[i]))
+        if ((s.proxies[a].flags | s.proxies[b].flags) & IS_STIRRED) != 0 {
+            let pair = TouchPair { entity_a: s.ids[a], entity_b: s.ids[b], is_trigger: true }
+            if contains_touch(pw.touching, pair) {
+                s.doubtful.push(pair)
+            }
+        }
+    }
+    merge_pairs(mut s.pairs, s.found, s.proxies, false, mut s.spare_pairs)
+    merge_pairs(mut s.trigger_pairs, s.found_triggers, s.proxies, true, mut s.spare_pairs)
+    for i in 0..s.stirred.len() {
+        s.proxies[s.stirred[i].to_u64()].flags &= ~IS_STIRRED
+    }
+    s.stirred.clear()
+}
+
+priv fn merge_pairs(
+    mut pairs: Vec<u64>,
+    found: Vec<u64>,
+    proxies: Vec<BodyProxy>,
+    keep_idle: bool,
+    mut out: Vec<u64>,
+) {
+    out.clear()
+    let next: u64 = 0
+    for i in 0..pairs.len() {
+        let key = pairs[i]
+        let flags = proxies[first_of(key)].flags | proxies[second_of(key)].flags
+        if (flags & IS_STIRRED) != 0 || (!keep_idle && (flags & IS_ACTIVE) == 0) {
+            continue
+        }
+        while next < found.len() && found[next] < key {
+            out.push(found[next])
+            next += 1
+        }
+        out.push(key)
+    }
+    while next < found.len() {
+        out.push(found[next])
+        next += 1
+    }
+    std.mem.swap(mut pairs, mut out)
+}
+
+priv fn find_pairs_of(pw: PhysicsWorld, mut s: Scratch, a: u32) {
+    let p = s.proxies[a.to_u64()]
+    s.hits.clear()
+    if pw.bodies[a.to_u64()].shape is .Plane { normal, offset } {
+        for slot in 0..s.proxies.len() {
+            let other = s.proxies[slot]
+            if (other.flags & IS_FIXED) == 0 && box_meets_plane(other.fat, normal, offset) {
+                s.hits.push(slot.to_u32())
+            }
+        }
+    } else {
+        s.moving.query(p.fat, mut s.stack, mut s.hits)
+        if (p.flags & IS_FIXED) == 0 {
+            s.fixed.query(p.fat, mut s.stack, mut s.hits)
+            for i in 0..s.planes.len() {
+                if pw.bodies[s.planes[i].to_u64()].shape is .Plane { normal, offset } &&
+                    box_meets_plane(p.fat, normal, offset) {
+                    s.hits.push(s.planes[i])
+                }
+            }
+        }
+    }
+    for i in 0..s.hits.len() {
+        let b = s.hits[i]
+        let other = s.proxies[b.to_u64()]
+        // Two stirred bodies find each other twice, and the smaller slot reports the pair.
+        if b == a || (b < a && (other.flags & IS_STIRRED) != 0) {
+            continue
+        }
+        if !should_pair_bodies(pw.bodies[a.to_u64()], pw.bodies[b.to_u64()]) {
+            continue
+        }
+        let key = pair_key(a, b)
+        if !s.joined.is_empty() && contains_key(s.joined, key) {
+            continue
+        }
+        if ((p.flags | other.flags) & IS_TRIGGER) != 0 {
+            s.found_triggers.push(key)
+        } else if ((p.flags | other.flags) & IS_ACTIVE) != 0 {
+            s.found.push(key)
+        }
+    }
+}
+
+/// Whether two bodies can meet in this step, from boxes that depend on nothing but the state.
+priv fn boxes_meet(pw: PhysicsWorld, s: Scratch, a: u64, b: u64) -> bool {
+    if (s.proxies[a].flags & IS_PLANE) != 0 {
+        if pw.bodies[a].shape is .Plane { normal, offset } {
+            return box_meets_plane(s.proxies[b].tight, normal, offset)
+        }
+    }
+    if (s.proxies[b].flags & IS_PLANE) != 0 {
+        if pw.bodies[b].shape is .Plane { normal, offset } {
+            return box_meets_plane(s.proxies[a].tight, normal, offset)
+        }
+    }
+    s.proxies[a].tight.overlaps(s.proxies[b].tight)
+}
+
+priv fn mover_at(pw: PhysicsWorld, s: Scratch, slot: u64) -> Mover {
+    let i = s.proxies[slot].mover
+    if i == NONE { still(pw.bodies[slot]) } else { s.movers[i.to_u64()] }
+}

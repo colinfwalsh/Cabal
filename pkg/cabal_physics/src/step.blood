@@ -1,0 +1,870 @@
+namespace cabal_physics
+
+// What happens in one step:
+//
+// 1. Take in what changed since the last one, and find the bodies that take part.
+// 2. Find the pairs that may meet, and wake the islands that something disturbs.
+// 3. Find the contacts of the whole step, or keep those of the last one.
+// 4. Solve contacts and joints in small parts of the step.
+// 5. Stop fast bodies at what they would have gone through.
+// 6. Report, and put to sleep what has come to rest.
+
+/// What the solver has to say about one contact.
+@derive(Copy)
+struct ContactResult {
+    /// Sum of the points that touched during the step, relative to the centre of A at its beginning.
+    arms: Vec3f = Vec3f.ZERO
+    touches: f64 = 0.0
+    penetration: f64 = 0.0
+    impulse: f64 = 0.0
+    /// Whether the two touch at the end of the step.
+    at_end: bool = false
+}
+
+/// How much of its path a body may go.
+@derive(Copy)
+struct PathCut {
+    slot: u64
+    share: f64
+}
+
+priv const HELD: u8 = 1
+priv const RESTLESS: u8 = 2
+
+/// Advances the world by `dt` seconds.
+///
+/// Contacts are found once, for everything that can meet within the step. Then forces, contacts and joints
+/// are solved in `config.substeps` equal parts.
+/// The report covers the whole step: a contact that came and went within it is still listed.
+/// A `dt` that is not finite and positive changes nothing and is reported as zero.
+/// The result depends only on the state of the world and on `dt`, bit for bit.
+pub fn PhysicsWorld.step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
+    let parts = clamp_u32(pw.config.substeps, 1, MAX_SUBSTEPS)
+    if !dt.is_finite() || dt / parts.to_f64() <= 0.0 {
+        let (active, ke) = compute_energy_and_active(pw)
+        return StepReport {
+            contacts: [],
+            triggers: [],
+            active_dynamic_count: active,
+            total_kinetic_energy: ke,
+            step_index: pw.step_count,
+            dt: 0.0,
+        }
+    }
+    let s = std.mem.replace(mut pw.scratch, Scratch {})
+    find_active(mut pw, mut s, dt)
+    update_contacts(mut pw, mut s, dt)
+    solve_step(mut pw, mut s, dt, parts)
+    cut_paths(mut pw, mut s)
+
+    let contacts: Vec<Contact> = []
+    let triggers: Vec<Contact> = []
+    let began: Vec<TouchPair> = []
+    let ended: Vec<TouchPair> = []
+    report_contacts(mut pw, s, mut contacts, mut began, mut ended)
+    report_triggers(pw, mut s, mut triggers, mut began)
+    settle_doubts(pw, mut s, mut ended)
+    began.sort()
+    ended.sort()
+    ended.dedup()
+    update_touching(mut pw, began, ended)
+    rest(mut pw, mut s, dt)
+    let (active_count, ke) = energy_of_active(pw, s)
+    pw.step_count += 1
+    pw.scratch = move s
+    StepReport {
+        contacts,
+        triggers,
+        active_dynamic_count: active_count,
+        total_kinetic_energy: ke,
+        step_index: pw.step_count,
+        dt,
+        began,
+        ended,
+    }
+}
+
+/// Decides which bodies take part, and which pairs of them have to be looked at.
+///
+/// A pile or chain of sleeping bodies stays asleep as a whole, and wakes as a whole when any part of it
+/// is disturbed. What wakes can disturb others, so this goes on until nothing more wakes.
+priv fn find_active(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
+    s.roused = false
+    sync_bodies(mut pw, mut s, dt)
+    let known: u64 = 0
+    let woke = false
+    loop {
+        sweep_active(pw, mut s, known, dt)
+        update_pairs(pw, mut s)
+        known = s.active.len()
+        wake_joined(mut pw, mut s)
+        wake_disturbed(mut pw, mut s, dt)
+        if s.changed.is_empty() {
+            break
+        }
+        woke = true
+        s.changed.sort()
+        s.changed.dedup()
+        for i in 0..s.changed.len() {
+            if find_key(s.ids, s.changed[i]) is .Some(slot) && (s.proxies[slot].flags & IS_ACTIVE) == 0 {
+                refresh_slot(pw, mut s, slot, dt, false)
+            }
+        }
+        s.changed.clear()
+    }
+    if woke {
+        s.active.sort()
+        sweep_active(pw, mut s, 0, dt)
+    }
+}
+
+/// Wakes a sleeping body together with its island. It counts as changed.
+priv fn rouse(mut pw: PhysicsWorld, mut s: Scratch, slot: u64) {
+    let island = s.proxies[slot].island
+    if island != NONE {
+        wake_island(mut pw, mut s, island.to_u64())
+    } else if pw.bodies[slot].sleeping {
+        wake_slot(mut pw, slot)
+        s.changed.push(s.ids[slot])
+    }
+}
+
+/// Whether a body could be pushed, but does not take part because it sleeps.
+priv fn is_idle(flags: u32) -> bool {
+    (flags & (IS_MOVABLE | IS_ACTIVE)) == IS_MOVABLE
+}
+
+/// Wakes sleeping bodies on joints that pull at them.
+priv fn wake_joined(mut pw: PhysicsWorld, mut s: Scratch) {
+    let n = pw.bodies.len()
+    for i in 0..s.links.len() {
+        let l = s.links[i]
+        let fa = s.proxies[l.ia].flags
+        let fb = if l.ib < n { s.proxies[l.ib].flags } else { 0u32 }
+        if !is_idle(fa) && !is_idle(fb) {
+            continue
+        }
+        let both = IS_MOVABLE | IS_ACTIVE
+        let pulled = (fa & both) == both || (fb & both) == both || is_driven(pw.bodies[l.ia]) ||
+            (l.ib < n && is_driven(pw.bodies[l.ib])) || drives(pw.joints[l.index].desc)
+        if pulled {
+            if is_idle(fa) {
+                rouse(mut pw, mut s, l.ia)
+            }
+            if is_idle(fb) {
+                rouse(mut pw, mut s, l.ib)
+            }
+        }
+    }
+}
+
+/// Wakes sleeping bodies that an active one touches or is about to touch.
+priv fn wake_disturbed(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
+    for i in 0..s.pairs.len() {
+        let (ia, ib) = (first_of(s.pairs[i]), second_of(s.pairs[i]))
+        let (fa, fb) = (s.proxies[ia].flags, s.proxies[ib].flags)
+        if !(is_idle(fa) && (fb & IS_ACTIVE) != 0) && !(is_idle(fb) && (fa & IS_ACTIVE) != 0) {
+            continue
+        }
+        if boxes_meet(pw, s, ia, ib) && disturbs(pw, mut s, ia, ib, dt) {
+            rouse(mut pw, mut s, if is_idle(fa) { ia } else { ib })
+        }
+    }
+}
+
+priv fn disturbs(pw: PhysicsWorld, mut s: Scratch, ia: u64, ib: u64, dt: f64) -> bool {
+    let a = mover_at(pw, s, ia)
+    let b = mover_at(pw, s, ib)
+    let .Some(m) = meet(a, b, dt, mut s.buffers, mut s.patch) else {
+        return false
+    }
+    let ahead = center_offset(a, b).sub(m.offset).dot(m.normal)
+    for k in 0..s.patch.len() {
+        let p = s.patch[k]
+        let va = a.v.add(a.w.cross(p.on_a))
+        let vb = b.v.add(b.w.cross(p.on_b.sub(m.offset)))
+        let gap = p.separation + ahead
+        if gap < WAKE_DISTANCE || gap + vb.sub(va).dot(m.normal) * dt < 0.0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Brings the list of contacts up to date. Impulses stay with the points that are still there.
+priv fn update_contacts(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
+    if !s.woken.is_empty() {
+        s.woken.sort_by { x, y => compare_records(x, y) }
+        merge_records(mut pw.contacts, s.woken, mut s.spare_records)
+    }
+    s.added.clear()
+    s.keys.clear()
+    let old = pw.contacts.len()
+    let at: u64 = 0
+    let lost = false
+    for i in 0..s.pairs.len() {
+        let key = s.pairs[i]
+        let (ia, ib) = (first_of(key), second_of(key))
+        let (id_a, id_b) = (s.ids[ia], s.ids[ib])
+        while at < old && (compare_pair_ids(pw.contacts[at].entity_a, pw.contacts[at].entity_b, id_a, id_b) is .Less) {
+            lose_contact(mut pw.contacts[at], mut s.doubtful)
+            lost = true
+            at += 1
+        }
+        let known = at < old && pw.contacts[at].entity_a == id_a && pw.contacts[at].entity_b == id_b
+        let found = false
+        if boxes_meet(pw, s, ia, ib) {
+            let a = mover_at(pw, s, ia)
+            let b = mover_at(pw, s, ib)
+            let same_shapes = !pw.bodies[ia].reshaped && !pw.bodies[ib].reshaped
+            if known && same_shapes && still_holds(pw.contacts[at], a, b, dt) {
+                found = true
+            } else if meet(a, b, dt, mut s.buffers, mut s.patch) is .Some(m) {
+                found = true
+                let r = record_meeting(id_a, id_b, a, b, m, s.patch)
+                if known {
+                    if same_shapes {
+                        take_impulses(mut r, pw.contacts[at])
+                    } else {
+                        r.touched = pw.contacts[at].touched
+                    }
+                    pw.contacts[at] = r
+                } else {
+                    s.added.push(r)
+                }
+            }
+        }
+        if found {
+            s.keys.push(key)
+        }
+        if known {
+            if !found {
+                lose_contact(mut pw.contacts[at], mut s.doubtful)
+                lost = true
+            }
+            at += 1
+        }
+    }
+    while at < old {
+        lose_contact(mut pw.contacts[at], mut s.doubtful)
+        lost = true
+        at += 1
+    }
+    if lost || !s.added.is_empty() {
+        merge_records(mut pw.contacts, s.added, mut s.spare_records)
+    }
+    // Every pair has one contact for now, so the pairs that have one are the ends of the contacts.
+    std.mem.swap(mut s.ends, mut s.keys)
+}
+
+/// Marks a contact as gone. Whether the two still touch is decided at the end of the step.
+priv fn lose_contact(mut r: ContactRecord, mut doubtful: Vec<TouchPair>) {
+    r.count = 0
+    if r.touched {
+        doubtful.push(TouchPair { entity_a: r.entity_a, entity_b: r.entity_b, is_trigger: false })
+    }
+}
+
+/// Takes `more` into the sorted list and leaves out contacts without points.
+priv fn merge_records(mut list: Vec<ContactRecord>, more: Vec<ContactRecord>, mut out: Vec<ContactRecord>) {
+    out.clear()
+    let next: u64 = 0
+    for i in 0..list.len() {
+        while next < more.len() && (compare_records(more[next], list[i]) is .Less) {
+            if more[next].count > 0 {
+                out.push(more[next])
+            }
+            next += 1
+        }
+        if next < more.len() && (compare_records(more[next], list[i]) is .Equal) {
+            next += 1
+        }
+        if list[i].count > 0 {
+            out.push(list[i])
+        }
+    }
+    while next < more.len() {
+        if more[next].count > 0 {
+            out.push(more[next])
+        }
+        next += 1
+    }
+    std.mem.swap(mut list, mut out)
+}
+
+/// Stops bodies at what they would have gone through.
+///
+/// Contacts are found ahead of time, so this only matters for bodies whose path was bent by others.
+/// Only a body that moves or turns further than its own core can skip a surface.
+priv fn cut_paths(mut pw: PhysicsWorld, mut s: Scratch) {
+    s.cuts.clear()
+    for i in 0..s.active.len() {
+        let slot = s.active[i].to_u64()
+        if (s.proxies[slot].flags & (IS_MOVABLE | IS_TRIGGER)) != IS_MOVABLE {
+            continue
+        }
+        let m = s.movers[i]
+        let path = pw.bodies[slot].position.sub(m.x)
+        let core = core_radius(m.shape)
+        let far = path.length_sq() > core * core
+        let turns = !(m.shape is .Sphere { .. }) &&
+            path.length() + angle_between(m.q, pw.bodies[slot].rotation) * m.reach > core
+        let moving = pw.bodies[slot].ccd
+        if !far && !turns && !moving {
+            continue
+        }
+        let before = if turns { compute_rotated_bounds(m.x, m.q, m.shape) } else { sphere_bounds(m.x, core) }
+        let after = if turns { pw.bodies[slot].bounds } else { sphere_bounds(pw.bodies[slot].position, core) }
+        let box = tight_box(Aabb3f { min: before.min.min(after.min), max: before.max.max(after.max) })
+        s.hits.clear()
+        s.fixed.query(box, mut s.stack, mut s.hits)
+        for k in 0..s.planes.len() {
+            s.hits.push(s.planes[k])
+        }
+        let fixed = s.hits.len()
+        if moving {
+            s.moving.query(box, mut s.stack, mut s.hits)
+        }
+        for k in 0..s.hits.len() {
+            let other = s.hits[k].to_u64()
+            if !can_stop(pw, s, slot, other, box) {
+                continue
+            }
+            if far || moving {
+                cut_path_at(pw, s, slot, other, m.x, path, core, mut s.cuts)
+            }
+            if turns && k < fixed {
+                cut_turn_at(pw.bodies[slot], pw.bodies[other], m, 0.5 * core, slot, mut s.buffers, mut s.patch, mut s.cuts)
+            }
+        }
+    }
+    if s.cuts.is_empty() {
+        return
+    }
+    s.cuts.sort_by { x, y => compare_cuts(x, y) }
+    let last = NONE.to_u64()
+    for i in 0..s.cuts.len() {
+        let PathCut { slot, share } = s.cuts[i]
+        if slot == last {
+            continue
+        }
+        last = slot
+        let m = s.movers[s.proxies[slot].mover.to_u64()]
+        let x = m.x.add(pw.bodies[slot].position.sub(m.x).scale(share))
+        let q = blend(m.q, pw.bodies[slot].rotation, share)
+        pw.bodies[slot].position = x
+        pw.bodies[slot].rotation = q
+        pw.bodies[slot].bounds = compute_rotated_bounds(x, q, pw.bodies[slot].shape)
+    }
+}
+
+/// By body, the shortest path first.
+priv fn compare_cuts(x: PathCut, y: PathCut) -> Ordering {
+    if x.slot != y.slot {
+        x.slot.cmp(y.slot)
+    } else if x.share < y.share {
+        .Less
+    } else if x.share > y.share {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// The rotation between two that are close to each other.
+priv fn blend(from: Quatf, to: Quatf, share: f64) -> Quatf {
+    let same = from.x * to.x + from.y * to.y + from.z * to.z + from.w * to.w >= 0.0
+    let t = if same { share } else { -share }
+    Quatf {
+        x: from.x * (1.0 - share) + to.x * t,
+        y: from.y * (1.0 - share) + to.y * t,
+        z: from.z * (1.0 - share) + to.z * t,
+        w: from.w * (1.0 - share) + to.w * t,
+    }.normalized()
+}
+
+/// The angle of the turn from one rotation to the other, for small angles.
+priv fn angle_between(from: Quatf, to: Quatf) -> f64 {
+    let turn = from.conjugate().mul(to)
+    2.0 * std.f64.sqrt(turn.x * turn.x + turn.y * turn.y + turn.z * turn.z)
+}
+
+priv fn sphere_bounds(center: Vec3f, radius: f64) -> Aabb3f {
+    Aabb3f { min: center.sub(Vec3f.splat(radius)), max: center.add(Vec3f.splat(radius)) }
+}
+
+/// Whether the path of a body within `box` may end at another body.
+priv fn can_stop(pw: PhysicsWorld, s: Scratch, slot: u64, other: u64, box: Box3) -> bool {
+    let p = s.proxies[other]
+    if other == slot || (p.flags & IS_TRIGGER) != 0 || !should_pair_bodies(pw.bodies[slot], pw.bodies[other]) {
+        return false
+    }
+    // The boxes of the trees are larger than they have to be, and that must not change the result.
+    if (p.flags & IS_PLANE) == 0 && !box.overlaps(p.tight) {
+        return false
+    }
+    s.joined.is_empty() || !contains_key(s.joined, pair_key(slot.to_u32(), other.to_u32()))
+}
+
+/// Finds how far a body can go and turn until it is deeper than `allowed` in a fixed body. A thin plate that
+/// hits an edge starts to turn so fast that its other end can go through the floor in the same step.
+priv fn cut_turn_at(
+    b: BodyState,
+    target: BodyState,
+    from: Mover,
+    allowed: f64,
+    slot: u64,
+    mut buffers: ClipBuffers,
+    mut patch: Vec<PatchPoint>,
+    mut cuts: Vec<PathCut>,
+) {
+    let at_end = depth_in(b.shape, b.position, b.rotation, target, mut buffers, mut patch)
+    if at_end <= allowed {
+        return
+    }
+    let at_start = depth_in(b.shape, from.x, from.q, target, mut buffers, mut patch)
+    if at_end <= at_start {
+        return
+    }
+    let most = max_f64(allowed, at_start)
+    let path = b.position.sub(from.x)
+    let (lo, hi): (f64, f64) = (0.0, 1.0)
+    for _i in 0..TURN_CUTS {
+        let share = 0.5 * (lo + hi)
+        let q = blend(from.q, b.rotation, share)
+        if depth_in(b.shape, from.x.add(path.scale(share)), q, target, mut buffers, mut patch) > most {
+            hi = share
+        } else {
+            lo = share
+        }
+    }
+    cuts.push(PathCut { slot, share: lo })
+}
+
+/// Halvings of the path after which the place to stop is precise enough.
+priv const TURN_CUTS: u32 = 6
+
+/// How deep a shape is in a body, or 0 when they don't overlap.
+priv fn depth_in(
+    shape: Shape,
+    x: Vec3f,
+    q: Quatf,
+    target: BodyState,
+    mut buffers: ClipBuffers,
+    mut patch: Vec<PatchPoint>,
+) -> f64 {
+    let hit = collide(x, q, shape, target.position, target.rotation, target.shape, 0.0, mut buffers, mut patch)
+    if hit is .Some(_) { max_f64(-least_separation(patch), 0.0) } else { 0.0 }
+}
+
+priv fn cut_path_at(
+    pw: PhysicsWorld,
+    s: Scratch,
+    slot: u64,
+    other: u64,
+    start: Vec3f,
+    path: Vec3f,
+    core: f64,
+    mut cuts: Vec<PathCut>,
+) {
+    let p = s.proxies[other]
+    let target = pw.bodies[other]
+    let relative = path
+    if p.mover != NONE {
+        let m = s.movers[p.mover.to_u64()]
+        relative = path.sub(target.position.sub(m.x))
+        target.position = m.x
+        target.rotation = m.q
+        target.bounds = compute_rotated_bounds(m.x, m.q, target.shape)
+    }
+    let length = relative.length()
+    if !(length > core) {
+        return
+    }
+    let dir = relative.scale(1.0 / length)
+    if spherecast_vs_body(target, start, dir, core, length) is .Some(hit) {
+        // Bodies that already overlap are left to the contact solver.
+        if hit.distance > 0.0 && hit.normal.dot(dir) < 0.0 {
+            let share = hit.distance / length
+            cuts.push(PathCut { slot, share })
+            if (p.flags & (IS_MOVABLE | IS_ACTIVE)) == (IS_MOVABLE | IS_ACTIVE) {
+                cuts.push(PathCut { slot: other, share })
+            }
+        }
+    }
+}
+
+/// Lists the contacts of the step, one for each pair of bodies, and what began or ended.
+priv fn report_contacts(
+    mut pw: PhysicsWorld,
+    s: Scratch,
+    mut contacts: Vec<Contact>,
+    mut began: Vec<TouchPair>,
+    mut ended: Vec<TouchPair>,
+) {
+    let g = pw.config.gravity
+    let up = if g.length_sq() > 0.0 { g.normalize_or_zero().neg() } else { Vec3f.UNIT_Y }
+    let i: u64 = 0
+    while i < s.ends.len() {
+        let key = s.ends[i]
+        let all = ContactResult {}
+        let before = false
+        let strongest = i
+        let next = i
+        while next < s.ends.len() && s.ends[next] == key {
+            let r = s.results[next]
+            all.arms = all.arms.add(r.arms)
+            all.touches += r.touches
+            all.penetration = max_f64(all.penetration, r.penetration)
+            all.impulse += r.impulse
+            all.at_end = all.at_end || r.at_end
+            before = before || pw.contacts[next].touched
+            if r.impulse > s.results[strongest].impulse {
+                strongest = next
+            }
+            next += 1
+        }
+        for k in i..next {
+            pw.contacts[k].touched = all.at_end
+        }
+        let normal = pw.contacts[strongest].normal.double()
+        i = next
+        let (ia, ib) = (first_of(key), second_of(key))
+        let pair = TouchPair { entity_a: s.ids[ia], entity_b: s.ids[ib], is_trigger: false }
+        if all.at_end {
+            if (s.proxies[ia].flags & IS_MOVABLE) != 0 && normal.dot(up) < -0.5 {
+                pw.bodies[ia].grounded = true
+            }
+            if (s.proxies[ib].flags & IS_MOVABLE) != 0 && normal.dot(up) > 0.5 {
+                pw.bodies[ib].grounded = true
+            }
+        }
+        if all.touches == 0.0 {
+            if before {
+                ended.push(pair)
+            }
+            continue
+        }
+        if !before && !contains_touch(pw.touching, pair) {
+            began.push(pair)
+        }
+        if !all.at_end {
+            ended.push(pair)
+        }
+        let center = if s.proxies[ia].mover != NONE {
+            s.movers[s.proxies[ia].mover.to_u64()].x
+        } else {
+            pw.bodies[ia].position
+        }
+        contacts.push(Contact {
+            entity_a: pair.entity_a,
+            entity_b: pair.entity_b,
+            point: center.add(all.arms.scale(1.0 / all.touches)),
+            normal,
+            penetration: all.penetration,
+            impulse: all.impulse,
+            is_trigger: false,
+        })
+    }
+}
+
+/// Lists what is inside trigger volumes now.
+priv fn report_triggers(pw: PhysicsWorld, mut s: Scratch, mut triggers: Vec<Contact>, mut began: Vec<TouchPair>) {
+    s.inside.clear()
+    for i in 0..s.trigger_pairs.len() {
+        let (ia, ib) = (first_of(s.trigger_pairs[i]), second_of(s.trigger_pairs[i]))
+        let pair = TouchPair { entity_a: s.ids[ia], entity_b: s.ids[ib], is_trigger: true }
+        let listed = contains_touch(pw.touching, pair)
+        if boxes_meet(pw, s, ia, ib) &&
+            (detect_with(pw.bodies[ia], pw.bodies[ib], mut s.buffers, mut s.patch) is .Some(c)) {
+            triggers.push(move c)
+            s.inside.push(pair)
+            if !listed {
+                began.push(pair)
+            }
+        } else if listed {
+            s.doubtful.push(pair)
+        }
+    }
+}
+
+/// Finds out which of the pairs that lost their contact have really ended.
+/// Two bodies that take no part have not moved, so they still touch.
+priv fn settle_doubts(pw: PhysicsWorld, mut s: Scratch, mut ended: Vec<TouchPair>) {
+    if s.recount {
+        s.recount = false
+        s.doubtful.clear()
+        s.doubtful.append_copy(pw.touching)
+    }
+    for i in 0..s.doubtful.len() {
+        let t = s.doubtful[i]
+        if t.is_trigger {
+            if !contains_touch(s.inside, t) && contains_touch(pw.touching, t) {
+                ended.push(t)
+            }
+            continue
+        }
+        let (found_a, ia) = find_body_slot(pw, t.entity_a)
+        let (found_b, ib) = find_body_slot(pw, t.entity_b)
+        if found_a && found_b {
+            if ((s.proxies[ia].flags | s.proxies[ib].flags) & IS_ACTIVE) == 0 {
+                continue
+            }
+            if find_key(s.ends, pair_key(ia.to_u32(), ib.to_u32())) is .Some(at) && pw.contacts[at].touched {
+                continue
+            }
+        }
+        if contains_touch(pw.touching, t) {
+            ended.push(t)
+        }
+    }
+}
+
+priv fn update_touching(mut pw: PhysicsWorld, began: Vec<TouchPair>, ended: Vec<TouchPair>) {
+    if began.is_empty() && ended.is_empty() {
+        return
+    }
+    let out: Vec<TouchPair> = Vec.with_capacity(pw.touching.len() + began.len())
+    let b: u64 = 0
+    let e: u64 = 0
+    let i: u64 = 0
+    while i < pw.touching.len() || b < began.len() {
+        let t = if b >= began.len() || (i < pw.touching.len() && pw.touching[i] < began[b]) {
+            i += 1
+            pw.touching[i - 1]
+        } else {
+            b += 1
+            began[b - 1]
+        }
+        while e < ended.len() && ended[e] < t {
+            e += 1
+        }
+        if e >= ended.len() || ended[e] != t {
+            out.push(t)
+        }
+    }
+    pw.touching = out
+}
+
+priv fn compare_pair_ids(a1: u64, b1: u64, a2: u64, b2: u64) -> Ordering {
+    if a1 != a2 { a1.cmp(a2) } else { b1.cmp(b2) }
+}
+
+/// Binary search in a sorted list of touching pairs.
+priv fn contains_touch(sorted: Vec<TouchPair>, pair: TouchPair) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] == pair {
+            return true
+        }
+        if sorted[mid] < pair {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Counts how long each body has been at rest, puts islands to sleep in which every body has been long enough,
+/// and lets go of everything that does not take part in the next step.
+priv fn rest(mut pw: PhysicsWorld, mut s: Scratch, dt: f64) {
+    mark_held(pw, mut s)
+    let tired = false
+    for i in 0..s.active.len() {
+        let slot = s.active[i].to_u64()
+        pw.bodies[slot].reshaped = false
+        if (s.proxies[slot].flags & IS_MOVABLE) == 0 {
+            pw.bodies[slot].sleeping = !is_driven(pw.bodies[slot])
+            continue
+        }
+        if !pw.config.allow_sleep {
+            continue
+        }
+        let limit = if (s.marks[i] & HELD) != 0 { SLEEP_SPEED_SQ } else { DRIFT_SPEED_SQ }
+        let slow = pw.bodies[slot].velocity.length_sq() < limit && pw.bodies[slot].angular_velocity.length_sq() < limit
+        pw.bodies[slot].rest_time = if slow { min_f64(pw.bodies[slot].rest_time + dt, SLEEP_DELAY) } else { 0.0 }
+        if pw.bodies[slot].rest_time < SLEEP_DELAY {
+            s.marks[i] |= RESTLESS
+        } else {
+            tired = true
+        }
+    }
+    if tired {
+        put_to_sleep(mut pw, mut s)
+    }
+    if s.roused {
+        compact_islands(mut pw, mut s)
+    }
+    leave_step(pw, mut s)
+}
+
+/// Marks the bodies that something holds, and those that something drives.
+priv fn mark_held(pw: PhysicsWorld, mut s: Scratch) {
+    s.marks.clear()
+    for _i in 0..s.active.len() {
+        s.marks.push(0u8)
+    }
+    for i in 0..s.ends.len() {
+        mark_ends(pw, mut s, first_of(s.ends[i]), second_of(s.ends[i]), false)
+    }
+    for i in 0..s.links.len() {
+        mark_ends(pw, mut s, s.links[i].ia, s.links[i].ib, drives(pw.joints[s.links[i].index].desc))
+    }
+}
+
+priv fn mark_ends(pw: PhysicsWorld, mut s: Scratch, ia: u64, ib: u64, driven: bool) {
+    let n = pw.bodies.len()
+    let a = s.proxies[ia]
+    let b = if ib < n { s.proxies[ib] } else { BodyProxy { tight: EMPTY_BOX, fat: EMPTY_BOX } }
+    let held_a = (a.flags & (IS_MOVABLE | IS_ACTIVE)) == (IS_MOVABLE | IS_ACTIVE)
+    let held_b = (b.flags & (IS_MOVABLE | IS_ACTIVE)) == (IS_MOVABLE | IS_ACTIVE)
+    let pushed = driven || (a.mover != NONE && !held_a && is_driven(pw.bodies[ia])) ||
+        (b.mover != NONE && !held_b && is_driven(pw.bodies[ib]))
+    let mark = if pushed { HELD | RESTLESS } else { HELD }
+    if held_a {
+        s.marks[a.mover.to_u64()] |= mark
+    }
+    if held_b {
+        s.marks[b.mover.to_u64()] |= mark
+    }
+}
+
+/// Finds the islands of the active bodies and puts those to sleep that are at rest.
+priv fn put_to_sleep(mut pw: PhysicsWorld, mut s: Scratch) {
+    let n = pw.bodies.len()
+    s.parents.clear()
+    for i in 0..s.active.len() {
+        s.parents.push(i.to_u32())
+    }
+    for i in 0..s.ends.len() {
+        let a = s.proxies[first_of(s.ends[i])]
+        let b = s.proxies[second_of(s.ends[i])]
+        if (a.flags & b.flags & (IS_MOVABLE | IS_ACTIVE)) == (IS_MOVABLE | IS_ACTIVE) {
+            link_roots(mut s.parents, a.mover, b.mover)
+        }
+    }
+    for i in 0..s.links.len() {
+        if s.links[i].ib < n {
+            let a = s.proxies[s.links[i].ia]
+            let b = s.proxies[s.links[i].ib]
+            if (a.flags & b.flags & (IS_MOVABLE | IS_ACTIVE)) == (IS_MOVABLE | IS_ACTIVE) {
+                link_roots(mut s.parents, a.mover, b.mover)
+            }
+        }
+    }
+    for i in 0..s.active.len() {
+        if (s.marks[i] & RESTLESS) != 0 {
+            let root = find_root(mut s.parents, i.to_u32())
+            s.marks[root.to_u64()] |= RESTLESS
+        }
+    }
+    s.members.clear()
+    for i in 0..s.active.len() {
+        let slot = s.active[i].to_u64()
+        if (s.proxies[slot].flags & IS_MOVABLE) != 0 {
+            let root = find_root(mut s.parents, i.to_u32())
+            if (s.marks[root.to_u64()] & RESTLESS) == 0 {
+                s.members.push(root.to_u64() << 32 | slot)
+            }
+        }
+    }
+    if s.members.is_empty() {
+        return
+    }
+    s.members.sort()
+    s.keys.clear()
+    for i in 0..s.ends.len() {
+        let a = s.proxies[first_of(s.ends[i])]
+        let b = s.proxies[second_of(s.ends[i])]
+        let end = if (a.flags & (IS_MOVABLE | IS_ACTIVE)) == (IS_MOVABLE | IS_ACTIVE) { a } else { b }
+        if (end.flags & (IS_MOVABLE | IS_ACTIVE)) == (IS_MOVABLE | IS_ACTIVE) {
+            let root = find_root(mut s.parents, end.mover)
+            if (s.marks[root.to_u64()] & RESTLESS) == 0 {
+                s.keys.push(root.to_u64() << 32 | i)
+            }
+        }
+    }
+    s.keys.sort()
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < s.members.len() {
+        let root = first_of(s.members[at])
+        let island = SleepingIsland {
+            first_body: pw.sleeping_bodies.len(),
+            body_count: 0,
+            first_contact: pw.sleeping_contacts.len(),
+            contact_count: 0,
+        }
+        while at < s.members.len() && first_of(s.members[at]) == root {
+            let slot = second_of(s.members[at])
+            pw.bodies[slot].sleeping = true
+            pw.bodies[slot].velocity = Vec3f.ZERO
+            pw.bodies[slot].angular_velocity = Vec3f.ZERO
+            pw.sleeping_bodies.push(s.ids[slot])
+            s.proxies[slot].island = pw.islands.len().to_u32()
+            island.body_count += 1
+            at += 1
+        }
+        while k < s.keys.len() && first_of(s.keys[k]) == root {
+            let i = second_of(s.keys[k])
+            pw.sleeping_contacts.push(pw.contacts[i])
+            pw.contacts[i].count = 0
+            island.contact_count += 1
+            k += 1
+        }
+        pw.islands.push(island)
+    }
+    if !s.keys.is_empty() {
+        pw.contacts.retain { r => r.count > 0 }
+    }
+}
+
+/// Bodies that rest now leave the list of active ones, and their boxes no longer reach ahead.
+priv fn leave_step(pw: PhysicsWorld, mut s: Scratch) {
+    let kept: u64 = 0
+    for i in 0..s.active.len() {
+        let slot = s.active[i].to_u64()
+        if takes_part(pw.bodies[slot], pw.config.allow_sleep) {
+            s.active[kept] = s.active[i]
+            kept += 1
+            continue
+        }
+        s.proxies[slot].flags &= ~IS_ACTIVE
+        s.proxies[slot].mover = NONE
+        s.thinned = true
+        if (s.proxies[slot].flags & IS_PLANE) != 0 {
+            continue
+        }
+        let tight = tight_box(pw.bodies[slot].bounds)
+        s.proxies[slot].tight = tight
+        if !s.proxies[slot].fat.covers(tight) {
+            let fat = if (s.proxies[slot].flags & IS_FIXED) != 0 { tight } else { tight.grown(FAT_MARGIN) }
+            s.proxies[slot].fat = fat
+            stir(mut s, slot)
+            place_leaf(mut s, slot, fat)
+        }
+    }
+    s.active.truncate(kept)
+}
+
+/// Number of bodies that move, and their energy. Bodies at rest have none.
+priv fn energy_of_active(pw: PhysicsWorld, s: Scratch) -> (u64, f64) {
+    let active: u64 = 0
+    let energy: f64 = 0.0
+    for i in 0..s.active.len() {
+        let slot = s.active[i].to_u64()
+        if (s.proxies[slot].flags & IS_MOVABLE) != 0 {
+            active += 1
+            energy += energy_of(pw.bodies[slot])
+        }
+    }
+    (active, energy)
+}
+
+priv fn energy_of(b: BodyState) -> f64 {
+    let spin = b.rotation.inv_rotate(b.angular_velocity)
+    0.5 * b.mass * b.velocity.length_sq() + 0.5 * spin_product(b.inv_inertia, spin, spin)
+}
