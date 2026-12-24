@@ -5,8 +5,8 @@
     scripts/check_determinism.py build/cabal_cli --write    store new answers after an intended change
 
 It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles, terrain,
-inverse kinematics, the renderer and buildings of voxels. Numbers are printed with all their digits, so equal text means equal
-bits. The stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
+inverse kinematics, the renderer, buildings of voxels and pictures of them. Numbers are printed with all
+their digits, so equal text means equal bits. The stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
 """
 import hashlib
 import json
@@ -240,7 +240,7 @@ def collapse_session():
         ("sim.rewind", {"tick": 20}),
         ("sim.step", {"ticks": 40}),
         ("engine.status", {}),
-    ] + mill_session()
+    ] + mill_session() + picture_session()
 
 
 def mill_session():
@@ -258,6 +258,49 @@ def mill_session():
     return [game("mill.game.json"), ("voxel.check", mill), ("sim.keep_states", {"every": 30}), ("sim.step", {"ticks": 30}),
             ("engine.status", {})] + west + back + west + back + east + [
         game("mill_reinforced.game.json"), ("voxel.check", mill)] + west + [("voxel.check", mill)]
+
+
+def picture_session():
+    """A hall that is looked at: whole, blown open with its lumps in the air, whole again, and fallen."""
+    hall = 0
+    looks = {"brick masonry": {}, "reinforced concrete": {"roughness": 0.5}, "moss": {"color": {"r": 0.1, "g": 0.2, "b": 0.05}}}
+    pillars = [{"do": "fill", "material": "reinforced concrete", "box": {"min": at(x, 0, z), "size": at(0.8, 2.8, 0.8)}}
+               for x in (0.4, 5.2) for z in (0.4, 5.2)]
+    steps = pillars + [
+        {"do": "fill", "material": "reinforced concrete", "box": {"min": at(0.4, 2.8, 0.4), "size": at(5.6, 0.4, 5.6)}},
+        {"do": "fill", "material": "brick masonry", "box": {"min": at(0.4, 3.2, 0.4), "size": at(5.6, 2.4, 5.6)}},
+        {"do": "carve", "box": {"min": at(0.8, 3.2, 0.8), "size": at(4.8, 2.4, 4.8)}},
+        {"do": "paint", "material": "moss", "sphere": {"center": at(6, 3.4, 5.6), "radius": 1.2}}]
+    ground = {"mesh_renderer": {"mesh_asset": "cube", "material_slug": "plaster_lime"}}
+    view = {"position": at(9, 6, 13), "target": at(0, 2.2, 0)}
+
+    def look(kind="shaded"):
+        return "render.screenshot", {"width": 240, "height": 136, "view": kind, "from": view, "image": False}
+
+    return [
+        ("scene.clear", {}),
+        *[("voxel.set_material", {"name": name, "density_kg_m3": 2000, "hardness": 150, "tension_kpa": 400,
+                                  "compression_kpa": 9000, "shear_kpa": 500, "fragment_mm": 400, "look": look_})
+          for name, look_ in looks.items()],
+        ("voxel.materials", {}),
+        ("voxel.create", {"name": "Hall", "size": at(6.4, 6.4, 6.4), "position": at(-3.2, 0, -3.2),
+                          "recipe": {"steps": steps}}),
+        spawn("Ground", at(0, -0.5, 0), scale=at(40, 1, 40), components=ground),
+        look(), look("normals"), look("depth"), look("entity_id"),
+        ("render.pick", {"x": 120, "y": 68, "width": 240, "height": 136, "from": view}),
+        ("tx.begin", {}),
+        ("voxel.explode", {"at": at(2.8, 4.4, 2.8), "radius": 1.6, "power": 3000}),
+        look(), look("entity_id"),
+        ("tx.rollback", {}),
+        look(),
+        ("voxel.set_collapse", {"on": True}),
+        ("voxel.explode", {"at": at(-2.4, 1.2, 2.4), "radius": 1.5, "power": 16000}),
+        ("voxel.explode", {"at": at(2.4, 1.2, 2.4), "radius": 1.5, "power": 16000}),
+        ("sim.step", {"ticks": 40}),
+        look(), look("entity_id"),
+        ("render.screenshot", {"width": 160, "height": 90, "focus": hall, "image": False}),
+        ("engine.status", {}),
+    ]
 
 
 def play(binary):

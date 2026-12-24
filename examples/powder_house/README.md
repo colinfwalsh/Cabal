@@ -5,9 +5,10 @@ A brick house with a barrel in front of its wall. Light it, and it blows a hole 
 ```sh
 build/cabal_cli test --project examples/powder_house
 python3 examples/powder_house/build.py build/cabal_cli     # builds the game again and draws a floor plan of the ruin
+python3 examples/powder_house/build.py build/cabal_cli build   # also writes pictures: build/whole.png and build/ruin.png
 ```
 
-Nothing draws voxels yet, so a screenshot shows only the barrels. `voxel.slice` shows the house as text.
+To look at the house, call `render.screenshot`; `PICTURE` in `build.py` is a good place to stand. The materials are only named, and the engine knows what brick, concrete and soil look like. `voxel.slice` shows a layer as text, which is better for counting voxels.
 
 | File | What it is |
 | --- | --- |
