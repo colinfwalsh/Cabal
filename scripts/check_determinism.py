@@ -112,13 +112,13 @@ def session():
         ("vfx.solve_two_bone_ik", {"root": at(0, 1, 0), "len_upper": 0.45, "len_lower": 0.4,
                                    "target": at(0.4, 0.5, 0.2), "pole_hint": at(0, 0, 1)}),
         ("vfx.solve_fabrik_ik", {"joints": [at(0, i * 0.3, 0) for i in range(6)], "target": at(0.7, 0.6, 0.4)}),
-        ("media.audio_probe", {"duration_ms": 200}),
+        ("audio.listen", {"ticks": 12, "rewind": True}),
         ("sim.events", {"limit": 500}),
     ]
     view = {"position": at(6, 5, 11), "target": at(0, 0.5, 0)}
     calls += [("render.screenshot", {"width": 240, "height": 136, "view": kind, "from": view, "image": False})
               for kind in ("shaded", "unlit", "normals", "depth", "entity_id")]
-    return calls + [("sim.stop_recording", {})] + voxel_session()
+    return calls + [("sim.stop_recording", {})] + voxel_session() + sound_session()
 
 
 def voxel_session():
@@ -299,6 +299,45 @@ def picture_session():
         ("sim.step", {"ticks": 40}),
         look(), look("entity_id"),
         ("render.screenshot", {"width": 160, "height": 90, "focus": hall, "image": False}),
+        ("engine.status", {}),
+    ]
+
+
+def sound_session():
+    """Sources that move and end, a rule that starts and stops sounds, a plate that lands, and at last the mill
+    that falls. Each listening answers with the hash of its samples."""
+    def box(x, y, z):
+        return {"collider": {"shape": {"Box": {"half_extents": at(x, y, z)}}}}
+
+    def sounds(name, *actions):
+        return ("logic.add_rule", {"rule": {"id": name, "on": {"event": "input_pressed", "name": name}, "actions": actions}})
+
+    source = {"clip_asset": "pad", "looping": True, "group": "music", "fade": 0.2}
+    spinner = {"rigid_body": {"mass": 5, "use_gravity": False, "linear_vel": at(3, 0, 0)}, **box(0.1, 0.1, 0.1)}
+    plate = {"rigid_body": {"mass": 28}, **box(0.3, 0.01, 0.15)}
+    with open(os.path.join(MILL, "mill.game.json")) as file:
+        mill = json.load(file)
+    return [
+        ("scene.clear", {}),
+        spawn("Radio", at(5, 3, 10), components={"audio_source": source}),
+        spawn("Bird", at(-6, 4, 6), components={"audio_source": {"clip_asset": "chip", "looping": True, "pitch": 1.7}, **spinner}),
+        spawn("Floor", at(0, -0.5, 0), components=box(10, 0.5, 10), data={"sound_material": "concrete"}),
+        spawn("Plate", at(0, 1.01, 0), components=plate, data={"sound_material": "steel"}),
+        sounds("beep", {"action": "play_sound", "clip": "tone", "looping": True, "at": at(-4, 1, 2), "fade": 0.1}),
+        sounds("hush", {"action": "stop_sound", "clip": "tone"}),
+        ("audio.set_volumes", {"music": 0.5}),
+        ("audio.listen", {"ticks": 20, "rewind": True}),
+        ("sim.set_input", {"name": "beep", "value": 1}),
+        ("audio.listen", {"ticks": 90}),
+        ("sim.set_input", {"name": "hush", "value": 1}),
+        ("audio.play", {"clip": "drum", "pitch": 0.7}),
+        ("audio.listen", {"ticks": 60}),
+        ("audio.list", {}),
+        ("engine.status", {}),
+        ("scene.load", {"scene": mill}),
+        ("sim.step", {"ticks": 30}),
+        ("sim.set_input", {"name": "west", "value": 1}),
+        ("audio.listen", {"ticks": 300}),
         ("engine.status", {}),
     ]
 

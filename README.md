@@ -8,7 +8,7 @@ An agent can build a game with Cabal, play it, look at it and prove that it work
 
 ![Orb Run, built and rendered through the API](docs/assets/orb_run.png)
 
-> **Status: 0.1, pre-release.** The simulation, the API and the tooling are tested hard. On a Mac with Metal 4, `cabal play` is made to open a game in a window; it is new, and nobody has seen it on a display yet. There is no sound output, no skinned characters and no console support. [docs/STATUS.md](docs/STATUS.md) says what works, what doesn't and how that compares with Unity and Unreal. [docs/ROADMAP.md](docs/ROADMAP.md) says what comes next.
+> **Status: 0.1, pre-release.** The simulation, the API and the tooling are tested hard. On a Mac with Metal 4, `cabal play` is made to open a game in a window; it is new, and nobody has seen it on a display yet. There are no skinned characters and no console support, and sound comes out of Macs only. [docs/STATUS.md](docs/STATUS.md) says what works, what doesn't and how that compares with Unity and Unreal. [docs/ROADMAP.md](docs/ROADMAP.md) says what comes next.
 
 ## Why agents get further with it
 
@@ -17,8 +17,9 @@ An agent can build a game with Cabal, play it, look at it and prove that it work
 - **Undo.** Transactions cover the whole engine: try something, look at it, roll it back.
 - **Replay.** Any session can be recorded and replayed to the same state hash.
 - **Eyes.** Screenshots come from a built-in software renderer, so they work on a server without a GPU. Views for depth, normals and entity ids answer "what is that thing on the left?".
+- **Ears.** `audio.listen` runs the game and lists what was heard: which sound, from which tick, how loud, from where and why. Hits and breaking walls are computed from the physics, so they sound without a recording.
 - **Many agents, one world.** Agents reserve parts of the world with leases ([Loom](docs/LOOM_PROTOCOL.md)). Writes into someone else's area are refused with the owner's name.
-- **A small tool set.** MCP clients see 18 tools. The other methods are found with `describe_engine` and run with `call_engine`.
+- **A small tool set.** MCP clients see 19 tools. The other methods are found with `describe_engine` and run with `call_engine`.
 
 ## Install
 
@@ -106,17 +107,19 @@ It prints which keys, mouse buttons and gamepad controls the game has. A game sa
 | `pkg/cabal_painter` | the software renderer on several CPU cores |
 | `pkg/cabal_metal` | the driver for the GPU of a Mac: checked lists of passes, windows, keys and gamepads |
 | `pkg/cabal_play` | a person's game while it runs: ticks against the clock, input, the free camera, what a picture shows between two ticks |
-| `pkg/cabal_media` | clips, springs, audio analysis |
+| `pkg/cabal_media` | clips, springs, audio analysis; the engine uses the first two |
 | `pkg/cabal_ai` | navigation mesh, crowds, behavior trees |
 | `pkg/cabal_vfx` | particles, terrain, inverse kinematics |
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
 | `pkg/cabal_assets` | content-addressed assets and their dependencies |
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
 | `pkg/cabal_voxel` | destructible voxel worlds |
+| `pkg/cabal_sound` | a mixer for recordings and for hits computed from physics |
+| `pkg/cabal_speakers` | plays what the mixer makes on the sound card of a Mac |
 | `pkg/cabal_runtime` | the engine: game rules, transactions, recordings and the JSON-RPC methods |
 | `pkg/cabal_host`, `pkg/cabal_web` | project files, test runner, MCP, HTTP and its guards |
 | `pkg/cabal_arena`, `pkg/cabal_cowboy` | the logic of the two demo games |
-| `apps/` | `cabal_cli`, the macOS editor `cabal_studio`, Mac and web versions of the demos, and the benchmarks `cabal_bench` (physics and pictures) and `cabal_voxel_bench` |
+| `apps/` | `cabal_cli`, the macOS editor `cabal_studio`, Mac and web versions of the demos, and the benchmarks `cabal_bench` (physics and pictures), `cabal_voxel_bench` and `cabal_sound_bench` |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how they fit together.
 
