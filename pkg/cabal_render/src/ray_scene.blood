@@ -1,0 +1,243 @@
+namespace cabal_render
+
+/// Everything that a ray in the scene can meet, and the lamps that light what it meets. The software
+/// renderer and the path tracer share it. The items keep their numbers; positions are relative to the
+/// camera.
+priv struct RayScene {
+    items: Vec<DrawItem>
+    surfaces: SurfaceCache
+    /// Voxel materials by number; empty for a scene without voxels.
+    looks: Vec<VoxelSurface>
+    ambient: RgbColor
+    /// What follows is empty until `make_ready`.
+    to_local: Vec<Affine3>
+    casts_shadow: Vec<bool>
+    /// Boxes of the items.
+    tree: Bvh
+    lamps: Vec<PreparedLight>
+    /// Lamps without a limit to their range come first; the tree holds the others.
+    endless_lamps: u64
+    lamp_tree: Bvh
+}
+
+/// A scene that can be drawn, but not yet met by rays.
+priv fn new_ray_scene(
+    move items: Vec<DrawItem>,
+    move surfaces: SurfaceCache,
+    move looks: Vec<VoxelSurface>,
+    ambient: RgbColor,
+) -> RayScene {
+    RayScene {
+        items
+        surfaces
+        looks
+        ambient
+        to_local: []
+        casts_shadow: []
+        tree: build_bvh([])
+        lamps: []
+        endless_lamps: 0
+        lamp_tree: build_bvh([])
+    }
+}
+
+/// Builds what rays need: the way into each item's own space, the trees over items and lamps, and the
+/// table for materials.
+priv fn make_ready(mut s: RayScene, library: MeshLibrary, casters: [ShadowCaster], lights: [PreparedLight]) {
+    s.casts_shadow = Vec.filled(s.items.len(), false)
+    for c in casters { s.casts_shadow[c.item] = true }
+    s.to_local = Vec.with_capacity(s.items.len())
+    let boxes: Vec<Aabb> = []
+    let kept: Vec<u32> = []
+    for i in 0..s.items.len() {
+        // A flattened item has no inside to change into, and nothing of it can be seen.
+        let inverse = affine_inverse(s.items[i].to_world)
+        if inverse is .Some(_) {
+            boxes.push(item_bounds(s.items[i], library))
+            kept.push(i.to_u32())
+        }
+        s.to_local.push(inverse ?? s.items[i].to_world.clone())
+    }
+    s.tree = build_bvh(boxes)
+    for k in 0..s.tree.order.len() { s.tree.order[k] = kept[s.tree.order[k].to_u64()] }
+
+    s.lamps = []
+    for l in lights { if !(l.range < std.f64.INFINITY) || l.kind == SoftLightKind.Directional { s.lamps.push(l.clone()) } }
+    s.endless_lamps = s.lamps.len()
+    let reach: Vec<Aabb> = []
+    for l in lights {
+        if !(l.range < std.f64.INFINITY) || l.kind == SoftLightKind.Directional { continue }
+        let r = Vec3r.new(l.range, l.range, l.range)
+        reach.push(aabb_grow(aabb_grow(aabb_empty(), l.position.sub(r)), l.position.add(r)))
+        s.lamps.push(l.clone())
+    }
+    s.lamp_tree = build_bvh(reach)
+}
+
+/// Surface that a ray met.
+@derive(Copy)
+priv struct PathSurface {
+    /// Item to leave out for rays that start here, because a convex shape cannot meet itself.
+    skip: u64
+    /// Just above the surface.
+    origin: Vec3r
+    normal: Vec3r
+    face: Vec3r
+    base: RgbColor
+    metallic: f64
+    roughness: f64
+    emissive: RgbColor
+    ao: f64
+}
+
+/// How far above a surface the rays start that leave it, so that they don't meet it again.
+priv fn path_lift(position: Vec3r) -> f64 {
+    1.0e-7 * std.f64.max(1.0, position.x.abs() + position.y.abs() + position.z.abs())
+}
+
+/// Position, normals and material where a ray met a surface.
+priv fn path_surface(
+    p: RayScene,
+    library: MeshLibrary,
+    hit: PathHit,
+    origin: Vec3r,
+    dir: Vec3r,
+    footprint: f64,
+) -> PathSurface {
+    let item: view DrawItem = p.items[hit.item]
+    if item.volume != NO_VOLUME { return voxel_path_surface(p, hit, origin, dir, footprint) }
+    let mesh: view SoftMesh = library.meshes[item.mesh]
+    let is_mesh = mesh.shape == ShadowShape.Triangles
+    let position = origin.add(dir.scale(hit.t))
+    let local = affine_point(p.to_local[hit.item], position)
+    let local_n = Vec3r {}
+    let face = Vec3r {}
+    let submesh: u64 = 0
+    if is_mesh {
+        let k = hit.triangle * 3u64
+        let v0 = mesh.indices[k].to_u64()
+        let v1 = mesh.indices[k + 1u64].to_u64()
+        let v2 = mesh.indices[k + 2u64].to_u64()
+        let b0 = 1.0 - hit.b1 - hit.b2
+        local_n = blend3(vec3_at(mesh.normals, v0), vec3_at(mesh.normals, v1), vec3_at(mesh.normals, v2), b0, hit.b1, hit.b2)
+        let p0 = vec3_at(mesh.positions, v0)
+        let flat = vec3_at(mesh.positions, v1).sub(p0).cross(vec3_at(mesh.positions, v2).sub(p0))
+        face = affine_vector(item.normal_to_world, flat).normalize()
+        submesh = submesh_of(mesh, hit.triangle)
+    } else {
+        local_n = shape_normal(mesh.shape, item.shaft, local)
+        face = affine_vector(item.normal_to_world, local_n).normalize()
+    }
+    let world_n = affine_vector(item.normal_to_world, local_n)
+    let normal = if world_n.length_sq() > 1.0e-60 { world_n.normalize() } else { face }
+    if face.dot(dir) > 0.0 {
+        face = face.scale(-1.0)
+        normal = normal.scale(-1.0)
+    }
+    // Where a smoothed normal turns away from the viewer, the true one takes its place.
+    if normal.dot(dir) > -1.0e-4 * dir.length() { normal = face }
+
+    let sub: view SoftSubmesh = mesh.submeshes[submesh]
+    let m = mesh_material(sub)
+    if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
+        m = textured_material(p.surfaces, item, mesh, m, local, local_n, footprint)
+    }
+    PathSurface {
+        skip: if is_mesh { NO_ITEM } else { hit.item }
+        origin: position.add(face.scale(path_lift(position)))
+        normal
+        face
+        base: tint_color(m.color, item.tint)
+        metallic: item.metallic ?? m.metallic
+        roughness: item.roughness ?? m.roughness
+        emissive: add_color(sub.emissive, item.emissive)
+        ao: m.ao
+    }
+}
+
+/// Light that one lamp sends to the eye by way of a surface, if nothing stands between.
+@derive(Copy)
+priv struct LampLight {
+    color: RgbColor
+    /// Unit direction toward the lamp and the distance to it.
+    dir: Vec3r
+    distance: f64
+}
+
+/// Light of `lamp` by way of `s`, without looking for shadows. Black when the lamp cannot reach it.
+priv fn lamp_light(p: RayScene, lamp: PreparedLight, s: PathSurface, lobes: PathLobes) -> LampLight {
+    let dir = lamp.axis
+    let distance = std.f64.INFINITY
+    let power = 1.0
+    let nothing = LampLight { color: RgbColor {}, dir, distance: 0.0 }
+    if lamp.kind != SoftLightKind.Directional {
+        let d = lamp.position.sub(s.origin)
+        distance = d.length()
+        if distance >= lamp.range || !(distance > 1.0e-9) { return nothing }
+        dir = d.scale(1.0 / distance)
+        power = (1.0 - distance / lamp.range) / (1.0 + 0.15 * distance * distance)
+        if lamp.kind == SoftLightKind.Spot {
+            let c = -dir.dot(lamp.axis)
+            if c <= lamp.cos_outer { return nothing }
+            if c < lamp.cos_inner { power *= (c - lamp.cos_outer) / (lamp.cos_inner - lamp.cos_outer) }
+        }
+    }
+    let nl = s.normal.dot(dir)
+    if !(nl > 0.0) || !(s.face.dot(dir) > 0.0) { return nothing }
+    LampLight { color: scale_color(tint_color(lobes_toward(lobes, dir, nl), lamp.color), nl * power), dir, distance }
+}
+
+/// Fills `scratch.lamps` with every lamp whose range includes `point`.
+priv fn gather_lamps(p: RayScene, point: Vec3r, mut scratch: PathScratch) {
+    scratch.lamps.truncate(0)
+    for i in 0..p.endless_lamps { scratch.lamps.push(i.to_u32()) }
+    if p.lamp_tree.nodes.len() == 0u64 { return }
+    scratch.items[0] = 0u32
+    let depth: u64 = 1
+    while depth > 0u64 {
+        depth -= 1u64
+        let n = p.lamp_tree.nodes[scratch.items[depth].to_u64()]
+        let outside = point.x < n.min_x || point.x > n.max_x || point.y < n.min_y || point.y > n.max_y
+            || point.z < n.min_z || point.z > n.max_z
+        if outside { continue }
+        let first = n.first.to_u64()
+        if n.count == 0u32 {
+            scratch.items[depth] = n.first + 1u32
+            scratch.items[depth + 1u64] = n.first
+            depth += 2u64
+            continue
+        }
+        for k in first..first + n.count.to_u64() {
+            scratch.lamps.push(p.lamp_tree.order[k] + p.endless_lamps.to_u32())
+        }
+    }
+}
+
+priv fn is_lamp_hidden(
+    p: RayScene,
+    library: MeshLibrary,
+    lamp: u64,
+    s: PathSurface,
+    l: LampLight,
+    mut scratch: PathScratch,
+) -> bool {
+    p.lamps[lamp].cast_shadows && is_blocked(p, library, s.origin, l.dir, l.distance, s.skip, false, mut scratch)
+}
+
+priv fn light_from_all_lamps(p: RayScene, library: MeshLibrary, s: PathSurface, lobes: PathLobes, mut scratch: PathScratch) -> RgbColor {
+    let sum = RgbColor {}
+    gather_lamps(p, s.origin, mut scratch)
+    for k in 0..scratch.lamps.len() {
+        let lamp = scratch.lamps[k].to_u64()
+        let l = lamp_light(p, p.lamps[lamp], s, lobes)
+        if !(luminance(l.color) > 0.0) || is_lamp_hidden(p, library, lamp, s, l, mut scratch) { continue }
+        sum = add_color(sum, l.color)
+    }
+    sum
+}
+
+priv fn is_two_sided(p: RayScene, library: MeshLibrary, hit: PathHit) -> bool {
+    if p.items[hit.item].volume != NO_VOLUME { return false }
+    let mesh: view SoftMesh = library.meshes[p.items[hit.item].mesh]
+    mesh.submeshes[submesh_of(mesh, hit.triangle)].double_sided
+}

@@ -13,14 +13,14 @@ runtime   cabal_runtime ─────────────┴────�
              │  methods, checks, transactions, game rules, the tick, recordings
 systems   core  crew  physics  render  media  ai  vfx  net  assets  loom
              │
-data      voxel
+data      voxel  (render draws it, physics collides with it)
              │
 Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  audio  lz4  jsonrpc  http
 ```
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
-- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. So far only `cabal_runtime` uses it: an entity can have a volume of voxels, but physics and rendering don't see it.
+- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes but hands them to neither yet, so in the engine nobody sees or touches the voxels of an entity.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -64,9 +64,9 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays one session through every subsystem and compares 286 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays one session through every subsystem and compares 348 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 67 answers are about buildings of voxels. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 129 answers are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md). The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
@@ -78,7 +78,7 @@ A renderer can be built without a person looking at it, because `cabal_render` h
 - **`compare_light`** (`light_judge.blood`) compares light: brightness, and the error in tiles of 16 × 16 pixels, where noise averages out.
 - **`flip`** (`flip.blood`) compares finished pictures the way an eye flipping between them would.
 
-`cabal_render` itself starts no thread, because it also builds for browsers. `cabal_reference` runs the path tracer on several cores with the same result. `soft_light_layers` gives the software renderer's light in the same three parts, and `SoftDrawing` its stages one by one for timing. A new renderer gets a row in the same tables when `cabal_bench` learns to call it.
+`cabal_render` itself starts no thread, because it also builds for browsers. `cabal_reference` runs the path tracer on several cores with the same result. `soft_light_layers` gives the software renderer's light in the same three parts, and `SoftDrawing` its stages one by one for timing. Both renderers send their rays through one `RayScene` (`ray_scene.blood`), which holds triangles, simple shapes and voxels. A new renderer gets a row in the same tables when `cabal_bench` learns to call it.
 
 ### Several cores
 
@@ -141,19 +141,27 @@ The server listens on the loopback address only and wants a token on every reque
 
 ## Rendering
 
-`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading with light from the sky, shadow maps, directional, point and spot lights, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 11 ms.
+`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading, traced shadows, directional, point and spot lights, light that bounces, mirrors, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 27 ms.
+
+Walls hold back the light of the sky, and surfaces light each other. Everything for that is built anew for each picture, so an edit shows at once and no picture depends on the one before:
+
+1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges.
+2. **Cells** are pieces of surface about a metre wide where those rays end. They look around too, and a few rounds of adding up give the light after several bounces.
+3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
+
+Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
 The frame graph and the shaders for a GPU renderer exist and are checked against a simulated GPU. `cabal_metal` draws the same scenes with the GPU of a Mac. Only `cabal screenshot --gpu-experimental` uses it so far; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
 
 ## Voxels
 
-`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. Nothing draws them yet, nothing collides with them, and what an explosion cuts off stays in the air; see [the roadmap](ROADMAP.md).
+`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. `cabal_render` can draw them and `cabal_physics` can collide with them, but the engine hands them to neither yet: screenshots don't show them, bodies pass through them, and what comes off a building stays in the air; see [the roadmap](ROADMAP.md).
 
 | | |
 | --- | --- |
 | Volume | a box of chunks with voxels of 5, 10 or 20 cm. A world has up to 4,096 |
 | Chunk, brick | 32³ and 8³ voxels, one byte of material each. A brick or chunk of one material takes no storage of its own |
-| Material | up to 255, with density, hardness, strengths and fragment size. `common_materials` has nine of them, from brick to bedrock, with sources |
+| Material | up to 255, with density, hardness, strengths and fragment size. `common_materials` has nine of them, from brick to bedrock, with sources, and `voxel.set_material` starts from it when a new material has one of its names |
 | Edits | `fill`, `carve`, `paint`, `set_fixed` with a box, sphere, cylinder or capsule; `stamp`; `explode` |
 | Breaking | `shatter`: an explosion that throws lumps; `split_loose`: loose parts become volumes; `load_step`: what is overloaded cracks and falls |
 | Questions | material at a point, filled voxels in a box, rays, counts, a slice as text, loose parts with mass, centre and inertia, the most loaded joints of a structure |
@@ -172,11 +180,11 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 
 **Explosions.** The strength falls with the distance and with the material in between. That shield is found along lines from the centre to the corners of the bricks and interpolated inside a brick. It can begin up to a brick too early, so a thin wall in the middle of a brick weakens the blast on its own front a little. What withstands is damaged and breaks more easily next time.
 
-**Loose parts.** Voxels hang together through their faces. Parts are found per brick, joined per chunk, and both are kept until the chunk changes. `loose_parts_near` starts at the chunks of an edit and stops at the ground or at fixed voxels, so its cost follows the edit and the way to the ground. `split_loose` makes a volume of each part and says where it lies in the old one. Bricks that belong to one part alone are shared, not copied. Parts below `min_voxels` are removed and only reported as fragments, with material, place and size, for somebody else to draw. The same happens to what comes after the largest `max_pieces`. Nothing makes bodies of the new volumes yet.
+**Loose parts.** Voxels hang together through their faces. Parts are found per brick, joined per chunk, and both are kept until the chunk changes. `loose_parts_near` starts at the chunks of an edit and stops at the ground or at fixed voxels, so its cost follows the edit and the way to the ground. `split_loose` makes a volume of each part and says where it lies in the old one. Bricks that belong to one part alone are shared, not copied. Parts below `min_voxels` are removed and only reported as fragments, with material, place and size, for somebody else to draw. The same happens to what comes after the largest `max_pieces`. In the engine each of the new volumes gets an entity (see Collapse). None has a body yet.
 
-**Fracture.** `shatter` divides the shell around an explosion into cells around points that come from a seed. The material gives their size and stretch: brick breaks into small lumps, timber into long splinters, concrete into large chunks. Neighbouring cells touch without a gap. Crumbs of one or two voxels that the dust has left of a cell join the lump they touch; otherwise they stay on the wall, or are dust if nothing holds them there. At most 64 become volumes, the largest first; the others are fragments.
+**Fracture.** `shatter` divides the shell around an explosion into cells around points that come from a seed. The material gives their size and stretch: brick breaks into small lumps, timber into long splinters, concrete into large chunks. Neighbouring cells touch without a gap. Crumbs of one or two voxels that the dust has left of a cell join the lump they touch; otherwise they stay on the wall, or are dust if nothing holds them there. At most 64 become volumes, the largest first; the others are fragments. `voxel.explode` and the rule action `explode` use it unless `pieces` is false, which leaves a plain hole (`explode` in the library). The seed comes from the tick and the entity, so a dry run says exactly what the explosion will do.
 
-**Load.** A brick, or each part of one that hangs together, is a piece. Two pieces that touch have a joint, which carries a force and two moments up to the strength of the weaker material. `load_report` lists the most loaded joints with place, material, kind of load and thousandths of the limit. `load_step`, called once per tick, wears what is above its limit, cracks what is worn through, and splits off what then hangs on nothing. So a collapse takes seconds and starts where the load is highest. A structure at rest costs nothing until it changes.
+**Load.** A brick, or each part of one that hangs together, is a piece. Two pieces that touch have a joint, which carries a force and two moments up to the strength of the weaker material. `load_report` lists the most loaded joints with place, material, kind of load and thousandths of the limit. `load_step`, called once per tick, wears what is above its limit, cracks what is worn through, and splits off what then hangs on nothing. So a collapse takes seconds and starts where the load is highest. A structure at rest costs nothing until it changes. `voxel.check` is `load_report` for agents: places in the world and in the volume, and for each joint and each loose part a step for `voxel.edit` that helps (`voxel_check.blood`).
 
 - A calculation is spread over 8 calls, `VOXEL_LOAD_TICKS`. It begins with the volume as it is at the first call and reads nothing later. The eighth call lets the result take effect on what is still there; until then `unfinished` is true. Edits in between count from the next calculation, so nobody can stop a collapse or keep a building up by shooting at it. What an edit without `split_loose` cuts loose can hang in the air for up to 15 calls.
 - State is with what a calculation began, how far it is, and that a volume stands: hashed, marked, rewound and saved. The numbers in between are a cache. Whoever loses them gets them back from the same beginning in one longer call.
@@ -187,15 +195,41 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 - What it can't do: there are no sideways forces such as wind, falling volumes don't hit what stands, and cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
 - The ground, soil and bedrock, carries but isn't part of the structure.
 
+**Drawing.** `VoxelGeometry` is a copy for renderers that follows a world: `update` looks only at the chunks that changed. It holds two forms of the same voxels, and tests compare them pixel by pixel:
+
+- **Rectangles** for the software renderer. Neighbouring faces of one material are merged, 8 bytes for each rectangle. A long edge may meet the corner of a smaller rectangle in its middle. Triangles leave gaps there. `fill_face` in `soft_voxel.blood` calculates each edge from the two planes that meet in it, so both sides decide every pixel the same way.
+- **Bits,** one for each voxel, for rays: shadows, light and the path tracer. They need no triangles.
+
+A `SoftVolume` places a volume anywhere, at any angle. The looks of the materials belong to the scene, not to `cabal_voxel`.
+
+**Collapse.** With `voxel.set_collapse` on, or after a rule's action `set_collapse`, every tick lets buildings carry their weight, after physics and before the topics, so that rules hear of it in the same tick (`voxel_collapse.blood`). It is off at first, because pieces don't fall yet.
+
+- A volume is *awake* from a change until a call of `load_step` finds that it stands. Volumes at rest aren't called. Whatever changes the load of a volume calls `wake_volume`: edits, explosions and new volumes do, a changed material wakes all of them.
+- A tick calculates `MAX_VOXEL_LOADS_PER_TICK` volumes. They take turns by rising id, so ten buildings that collapse at once fall more slowly and don't make a tick longer. The setting, the volumes that are awake and the one that had the last turn are state: in the hash, in saved games (`voxel_collapse`), in undo and `sim.rewind`.
+- A piece becomes a root entity in the same tick, at the place where it came off. It is called "Hall piece" after the entity "Hall", as are the pieces of that piece, and has the tag `voxel_piece` and the layer of the building. An entity stays when all its voxels are gone, with an empty volume, because it may carry a name, scripts or children that a game still needs. The exception is a piece, an entity with the tag `voxel_piece` and without children: an explosion that leaves nothing of it removes it. Another tag keeps it.
+- If there aren't enough entities, volumes or voxels left for *all* pieces of a tick, none comes off: the building stands as it was before the tick, tries again at its next turn, and `sim.events` says so once.
+- One topic of each kind per volume and tick: `voxels_cracked` with the place, material and kind of the most loaded joint and the number of joints; `voxels_loose` with the new entities and the fragments, up to 16 of each, and their totals.
+- Lumps that an explosion throws become entities in the same way (`settle_split`).
+- `set_piece_body` is the one place where a piece will get a body. It is handed the centre of mass in the world and the inertia.
+- Weight pulls along the volume's own downward axis. Turning the entity or `physics.set_gravity` changes nothing about it.
+
 **Volumes and entities.** A volume belongs to exactly one entity, through the component `voxel_volume`. The entity's position is the low corner of the volume, and its rotation turns the volume about that corner. Moving, turning, removing or despawning it needs a lease on all the room that the volume takes up. Despawning removes the volume. Refused, with the reason: a scale other than 1, also from a parent; setting the component by hand; a volume in a prefab.
 
-**Recipes.** `voxel.create` and `voxel.edit` take a building as data (`recipe.blood`): steps that fill, carve, paint and fix, repetition with an offset, and modules with parameters. A length is a number or a sum such as `"side / 2 - wall"`. The whole recipe is worked out before the first voxel changes, and an error names the step. The description of `voxel.create` contains an example, and [the powder house](../examples/powder_house/README.md) is a larger one. `voxel.create` takes places in the volume, in metres from its low corner; `voxel.edit` can also take them in the world. `voxel.explode` and `voxel.raycast` work in the world and go through every volume in reach. Material between the centre and a voxel shields it, but only inside its own volume.
+**Recipes.** `voxel.create` and `voxel.edit` take a building as data (`recipe.blood`): steps that fill, carve, paint and fix, repetition with an offset, and modules with parameters. A length is a number or a sum such as `"side / 2 - wall"`. The whole recipe is worked out before the first voxel changes, and an error names the step. The description of `voxel.create` contains an example, and [the powder house](../examples/powder_house/README.md) is a larger one. `voxel.create` takes places in the volume, in metres from its low corner; `voxel.edit` can also take them in the world. `voxel.explode` and `voxel.raycast` work in the world and go through every volume in reach. Material between the centre and a voxel shields it, but only inside its own volume. An agent needs a lease for the ball of an explosion and also for the room of what falls off outside it.
 
-**Rules** have an action `explode`. Every explosion that breaks something raises the topic `voxels_broke`, with the material that lost most and the number of voxels.
+**Rules** have an action `explode`. Every explosion that takes something off an entity raises the topic `voxels_broke`, with the material that lost most and the number of voxels, pieces included, and then `voxels_loose` if anything came off.
 
 **Files.** A volume that is what its recipe makes, without a worn joint, is saved as the recipe and its hash. Loading builds it again and refuses the file if the hash differs, which means that another version of the engine reads the recipe differently. A calculation of loads under way, or that the volume stands, is in a section of its own and doesn't change that. Every other volume is saved in full: distinct bricks once and the wear of joints, packed with LZ4 and written as base64 (`save.blood`). The data has a version and named sections, so more can join. Over 64 KB of packed voxels `scene.save` leaves them out and says how many bytes that was, unless `voxels` is true; `project.save_game` always writes them.
 
-`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures with `engine` what voxels cost in the running engine.
+**Bodies.** In `cabal_physics` a body can have the shape `Voxels`, with the id of a volume. Its position is the low corner of the volume. The engine makes no such bodies yet.
+
+- `step_with(voxels, dt)`, `raycast_with`, `spherecast_with` and `overlap_shape_with` borrow the voxels. `step` and the others without that parameter see none.
+- A level is a static body. The solver does no work for those, so a level needs no path of its own through a step.
+- Contacts come only from faces with no voxel in front of them, also across the borders of bricks and chunks. So nothing catches on an edge inside a floor or a wall. A pair of bodies has at most 16 points, and at most 4 with the same normal.
+- Physics finds out by itself what has changed: every step compares the hash of a volume with the one it saw last. A sleeping body wakes if the voxel under one of its contacts has gone, or if new voxels cover it, and what lies elsewhere sleeps on.
+- `upsert_voxel_body` refuses a volume that doesn't exist. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
+
+`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. `game FILE INPUT` plays a game file and times every tick, the states stored for a rewind, and the way back.
 
 ## Limits
 

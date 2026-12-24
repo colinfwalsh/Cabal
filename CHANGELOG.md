@@ -20,11 +20,14 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
 - **`cabal_crew`,** a package that spreads work over several CPU cores and gives the same bits with every number of threads. Only the reference pictures use it so far; the simulation still runs on one thread.
-- **`cabal_voxel`,** a library for destructible voxel worlds: edits, undo, a hash, rays, explosions that throw lumps and splinters, and buildings that give way when they lose their supports. See [the architecture](docs/ARCHITECTURE.md#voxels).
-- **Buildings that agents can break:** `voxel.create` builds an entity from a recipe, `voxel.edit` changes it, `voxel.explode` blows holes into everything in reach, and `voxel.describe`, `voxel.slice` and `voxel.raycast` look at the result. Rules have an action `explode` and a topic `voxels_broke`. Undo, rewinding, saved games and recordings contain the voxels. Nothing draws them or collides with them yet. An example is [the powder house](examples/powder_house/README.md).
+- **`cabal_voxel`,** a library for destructible voxel worlds: edits, undo, a hash, rays, explosions that throw lumps and splinters, and buildings that give way when they lose their supports. The software renderer and the path tracer can draw them. See [the architecture](docs/ARCHITECTURE.md#voxels).
+- **Buildings that agents can break:** `voxel.create` builds an entity from a recipe, `voxel.edit` changes it, `voxel.explode` blows up everything in reach and makes entities of the lumps that come off, and `voxel.describe`, `voxel.slice` and `voxel.raycast` look at the result. `voxel.check` says whether a building carries its own weight, which joints are the weakest, and which step of a recipe helps. With `voxel.set_collapse` on, buildings give way under their weight: joints wear and crack, what is cut off becomes entities of its own, and the topics `voxels_cracked` and `voxels_loose` tell the rules. Rules have an action `explode` and a topic `voxels_broke`. Undo, rewinding, saved games and recordings contain the voxels. Screenshots don't show them yet, and nothing collides with them. An example is [the powder house](examples/powder_house/README.md).
+- **Play tests for buildings:** the checks `height` and `voxels` tell what still stands, `sim.expect` with `twice` plays everything two times and compares the hashes, and rules switch the collapse with the action `set_collapse`.
+- **[The mill example](examples/mill/README.md):** charges bring a brick mill down, a rewind puts it back up with its old hash, and a script reinforces it by following the advice of `voxel.check` until it survives.
 - **The MIT license.**
+- **Bodies touch voxels,** in `cabal_physics`: the shape `Voxels` makes a body of a volume, and `step_with`, `raycast_with`, `spherecast_with` and `overlap_shape_with` take the voxels they need. An edit wakes what lay on the changed place. The engine doesn't use it yet. A `match` on `cabal_physics.Shape` needs a case for it.
 - **A physics benchmark,** `cabal_bench`: speed scenes, correctness scenes with limits, and the effect of a late input. The results are in [the status](docs/STATUS.md#physics-in-detail).
-- **A judge for pictures,** so that a renderer can be built without a person looking: a path tracer that computes the correct light of a scene, NVIDIA's FLIP comparison, and 17 scenes. `cabal_bench pictures` compares the software renderer with the correct light, `cabal_bench frames` times its stages, and `cabal_bench flip` compares two PNG files. The results are in [the status](docs/STATUS.md#pictures-in-detail).
+- **A judge for pictures,** so that a renderer can be built without a person looking: a path tracer that computes the correct light of a scene, NVIDIA's FLIP comparison, and 22 scenes. `cabal_bench pictures` compares the software renderer with the correct light, `cabal_bench frames` times its stages, and `cabal_bench flip` compares two PNG files. The results are in [the status](docs/STATUS.md#pictures-in-detail).
 - **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
 
 ### Changed
@@ -40,17 +43,21 @@ The first version meant for others. If you used an earlier state of the reposito
 - `net.receive_input` reports refused packets as errors.
 - **A collapse fits into a tick:** one calculation of the loads in a voxel building is spread over 8 calls of `load_step`, and `LoadStep.unfinished` says when there is no result yet. A tick in a collapsing mill takes at most 0.8 ms instead of 8. Joints wear in steps of 8 ticks, so buildings give way in another order, and the hash of a building changes once when it is found to stand. A calculation under way is saved with the game.
 - **Columns stand instead of hanging:** a voxel material has a new number `bond_percent`, also in `voxel.set_material`: how well it holds on to another material above or below it when pulled. It is 100 unless somebody says otherwise, as before, and 0 for timber, cast iron and glass in `common_materials`. So a column whose foot is gone falls, and buildings of these materials collapse in another order and with other hashes.
+- **Explosions throw pieces:** lumps of 8 voxels or more that `voxel.explode` or the action `explode` breaks off become entities, unless the call says `"pieces": false`, which leaves a plain hole as before.
 - **No crumbs:** pieces of one or two voxels that an explosion leaves of a larger lump stay on what they touch, or count as dust. They used to be fragments of their own, 118 of 379 in a brick wall. The same explosion therefore gives other lumps and another hash.
 - World hashes start with their version, `w2:`, and are computed six to seven times faster. Every world has another hash than before; the worlds themselves are the same. A recording made before this is refused, with a message that says what to do.
+- `voxel.set_material` knows nine building materials by name, such as 'timber' and 'reinforced concrete'. A new material with one of these names takes everything the call leaves out from a table with sources, so the name is enough. The same call used to be refused, or to give a material that carries any load. Materials that a game already has, and those in saved games, keep their values.
 - Recordings also compare the physics state after every `sim.step` and `sim.expect` that ran a tick (format version 2).
 - **A new physics solver. Bodies move differently than before, so the results of every game with physics have changed, and recordings made before this don't play back.** It takes 4 small steps per tick instead of sweeping many times over one, and finds collisions once per tick. Large scenes run 4 to 14 times as fast, and sleeping bodies cost nothing: see [the numbers](docs/STATUS.md#time-per-tick). It follows the design of [Box3D](THIRD_PARTY_NOTICES.md).
 - `ccd` now means: this body also can't pass through *moving* bodies. Static ones hold every fast body, with or without `ccd`.
 - `cabal_physics.PhysicsConfig` lost `solver_iterations`, `position_iterations` and `cell_size`. `substeps` is what is left to set: more of them make chains and heavy stacks stiffer.
 - Navigation takes the rotation and offset of colliders into account.
-- Screenshots use metal/roughness shading with light from the sky, so all pixel hashes changed.
+- **Screenshots show light as it falls.** Shading uses metal and roughness, walls hold back the light of the sky, surfaces and glowing things light each other, and mirrors show what stands around them. Closed rooms without a lamp are black now. All pixel hashes changed. A picture of 1280 × 720 usually takes 1 to 1.7 times as long as before, and up to 2.7 times when it is full of metal or small pieces; one of 320 × 240 takes about 3 times as long. The numbers are in [the status](docs/STATUS.md#pictures-in-detail).
 
 ### Fixed
 
+- Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
+- `procedural_materials: false` had no effect on the software renderer.
 - Recordings contained no calls.
 - `sim.expect` with more inputs than a game has room for was refused in the middle of the run, and the ticks before that stayed. It is refused before the first tick now.
 - Fast bodies went through thin static walls unless they had `ccd`.
@@ -58,6 +65,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - Tall stacks of boxes leaned to one side.
 - Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
+- `procedural_materials: false` did nothing in the software renderer. It now draws materials in their average colour, and `capture_preview_draft`, which asks for it, takes less than half the time in a picture full of materials.
 
 ### Removed
 

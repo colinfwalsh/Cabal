@@ -1,0 +1,237 @@
+namespace cabal_physics
+
+// The filled voxels of a volume as blocks: boxes that don't overlap, at most a brick (8 x 8 x 8 voxels)
+// large. Each block knows which of its sides are open, because only an open side is a surface that something
+// can touch. All lengths are in metres, in the frame of the volume, whose origin is its lowest corner.
+
+/// Bricks that one meeting looks at in each of the two bodies. A larger region is cut off at its high end,
+/// first along z, then y, then x.
+pub const MAX_VOXEL_MEETING_BRICKS: u64 = 32_768
+
+/// All voxels beyond the side are filled, none are, or some are.
+priv const SIDE_CLOSED: u32 = 0
+priv const SIDE_OPEN: u32 = 1
+priv const SIDE_MIXED: u32 = 2
+
+@derive(Copy)
+struct VoxelBlock {
+    lo: Vec3f
+    hi: Vec3f
+    /// Place of its brick in the volume: x + bricks_x (y + bricks_y z).
+    brick: u32
+    /// Two bits for each side: +x, -x, +y, -y, +z, -z.
+    sides: u32
+}
+
+/// The state of one side of a block. `up` is the side with the higher coordinate.
+@inline
+priv fn side_state(sides: u32, axis: u32, up: bool) -> u32 {
+    (sides >> (axis * 4 + if up { 0 } else { 2 })) & 3
+}
+
+priv const ALL_SIDES_OPEN: u32 = 0b0101_0101_0101
+
+/// The blocks in a region of a volume, sorted by brick.
+struct BlockList {
+    /// Lowest brick of the region, and its size in bricks.
+    x: i64 = 0
+    y: i64 = 0
+    z: i64 = 0
+    nx: i64 = 0
+    ny: i64 = 0
+    nz: i64 = 0
+    /// Where the blocks of each brick begin, with the end of the last one behind them.
+    starts: Vec<u32> = []
+    blocks: Vec<VoxelBlock> = []
+}
+
+/// A range of whole bricks, the end not included.
+@derive(Copy)
+struct BrickRange {
+    x0: i64
+    y0: i64
+    z0: i64
+    x1: i64
+    y1: i64
+    z1: i64
+}
+
+fn BrickRange.is_empty(r: BrickRange) -> bool {
+    r.x0 >= r.x1 || r.y0 >= r.y1 || r.z0 >= r.z1
+}
+
+/// The bricks of a volume that a box in its frame reaches.
+priv fn bricks_within(view: cabal_voxel.VolumeView, lo: Vec3f, hi: Vec3f) -> BrickRange {
+    let side = 8.0 * voxel_size(view)
+    let (x0, x1) = brick_span(lo.x, hi.x, side, view.bricks_x)
+    let (y0, y1) = brick_span(lo.y, hi.y, side, view.bricks_y)
+    let (z0, z1) = brick_span(lo.z, hi.z, side, view.bricks_z)
+    BrickRange { x0, y0, z0, x1, y1, z1 }
+}
+
+priv fn brick_span(lo: f64, hi: f64, side: f64, count: u32) -> (i64, i64) {
+    let most = count.to_f64()
+    let first = std.f64.floor(clamp_f64(lo / side, 0.0, most)).to_i64()
+    let end = std.f64.ceil(clamp_f64(hi / side, 0.0, most)).to_i64()
+    (first, end)
+}
+
+priv fn voxel_size(view: cabal_voxel.VolumeView) -> f64 {
+    view.voxel_mm.to_f64() * 0.001
+}
+
+/// Whether the voxel around a point is filled.
+priv fn filled_at(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, x: f64, y: f64, z: f64) -> bool {
+    let size = voxel_size(view)
+    view.is_filled(voxels, voxel_index(x / size), voxel_index(y / size), voxel_index(z / size))
+}
+
+@inline
+priv fn voxel_index(v: f64) -> i64 {
+    std.f64.floor(clamp_f64(v, -1.0, 1.0e6)).to_i64()
+}
+
+/// Replaces the list by the blocks of a region. Bricks without an open side have none.
+fn BlockList.gather(mut list: BlockList, voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, range: BrickRange) {
+    list.starts.clear()
+    list.blocks.clear()
+    let most = MAX_VOXEL_MEETING_BRICKS.to_i64()
+    list.x = range.x0
+    list.y = range.y0
+    list.z = range.z0
+    list.nx = std.num.min(std.num.max(range.x1 - range.x0, 0), most)
+    list.ny = std.num.min(std.num.max(range.y1 - range.y0, 0), most / std.num.max(list.nx, 1))
+    list.nz = std.num.min(std.num.max(range.z1 - range.z0, 0), most / std.num.max(list.nx * list.ny, 1))
+    for z in range.z0..range.z0 + list.nz {
+        for y in range.y0..range.y0 + list.ny {
+            for x in range.x0..range.x0 + list.nx {
+                list.starts.push(list.blocks.len().to_u32())
+                let brick = view.brick(voxels, x, y, z)
+                if brick != 0 {
+                    let place = x + view.bricks_x.to_i64() * (y + view.bricks_y.to_i64() * z)
+                    cut_brick(voxels, view, brick, x, y, z, place.to_u32(), mut list.blocks)
+                }
+            }
+        }
+    }
+    list.starts.push(list.blocks.len().to_u32())
+}
+
+/// The part of the region that a box reaches, in bricks counted from the start of the region.
+fn BlockList.reached(list: BlockList, side: f64, lo: Vec3f, hi: Vec3f) -> BrickRange {
+    BrickRange {
+        x0: list_place(std.f64.floor(lo.x / side), list.x, list.nx)
+        y0: list_place(std.f64.floor(lo.y / side), list.y, list.ny)
+        z0: list_place(std.f64.floor(lo.z / side), list.z, list.nz)
+        x1: list_place(std.f64.floor(hi.x / side) + 1.0, list.x, list.nx)
+        y1: list_place(std.f64.floor(hi.y / side) + 1.0, list.y, list.ny)
+        z1: list_place(std.f64.floor(hi.z / side) + 1.0, list.z, list.nz)
+    }
+}
+
+@inline
+priv fn list_place(at: f64, first: i64, count: i64) -> i64 {
+    clamp_f64(at - first.to_f64(), 0.0, count.to_f64()).to_i64()
+}
+
+/// Neighbours calculate the border between them from the same number, so there is never a crack.
+@inline
+priv fn voxel_corner(x: i64, y: i64, z: i64, size: f64) -> Vec3f {
+    Vec3f { x: x.to_f64() * size, y: y.to_f64() * size, z: z.to_f64() * size }
+}
+
+/// Bits of `row` in each of the rows `y0..y1` of a layer.
+@inline
+priv fn repeat_row(row: u64, y0: u64, y1: u64) -> u64 {
+    (0x0101_0101_0101_0101 * row) & (low_bits(y1 * 8) & ~low_bits(y0 * 8))
+}
+
+@inline
+priv fn low_bits(n: u64) -> u64 {
+    if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 }
+}
+
+/// Whether the bits `pattern` in the layers `z0..z1` are all clear, all set or mixed.
+@inline
+priv fn state_of_bits(mask: [u64; 8], pattern: u64, z0: u64, z1: u64) -> u32 {
+    let any: u64 = 0
+    let missing: u64 = 0
+    for z in z0..z1 {
+        any = any | (mask[z] & pattern)
+        missing = missing | (~mask[z] & pattern)
+    }
+    if any == 0 {
+        SIDE_OPEN
+    } else if missing == 0 {
+        SIDE_CLOSED
+    } else {
+        SIDE_MIXED
+    }
+}
+
+/// Cuts the filled voxels of a brick into blocks: rows along x, then as many equal rows along y as there are,
+/// then as many equal layers along z.
+priv fn cut_brick(
+    voxels: cabal_voxel.VoxelWorld,
+    view: cabal_voxel.VolumeView,
+    brick: u32,
+    x: i64,
+    y: i64,
+    z: i64,
+    place: u32,
+    mut out: Vec<VoxelBlock>,
+) {
+    let around: [u32; 6] = [
+        view.brick(voxels, x + 1, y, z), view.brick(voxels, x - 1, y, z),
+        view.brick(voxels, x, y + 1, z), view.brick(voxels, x, y - 1, z),
+        view.brick(voxels, x, y, z + 1), view.brick(voxels, x, y, z - 1),
+    ]
+    let size = voxel_size(view)
+    let whole = cabal_voxel.is_uniform_brick(brick)
+    if whole && around.all({ b => cabal_voxel.is_uniform_brick(b) }) {
+        return
+    }
+    let mask = cabal_voxel.filled_voxels(voxels, brick)
+    let beside: [[u64; 8]; 6] = [[0u64; 8]; 6]
+    for i in 0u64..6 {
+        beside[i] = cabal_voxel.filled_voxels(voxels, around[i])
+    }
+    let left = mask
+    for z0 in 0u64..8 {
+        while left[z0] != 0 {
+            let first = left[z0].trailing_zeros()
+            let x0 = first & 7
+            let y0 = first >> 3
+            let run = (~((left[z0] >> (y0 * 8 + x0)) & (255u64 >> x0))).trailing_zeros()
+            let row = low_bits(run) << x0
+            let y1 = y0 + 1
+            while y1 < 8 && (left[z0] >> (y1 * 8)) & row == row {
+                y1 += 1
+            }
+            let layer = repeat_row(row, y0, y1)
+            let z1 = z0 + 1
+            while z1 < 8 && left[z1] & layer == layer {
+                z1 += 1
+            }
+            for k in z0..z1 {
+                left[k] = left[k] & ~layer
+            }
+            let x1 = x0 + run
+            let sides =
+                (if x1 < 8 { state_of_bits(mask, repeat_row(1u64 << x1, y0, y1), z0, z1) } else { state_of_bits(beside[0], repeat_row(1, y0, y1), z0, z1) })
+                | ((if x0 > 0 { state_of_bits(mask, repeat_row(1u64 << (x0 - 1), y0, y1), z0, z1) } else { state_of_bits(beside[1], repeat_row(128, y0, y1), z0, z1) }) << 2)
+                | ((if y1 < 8 { state_of_bits(mask, row << (y1 * 8), z0, z1) } else { state_of_bits(beside[2], row, z0, z1) }) << 4)
+                | ((if y0 > 0 { state_of_bits(mask, row << ((y0 - 1) * 8), z0, z1) } else { state_of_bits(beside[3], row << 56, z0, z1) }) << 6)
+                | ((if z1 < 8 { state_of_bits(mask, layer, z1, z1 + 1) } else { state_of_bits(beside[4], layer, 0, 1) }) << 8)
+                | ((if z0 > 0 { state_of_bits(mask, layer, z0 - 1, z0) } else { state_of_bits(beside[5], layer, 7, 8) }) << 10)
+            if sides != 0 {
+                out.push(VoxelBlock {
+                    lo: voxel_corner(x * 8 + x0.to_i64(), y * 8 + y0.to_i64(), z * 8 + z0.to_i64(), size)
+                    hi: voxel_corner(x * 8 + x1.to_i64(), y * 8 + y1.to_i64(), z * 8 + z1.to_i64(), size)
+                    brick: place
+                    sides
+                })
+            }
+        }
+    }
+}

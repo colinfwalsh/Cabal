@@ -1,0 +1,492 @@
+namespace cabal_render
+
+// Volumes of voxels. The software renderer draws the faces that `cabal_voxel` merged; shadow rays and the
+// path tracer walk through its bricks and need no faces. Both see the same voxels, sides and materials,
+// and `voxel_material` gives both the same look.
+
+/// `volume` of an item or a shadow caster that is a mesh.
+priv const NO_VOLUME: u64 = std.u64.MAX
+
+/// Name of voxel volumes in reports, where other entities have a mesh.
+priv const VOXEL_ASSET: str = "voxels"
+
+/// One chunk that is in view. Pixels name it by a tag above those of the items.
+priv struct DrawnChunk {
+    item: u32
+    /// Its faces, in `VoxelGeometry.meshes`.
+    mesh: u32
+    /// Its lowest voxel, in voxels of the volume.
+    low: [f64; 3]
+    to_local: Affine3
+}
+
+/// The look of one voxel material, made ready.
+priv struct VoxelSurface {
+    recipe: u64
+    tint: RgbColor
+    roughness: Option<f64>
+    metallic: Option<f64>
+    /// The material without its texture, and where it broke.
+    outside: SurfaceSample
+    inside: SurfaceSample
+}
+
+/// Looks by material number, 0 to 255.
+priv fn prepare_looks(mut surfaces: SurfaceCache, looks: [VoxelLook]) -> Vec<VoxelSurface> {
+    let out: Vec<VoxelSurface> = Vec.with_capacity(256)
+    let plain = VoxelLook { base_color: RgbColor.new(0.6, 0.6, 0.6) }
+    for number in 0..256u64 {
+        let look = if number > 0 && number <= looks.len() { looks[number - 1].clone() } else { plain.clone() }
+        let recipe = recipe_slot(mut surfaces, look.material_slug)
+        let mean = if recipe != NO_SURFACE_SLOT {
+            surfaces.recipes[recipe].mean
+        } else {
+            SurfaceSample { color: RgbColor.new(1.0, 1.0, 1.0), roughness: 0.9, metallic: 0.0, ao: 1.0 }
+        }
+        let tint = if is_usable_color(look.base_color) { look.base_color } else { RgbColor.new(1.0, 0.0, 1.0) }
+        let outside = SurfaceSample {
+            color: tint_color(mean.color, tint)
+            roughness: look.roughness ?? mean.roughness
+            metallic: look.metallic ?? mean.metallic
+            ao: mean.ao
+        }
+        let c = outside.color
+        let paler = RgbColor.new(mix(c.r, 0.7, 0.15), mix(c.g, 0.7, 0.15), mix(c.b, 0.7, 0.15))
+        let broken = look.inside ?? paler
+        out.push(VoxelSurface {
+            recipe
+            tint
+            roughness: look.roughness
+            metallic: look.metallic
+            outside
+            inside: SurfaceSample {
+                color: if is_usable_color(broken) { broken } else { paler }
+                roughness: std.f64.max(outside.roughness, 0.95)
+                metallic: outside.metallic
+                ao: 1.0
+            }
+        })
+    }
+    out
+}
+
+/// A number from -1 to 1 that belongs to a voxel.
+@overflow(wrap)
+priv fn voxel_chance(v: cabal_voxel.Voxel) -> f64 {
+    let h = (v.x.to_u64() + 1u64) * 0x9E3779B97F4A7C15u64
+    h = (h ^ (h >> 29u64) ^ v.y.to_u64()) * 0xBF58476D1CE4E5B9u64
+    h = (h ^ (h >> 31u64) ^ v.z.to_u64()) * 0x94D049BB133111EBu64
+    ((h >> 32u64) & 0xFFFFu64).to_f64() / 32767.5 - 1.0
+}
+
+/// What a voxel looks like at `local`, a point on its side number `side`, in voxels of the volume.
+/// `footprint` is the width of what one sample stands for, in metres.
+priv fn voxel_material(
+    surfaces: SurfaceCache,
+    look: VoxelSurface,
+    voxel: cabal_voxel.Voxel,
+    worn: bool,
+    side: u64,
+    local: Vec3r,
+    voxel_m: f64,
+    footprint: f64,
+) -> SurfaceSample {
+    let s = if worn { look.inside } else { look.outside }
+    if !worn && look.recipe != NO_SURFACE_SLOT && surfaces.recipes[look.recipe].has_detail {
+        let (u, v) = match side >> 1 {
+            0 => (local.z, local.y)
+            1 => (local.x, local.z)
+            _ => (local.x, local.y)
+        }
+        s = sample_recipe_filtered(surfaces.recipes[look.recipe], u * voxel_m, v * voxel_m, footprint)
+        s.color = tint_color(s.color, look.tint)
+        s.roughness = look.roughness ?? s.roughness
+        s.metallic = look.metallic ?? s.metallic
+    }
+    // No two voxels are quite the same. From far away the differences would only flicker.
+    let fade = std.f64.clamp(1.5 - footprint / voxel_m, 0.0, 1.0)
+    let light = 1.0 + voxel_chance(voxel) * fade * (if worn { 0.15 } else { 0.06 })
+    s.color = scale_color(s.color, light)
+    s
+}
+
+/// Places a volume relative to the camera. The item's own space is counted in voxels.
+priv fn place_volume(v: SoftVolume, index: u64, g: cabal_voxel.VolumeGeometry, cam: CameraFrame, entity: u64) -> DrawItem {
+    let voxel_m = g.spec.voxel_mm.to_f64() * 0.001
+    let to_world = affine_from_trs(v.position.sub(cam.origin), v.rotation.normalize(), Vec3r.new(voxel_m, voxel_m, voxel_m))
+    let low = Vec3r.new(g.low[0].to_f64(), g.low[1].to_f64(), g.low[2].to_f64())
+    let high = Vec3r.new(g.high[0].to_f64(), g.high[1].to_f64(), g.high[2].to_f64())
+    DrawItem {
+        entity
+        mesh: MESH_BOX
+        volume: index
+        to_view: affine_mul(view_rotation(cam), to_world)
+        normal_to_world: affine_normal_matrix(to_world)
+        unit_m: Vec3r.new(voxel_m, voxel_m, voxel_m)
+        shaft: 0.0
+        mirrored: false
+        center: affine_point(to_world, low.add(high).scale(0.5))
+        radius: high.sub(low).length() * 0.5 * voxel_m * 1.0000001
+        to_world
+        tint: RgbColor.new(1.0, 1.0, 1.0)
+        roughness: .None
+        metallic: .None
+        emissive: RgbColor {}
+        recipe: NO_SURFACE_SLOT
+        texture: NO_SURFACE_SLOT
+    }
+}
+
+priv fn is_usable_volume(v: SoftVolume) -> bool {
+    is_usable_vec3(v.position) && is_finite_quat(v.rotation)
+}
+
+/// Refuses scenes with more voxels than a picture can name.
+priv fn check_volumes(scene: SoftScene, g: cabal_voxel.VoxelGeometry) fails { SoftRenderError } {
+    if scene.volumes.len() > MAX_SCENE_VOLUMES {
+        fail SoftRenderError.InvalidOptions {
+            detail: "the scene has ${scene.volumes.len()} voxel volumes and may have $MAX_SCENE_VOLUMES; leave out those that are out of sight"
+        }
+    }
+    let chunks: u64 = 0
+    for v in scene.volumes {
+        if !v.visible { continue }
+        let .Some(index) = g.volume_index(v.volume) else { continue }
+        chunks += g.volumes[index].places.len()
+    }
+    if chunks > MAX_SCENE_CHUNKS {
+        fail SoftRenderError.InvalidOptions {
+            detail: "the visible voxel volumes have $chunks chunks and may have $MAX_SCENE_CHUNKS; show fewer or smaller volumes"
+        }
+    }
+}
+
+priv fn note_missing_volume(mut list: Vec<UnresolvedVolume>, volume: u32, entity_id: u64) {
+    for i in 0..list.len() {
+        if list[i].volume == volume {
+            if !list[i].entity_ids.contains(entity_id) { list[i].entity_ids.push(entity_id) }
+            return
+        }
+    }
+    list.push(UnresolvedVolume { volume, entity_ids: [entity_id] })
+}
+
+priv fn numbers(v: Vec3r) -> [f64; 3] { [v.x, v.y, v.z] }
+
+/// Everything about the camera that filling the faces of one volume needs, in voxels of the volume.
+priv struct VolumeView {
+    eye: [f64; 3]
+    /// Direction through the centre of the top left pixel, and its steps to the right and down. The way
+    /// along it is the depth.
+    corner: [f64; 3]
+    right: [f64; 3]
+    down: [f64; 3]
+    /// Height and depth before the camera of a point, for finding its row.
+    row_y: [f64; 4]
+    row_z: [f64; 4]
+}
+
+priv fn volume_view(cam: CameraFrame, p: Projection, to_local: Affine3, to_view: Affine3) -> VolumeView {
+    let u = (0.5 / p.half_w - 1.0) * p.tan_x
+    let v = (1.0 - 0.5 / p.half_h) * p.tan_y
+    VolumeView {
+        eye: [to_local.tx, to_local.ty, to_local.tz]
+        corner: numbers(affine_vector(to_local, cam.forward.add(cam.right.scale(u)).add(cam.up.scale(v))))
+        right: numbers(affine_vector(to_local, cam.right.scale(p.tan_x / p.half_w)))
+        down: numbers(affine_vector(to_local, cam.up.scale(-p.tan_y / p.half_h)))
+        row_y: [to_view.yx, to_view.yy, to_view.yz, to_view.ty]
+        row_z: [to_view.zx, to_view.zy, to_view.zz, to_view.tz]
+    }
+}
+
+/// Draws a volume. Adds the chunks in view to `chunks`; their pixels get the tags from `key.item_tag` on,
+/// and `chunks.len()` counts on from there. Returns how many faces it looked at.
+priv fn raster_volume(
+    mut t: RasterTarget,
+    mut chunks: Vec<DrawnChunk>,
+    p: Projection,
+    cam: CameraFrame,
+    g: cabal_voxel.VoxelGeometry,
+    item: DrawItem,
+    item_index: u64,
+    key: FillKey,
+) -> u64 {
+    let .Some(to_local) = affine_inverse(item.to_world) else { return 0 }
+    let view = volume_view(cam, p, to_local, item.to_view)
+    let v: view cabal_voxel.VolumeGeometry = g.volumes[item.volume]
+    let across = v.spec.chunks_x.to_u64()
+    let up = v.spec.chunks_y.to_u64()
+    let first_tag = key.item_tag
+    let k = key
+    let faces: u64 = 0
+    for place in 0..v.meshes.len() {
+        if v.meshes[place] == 0 { continue }
+        let index = v.meshes[place] - 1
+        let mesh: view cabal_voxel.ChunkMesh = g.meshes[index.to_u64()]
+        let low = [(place % across * 32).to_f64(), (place / across % up * 32).to_f64(), (place / across / up * 32).to_f64()]
+        let from = Vec3r.new(low[0] + mesh.low[0].to_f64(), low[1] + mesh.low[1].to_f64(), low[2] + mesh.low[2].to_f64())
+        let to = Vec3r.new(low[0] + mesh.high[0].to_f64(), low[1] + mesh.high[1].to_f64(), low[2] + mesh.high[2].to_f64())
+        let radius = to.sub(from).length() * 0.5 * item.unit_m.x * 1.0000001
+        if sphere_outside_view(p, affine_point(item.to_view, from.add(to).scale(0.5)), radius) { continue }
+        k.item_tag = first_tag + chunks.len().to_u32()
+        chunks.push(DrawnChunk { item: item_index.to_u32(), mesh: index, low, to_local: to_local.clone() })
+        faces += mesh.faces.len()
+        let ends = [numbers(from), numbers(to)]
+        for side in 0..6u64 {
+            let axis = side >> 1
+            let up_side = side & 1 != 0
+            // The planes of this side go from `from + 1` to `to`, or from `from` to `to - 1`.
+            let faces_away = if up_side { view.eye[axis] <= ends[0][axis] + 1.0 } else { view.eye[axis] >= ends[1][axis] - 1.0 }
+            let first = mesh.first[side].to_u64()
+            let end = mesh.first[side + 1].to_u64()
+            if first == end { continue }
+            if faces_away {
+                t.saw_back = true
+                continue
+            }
+            for i in first..end {
+                k.triangle = i.to_u32()
+                fill_face(mut t, p, view, low, side, mesh.faces[i], k)
+            }
+        }
+    }
+    faces
+}
+
+/// Fills one merged face of a chunk whose lowest voxel is `low`.
+///
+/// Large faces meet several small ones along an edge, so corners must not be rounded: that would open gaps
+/// between them. Instead the row's pixels between two edges are calculated. An edge is where two planes
+/// meet, and the calculation uses only these planes. So every face at an edge, whatever its own corners
+/// are, gets the same place for it, to the last bit, and both sides keep a pixel that lies on it. Nothing
+/// has to be cut off before the camera: a ray away from the face lies outside of its edges.
+priv fn fill_face(mut t: RasterTarget, p: Projection, view: VolumeView, low: [f64; 3], side: u64, face: u64, key: FillKey) {
+    let a = side >> 1
+    let u = if a == 0 { 1u64 } else { 0u64 }
+    let v = if a == 2 { 1u64 } else { 2u64 }
+    let at = [low[0] + (face & 31).to_f64(), low[1] + ((face >> 5) & 31).to_f64(), low[2] + ((face >> 10) & 31).to_f64()]
+    let plane = at[a] + (side & 1).to_f64()
+    // From the eye to the plane, and to the four edges in it.
+    let away = plane - view.eye[a]
+    if (side & 1 != 0) == (away >= 0.0) || away == 0.0 {
+        t.saw_back = true
+        return
+    }
+    t.saw_front = true
+    let wide = (((face >> 18) & 31) + 1).to_f64()
+    let high = (((face >> 23) & 31) + 1).to_f64()
+    let u0 = at[u] - view.eye[u]
+    let u1 = at[u] + wide - view.eye[u]
+    let v0 = at[v] - view.eye[v]
+    let v1 = at[v] + high - view.eye[v]
+
+    let y_lo = 0.0
+    let y_hi = (p.height - 1).to_f64()
+    let nearest = std.f64.INFINITY
+    let top = std.f64.INFINITY
+    let bottom = -std.f64.INFINITY
+    let y0 = view.row_y[a] * plane + view.row_y[u] * at[u] + view.row_y[v] * at[v] + view.row_y[3]
+    let z0 = view.row_z[a] * plane + view.row_z[u] * at[u] + view.row_z[v] * at[v] + view.row_z[3]
+    for corner in 0..4u64 {
+        let du = if corner & 1 != 0 { wide } else { 0.0 }
+        let dv = if corner & 2 != 0 { high } else { 0.0 }
+        let z = z0 + view.row_z[u] * du + view.row_z[v] * dv
+        let row = (1.0 - (y0 + view.row_y[u] * du + view.row_y[v] * dv) / (z * p.tan_y)) * p.half_h - 0.5
+        nearest = std.f64.min(nearest, z)
+        top = std.f64.min(top, row)
+        bottom = std.f64.max(bottom, row)
+    }
+    // With a corner beside or behind the eye, any row may see the face.
+    if nearest >= p.near {
+        y_lo = std.f64.max(y_lo, std.f64.floor(top - 0.01) + 1.0)
+        y_hi = std.f64.min(y_hi, std.f64.floor(bottom + 0.01))
+    }
+    if !(y_lo <= y_hi) { return }
+
+    // Each edge is a line `c + slope * x >= 0`. `turn` is where it crosses the row, for c = 1.
+    let turn_u0 = edge_turn(view.right[u] * away - u0 * view.right[a])
+    let turn_u1 = edge_turn(view.right[u] * away - u1 * view.right[a])
+    let turn_v0 = edge_turn(view.right[v] * away - v0 * view.right[a])
+    let turn_v1 = edge_turn(view.right[v] * away - v1 * view.right[a])
+    let ahead = away > 0.0
+    let step = view.right[a] / away
+    let far_iz = 1.0 / p.far
+    let near_iz = 1.0 / p.near
+    let last = (p.width - 1).to_f64()
+    for y in y_lo.to_u64()..y_hi.to_u64() + 1 {
+        let y_f = y.to_f64()
+        let ra = view.corner[a] + view.down[a] * y_f
+        let ru = view.corner[u] + view.down[u] * y_f
+        let rv = view.corner[v] + view.down[v] * y_f
+        let (lo0, hi0) = narrow_row(ru * away - u0 * ra, turn_u0, ahead, 0.0, last)
+        let (lo1, hi1) = narrow_row(ru * away - u1 * ra, turn_u1, !ahead, lo0, hi0)
+        let (lo2, hi2) = narrow_row(rv * away - v0 * ra, turn_v0, ahead, lo1, hi1)
+        let (lo, hi) = narrow_row(rv * away - v1 * ra, turn_v1, !ahead, lo2, hi2)
+        if !(lo <= hi) { continue }
+        let first = std.f64.floor(lo).to_u64()
+        if first.to_f64() < lo { first += 1 }
+        let end = std.f64.floor(hi).to_u64() + 1
+        let row = y * p.width
+        let start = ra / away
+        for x in first..end {
+            let iz = start + step * x.to_f64()
+            if !(iz >= far_iz && iz <= near_iz) { continue }
+            let i = row + x
+            if t.stamp[i] != key.entity_tag {
+                t.stamp[i] = key.entity_tag
+                t.silhouette += 1u64
+            }
+            if iz > t.inv_depth[i] {
+                t.inv_depth[i] = iz
+                t.item[i] = key.item_tag
+                t.triangle[i] = key.triangle
+            }
+        }
+    }
+}
+
+/// Where a line with this slope is 0 if it begins with 1; 0 for a line that is level.
+@inline(always)
+priv fn edge_turn(slope: f64) -> f64 {
+    if slope.abs() > 1.0e-290 { -1.0 / slope } else { 0.0 }
+}
+
+/// Narrows `lo..=hi` to where the line that begins with `c` and crosses 0 at `c * turn` is at least 0
+/// (`positive`) or at most 0.
+@inline(always)
+priv fn narrow_row(c: f64, turn: f64, positive: bool, lo: f64, hi: f64) -> (f64, f64) {
+    if turn == 0.0 {
+        return if (if positive { c >= 0.0 } else { c <= 0.0 }) { (lo, hi) } else { (1.0, 0.0) }
+    }
+    // `turn` is negative for a line that rises.
+    if (turn < 0.0) == positive { (std.f64.max(lo, c * turn), hi) } else { (lo, std.f64.min(hi, c * turn)) }
+}
+
+/// Item in front at a pixel with this tag, which is not 0.
+@inline(always)
+priv fn item_of_tag(f: PreparedFrame, tag: u32) -> u64 {
+    let i = tag.to_u64() - 1u64
+    if i < f.rays.items.len() { i } else { f.chunks[i - f.rays.items.len()].item.to_u64() }
+}
+
+/// Unit normal of a side of all voxels of an item, in the world.
+priv fn voxel_normal(item: DrawItem, side: u64) -> Vec3r {
+    let m = item.to_world
+    let n = match side >> 1 {
+        0 => Vec3r.new(m.xx, m.yx, m.zx)
+        1 => Vec3r.new(m.xy, m.yy, m.zy)
+        _ => Vec3r.new(m.xz, m.yz, m.zz)
+    }
+    n.normalize().scale(if side & 1 != 0 { 1.0 } else { -1.0 })
+}
+
+/// Which voxel and side a pixel shows whose tag is that of a chunk, and where, in voxels of the volume.
+priv fn voxel_at_pixel(f: PreparedFrame, g: cabal_voxel.VoxelGeometry, i: u64, position: Vec3r) -> (cabal_voxel.Voxel, u64, Vec3r) {
+    let chunk: view DrawnChunk = f.chunks[f.target.item[i].to_u64() - 1u64 - f.rays.items.len()]
+    let face = g.meshes[chunk.mesh.to_u64()].faces[f.target.triangle[i].to_u64()]
+    let side = (face >> 15) & 7
+    let a = side >> 1
+    let u = if a == 0 { 1u64 } else { 0u64 }
+    let v = if a == 2 { 1u64 } else { 2u64 }
+    let low = [chunk.low[0] + (face & 31).to_f64(), chunk.low[1] + ((face >> 5) & 31).to_f64(), chunk.low[2] + ((face >> 10) & 31).to_f64()]
+    let at = numbers(affine_point(chunk.to_local, position))
+    // Pixels on an edge can fall just outside of the face; pull them back in.
+    at[a] = low[a] + (side & 1).to_f64()
+    at[u] = std.f64.clamp(at[u], low[u], low[u] + (((face >> 18) & 31) + 1).to_f64())
+    at[v] = std.f64.clamp(at[v], low[v], low[v] + (((face >> 23) & 31) + 1).to_f64())
+    let cell = low
+    cell[u] = std.f64.min(std.f64.floor(at[u]), low[u] + ((face >> 18) & 31).to_f64())
+    cell[v] = std.f64.min(std.f64.floor(at[v]), low[v] + ((face >> 23) & 31).to_f64())
+    let voxel = cabal_voxel.Voxel { x: cell[0].to_u32(), y: cell[1].to_u32(), z: cell[2].to_u32() }
+    (voxel, side, Vec3r.new(at[0], at[1], at[2]))
+}
+
+/// The surface of a voxel at a pixel, for `surface_hit`.
+priv fn voxel_surface_hit(f: PreparedFrame, library: MeshLibrary, i: u64, dir: Vec3r) -> SurfaceHit {
+    let index = item_of_tag(f, f.target.item[i])
+    let item: view DrawItem = f.rays.items[index]
+    let z = 1.0 / f.target.inv_depth[i]
+    let position = dir.scale(z)
+    let (voxel, side, local) = voxel_at_pixel(f, library.voxels, i, position)
+    let (material, worn) = library.voxels.voxel_at(item.volume, voxel)
+    let look: view VoxelSurface = f.rays.looks[material.to_u64()]
+    let s = voxel_material(f.rays.surfaces, look, voxel, worn, side, local, item.unit_m.x, z * f.projection.tan_y / f.projection.half_h)
+    let normal = voxel_normal(item, side)
+    SurfaceHit {
+        pixel: i
+        item: index
+        position
+        normal
+        face: normal
+        to_viewer: dir.normalize().scale(-1.0)
+        base: s.color
+        metallic: s.metallic
+        roughness: s.roughness
+        emissive: RgbColor {}
+        ao: s.ao
+    }
+}
+
+/// What a ray meets in a volume, packed into a number: 15 bits for each coordinate of the voxel, 3 for the
+/// side, 8 for the material, one if it is worn.
+priv fn pack_voxel_hit(h: cabal_voxel.VoxelHit) -> u64 {
+    let worn: u64 = if h.worn { 1 } else { 0 }
+    h.voxel.x.to_u64() | (h.voxel.y.to_u64() << 15) | (h.voxel.z.to_u64() << 30) | (h.side << 45) | (h.material.to_u64() << 48) | (worn << 56)
+}
+
+priv fn unpack_voxel(bits: u64) -> (cabal_voxel.Voxel, u64) {
+    let voxel = cabal_voxel.Voxel {
+        x: (bits & 32767).to_u32()
+        y: ((bits >> 15) & 32767).to_u32()
+        z: ((bits >> 30) & 32767).to_u32()
+    }
+    (voxel, (bits >> 45) & 7)
+}
+
+priv fn voxel_point(v: Vec3r) -> cabal_voxel.Point { cabal_voxel.Point.new(v.x, v.y, v.z) }
+
+/// Nearest voxel of a volume along a ray in its space. Like the software renderer, a camera sees only the
+/// outside of filled voxels, from `t_min` on.
+priv fn meet_volume(
+    index: u64,
+    volume: u64,
+    g: cabal_voxel.VoxelGeometry,
+    r: LocalRay,
+    t_min: f64,
+    camera: bool,
+    mut best: PathHit,
+) {
+    let start = r.o.add(r.d.scale(t_min))
+    let found = if camera {
+        g.trace_from_air(volume, voxel_point(start), voxel_point(r.d), best.t - t_min)
+    } else {
+        g.trace(volume, voxel_point(start), voxel_point(r.d), best.t - t_min)
+    }
+    let .Some(h) = found else { return }
+    let t = h.t + t_min
+    if !(t < best.t) { return }
+    // Side 6: the ray began inside of the voxel.
+    best = PathHit { t, item: index, triangle: pack_voxel_hit(h), b1: 0.0, b2: 0.0, from_behind: h.side == 6 }
+}
+
+/// The surface of a voxel that a path met.
+priv fn voxel_path_surface(p: RayScene, hit: PathHit, origin: Vec3r, dir: Vec3r, footprint: f64) -> PathSurface {
+    let item: view DrawItem = p.items[hit.item]
+    let position = origin.add(dir.scale(hit.t))
+    let (voxel, side) = unpack_voxel(hit.triangle)
+    let look: view VoxelSurface = p.looks[(hit.triangle >> 48) & 255]
+    let local = affine_point(p.to_local[hit.item], position)
+    let s = voxel_material(p.surfaces, look, voxel, hit.triangle >> 56 != 0, side, local, item.unit_m.x, footprint)
+    let normal = voxel_normal(item, side)
+    PathSurface {
+        skip: NO_ITEM
+        origin: position.add(normal.scale(path_lift(position)))
+        normal
+        face: normal
+        base: s.color
+        metallic: s.metallic
+        roughness: s.roughness
+        emissive: RgbColor {}
+        ao: s.ao
+    }
+}

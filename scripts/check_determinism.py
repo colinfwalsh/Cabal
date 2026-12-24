@@ -16,7 +16,9 @@ import random
 import subprocess
 import sys
 
-GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "determinism", "golden.json")
+HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+GOLDEN = os.path.join(HOME, "tests", "determinism", "golden.json")
+MILL = os.path.join(HOME, "examples", "mill")
 NS = 1_000_000_000
 
 
@@ -145,7 +147,9 @@ def voxel_session():
         {"do": "carve", "capsule": {"from": at(0.4, 1, 1.6), "to": at(3, 2.2, 1.7), "radius": 0.33}}]}
     calls = [("scene.clear", {})]
     for name, density, hardness in (("brick", 1800, 60), ("concrete", 2400, 180), ("steel", 7850, 900)):
-        calls.append(("voxel.set_material", {"name": name, "density_kg_m3": density, "hardness": hardness}))
+        calls.append(("voxel.set_material", {  # all of it, because some of these names are known
+            "name": name, "density_kg_m3": density, "hardness": hardness, "tension_kpa": 0, "compression_kpa": 0,
+            "shear_kpa": 0, "fragment_mm": 200, "fragment_stretch": 1}))
     calls += [
         ("sim.keep_states", {"every": 5}),
         ("sim.start_recording", {}),
@@ -155,7 +159,7 @@ def voxel_session():
                           "recipe": round_shapes}),
         spawn("Barrel", at(1, 1, 1)),
         ("logic.add_rule", {"rule": {"id": "bang", "on": {"event": "every", "ticks": 12}, "actions": [
-            {"action": "explode", "target": "name:Barrel", "radius": 2.5, "power": 900}]}}),
+            {"action": "explode", "target": "name:Barrel", "radius": 2.5, "power": 900, "pieces": False}]}}),
         ("voxel.describe", {"entity_id": house}),
         ("voxel.describe", {"entity_id": tower}),
         ("voxel.slice", {"entity_id": house, "axis": "y", "at": 1.5}),
@@ -171,7 +175,7 @@ def voxel_session():
         calls.append(("voxel.raycast", {"origin": at(20, 9, 15), "dir": at(place["x"] - 20, place["y"] - 9,
                                                                          place["z"] - 15)}))
         calls.append(("voxel.explode", {"at": place, "radius": dice.uniform(0.5, 4), "power": dice.randint(100, 3000),
-                                        "dry_run": i % 4 == 3}))
+                                        "pieces": False, "dry_run": i % 4 == 3}))
         calls.append(("sim.step", {"ticks": 3}))
     return calls + [
         ("voxel.describe", {"entity_id": house}),
@@ -180,7 +184,7 @@ def voxel_session():
         ("sim.events", {"limit": 100}),
         ("scene.save", {"voxels": True}),
         ("tx.begin", {}),
-        ("voxel.explode", {"at": at(6.5, 2, -3), "radius": 3, "power": 5000}),
+        ("voxel.explode", {"at": at(6.5, 2, -3), "radius": 3, "power": 5000, "pieces": False}),
         ("world.despawn", {"entity_id": house}),
         ("engine.status", {}),
         ("tx.rollback", {}),
@@ -191,7 +195,69 @@ def voxel_session():
         ("scene.save", {"voxels": True}),
         ("sim.step", {"ticks": 20}),
         ("engine.status", {}),
-    ]
+    ] + collapse_session()
+
+
+def collapse_session():
+    """A hall and a floor that is too long: checked, shot at with lumps that fly off, and falling down."""
+    hall, floor = 0, 1
+    walls = {"brick masonry": {"density_kg_m3": 1800, "hardness": 150, "tension_kpa": 200, "compression_kpa": 3400,
+                               "shear_kpa": 200, "fragment_mm": 250},
+             "reinforced concrete": {"density_kg_m3": 2500, "hardness": 1200, "tension_kpa": 5000,
+                                     "compression_kpa": 25000, "shear_kpa": 5600, "fragment_mm": 700}}
+    pillars = [{"do": "fill", "material": "reinforced concrete", "box": {"min": at(x, 0, z), "size": at(0.8, 2.8, 0.8)}}
+               for x in (0.4, 5.2) for z in (0.4, 5.2)]
+    house = pillars + [
+        {"do": "fill", "material": "reinforced concrete", "box": {"min": at(0.4, 2.8, 0.4), "size": at(5.6, 0.4, 5.6)}},
+        {"do": "fill", "material": "brick masonry", "box": {"min": at(0.4, 3.2, 0.4), "size": at(5.6, 2.4, 5.6)}},
+        {"do": "carve", "box": {"min": at(0.8, 3.2, 0.8), "size": at(4.8, 2.4, 4.8)}}]
+    span = [{"do": "fill", "material": "brick masonry", "box": {"min": at(0, 0, 0), "size": at(0.8, 3, 1.6)}},
+            {"do": "fill", "material": "brick masonry", "box": {"min": at(0, 2.8, 0), "size": at(9.6, 0.2, 1.6)}}]
+    shots = [{"at": at(x, 1.2, -2.4), "radius": 1.5, "power": 16000} for x in (-2.4, 2.4)]
+    return [("scene.clear", {})] + [("voxel.set_material", {"name": name, **values}) for name, values in walls.items()] + [
+        ("voxel.create", {"name": "Hall", "size": at(6.4, 6.4, 6.4), "position": at(-3.2, 0, -3.2),
+                          "recipe": {"steps": house}}),
+        ("voxel.create", {"name": "Floor", "size": at(9.6, 3.2, 3.2), "position": at(8, 0, 0),
+                          "rotation": {"x": 0, "y": 0.28, "z": 0, "w": 0.96}, "recipe": {"steps": span}}),
+        ("voxel.check", {"entity_id": hall}),
+        ("voxel.check", {"entity_id": floor}),
+        ("sim.keep_states", {"every": 10}),
+        ("sim.start_recording", {}),
+        ("voxel.set_collapse", {"on": True}),
+        ("voxel.explode", {**shots[0], "dry_run": True}),
+        ("voxel.explode", shots[0]),
+        ("voxel.explode", shots[1]),
+        ("sim.step", {"ticks": 10}),
+        ("voxel.check", {"entity_id": hall}),
+        ("sim.step", {"ticks": 20}),
+        ("scene.save", {"voxels": True}),
+        ("sim.step", {"ticks": 30}),
+        ("sim.events", {"kinds": ["topic", "problem"], "limit": 100}),
+        ("voxel.describe", {"entity_id": hall}),
+        ("voxel.describe", {"entity_id": floor}),
+        ("engine.status", {}),
+        ("sim.stop_recording", {}),
+        ("sim.rewind", {"tick": 20}),
+        ("sim.step", {"ticks": 40}),
+        ("engine.status", {}),
+    ] + mill_session()
+
+
+def mill_session():
+    """The example of the mill: blown up, rewound, blown up the same way, then on the other side. At last the
+    reinforced mill, which stands."""
+    def game(name):
+        with open(os.path.join(MILL, name)) as file:
+            return ("scene.load", {"scene": json.load(file)})
+
+    mill = {"entity_id": 1}
+    attack = [("sim.step", {"ticks": 100}), ("sim.step", {"ticks": 200}), ("sim.step", {"ticks": 200}),
+              ("voxel.describe", mill), ("engine.status", {})]
+    west, east = ([("sim.set_input", {"name": side, "value": 1})] + attack for side in ("west", "east"))
+    back = [("sim.rewind", {"tick": 30}), ("engine.status", {})]
+    return [game("mill.game.json"), ("voxel.check", mill), ("sim.keep_states", {"every": 30}), ("sim.step", {"ticks": 30}),
+            ("engine.status", {})] + west + back + west + back + east + [
+        game("mill_reinforced.game.json"), ("voxel.check", mill)] + west + [("voxel.check", mill)]
 
 
 def play(binary):
@@ -205,7 +271,22 @@ def play(binary):
     for (method, _), answer in zip(calls, answers):
         if "error" in answer:
             sys.exit(f"{method} was refused: {json.dumps(answer['error'])[:600]}")
-    return [(method, json.dumps(answer["result"])) for (method, _), answer in zip(calls, answers)]
+    return [(method, json.dumps(without_sizes(method, answer["result"])))
+            for (method, _), answer in zip(calls, answers)]
+
+
+# How many bytes a stored state takes depends on how its structures lie in memory. Every new field in the engine
+# changes that, and no game sees it. Which states are stored is compared.
+SIZES = ("bytes", "state_bytes", "undo_bytes")
+
+
+def without_sizes(method, result):
+    if method not in ("sim.keep_states", "sim.list_states"):
+        return result
+    kept = {key: value for key, value in result.items() if key not in SIZES}
+    if "states" in kept:
+        kept["states"] = [{key: value for key, value in state.items() if key not in SIZES} for state in kept["states"]]
+    return kept
 
 
 def main():

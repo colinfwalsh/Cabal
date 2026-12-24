@@ -18,6 +18,7 @@ import unittest
 BINARY = ""
 EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "orb_run")
 RUIN = os.path.join(os.path.dirname(EXAMPLE), "powder_house")
+MILL = os.path.join(os.path.dirname(EXAMPLE), "mill")
 MCP_VERSION = "2026-07-28"
 META = {"io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}
 FLOOR = {"name": "Floor", "position": {"x": 0, "y": -0.5, "z": 0},
@@ -55,7 +56,7 @@ class Commands(unittest.TestCase):
         self.assertIn("nam", done.stdout + done.stderr)
 
     def test_the_examples_pass_their_tests(self):
-        for folder in (EXAMPLE, RUIN):
+        for folder in (EXAMPLE, RUIN, MILL):
             done = cabal("test", "--project", folder)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
@@ -247,6 +248,9 @@ class AgentsOverHttp(unittest.TestCase):
         engine("tx.begin")
         done = engine("voxel.explode", **blast)
         self.assertGreater(done["broken"], 100)
+        self.assertGreater(done["pieces_total"], 0)
+        for piece in done["pieces"]:
+            self.assertEqual(engine("voxel.describe", entity_id=piece.pop("entity_id"))["voxels"], piece["voxels"])
         self.assertEqual({**planned, "dry_run": False}, done)
         engine("tx.rollback")
         self.assertEqual((world(), engine("voxel.slice", **look)["rows"]), (built, front))
