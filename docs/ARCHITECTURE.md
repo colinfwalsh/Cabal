@@ -20,7 +20,7 @@ Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  aud
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
-- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. So far only `cabal_runtime` uses it: an entity can have a volume of voxels, but physics and rendering don't see it.
+- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. That a system package depends on it is an exception to the rule above, and the only one: `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` doesn't lend it any yet, so in the engine physics and rendering don't see the voxels of an entity.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -205,6 +205,14 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 **Rules** have an action `explode`. Every explosion that takes something off an entity raises the topic `voxels_broke`, with the material that lost most and the number of voxels, pieces included, and then `voxels_loose` if anything came off.
 
 **Files.** A volume that is what its recipe makes, without a worn joint, is saved as the recipe and its hash. Loading builds it again and refuses the file if the hash differs, which means that another version of the engine reads the recipe differently. A calculation of loads under way, or that the volume stands, is in a section of its own and doesn't change that. Every other volume is saved in full: distinct bricks once and the wear of joints, packed with LZ4 and written as base64 (`save.blood`). The data has a version and named sections, so more can join. Over 64 KB of packed voxels `scene.save` leaves them out and says how many bytes that was, unless `voxels` is true; `project.save_game` always writes them.
+
+**Bodies.** In `cabal_physics` a body can have the shape `Voxels`, with the id of a volume. Its position is the low corner of the volume. The engine makes no such bodies yet.
+
+- `step_with(voxels, dt)`, `raycast_with`, `spherecast_with` and `overlap_shape_with` borrow the voxels. `step` and the others without that parameter see none.
+- A level is a static body. The solver does no work for those, so a level needs no path of its own through a step.
+- Contacts come only from faces with no voxel in front of them, also across the borders of bricks and chunks. So nothing catches on an edge inside a floor or a wall. A pair of bodies has at most 16 points, and at most 4 with the same normal.
+- Physics finds out by itself what has changed: every step compares the hash of a volume with the one it saw last. A sleeping body wakes if the voxel under one of its contacts has gone, or if new voxels cover it, and what lies elsewhere sleeps on.
+- `upsert_voxel_body` refuses a volume that doesn't exist. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
 `apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`.
 
