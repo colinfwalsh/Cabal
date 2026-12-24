@@ -1,0 +1,322 @@
+/// One body that rings: up to 32 vibrations that fade, each a number on a turning and shrinking pointer.
+namespace cabal_sound
+
+/// Samples of noise made in advance. Every body reads them from another place.
+priv const NOISE_FRAMES: u64 = 65536
+/// Nothing rings longer, whatever its material says: other bodies touch it.
+priv const LONGEST_RING_S: f64 = 2.0
+/// 100 dB under a full sample.
+priv const SILENT: f32 = 0.00001
+/// What crumbles off touches for a quarter of the time that the whole body does, and never longer than 0.4 ms:
+/// the crumbs of a slab are no larger than those of a brick. Both are squares.
+priv const CRUMBS: f32 = 0.0625
+priv const LONGEST_CRUMBS: f32 = 0.00000016
+
+@derive(Copy)
+priv struct Bank {
+    alive: bool
+    /// Whether it is one of the voices that play.
+    chosen: bool
+    key: u64
+    owner: u64
+    material: u64
+    hz: f64
+    rings_s: f64
+    /// Quads of vibrations, and how many of them still move.
+    quads: u64
+    moving: u64
+    re: [simd<f32, 4>; 8]
+    im: [simd<f32, 4>; 8]
+    turn_re: [simd<f32, 4>; 8]
+    turn_im: [simd<f32, 4>; 8]
+    /// How strongly a hit moves each.
+    weight: [simd<f32, 4>; 8]
+    /// How strongly noise does, for the hardness of the last strong hit.
+    rustle: [simd<f32, 4>; 8]
+    /// So much of the noise passes each, whatever hits it.
+    pass: [simd<f32, 4>; 8]
+    hz2: [simd<f32, 4>; 8]
+    /// The loudness of the noise now, and its factor per sample.
+    env: f32
+    fall: f32
+    /// The noise of sliding: what it is, what it goes to, and for how many blocks nobody told.
+    hold: f32
+    hold_to: f32
+    untold: u64
+    noise_at: u64
+    grit: f32
+    ring: f32
+    noise: f32
+    /// Takes out what lies below the lowest vibration: its share per sample, and what it has taken so far.
+    /// A small body can't push the air that slowly.
+    under: f32
+    under_a: f32
+    under_b: f32
+    at: SoundVec
+    level: f32
+    left: f32
+    right: f32
+    fade: f32
+    fresh: bool
+    /// The strikes of this block, in the order of their time.
+    strikes: u64
+    grains: u64
+    grain_frame: u64
+    grain_amp: f32
+    grain_touch2: f32
+    grain_pause: f64
+    grain_mix: u64
+}
+
+/// A bank that is free.
+priv fn silent_bank() -> Bank {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    Bank {
+        alive: false, chosen: false, key: 0, owner: 0, material: 0, hz: 0.0, rings_s: 0.0, quads: 0, moving: 0
+        re: [zero; 8], im: [zero; 8], turn_re: [zero; 8], turn_im: [zero; 8]
+        weight: [zero; 8], rustle: [zero; 8], pass: [zero; 8], hz2: [zero; 8]
+        env: 0.0f32, fall: 0.0f32, hold: 0.0f32, hold_to: 0.0f32, untold: 0, noise_at: 0, grit: 0.0f32
+        ring: 0.0f32, noise: 0.0f32, under: 0.0f32, under_a: 0.0f32, under_b: 0.0f32, at: SoundVec {}, level: 0.0f32, left: 0.0f32, right: 0.0f32
+        fade: 1.0f32, fresh: true, strikes: NONE
+        grains: 0, grain_frame: 0, grain_amp: 0.0f32, grain_touch2: 0.0f32, grain_pause: 0.0, grain_mix: 0
+    }
+}
+
+/// Makes the bank ring like a body of this material, pitch and length, heard from `far` metres away.
+priv fn tune_bank(mut b: Bank, t: Timbre, s: Strike, far: f64) {
+    b = silent_bank()
+    b.alive = true
+    b.key = s.key
+    b.owner = s.owner
+    b.material = s.material
+    b.hz = s.hz
+    b.rings_s = s.rings_s
+    b.at = s.at
+    b.grit = t.grit
+    b.ring = t.ring
+    b.noise = t.noise
+    b.noise_at = scrambled(s.key ^ s.mix) % NOISE_FRAMES
+    // A body twice as large takes 1.4 times as long to come to rest.
+    let quiet_s = t.noise_s * std.f64.sqrt(1000.0 / s.hz)
+    b.fall = two_to(-9.965784284662087 / (between(quiet_s, 0.0005, LONGEST_RING_S) * 48000.0)).to_f32()
+    b.quads = (t.modes + 3) / 4
+    let corner = 6.283185307179586 * 0.7 * s.hz * t.ratio[0] / 48000.0
+    b.under = (corner / (1.0 + corner)).to_f32()
+    let re: [f32; 32] = [0.0f32; 32]
+    let im: [f32; 32] = [0.0f32; 32]
+    let weight: [f32; 32] = [0.0f32; 32]
+    let pass: [f32; 32] = [0.0f32; 32]
+    let hz2: [f32; 32] = [0.0f32; 32]
+    for i in 0u64..t.modes {
+        let hz = s.hz * t.ratio[i]
+        // What nobody hears and what 48,000 samples per second can't hold stays still.
+        if hz < 18.0 || hz > 18000.0 { continue }
+        let own = t.decay[i] * 1000.0 / s.hz
+        let ring_s = most_of(own * s.rings_s / (own + s.rings_s), 0.0005)
+        let shrink = two_to(-9.965784284662087 / (ring_s * 48000.0))
+        re[i] = (shrink * cosine_of(hz / 48000.0)).to_f32()
+        im[i] = (shrink * sine_of(hz / 48000.0)).to_f32()
+        // A body much smaller than the wave it makes pushes air around itself instead of away.
+        let x = 3.141592653589793 * hz * s.length / 340.0
+        let air = 1.0 / (1.0 + 2.2e-10 * hz * hz * far)
+        weight[i] = (t.loudness[i].to_f64() * x * x / (1.0 + x * x) * air).to_f32()
+        // Noise adds up over the time a vibration rings. This takes it back out.
+        pass[i] = std.f64.sqrt(2.0 * (1.0 - shrink * shrink)).to_f32()
+        hz2[i] = (hz * hz).to_f32()
+    }
+    for q in 0u64..8 {
+        b.turn_re[q] = std.simd.f32x4.load_slice(re, 4 * q)
+        b.turn_im[q] = std.simd.f32x4.load_slice(im, 4 * q)
+        b.weight[q] = std.simd.f32x4.load_slice(weight, 4 * q)
+        b.pass[q] = std.simd.f32x4.load_slice(pass, 4 * q)
+        b.hz2[q] = std.simd.f32x4.load_slice(hz2, 4 * q)
+    }
+}
+
+/// Gives the bank a blow. `odds` has 16 sets of four factors for a whole body and 16 for single pieces.
+priv fn strike_bank(mut b: Bank, odds: [simd<f32, 4>], amp: f32, noise: f32, touch2: f32, crumbs2: f32, even: f32, mix: u64, grain: bool) {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let sides = std.simd.f32x4.from_array([1.0f32, even, 1.0f32, even])
+    let blow = std.simd.f32x4.splat(amp * b.ring)
+    let touch = std.simd.f32x4.splat(touch2)
+    let crumbs = std.simd.f32x4.splat(crumbs2)
+    let from: u64 = if grain { 16 } else { 0 }
+    let louder = amp * noise >= b.env
+    for q in 0u64..b.quads {
+        // A long touch pushes the fast vibrations back and forth and leaves them where they were.
+        let soft = b.weight[q] * std.simd.f32x4.div(one, one + b.hz2[q] * touch)
+        b.re[q] = b.re[q] + soft * sides * odds[from + ((mix >> (4 * q).to_u32()) & 15)] * blow
+        if louder {
+            b.rustle[q] = b.weight[q] * b.pass[q] * std.simd.f32x4.div(one, one + b.hz2[q] * crumbs)
+        }
+    }
+    // Noises that know nothing of each other have the power of both, not the loudness.
+    b.env = std.f32.sqrt(b.env * b.env + amp * noise * amp * noise)
+    b.moving = b.quads
+}
+
+/// The square of the time that crumbs touch, from that of the whole body.
+priv fn crumbs_of(touch2: f32) -> f32 {
+    (touch2 * CRUMBS).min(LONGEST_CRUMBS)
+}
+
+/// Adds the sound of `out.len()` samples. `drive` has the noise for them.
+priv fn ring_bank(mut b: Bank, drive: [f32], noisy: bool, mut out: [f32]) {
+    if b.moving == 0 { return }
+    b.half(0, drive, noisy, mut out)
+    if b.moving > 4 {
+        b.half(4, drive, noisy, mut out)
+    }
+}
+
+/// Sixteen vibrations at a time, because so many fit into the registers.
+priv fn Bank.half(mut b: Bank, from: u64, drive: [f32], noisy: bool, mut out: [f32]) {
+    let r0 = b.re[from]
+    let r1 = b.re[from + 1]
+    let r2 = b.re[from + 2]
+    let r3 = b.re[from + 3]
+    let i0 = b.im[from]
+    let i1 = b.im[from + 1]
+    let i2 = b.im[from + 2]
+    let i3 = b.im[from + 3]
+    let c0 = b.turn_re[from]
+    let c1 = b.turn_re[from + 1]
+    let c2 = b.turn_re[from + 2]
+    let c3 = b.turn_re[from + 3]
+    let s0 = b.turn_im[from]
+    let s1 = b.turn_im[from + 1]
+    let s2 = b.turn_im[from + 2]
+    let s3 = b.turn_im[from + 3]
+    let n = out.len()
+    if noisy {
+        let w0 = b.rustle[from]
+        let w1 = b.rustle[from + 1]
+        let w2 = b.rustle[from + 2]
+        let w3 = b.rustle[from + 3]
+        for k in 0u64..n {
+            let d = std.simd.f32x4.splat(drive[k])
+            let n0 = r0 * c0 - i0 * s0 + d * w0
+            let n1 = r1 * c1 - i1 * s1 + d * w1
+            let n2 = r2 * c2 - i2 * s2 + d * w2
+            let n3 = r3 * c3 - i3 * s3 + d * w3
+            i0 = r0 * s0 + i0 * c0
+            i1 = r1 * s1 + i1 * c1
+            i2 = r2 * s2 + i2 * c2
+            i3 = r3 * s3 + i3 * c3
+            r0 = n0
+            r1 = n1
+            r2 = n2
+            r3 = n3
+            out[k] = out[k] + sum_of((i0 + i1) + (i2 + i3))
+        }
+    } else {
+        for k in 0u64..n {
+            let n0 = r0 * c0 - i0 * s0
+            let n1 = r1 * c1 - i1 * s1
+            let n2 = r2 * c2 - i2 * s2
+            let n3 = r3 * c3 - i3 * s3
+            i0 = r0 * s0 + i0 * c0
+            i1 = r1 * s1 + i1 * c1
+            i2 = r2 * s2 + i2 * c2
+            i3 = r3 * s3 + i3 * c3
+            r0 = n0
+            r1 = n1
+            r2 = n2
+            r3 = n3
+            out[k] = out[k] + sum_of((i0 + i1) + (i2 + i3))
+        }
+    }
+    b.re[from] = r0
+    b.re[from + 1] = r1
+    b.re[from + 2] = r2
+    b.re[from + 3] = r3
+    b.im[from] = i0
+    b.im[from + 1] = i1
+    b.im[from + 2] = i2
+    b.im[from + 3] = i3
+}
+
+/// Fills `drive` with the noise of the next samples. False when there is none.
+priv fn rustle_bank(mut b: Bank, white: Vec<f32>, crackle: Vec<f32>, rise: f32, mut drive: [f32]) -> bool {
+    if b.env < SILENT && b.hold < SILENT && b.hold_to < SILENT {
+        b.env = 0.0f32
+        b.hold = 0.0f32
+        return false
+    }
+    let smooth = 1.0f32 - b.grit
+    let env = b.env
+    let hold = b.hold
+    for k in 0u64..drive.len() {
+        let i = (b.noise_at + k) % NOISE_FRAMES
+        drive[k] = (env + hold) * (white[i] * smooth + crackle[i] * b.grit)
+        env = env * b.fall
+        hold = hold + rise
+    }
+    b.noise_at = (b.noise_at + drive.len()) % NOISE_FRAMES
+    b.env = env
+    b.hold = most_of(hold.to_f64(), 0.0).to_f32()
+    true
+}
+
+/// Takes out what is lower than the body can sound.
+priv fn lift_bank(mut b: Bank, mut out: [f32]) {
+    let c = b.under
+    let x = b.under_a
+    let y = b.under_b
+    for k in 0u64..out.len() {
+        x = x + (out[k] - x) * c
+        let once = out[k] - x
+        y = y + (once - y) * c
+        out[k] = once - y
+    }
+    b.under_a = if x.abs() < 1.0e-9f32 { 0.0f32 } else { x }
+    b.under_b = if y.abs() < 1.0e-9f32 { 0.0f32 } else { y }
+}
+
+/// Lets vibrations rest that nobody can hear any more, and measures how loud the others are. Numbers close
+/// to 0 would also take a processor a hundred times as long.
+priv fn settle_bank(mut b: Bank) {
+    let floor4 = std.simd.f32x4.splat(1.0e-7f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let sum = zero
+    let moving: u64 = 0
+    for q in 0u64..b.moving {
+        let size = std.simd.f32x4.abs(b.re[q]) + std.simd.f32x4.abs(b.im[q])
+        let heard = size >= floor4
+        b.re[q] = std.simd.f32x4.select(heard, b.re[q], zero)
+        b.im[q] = std.simd.f32x4.select(heard, b.im[q], zero)
+        sum = sum + b.re[q] * b.re[q] + b.im[q] * b.im[q]
+        if std.simd.f32x4.reduce_max(size) >= 1.0e-7f32 {
+            moving = q + 1
+        }
+    }
+    let rustle = b.env + b.hold
+    b.moving = if rustle > 0.0f32 || b.hold_to > 0.0f32 { b.quads } else { moving }
+    b.level = std.f32.sqrt(sum_of(sum) * 0.5f32 + rustle * rustle * 0.25f32)
+}
+
+/// Lets noise move the vibrations as a touch of this length does.
+priv fn harden_bank(mut b: Bank, touch2: f32) {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let touch = std.simd.f32x4.splat(touch2)
+    for q in 0u64..b.quads {
+        b.rustle[q] = b.weight[q] * b.pass[q] * std.simd.f32x4.div(one, one + b.hz2[q] * touch)
+    }
+    b.moving = b.quads
+}
+
+/// How loud it is, or will be again soon: between two pieces that fall there may be silence, and it must not
+/// lose its voice in it.
+priv fn loudness_ahead(b: Bank) -> f32 {
+    if b.grains > 0 { b.level.max(b.grain_amp) } else { b.level }
+}
+
+/// Begins to let the pieces of something broken settle: many at first, then fewer.
+priv fn begin_grains(mut b: Bank, s: Strike, settling_s: f64) {
+    b.grains = s.pieces
+    b.grain_amp = s.amp
+    b.grain_touch2 = s.touch2
+    b.grain_pause = settling_s * s.longer * 48000.0 / s.pieces.to_f64()
+    b.grain_mix = scrambled(s.mix)
+    b.grain_frame = s.frame + 1
+}

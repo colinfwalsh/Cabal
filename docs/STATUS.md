@@ -1,12 +1,12 @@
 # Status
 
-As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.** It is a tested simulation engine with an unusually good interface for agents and a large gap in presentation: drawing, sound, characters and platforms.
+As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.** It is a tested simulation engine with an unusually good interface for agents and a large gap in presentation: drawing, characters and platforms.
 
 ## Compared with Unity and Unreal
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 146 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 154 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
@@ -14,7 +14,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | drawing games in a window with the GPU (there is an [experimental GPU renderer](specs/gpu-renderer.md) for screenshots on Macs, without the bounced light and the mirrors), textures, transparency, anti-aliasing |
 | Models | `.glb` geometry and material factors | skins, animation, textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
-| Sound | analysis and synthesis of files | playing anything |
+| Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
@@ -27,9 +27,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1028 unit and property tests | every package |
+| 1099 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 374 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
+| `check_determinism.py` | 395 answers of one session, compared to the last bit in CI on macOS arm64, Linux arm64 and Linux x86-64. The 22 about sound have only run on macOS arm64 so far |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -48,6 +48,11 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.0 ms at worst |
+| Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
+| Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
+| Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
+| Sound, 1,024 sources, 256 hits, 32 breaks and 32 sliding bodies in every tick | 1.3 ms, also at worst *** |
+| `audio.listen` instead of `sim.step`, 1,000 boxes landing, and the mill example collapsing | 0.03 to 0.05 and 0.1 to 0.2 ms more per tick, and 4 ms once per call *** |
 | Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 13 ms, 4 ms with 8 threads |
 | Picture 1280 × 720, same scene | 70 ms, 11 ms with 8 threads |
 | Calls over HTTP, 8 agents | about 13,000 per second |
@@ -74,6 +79,8 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 \* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine`, the one above them `falling`, and the two above that `blows` and `fall`, best and median of 5 runs, on a machine busy with other work.
 
 \*\* `cabal_voxel_bench game examples/mill/mill.game.json west`, best of 5 runs on the same busy machine. A third argument says how many ticks lie between two stored states.
+
+\*\*\* The first four rows `cabal_sound_bench`, best and median of 5 runs. "At worst" is the slowest tick when each counts with its best run, because other programs interrupted some (load 10 to 15 on 14 cores); with the interruptions the last of the four took 1.4 ms, and 2 to 4 ms at a load of 20. The row about `audio.listen` is measured from outside, best of 3 to 5 runs, at a load of 16.
 
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The renderer doesn't fit play at all, and isn't meant to.
 
@@ -248,6 +255,10 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
+- An explosion has no bang of its own. What it breaks is heard, and a rule adds the bang with `play_sound`, as in [the powder house](../examples/powder_house/README.md).
+- `audio.listen` doesn't hear a `voxel.explode` that a call makes between two ticks. One that a rule makes is heard.
+- A recording that is replaced while `cabal play` runs is heard after a restart.
+- The computed sounds have neither been compared with recordings nor judged by ear.
 - Agent names are taken on trust. Everyone with the token has all rights.
 - Two agents that save the same file overwrite each other.
 - `vfx` emitters can't be removed one by one.

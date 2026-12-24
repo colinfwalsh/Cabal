@@ -31,6 +31,11 @@ The first version meant for others. If you used an earlier state of the reposito
 - **What lands or is hit breaks,** while the collapse is on: the place that was hit is crushed, a falling part cracks where it bends most, and a building gets worn joints and has its load calculated again. The topics `voxels_broke` and `voxels_loose` tell of it as after an explosion. Blows below 1 m/s do nothing, so what lies still stays whole, and while 128 pieces move faster than 0.1 m/s nothing breaks this way. In `cabal_voxel` this is `strike`; `cabal_physics` lists the blows of a step in `StepReport.blows`.
 - **Play tests for buildings:** the checks `height` and `voxels` tell what still stands, `sim.expect` with `twice` plays everything two times and compares the hashes, and rules switch the collapse with the action `set_collapse`.
 - **[The mill example](examples/mill/README.md):** charges bring a brick mill down onto its yard, a rewind puts it back up with its old hash, and a script reinforces it by following the advice of `voxel.check` until it survives.
+- **`cabal_sound`,** a mixer for recordings and for hits that are computed from material, size and strength, with the same samples on every computer. See [the architecture](docs/ARCHITECTURE.md#sound).
+- **Games sound.** `audio_source` plays, with `started_tick`, `group`, `priority` and `fade`. The rule actions `play_sound` and `stop_sound` and the methods `audio.play`, `stop`, `list`, `set_volumes`, `set_clip` and `remove_clip` do the rest. What plays is part of undo, rewinding, saved games, recordings and the world hash.
+- **Hits, slides and breaks sound without a recording.** They are computed from speed, impulse, size and material. Voxels know their material, and other entities say it in their data as `sound_material`.
+- **Agents hear:** `audio.listen` runs the game and lists each sound with its cause, first tick, loudness and direction. `project.listen` also saves a WAV file, and the check `heard` says in a play test that something was heard, and how loud.
+- **`cabal play GAME.json`** plays a game at its own pace, on a Mac out of the speakers. The new package `cabal_speakers` does that.
 - **Pictures use several CPU cores:** `mcp`, `serve`, `call` and `screenshot` take `--threads N`, 1 to 16. Without it they use half of the computer's threads, at most 8. A picture of 1280 × 720 is drawn 5.5 to 7 times as fast with 8 threads and is the same to the last bit.
 - **The MIT license.**
 - **Bodies touch voxels,** in `cabal_physics`: the shape `Voxels` makes a body of a volume, and `step_with`, `raycast_with`, `spherecast_with` and `overlap_shape_with` take the voxels they need. An edit wakes what lay on the changed place. Pieces of a volume are bodies too: they fall with their own centre of mass and inertia, land on each other and come to rest, and `piece_desc` lets the parts of a body that breaks go on as it moved. `pushes_on` says what weighs on a volume, and where. A `match` on `cabal_physics.Shape` needs a case for it.
@@ -86,5 +91,6 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Removed
 
+- `media.audio_probe`, which described sounds that nothing played. `audio.listen` tells what is heard.
 - `render.submit_sim` and `render.submit_multipass_sim`, which sent a made-up frame to a simulated GPU. `render.plan` tells what a real frame does.
 - Claims in the documentation that the code didn't back: feature parity with Unity and Unreal, formal proofs of the lease protocol, packaging for five platforms.

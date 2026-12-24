@@ -1,0 +1,181 @@
+/// Sound out of the speakers. A game puts what each tick says on a `SoundLine`; a thread of its own mixes it
+/// a few milliseconds ahead; the sound card takes the finished samples and never waits.
+namespace cabal_speakers
+
+/// The same list as `native/speakers.h`. Every thread may call these, each with the outputs it opened itself.
+pub shareable extern service SpeakersC {
+    fn open(kind: u32, muted: u32) -> u64 = "cabal_speakers_open"
+    fn start(id: u64) -> u32 = "cabal_speakers_start"
+    fn close(id: u64) = "cabal_speakers_close"
+    fn push(id: u64, samples: [f32]) -> u64 = "cabal_speakers_push"
+    fn take(id: u64, mut samples: [f32]) = "cabal_speakers_take"
+    fn wait(id: u64, ms: u32) -> u32 = "cabal_speakers_wait"
+    fn state(id: u64, mut out: [u64]) -> u64 = "cabal_speakers_state"
+    fn error(mut out: [u8]) -> u64 = "cabal_speakers_error"
+    fn hurry(on: u32) = "cabal_speakers_hurry"
+}
+
+/// Frames that are finished beyond what the output takes at once: 10 ms. Each time they weren't enough,
+/// there will be more, up to `MOST_SPARE_FRAMES`.
+priv const SPARE_FRAMES: u64 = 480
+priv const MOST_SPARE_FRAMES: u64 = 4800
+/// What an output takes at once, until it is known.
+priv const USUAL_REQUEST: u64 = 512
+priv const NUMBERS: u64 = 9
+
+pub enum SoundOutput {
+    /// The usual output of the computer.
+    Device
+    /// None. Samples are made and taken at the usual pace, for tests and for computers without sound.
+    Clock
+}
+
+@derive(Eq, Show)
+pub enum SpeakerError {
+    /// The system gave no output, or it didn't start.
+    NoOutput { reason: str }
+}
+
+pub fn SpeakerError.message(e: SpeakerError) -> str {
+    match e {
+        .NoOutput { reason } => reason.clone(),
+    }
+}
+
+/// What came out, and how well.
+@derive(Eq, Show, Copy)
+pub struct SpeakerReport {
+    /// How often the output asked for samples, and how many frames it got.
+    pub callbacks: u64 = 0
+    pub frames: u64 = 0
+    /// How often there were too few, and how many were missing. The sound sinks to nothing then and comes back.
+    pub underruns: u64 = 0
+    pub missing_frames: u64 = 0
+    /// The most frames it asked for at once, and how many are kept ready for it now.
+    pub largest_request: u64 = 0
+    pub frames_ahead: u64 = 0
+    /// Ticks and commands that the mixer got from the game.
+    pub told: cabal_sound.LiveStats = cabal_sound.LiveStats {}
+    /// Commands that were dropped because the mixer didn't come to them.
+    pub lost: u64 = 0
+    /// The loudest sample that was mixed, and the loudest that the device got: 0 while it is muted.
+    pub peak_made: f32 = 0.0f32
+    pub peak_played: f32 = 0.0f32
+    /// The largest step from one sample to the next. A click would be one.
+    pub steepest: f32 = 0.0f32
+    /// The longest time that mixing one block of 160 frames took. A block lasts 3.3 ms.
+    pub slowest_block_ns: u64 = 0
+    pub most_voices: u64 = 0
+}
+
+priv struct Waiting {
+    queue: cabal_sound.SoundQueue
+    closing: bool
+    report: SpeakerReport
+}
+
+/// Leads from a game to the thread that mixes. Both only hold it for a moment. Whoever made it releases it.
+pub struct SoundLine {
+    waiting: std.sync.Shared<std.sync.Mutex<Waiting>>
+}
+
+pub fn SoundLine.new() -> SoundLine {
+    SoundLine { waiting: std.sync.Shared.new_mutex<Waiting>(Waiting { queue: cabal_sound.SoundQueue.new(), closing: false, report: SpeakerReport {} }) }
+}
+
+pub fn SoundLine.release(move l: SoundLine) {
+    let SoundLine { waiting } = move l
+    std.sync.Shared.release_mutex(move waiting)
+}
+
+/// Puts a tick on the line. It never waits for the sound.
+pub fn SoundLine.send(l: SoundLine, move batch: cabal_sound.SoundBatch) {
+    std.sync.Shared.with_mutex(l.waiting) { mut w => w.queue.push(move batch) }
+}
+
+/// Ends the sound: it is turned down within 10 ms, and `play_aloud` returns.
+pub fn SoundLine.end(l: SoundLine) {
+    std.sync.Shared.with_mutex(l.waiting) { mut w => w.closing = true }
+}
+
+/// How it goes, as of a few milliseconds ago.
+pub fn SoundLine.report(l: SoundLine) -> SpeakerReport {
+    std.sync.Shared.with_mutex(l.waiting) { mut w => w.report }
+}
+
+/// Mixes what comes in on the line and lets it sound, until somebody ends the line. It keeps its thread to
+/// itself, so `fork` it. The mixer has the materials of `cabal_sound.common_sounds`; recordings come with the
+/// ticks. With `volume` 0 the device only ever gets zeros. Everything is mixed at full volume even so, and the
+/// report says how loud it would have been.
+pub fn play_aloud(l: SoundLine, output: SoundOutput, volume: f64) -> SpeakerReport needs { SpeakersC, std.sys.Clock } fails { SpeakerError } {
+    let kind: u32 = if output is .Device { 0 } else { 1 }
+    let muted = !(volume > 0.0)
+    let id = SpeakersC.open(kind, if muted { 1 } else { 0 })
+    if id == 0 { fail no_output() }
+    SpeakersC.hurry(1)
+    let mixer = cabal_sound.SoundMixer.with_common_sounds()
+    if !muted { let _ = mixer.set_master_volume(volume) }
+    let live = cabal_sound.LiveSound.new(move mixer)
+    let report = SpeakerReport {}
+    let block: [f32; 320] = [0.0f32; 320]
+    let numbers: Vec<u64> = Vec.filled(NUMBERS, 0)
+    let spare = SPARE_FRAMES
+    let running = false
+    let going = true
+    while going {
+        let (batches, closing, lost) = std.sync.Shared.with_mutex(l.waiting) { mut w =>
+            w.report = report
+            (w.queue.take(), w.closing, w.queue.lost())
+        }
+        for batch in move batches { live.take(move batch) }
+        report.lost = lost
+        going = !closing
+        let _ = SpeakersC.state(id, mut numbers)
+        if numbers[3] > report.underruns { spare = std.num.min(spare + SPARE_FRAMES, MOST_SPARE_FRAMES) }
+        report.note(numbers)
+        let ready = numbers[0]
+        report.frames_ahead = std.num.max(numbers[5], USUAL_REQUEST) + spare
+        while ready < report.frames_ahead {
+            let before = std.sys.Clock.now()
+            live.render(mut block)
+            report.slowest_block_ns = std.num.max(report.slowest_block_ns, std.sys.Clock.now().saturating_sub(before))
+            let _ = SpeakersC.push(id, block)
+            ready += cabal_sound.BLOCK_FRAMES
+        }
+        report.told = live.stats()
+        report.most_voices = std.num.max(report.most_voices, live.take_mixer_stats().voices)
+        if !running {
+            running = true
+            if SpeakersC.start(id) == 0 {
+                SpeakersC.close(id)
+                SpeakersC.hurry(0)
+                fail no_output()
+            }
+        }
+        if going { let _ = SpeakersC.wait(id, 20) }
+    }
+    let _ = SpeakersC.state(id, mut numbers)
+    report.note(numbers)
+    SpeakersC.close(id)
+    SpeakersC.hurry(0)
+    std.sync.Shared.with_mutex(l.waiting) { mut w => w.report = report }
+    report
+}
+
+fn SpeakerReport.note(mut r: SpeakerReport, numbers: Vec<u64>) {
+    r.callbacks = numbers[1]
+    r.frames = numbers[2]
+    r.underruns = numbers[3]
+    r.missing_frames = numbers[4]
+    r.largest_request = numbers[5]
+    r.peak_made = f32.from_bits(numbers[6].to_u32())
+    r.peak_played = f32.from_bits(numbers[7].to_u32())
+    r.steepest = f32.from_bits(numbers[8].to_u32())
+}
+
+priv fn no_output() -> SpeakerError needs { SpeakersC } {
+    let text: Vec<u8> = Vec.filled(256, 0)
+    let length = SpeakersC.error(mut text)
+    text.truncate(length)
+    SpeakerError.NoOutput { reason: std.text.from_utf8_lossy(text) }
+}

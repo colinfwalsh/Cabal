@@ -4,6 +4,7 @@ A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Ti
 
 ```sh
 build/cabal_cli test --project examples/mill
+build/cabal_cli play mill.game.json --press west@30 --ticks 960 --project examples/mill    # on a Mac: listen to it
 python3 examples/mill/build.py build/cabal_cli     # builds the game again and draws the mill before and after
 python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json --building Mill --input west --ticks 200
 ```
@@ -15,6 +16,7 @@ What you see today: every part that has lost its hold is a body of its own. It f
 - `west`: the tower sinks into the building, and the corner below the clock breaks open and slides out onto the yard. The walls on the far side stay up.
 - `east`: the tower falls through the floors, and a gap opens in the wall. The other walls have come off the ground floor too, but as large pieces that stand on one another like blocks without mortar.
 - Nothing breaks when it lands yet, so floors and walls come down whole and lean on each other.
+- What you hear are the craters in the yard, the timber and iron that break, and what lands. The charges have no bang of their own.
 
 At most 256 pieces move at once. When more come off, the smallest turn to dust, as does a piece that is far too light for what lies on it.
 
