@@ -35,7 +35,7 @@ An item is done when its checks pass in CI, its methods are described in `engine
 | 2.4 | **Done: physics on several cores,** with the same bits as on one. With 8 threads a net of 10,000 balls takes 2.4 ms per tick. A breaking wall of 10,000 bricks takes 5.5 ms and misses its goal of 4: its chunks should wait only for those that push the same bodies | [core](research/core-performance.md), steps 4 and 5 |
 | 2.5 | **Characters** that walk, climb and fall, with skins and clips from `.glb` files | [models-and-animation](specs/models-and-animation.md), [content](research/characters-and-content.md) |
 | 2.6 | **Done: sound,** with hits, slides and breaks computed from the physics, `audio.listen` for agents and the check `heard` for tests. On a Mac, `cabal play` lets a game be heard. Still to come: a person who listens and compares with recordings, output on Linux and in browsers, echo and walls that muffle | [sound](specs/sound.md), [content](research/characters-and-content.md) |
-| 2.7 | **Interface.** Text, bars, buttons and menus as entities | [interface](specs/interface.md) |
+| 2.7 | **Done: interface.** Text, bars, pictures, buttons and menus as entities, which people use with mouse, keys and gamepad and agents read and press without a picture. Still to come: proof on a GPU and a display, fields to type in, lists that scroll, scripts such as Arabic and Hindi | [interface](specs/interface.md) |
 | 2.8 | **More shapes and joints.** Compounds, hulls, triangle meshes, ragdolls, vehicles | [collision](specs/collision.md), [physics](research/physics.md), steps 4 and 9 |
 
 **Done when** a person walks through the building of milestone 1 in a window at 60 frames per second, hears it, and blows it up.
