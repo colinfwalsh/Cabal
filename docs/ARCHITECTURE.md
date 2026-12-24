@@ -64,9 +64,9 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays one session through every subsystem and compares 312 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays one session through every subsystem and compares 348 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 67 answers are about buildings of voxels. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 129 answers are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md). The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
@@ -202,7 +202,7 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 
 A `SoftVolume` places a volume anywhere, at any angle. The looks of the materials belong to the scene, not to `cabal_voxel`.
 
-**Collapse.** With `voxel.set_collapse` on, every tick lets buildings carry their weight, after physics and before the topics, so that rules hear of it in the same tick (`voxel_collapse.blood`). It is off at first, because pieces don't fall yet.
+**Collapse.** With `voxel.set_collapse` on, or after a rule's action `set_collapse`, every tick lets buildings carry their weight, after physics and before the topics, so that rules hear of it in the same tick (`voxel_collapse.blood`). It is off at first, because pieces don't fall yet.
 
 - A volume is *awake* from a change until a call of `load_step` finds that it stands. Volumes at rest aren't called. Whatever changes the load of a volume calls `wake_volume`: edits, explosions and new volumes do, a changed material wakes all of them.
 - A tick calculates `MAX_VOXEL_LOADS_PER_TICK` volumes. They take turns by rising id, so ten buildings that collapse at once fall more slowly and don't make a tick longer. The setting, the volumes that are awake and the one that had the last turn are state: in the hash, in saved games (`voxel_collapse`), in undo and `sim.rewind`.
@@ -233,7 +233,7 @@ A `SoftVolume` places a volume anywhere, at any angle. The looks of the material
 - `pushes_on` lists the forces on a volume with their places, from sleeping bodies too, for the calculation of its loads. Blows are in `StepReport.contacts`.
 - `upsert_voxel_body` refuses a volume that doesn't exist, and for a moving body also one that is empty or too large to weigh. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
-`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`.
+`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. `game FILE INPUT` plays a game file and times every tick, the states stored for a rewind, and the way back.
 
 ## Limits
 

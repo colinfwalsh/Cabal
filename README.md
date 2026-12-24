@@ -65,7 +65,7 @@ build/cabal_cli screenshot orb_run.game.json shot.png --width 640 --height 400 -
 build/cabal_cli describe --category physics            # methods with their parameters
 ```
 
-[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into.
+[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into. [examples/mill](examples/mill/README.md) is a mill that charges bring down, and a script that makes it survive them by following the engine's advice.
 
 | Command | What it does |
 | --- | --- |
