@@ -44,6 +44,7 @@ The first version meant for others. If you used an earlier state of the reposito
 ### Fixed
 
 - Recordings contained no calls.
+- `sim.expect` with more inputs than a game has room for was refused in the middle of the run, and the ticks before that stayed. It is refused before the first tick now.
 - Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
 
