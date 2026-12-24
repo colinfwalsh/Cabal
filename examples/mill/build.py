@@ -27,6 +27,8 @@ MATERIALS = [
     {"name": "steel"},
     {"name": "plaster", "density_kg_m3": 1200, "hardness": 60, "tension_kpa": 500, "compression_kpa": 5000, "shear_kpa": 500},
     {"name": "gravel", "density_kg_m3": 1800, "hardness": 40, "ground": True},
+    # Under the gravel, so that no charge blows a hole into the bottom of the world.
+    {"name": "bedrock"},
 ]
 
 # Lengths are metres from the low corner of the volume, y up. The mill is 20 m wide and deep. Four storeys of 4 m
@@ -87,9 +89,10 @@ MILL = {
 
 # Gravel with a brick wall around it, 40 m square. The gate is in front of the mill's door.
 YARD = {
-    "params": {"side": 40, "deep": 0.8, "high": 2.4, "thick": 0.4, "gate": 5},
+    "params": {"side": 40, "deep": 0.8, "rock": 0.3, "high": 2.4, "thick": 0.4, "gate": 5},
     "steps": [
         {"do": "fill", "material": "gravel", "box": box((0, 0, 0), ("side", "deep", "side"))},
+        {"do": "fill", "material": "bedrock", "box": box((0, 0, 0), ("side", "rock", "side"))},
         {"do": "fill", "material": "brick masonry", "box": box((0, "deep", 0), ("side", "high", "side"))},
         {"do": "carve", "box": box(("thick", "deep", "thick"), ("side - 2 * thick", "high", "side - 2 * thick"))},
         {"do": "carve", "box": box(("side / 2 - gate / 2", "deep", 0), ("gate", "high", "thick"))},
@@ -117,6 +120,11 @@ def charges(side, rows, outward):
 
 
 CHARGES = charges("west", (0, 1), -0.5) + charges("east", (3, 2), 0.5)
+
+
+# A directional light shines along its own -y axis. This one stands low in the west, so that dust and edges show.
+SUN = {"name": "Sun", "components": {"transform": {"rotation": {"x": 0.42, "y": 0, "z": 0.36, "w": 0.83}},
+                                     "light": {"kind": "directional", "intensity": 1.6, "color": {"r": 1.0, "g": 0.9, "b": 0.76, "a": 1.0}}}}
 
 
 def light(side):
@@ -153,8 +161,8 @@ def main(binary):
     for material in MATERIALS:
         call("voxel.set_material", **material)
     made = [call("voxel.create", **building) for building in BUILDINGS]
-    for charge in CHARGES:
-        call("world.spawn", **charge)
+    for entity in CHARGES + [SUN]:
+        call("world.spawn", **entity)
     for rule in RULES:
         call("logic.add_rule", rule=rule)
     with open(os.path.join(HERE, "mill.game.json"), "w") as file:
