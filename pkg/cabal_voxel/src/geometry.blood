@@ -1,0 +1,534 @@
+namespace cabal_voxel
+
+// A copy of a world in the form that renderers read. It holds the surface of every chunk as rectangles
+// (`mesher.blood`), and flat tables of chunks and bricks for rays (`trace.blood`). Both go to a graphics
+// card as they are: numbers and arrays of a fixed size, no pointers.
+//
+// `update` compares it with the world by the hash of every chunk and copies what is different. It builds
+// a surface again if voxels of the chunk have changed, or voxels of a neighbour that touch it. It doesn't
+// matter what happened in between: edits, a rewind, or another world altogether.
+//
+// Numbers of chunks and bricks mean what they mean in `store.blood`: below `STORED` everything is that
+// material, and entry `i` of a table has the number `i + STORED`.
+
+/// Rectangles in all surfaces together. They take 128 MiB.
+pub const MAX_VOXEL_GEOMETRY_FACES: u64 = 16_777_216
+/// Bricks in the copy. Two places of a world may share a brick; here each has its own.
+pub const MAX_VOXEL_GEOMETRY_BRICKS: u64 = 1_048_576
+/// Damage, of 127 at most, from which on a voxel counts as broken open.
+priv const WORN_DAMAGE: u64 = 24
+
+pub struct VoxelGeometry {
+    /// Ordered by id.
+    pub volumes: Vec<VolumeGeometry> = []
+    pub chunks: Vec<GeometryChunk> = []
+    free_chunks: Vec<u32> = []
+    /// `solid[z]`, bit `x + 8 y`, for each stored brick.
+    pub solid: Vec<[u64; 8]> = []
+    /// Voxels that show the inside of their material, laid out like `solid`.
+    pub worn: Vec<[u64; 8]> = []
+    /// Materials: `rows[y + 8 z]` holds eight, x from the lowest byte up.
+    pub rows: Vec<[u64; 64]> = []
+    free_bricks: Vec<u32> = []
+    pub meshes: Vec<ChunkMesh> = []
+    free_meshes: Vec<u32> = []
+    faces: u64 = 0
+}
+
+pub struct VolumeGeometry {
+    pub id: u32
+    pub spec: VolumeSpec
+    content: Hash128
+    /// Number of each chunk. Chunk (x, y, z) is at place `x + chunks_x (y + chunks_y z)`.
+    pub places: Vec<u32>
+    /// 0 for a chunk without faces, or the entry in `VoxelGeometry.meshes` plus 1.
+    pub meshes: Vec<u32>
+    /// The box around everything that isn't air, in voxels: from `low` up to but not including `high`.
+    /// Both are 0 in an empty volume.
+    pub low: [u32; 3]
+    pub high: [u32; 3]
+}
+
+pub struct GeometryChunk {
+    content: Hash128
+    pub bricks: [u32; 64]
+}
+
+/// What an `update` had to do.
+@derive(Copy, Eq, Show)
+pub struct GeometryReport {
+    /// Chunks that were different.
+    pub changed_chunks: u64
+    /// Surfaces that were built, some of them for a neighbour's sake.
+    pub built_meshes: u64
+    /// Rectangles in all surfaces now.
+    pub faces: u64
+    /// Bytes that the copy uses.
+    pub bytes: u64
+}
+
+/// A surface that takes the place of an old one.
+struct NewMesh {
+    volume: u64
+    place: u32
+    mesh: ChunkMesh
+}
+
+/// What is different in one volume.
+struct VolumeChange {
+    /// Number in `Store.volumes`.
+    node: u64
+    /// Place in `VoxelGeometry.volumes`, if the volume is there already.
+    old: Option<u64>
+    /// Places of different chunks.
+    places: Vec<u32>
+}
+
+pub fn VoxelGeometry.new() -> VoxelGeometry {
+    VoxelGeometry {}
+}
+
+/// Rectangles in all surfaces.
+pub fn VoxelGeometry.face_count(g: VoxelGeometry) -> u64 {
+    g.faces
+}
+
+/// Makes the copy equal to the world. If that is refused, the copy stays what it was.
+pub fn VoxelGeometry.update(mut g: VoxelGeometry, w: VoxelWorld) -> GeometryReport fails { VoxelError } {
+    g.update_within(w, MAX_VOXEL_GEOMETRY_FACES, MAX_VOXEL_GEOMETRY_BRICKS)?
+}
+
+/// `update` with other limits.
+fn VoxelGeometry.update_within(mut g: VoxelGeometry, w: VoxelWorld, max_faces: u64, max_bricks: u64) -> GeometryReport fails { VoxelError } {
+    let changes = g.find_changes(w)
+    let meshes = g.build_meshes(w, changes, max_faces, max_bricks)?
+    let report = GeometryReport { changed_chunks: 0, built_meshes: meshes.len(), faces: 0, bytes: 0 }
+    g.match_volumes(w)
+    for change in changes {
+        report.changed_chunks += change.places.len()
+        let node = change.node
+        let volume = g.volume_index(w.store.volumes[node].id) ?? 0
+        for place in change.places {
+            g.copy_chunk(w, node, volume, place.to_u64())
+        }
+        g.volumes[volume].content = w.store.volumes[node].content
+    }
+    for m in move meshes {
+        g.put_mesh(m.volume, m.place.to_u64(), m.mesh)
+    }
+    for change in changes {
+        g.measure_volume(g.volume_index(w.store.volumes[change.node].id) ?? 0)
+    }
+    report.faces = g.faces
+    report.bytes = g.byte_count()
+    report
+}
+
+/// Place in `volumes` of the volume with this id.
+pub fn VoxelGeometry.volume_index(g: VoxelGeometry, id: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = g.volumes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if g.volumes[mid].id == id {
+            return .Some(mid)
+        }
+        if g.volumes[mid].id < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn VoxelGeometry.find_changes(g: VoxelGeometry, w: VoxelWorld) -> Vec<VolumeChange> {
+    let out: Vec<VolumeChange> = []
+    for node in w.now.volumes {
+        let v = w.store.volumes[node]
+        let old = g.volume_index(v.id)
+        if old is .Some(i) {
+            if g.volumes[i].spec != v.spec {
+                // The world was rewound, and another volume got the same id.
+                old = .None
+            } else if g.volumes[i].content == v.content {
+                continue
+            }
+        }
+        let places: Vec<u32> = []
+        for page in 0u64..v.pages.len() {
+            if old is .None && v.pages[page] == 0 {
+                continue
+            }
+            let first = page * PAGE_CHUNKS
+            for place in first..std.num.min(first + PAGE_CHUNKS, v.places()) {
+                let before: u32 = 0
+                if old is .Some(i) {
+                    before = g.volumes[i].places[place]
+                }
+                if !g.is_same_chunk(before, w.store.chunk_at(node.to_u64(), place), w) {
+                    places.push(place.to_u32())
+                }
+            }
+        }
+        out.push(VolumeChange { node: node.to_u64(), old, places })
+    }
+    out
+}
+
+@inline
+priv fn VoxelGeometry.is_same_chunk(g: VoxelGeometry, mine: u32, theirs: u32, w: VoxelWorld) -> bool {
+    if mine < STORED || theirs < STORED {
+        return mine == theirs
+    }
+    g.chunks[mine - STORED].content == w.store.chunks[theirs - STORED].content
+}
+
+/// Builds the surfaces that are no longer right, from the world, and checks the limits.
+priv fn VoxelGeometry.build_meshes(g: VoxelGeometry, w: VoxelWorld, changes: Vec<VolumeChange>, max_faces: u64, max_bricks: u64) -> Vec<NewMesh> fails { VoxelError } {
+    let out: Vec<NewMesh> = []
+    let mesher = Mesher.new()
+    // What goes away with volumes that are gone is subtracted first, so that it doesn't count.
+    let faces = g.faces
+    let bricks = g.rows.len() - g.free_bricks.len()
+    let kept: Vec<bool> = std.Vec.filled(g.volumes.len(), false)
+    for node in w.now.volumes {
+        let v = w.store.volumes[node]
+        if g.volume_index(v.id) is .Some(i) {
+            kept[i] = g.volumes[i].spec == v.spec
+        }
+    }
+    for i in 0u64..g.volumes.len() {
+        if !kept[i] {
+            for place in 0u64..g.volumes[i].places.len() {
+                faces -= g.faces_at(i, place)
+                bricks -= g.bricks_in(g.volumes[i].places[place])
+            }
+        }
+    }
+    for change in changes {
+        let v = w.store.volumes[change.node]
+        // The place that the volume is going to have.
+        let index: u64 = 0
+        while w.now.volumes[index].to_u64() != change.node {
+            index += 1
+        }
+        for place in change.places {
+            let chunk = w.store.chunk_at(change.node, place.to_u64())
+            if chunk >= STORED {
+                for k in 0u64..64 {
+                    if w.store.chunks[chunk - STORED].bricks[k] >= STORED {
+                        bricks += 1
+                    }
+                }
+            }
+            if change.old is .Some(i) {
+                bricks -= g.bricks_in(g.volumes[i].places[place])
+            }
+        }
+        if bricks > max_bricks {
+            fail VoxelError.BadQuery { detail: "the volumes have more than $max_bricks bricks that are neither air nor of one material, too many to draw; remove volumes or simplify them" }
+        }
+        for place in g.places_to_build(w, change) {
+            let p = place.to_u64()
+            let nx = v.spec.chunks_x.to_u64()
+            let ny = v.spec.chunks_y.to_u64()
+            let mesh = mesher.mesh(w, change.node, p % nx, p / nx % ny, p / nx / ny)
+            if change.old is .Some(i) {
+                faces -= g.faces_at(i, p)
+            }
+            faces += mesh.faces.len()
+            if faces > max_faces {
+                fail VoxelError.BadQuery { detail: "the surface of the volumes has more than $max_faces faces, too many to draw; remove volumes or fill the holes in them" }
+            }
+            out.push(NewMesh { volume: index, place, mesh })
+        }
+    }
+    out
+}
+
+priv fn VoxelGeometry.faces_at(g: VoxelGeometry, volume: u64, place: u64) -> u64 {
+    let mesh = g.volumes[volume].meshes[place]
+    if mesh == 0 { 0 } else { g.meshes[mesh - 1].faces.len() }
+}
+
+priv fn VoxelGeometry.bricks_in(g: VoxelGeometry, chunk: u32) -> u64 {
+    let count: u64 = 0
+    if chunk >= STORED {
+        for k in 0u64..64 {
+            if g.chunks[chunk - STORED].bricks[k] >= STORED {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Chunks with other voxels than before, and neighbours that touch such voxels. In order, each once.
+priv fn VoxelGeometry.places_to_build(g: VoxelGeometry, w: VoxelWorld, change: VolumeChange) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let v = w.store.volumes[change.node]
+    let nx = v.spec.chunks_x.to_u64()
+    let ny = v.spec.chunks_y.to_u64()
+    for place in change.places {
+        let p = place.to_u64()
+        let old: u32 = 0
+        if change.old is .Some(i) {
+            old = g.volumes[i].places[p]
+        }
+        let new = w.store.chunk_at(change.node, p)
+        if !g.has_same_voxels(w, old, new) {
+            out.push(place)
+        }
+        if change.old is .None {
+            // All chunks that aren't air are in the list already.
+            continue
+        }
+        for n in 0u64..6 {
+            let side = side_of_number(n)
+            if chunk_beside(w, change.node, p % nx, p / nx % ny, p / nx / ny, side) == 0 {
+                continue
+            }
+            if g.has_same_border(w, old, new, side) {
+                continue
+            }
+            out.push((match side {
+                .MinusX => p - 1,
+                .PlusX => p + 1,
+                .Down => p - nx,
+                .Up => p + nx,
+                .MinusZ => p - nx * ny,
+                .PlusZ => p + nx * ny,
+            }).to_u32())
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Do a chunk of the copy and one of the world have the same materials? Damage doesn't matter here.
+priv fn VoxelGeometry.has_same_voxels(g: VoxelGeometry, w: VoxelWorld, mine: u32, theirs: u32) -> bool {
+    if mine < STORED && theirs < STORED {
+        return mine == theirs
+    }
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    for k in 0u64..64 {
+        let a = g.brick_of(mine, k)
+        let b = w.store.brick_of(theirs, k)
+        if a < STORED && b < STORED {
+            if a != b {
+                return false
+            }
+            continue
+        }
+        w.store.read_brick(b, mut rows, mut extra)
+        for i in 0u64..64 {
+            let row = if a < STORED { a.to_u64() * EVERY_BYTE } else { g.rows[a - STORED][i] }
+            if row != rows[i] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Are the same voxels filled where the two chunks end at a side?
+priv fn VoxelGeometry.has_same_border(g: VoxelGeometry, w: VoxelWorld, mine: u32, theirs: u32, side: Side) -> bool {
+    for b in 0u64..4 {
+        for a in 0u64..4 {
+            let k = brick_at_face(side, a, b)
+            if face_bits(g.solid_of(g.brick_of(mine, k)), side) != face_bits(w.store.solid_of(w.store.brick_of(theirs, k)), side) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@inline
+fn VoxelGeometry.brick_of(g: VoxelGeometry, chunk: u32, i: u64) -> u32 {
+    if chunk < STORED { chunk } else { g.chunks[chunk - STORED].bricks[i] }
+}
+
+fn VoxelGeometry.solid_of(g: VoxelGeometry, brick: u32) -> [u64; 8] {
+    if brick >= STORED {
+        return g.solid[brick - STORED]
+    }
+    [if brick == 0 { 0u64 } else { std.u64.MAX }; 8]
+}
+
+/// Takes away volumes that are gone, and adds empty ones for those that are new.
+priv fn VoxelGeometry.match_volumes(mut g: VoxelGeometry, w: VoxelWorld) {
+    let old = std.mem.replace(mut g.volumes, [])
+    let next: u64 = 0
+    let out: Vec<VolumeGeometry> = []
+    for have in move old {
+        while next < w.now.volumes.len() && w.store.volumes[w.now.volumes[next]].id < have.id {
+            out.push(empty_geometry(w.store.volumes[w.now.volumes[next]]))
+            next += 1
+        }
+        if next < w.now.volumes.len() && w.store.volumes[w.now.volumes[next]].id == have.id && w.store.volumes[w.now.volumes[next]].spec == have.spec {
+            out.push(move have)
+            next += 1
+            continue
+        }
+        for place in 0u64..have.places.len() {
+            g.drop_chunk(have.places[place])
+            g.drop_mesh(have.meshes[place])
+        }
+    }
+    while next < w.now.volumes.len() {
+        out.push(empty_geometry(w.store.volumes[w.now.volumes[next]]))
+        next += 1
+    }
+    g.volumes = out
+}
+
+priv fn empty_geometry(v: VolumeNode) -> VolumeGeometry {
+    VolumeGeometry {
+        id: v.id
+        spec: v.spec
+        content: Hash128.ZERO
+        places: std.Vec.filled(v.places(), 0u32)
+        meshes: std.Vec.filled(v.places(), 0u32)
+        low: [0u32; 3]
+        high: [0u32; 3]
+    }
+}
+
+priv fn VoxelGeometry.drop_chunk(mut g: VoxelGeometry, chunk: u32) {
+    if chunk < STORED {
+        return
+    }
+    let i = chunk - STORED
+    for k in 0u64..64 {
+        let brick = g.chunks[i].bricks[k]
+        if brick >= STORED {
+            g.free_bricks.push(brick - STORED)
+        }
+    }
+    g.free_chunks.push(i)
+}
+
+/// `mesh` is the entry plus 1.
+priv fn VoxelGeometry.drop_mesh(mut g: VoxelGeometry, mesh: u32) {
+    if mesh == 0 {
+        return
+    }
+    g.faces -= g.meshes[mesh - 1].faces.len()
+    g.meshes[mesh - 1] = empty_mesh()
+    g.free_meshes.push(mesh - 1)
+}
+
+priv fn VoxelGeometry.copy_chunk(mut g: VoxelGeometry, w: VoxelWorld, node: u64, volume: u64, place: u64) {
+    let old = g.volumes[volume].places[place]
+    g.drop_chunk(old)
+    let chunk = w.store.chunk_at(node, place)
+    if chunk < STORED {
+        g.volumes[volume].places[place] = chunk
+        return
+    }
+    let copy = GeometryChunk { content: w.store.chunks[chunk - STORED].content, bricks: [0u32; 64] }
+    for k in 0u64..64 {
+        let brick = w.store.chunks[chunk - STORED].bricks[k]
+        copy.bricks[k] = if brick < STORED { brick } else { g.copy_brick(w.store, brick - STORED) }
+    }
+    let number: u32 = 0
+    if g.free_chunks.try_pop() is .Some(i) {
+        g.chunks[i] = copy
+        number = i + STORED
+    } else {
+        g.chunks.push(move copy)
+        number = (g.chunks.len() - 1).to_u32() + STORED
+    }
+    g.volumes[volume].places[place] = number
+}
+
+/// Copies a stored brick and returns its number here.
+priv fn VoxelGeometry.copy_brick(mut g: VoxelGeometry, s: Store, i: u32) -> u32 {
+    let worn: [u64; 8] = [0u64; 8]
+    let extra = s.brick_extra[i]
+    if extra != 0 {
+        for k in 0u64..64 {
+            let marks = s.extras[extra - 1][k]
+            if marks != 0 {
+                for x in 0u64..8 {
+                    if ((marks >> (x * 8)) & MAX_DAMAGE) >= WORN_DAMAGE {
+                        worn[k >> 3] = worn[k >> 3] | (1u64 << (x + 8 * (k & 7)))
+                    }
+                }
+            }
+        }
+    }
+    if g.free_bricks.try_pop() is .Some(free) {
+        g.rows[free] = s.rows[i]
+        g.solid[free] = s.solid[i]
+        g.worn[free] = worn
+        return free + STORED
+    }
+    g.rows.push(s.rows[i])
+    g.solid.push(s.solid[i])
+    g.worn.push(worn)
+    (g.rows.len() - 1).to_u32() + STORED
+}
+
+priv fn VoxelGeometry.put_mesh(mut g: VoxelGeometry, volume: u64, place: u64, move mesh: ChunkMesh) {
+    let old = g.volumes[volume].meshes[place]
+    g.drop_mesh(old)
+    g.volumes[volume].meshes[place] = 0
+    if mesh.faces.len() == 0 {
+        return
+    }
+    g.faces += mesh.faces.len()
+    if g.free_meshes.try_pop() is .Some(i) {
+        g.meshes[i] = mesh
+        g.volumes[volume].meshes[place] = i + 1
+        return
+    }
+    g.meshes.push(move mesh)
+    g.volumes[volume].meshes[place] = g.meshes.len().to_u32()
+}
+
+/// Finds the box around a volume from the boxes around its surfaces.
+priv fn VoxelGeometry.measure_volume(mut g: VoxelGeometry, volume: u64) {
+    let nx = g.volumes[volume].spec.chunks_x.to_u64()
+    let ny = g.volumes[volume].spec.chunks_y.to_u64()
+    let low: [u32; 3] = [std.u32.MAX; 3]
+    let high: [u32; 3] = [0u32; 3]
+    for place in 0u64..g.volumes[volume].meshes.len() {
+        let mesh = g.volumes[volume].meshes[place]
+        if mesh == 0 {
+            continue
+        }
+        let corner = [(place % nx * 32).to_u32(), (place / nx % ny * 32).to_u32(), (place / nx / ny * 32).to_u32()]
+        for k in 0u64..3 {
+            low[k] = std.num.min(low[k], corner[k] + g.meshes[mesh - 1].low[k])
+            high[k] = std.num.max(high[k], corner[k] + g.meshes[mesh - 1].high[k])
+        }
+    }
+    g.volumes[volume].low = if high[0] == 0 { [0u32; 3] } else { low }
+    g.volumes[volume].high = high
+}
+
+/// Material of a voxel inside of the volume, and whether it is broken open.
+pub fn VoxelGeometry.voxel_at(g: VoxelGeometry, volume: u64, at: Voxel) -> (u8, bool) {
+    let v: view VolumeGeometry = g.volumes[volume]
+    let place = (at.x >> 5) + v.spec.chunks_x * ((at.y >> 5) + v.spec.chunks_y * (at.z >> 5))
+    let brick = g.brick_of(v.places[place], (((at.x >> 3) & 3) | (((at.y >> 3) & 3) << 2) | (((at.z >> 3) & 3) << 4)).to_u64())
+    if brick < STORED {
+        return (brick.to_u8(), false)
+    }
+    let row = g.rows[brick - STORED][((at.y & 7) | ((at.z & 7) << 3)).to_u64()]
+    let worn = g.worn[brick - STORED][(at.z & 7).to_u64()] >> ((at.x & 7) | ((at.y & 7) << 3)).to_u64()
+    (((row >> ((at.x & 7) * 8).to_u64()) & 255).to_u8(), worn & 1 != 0)
+}
+
+fn VoxelGeometry.byte_count(g: VoxelGeometry) -> u64 {
+    let places: u64 = 0
+    for v in g.volumes {
+        places += v.places.len()
+    }
+    places * 8 + (g.chunks.len() - g.free_chunks.len()) * 272 + (g.rows.len() - g.free_bricks.len()) * 640 + g.faces * 8
+}

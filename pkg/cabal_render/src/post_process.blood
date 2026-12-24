@@ -37,17 +37,13 @@ priv fn aces_filmic_linear_channel(raw: f64) -> f64 {
     if std.f64.is_infinite(raw) || raw >= 1.0e6 {
         return 1.0
     }
-    let a = 2.51
-    let b = 0.03
-    let c = 2.43
-    let d = 0.59
-    let e = 0.14
-    let num = raw * (a * raw + b)
-    let den = raw * (c * raw + d) + e
-    if !(den > 0.0) || !std.f64.is_finite(num) || !std.f64.is_finite(den) {
-        return 1.0
-    }
-    std.f64.clamp(num / den, 0.0, 1.0)
+    aces_curve(raw)
+}
+
+/// The curve itself, for light from 0 to where it has long been white.
+@inline(always)
+priv fn aces_curve(x: f64) -> f64 {
+    std.f64.min(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 1.0)
 }
 
 /// Standard IEC 61966-2-1 linear-to-sRGB transfer function.
@@ -81,78 +77,166 @@ priv fn quantize_gamma22_u8(linear: f64) -> u8 {
     (std.f64.clamp(encoded, 0.0, 1.0) * 255.0 + 0.5).to_u8()
 }
 
-priv fn clamp_coord_i64(v: i64, max_exclusive: u64) -> u64 {
-    if v <= 0i64 {
-        0u64
-    } else {
-        let u = v.to_u64()
-        if u >= max_exclusive { max_exclusive - 1u64 } else { u }
+/// Light above this is white under every tone curve. The limit keeps infinite light out of the sums.
+priv const BRIGHTEST: f64 = 1.0e6
+
+/// Weights of the bloom's blur for a pixel and its two neighbours on each side.
+priv const BLUR_0: f64 = 0.38774
+priv const BLUR_1: f64 = 0.24477
+priv const BLUR_2: f64 = 0.06136
+
+/// The entries of `GammaSteps.first`.
+priv const GAMMA_CELLS: u64 = 1024
+
+/// `quantize_gamma22_u8` for a whole picture, without a power for each value.
+priv struct GammaSteps {
+    /// Where each of the 256 values begins, and an end that nothing reaches.
+    starts: Vec<f64>
+    /// The value at the low end of each cell of `[0, 1]`.
+    first: Vec<u8>
+}
+
+priv fn gamma_steps() -> GammaSteps {
+    let starts: Vec<f64> = [0.0]
+    for k in 1u64..256u64 { starts.push(std.f64.pow((k.to_f64() - 0.5) / 255.0, 2.2)) }
+    starts.push(std.f64.INFINITY)
+    let first: Vec<u8> = Vec.with_capacity(GAMMA_CELLS + 1u64)
+    let k = 0u64
+    for cell in 0..GAMMA_CELLS + 1u64 {
+        while starts[k + 1u64] <= cell.to_f64() / GAMMA_CELLS.to_f64() { k += 1u64 }
+        first.push(k.to_u8())
+    }
+    GammaSteps { starts, first }
+}
+
+/// The output value of linear light. Light below 0 or unknown is black, light above 1 is white.
+@inline(always)
+priv fn encode_gamma(s: GammaSteps, linear: f64) -> u8 {
+    let c = if linear > 0.0 { std.f64.min(linear, 1.0) } else { 0.0 }
+    let k = s.first[(c * GAMMA_CELLS.to_f64()).to_u64()].to_u64()
+    while c >= s.starts[k + 1u64] { k += 1u64 }
+    k.to_u8()
+}
+
+/// Bloom row by row: the light above the threshold, blurred. Only five rows are kept, and a row without
+/// bright light costs no blur.
+priv struct Bloom {
+    width: u64
+    height: u64
+    threshold: f64
+    /// One row's bright light, with two more pixels at each end that repeat the border.
+    bright: Vec<f64>
+    /// The last five rows, blurred sideways. Row `y` is at `y % 5`.
+    rows: Vec<f64>
+    /// The columns of `rows` that hold light: first, and one after the last. Elsewhere the rows are 0.
+    from: [u64; 5]
+    to: [u64; 5]
+    /// How many rows have been blurred.
+    done: u64
+}
+
+priv fn new_bloom(width: u64, height: u64, threshold: f64) -> Bloom {
+    Bloom {
+        width
+        height
+        threshold
+        bright: Vec.filled((width + 4u64) * 3u64, 0.0)
+        rows: Vec.filled(width * 15u64, 0.0)
+        from: [0, 0, 0, 0, 0]
+        to: [0, 0, 0, 0, 0]
+        done: 0
     }
 }
 
-/// Runs a separable 5-tap Gaussian blur (`sigma ~ 1.0`) over an RGB `f64` image buffer.
-priv fn separable_gaussian_blur_rgb(src: [f64], width: u64, height: u64) -> Vec<f64> {
-    let total = width * height * 3u64
-    let horiz: Vec<f64> = Vec.with_capacity(total)
-    let w0 = 0.06136
-    let w1 = 0.24477
-    let w2 = 0.38774
-
-    // Horizontal pass.
-    for y in 0..height {
-        let row_base = y * width
-        for x in 0..width {
-            let xi = x.to_i64()
-            let x_m2 = clamp_coord_i64(xi - 2i64, width)
-            let x_m1 = clamp_coord_i64(xi - 1i64, width)
-            let x_p1 = clamp_coord_i64(xi + 1i64, width)
-            let x_p2 = clamp_coord_i64(xi + 2i64, width)
-
-            let i_m2 = (row_base + x_m2) * 3u64
-            let i_m1 = (row_base + x_m1) * 3u64
-            let i_0 = (row_base + x) * 3u64
-            let i_p1 = (row_base + x_p1) * 3u64
-            let i_p2 = (row_base + x_p2) * 3u64
-
-            for ch in 0u64..3u64 {
-                let acc = src[i_m2 + ch] * w0
-                    + src[i_m1 + ch] * w1
-                    + src[i_0 + ch] * w2
-                    + src[i_p1 + ch] * w1
-                    + src[i_p2 + ch] * w0
-                horiz.push(acc)
-            }
+/// Blurs the next row sideways. `light` is that row after exposure.
+priv fn Bloom.push_row(mut b: Bloom, light: [f64]) {
+    let slot = b.done % 5u64
+    let base = slot * b.width * 3u64
+    for i in base + b.from[slot] * 3u64..base + b.to[slot] * 3u64 { b.rows[i] = 0.0 }
+    let first = b.width
+    let last = 0u64
+    for x in 0..b.width {
+        let i = x * 3u64
+        let peak = std.f64.max(light[i], std.f64.max(light[i + 1u64], light[i + 2u64]))
+        if peak > b.threshold && peak > 1.0e-6 {
+            if first == b.width { first = x }
+            last = x
+            let share = (peak - b.threshold) / peak
+            b.bright[i + 6u64] = light[i] * share
+            b.bright[i + 7u64] = light[i + 1u64] * share
+            b.bright[i + 8u64] = light[i + 2u64] * share
+        } else {
+            b.bright[i + 6u64] = 0.0
+            b.bright[i + 7u64] = 0.0
+            b.bright[i + 8u64] = 0.0
         }
     }
-
-    // Vertical pass.
-    let out: Vec<f64> = Vec.with_capacity(total)
-    for y in 0..height {
-        let yi = y.to_i64()
-        let y_m2 = clamp_coord_i64(yi - 2i64, height) * width
-        let y_m1 = clamp_coord_i64(yi - 1i64, height) * width
-        let y_0 = y * width
-        let y_p1 = clamp_coord_i64(yi + 1i64, height) * width
-        let y_p2 = clamp_coord_i64(yi + 2i64, height) * width
-
-        for x in 0..width {
-            let i_m2 = (y_m2 + x) * 3u64
-            let i_m1 = (y_m1 + x) * 3u64
-            let i_0 = (y_0 + x) * 3u64
-            let i_p1 = (y_p1 + x) * 3u64
-            let i_p2 = (y_p2 + x) * 3u64
-
-            for ch in 0u64..3u64 {
-                let acc = horiz[i_m2 + ch] * w0
-                    + horiz[i_m1 + ch] * w1
-                    + horiz[i_0 + ch] * w2
-                    + horiz[i_p1 + ch] * w1
-                    + horiz[i_p2 + ch] * w0
-                out.push(acc)
-            }
-        }
+    b.done += 1u64
+    if first == b.width {
+        b.from[slot] = 0
+        b.to[slot] = 0
+        return
     }
-    out
+    let end = b.width * 3u64
+    for ch in 0u64..3u64 {
+        b.bright[ch] = b.bright[6u64 + ch]
+        b.bright[3u64 + ch] = b.bright[6u64 + ch]
+        b.bright[end + 6u64 + ch] = b.bright[end + 3u64 + ch]
+        b.bright[end + 9u64 + ch] = b.bright[end + 3u64 + ch]
+    }
+    let from = first.saturating_sub(2u64)
+    let to = std.num.min(last + 3u64, b.width)
+    for i in from * 3u64..to * 3u64 {
+        b.rows[base + i] = (b.bright[i] + b.bright[i + 12u64]) * BLUR_2
+            + (b.bright[i + 3u64] + b.bright[i + 9u64]) * BLUR_1
+            + b.bright[i + 6u64] * BLUR_0
+    }
+    b.from[slot] = from
+    b.to[slot] = to
+}
+
+/// Adds the bloom of row `y` to `light`. The rows down to `y + 2` must have been pushed.
+priv fn Bloom.add_to_row(b: Bloom, y: u64, intensity: f64, mut light: Vec<f64>) {
+    let stride = b.width * 3u64
+    let slots = [
+        y.saturating_sub(2u64) % 5u64,
+        y.saturating_sub(1u64) % 5u64,
+        y % 5u64,
+        std.num.min(y + 1u64, b.height - 1u64) % 5u64,
+        std.num.min(y + 2u64, b.height - 1u64) % 5u64,
+    ]
+    let from = b.width
+    let to = 0u64
+    for slot in slots {
+        if b.from[slot] == b.to[slot] { continue }
+        from = std.num.min(from, b.from[slot])
+        to = std.num.max(to, b.to[slot])
+    }
+    if from >= to { return }
+    let r0 = slots[0] * stride
+    let r1 = slots[1] * stride
+    let r2 = slots[2] * stride
+    let r3 = slots[3] * stride
+    let r4 = slots[4] * stride
+    for i in from * 3u64..to * 3u64 {
+        let glow = (b.rows[r0 + i] + b.rows[r4 + i]) * BLUR_2
+            + (b.rows[r1 + i] + b.rows[r3 + i]) * BLUR_1
+            + b.rows[r2 + i] * BLUR_0
+        light[i] = std.f64.min(light[i] + intensity * glow, BRIGHTEST)
+    }
+}
+
+/// A setting that has to be a number of at least 0. Anything else counts as 0.
+priv fn at_least_zero(x: f64) -> f64 {
+    if std.f64.is_finite(x) && x > 0.0 { x } else { 0.0 }
+}
+
+/// A row of the picture's light after exposure, without values that aren't numbers.
+priv fn expose_row(hdr: [f64], start: u64, exposure: f64, mut light: Vec<f64>) {
+    for i in 0..light.len() {
+        let v = if start + i < hdr.len() { hdr[start + i] * exposure } else { 0.0 }
+        light[i] = if v > 0.0 { std.f64.min(v, BRIGHTEST) } else { 0.0 }
+    }
 }
 
 /// Applies exposure scaling, bright-pass bloom extraction + separable Gaussian blur blend,
@@ -163,134 +247,52 @@ pub fn apply_post_process(
     hdr_rgb: Vec<f64>,
     config: PostProcessConfig,
 ) -> Vec<u8> {
-    let w64 = width.to_u64()
-    let h64 = height.to_u64()
-    let pixel_count = w64 * h64
-    if pixel_count == 0u64 {
-        return []
-    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0u64 || h == 0u64 { return [] }
+    let steps = gamma_steps()
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let light: Vec<f64> = Vec.filled(w * 3u64, 0.0)
+    let hdr = hdr_rgb.view_of()
 
-    let rgba: Vec<u8> = Vec.with_capacity(pixel_count * 4u64)
-    let src_len = hdr_rgb.len()
-
-    // Bypass path: clamp linear HDR directly and apply gamma 2.2 quantization.
+    // Without effects: clamp linear HDR directly and apply gamma 2.2 quantization.
     if !config.enabled {
-        for pi in 0..pixel_count {
-            let base = pi * 3u64
-            let r = if base < src_len { sanitize_hdr_channel(hdr_rgb[base]) } else { 0.0 }
-            let g = if base + 1u64 < src_len { sanitize_hdr_channel(hdr_rgb[base + 1u64]) } else { 0.0 }
-            let b = if base + 2u64 < src_len { sanitize_hdr_channel(hdr_rgb[base + 2u64]) } else { 0.0 }
-            rgba.push(quantize_gamma22_u8(r))
-            rgba.push(quantize_gamma22_u8(g))
-            rgba.push(quantize_gamma22_u8(b))
-            rgba.push(255u8)
+        for y in 0..h {
+            expose_row(hdr, y * w * 3u64, 1.0, mut light)
+            for x in 0..w {
+                rgba.push(encode_gamma(steps, light[x * 3u64]))
+                rgba.push(encode_gamma(steps, light[x * 3u64 + 1u64]))
+                rgba.push(encode_gamma(steps, light[x * 3u64 + 2u64]))
+                rgba.push(255u8)
+            }
         }
         return rgba
     }
 
-    let exposure = if std.f64.is_finite(config.exposure) && config.exposure > 0.0 {
-        config.exposure
-    } else {
-        0.0
-    }
-
-    // Step 1: Exposure scaling into working linear HDR buffer.
-    let exposed: Vec<f64> = Vec.with_capacity(pixel_count * 3u64)
-    for pi in 0..pixel_count {
-        let base = pi * 3u64
-        let r = if base < src_len { sanitize_hdr_channel(hdr_rgb[base]) * exposure } else { 0.0 }
-        let g = if base + 1u64 < src_len { sanitize_hdr_channel(hdr_rgb[base + 1u64]) * exposure } else { 0.0 }
-        let b = if base + 2u64 < src_len { sanitize_hdr_channel(hdr_rgb[base + 2u64]) * exposure } else { 0.0 }
-        exposed.push(r)
-        exposed.push(g)
-        exposed.push(b)
-    }
-
-    // Step 2: Bright-pass threshold extraction + separable Gaussian blur blend.
-    let bloom_intensity = if std.f64.is_finite(config.bloom_intensity) && config.bloom_intensity > 0.0 {
-        config.bloom_intensity
-    } else {
-        0.0
-    }
-    let do_bloom = config.bloom_enabled && bloom_intensity > 0.0
-    let bloom_buf: Vec<f64> = if do_bloom {
-        let thresh = if std.f64.is_finite(config.bloom_threshold) && config.bloom_threshold > 0.0 {
-            config.bloom_threshold
-        } else {
-            0.0
-        }
-        let bright: Vec<f64> = Vec.with_capacity(pixel_count * 3u64)
-        for pi in 0..pixel_count {
-            let base = pi * 3u64
-            let r = exposed[base]
-            let g = exposed[base + 1u64]
-            let b = exposed[base + 2u64]
-            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            let peak = std.f64.max(r, std.f64.max(g, b))
-            let energy = std.f64.max(lum, peak)
-            if energy > thresh && energy > 1.0e-6 {
-                let scale = (energy - thresh) / energy
-                bright.push(r * scale)
-                bright.push(g * scale)
-                bright.push(b * scale)
-            } else {
-                bright.push(0.0)
-                bright.push(0.0)
-                bright.push(0.0)
+    let exposure = at_least_zero(config.exposure)
+    let intensity = if config.bloom_enabled { at_least_zero(config.bloom_intensity) } else { 0.0 }
+    let vignette = std.f64.min(at_least_zero(config.vignette_strength), 1.0)
+    let bloom = new_bloom(w, h, at_least_zero(config.bloom_threshold))
+    for y in 0..h {
+        if intensity > 0.0 {
+            while bloom.done < std.num.min(y + 3u64, h) {
+                expose_row(hdr, bloom.done * w * 3u64, exposure, mut light)
+                bloom.push_row(light.view_of())
             }
         }
-        separable_gaussian_blur_rgb(bright.view_of(), w64, h64)
-    } else {
-        []
-    }
-
-    let vig_strength = if std.f64.is_finite(config.vignette_strength) {
-        std.f64.clamp(config.vignette_strength, 0.0, 1.0)
-    } else {
-        0.0
-    }
-    let wf = w64.to_f64()
-    let hf = h64.to_f64()
-
-    // Step 3-5: Bloom composite, ACES/Reinhard tonemap, radial vignette, and gamma 2.2 RGBA8 output.
-    for py in 0..h64 {
-        let ny = ((py.to_f64() + 0.5) / hf) * 2.0 - 1.0
-        let ny2 = ny * ny
-        for px in 0..w64 {
-            let nx = ((px.to_f64() + 0.5) / wf) * 2.0 - 1.0
-            let r2 = nx * nx + ny2
-            let vig = std.f64.clamp(1.0 - vig_strength * (r2 * 0.5), 0.0, 1.0)
-
-            let base = (py * w64 + px) * 3u64
-            let r = exposed[base]
-            let g = exposed[base + 1u64]
-            let b = exposed[base + 2u64]
-            if do_bloom {
-                r += bloom_buf[base] * bloom_intensity
-                g += bloom_buf[base + 1u64] * bloom_intensity
-                b += bloom_buf[base + 2u64] * bloom_intensity
+        expose_row(hdr, y * w * 3u64, exposure, mut light)
+        if intensity > 0.0 { bloom.add_to_row(y, intensity, mut light) }
+        let ny = ((y.to_f64() + 0.5) / h.to_f64()) * 2.0 - 1.0
+        for x in 0..w {
+            let nx = ((x.to_f64() + 0.5) / w.to_f64()) * 2.0 - 1.0
+            let left = 1.0 - vignette * ((nx * nx + ny * ny) * 0.5)
+            for ch in 0u64..3u64 {
+                let v = light[x * 3u64 + ch]
+                let toned = if config.aces_tonemap { aces_curve(v) } else { v / (1.0 + v) }
+                rgba.push(encode_gamma(steps, toned * left))
             }
-
-            let (tr, tg, tb) = if config.aces_tonemap {
-                (
-                    aces_filmic_linear_channel(r),
-                    aces_filmic_linear_channel(g),
-                    aces_filmic_linear_channel(b),
-                )
-            } else {
-                (
-                    r / (1.0 + std.f64.max(0.0, r)),
-                    g / (1.0 + std.f64.max(0.0, g)),
-                    b / (1.0 + std.f64.max(0.0, b)),
-                )
-            }
-
-            rgba.push(quantize_gamma22_u8(tr * vig))
-            rgba.push(quantize_gamma22_u8(tg * vig))
-            rgba.push(quantize_gamma22_u8(tb * vig))
             rgba.push(255u8)
         }
     }
-
     rgba
 }

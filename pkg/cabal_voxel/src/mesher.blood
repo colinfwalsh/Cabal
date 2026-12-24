@@ -1,0 +1,380 @@
+namespace cabal_voxel
+
+// The surface of a chunk as rectangles. A face is what lies between a filled voxel and air. Faces that
+// touch, look the same way and have the same material become one rectangle: first as wide as possible,
+// then as high as possible.
+//
+// The voxels next to the chunk take part as a border, so nothing stands between two solid chunks. What
+// lies outside of the volume is air.
+//
+// Rectangles of different sizes meet in T-junctions: the corner of one lies on the edge of another. On
+// paper there is no gap. A renderer that rounds corners to fractions of a pixel has to make every
+// rectangle larger by that rounding, or the background may shine through (`fill_face` in `cabal_render`).
+
+/// Faces of one chunk at most: every second voxel filled, none merged.
+pub const MAX_VOXEL_CHUNK_FACES: u64 = 98_304
+
+/// A rectangle of the surface, unpacked. Its two directions are the axes other than that of `side`, in
+/// the order x, y, z.
+@derive(Copy, Eq, Show)
+pub struct VoxelFace {
+    /// The lowest voxel under it, counted from the low corner of the chunk.
+    pub x: u32
+    pub y: u32
+    pub z: u32
+    pub side: Side
+    /// Voxels along its first and second direction, 1 to 32.
+    pub wide: u32
+    pub high: u32
+    pub material: u8
+}
+
+/// The surface of one chunk. A face takes 8 bytes, so that a graphics card can read the list as it is:
+///
+///     bits  0-14   lowest voxel: x, y and z with 5 bits each
+///     bits 15-17   side: twice the axis, plus 1 if it looks towards larger numbers
+///     bits 18-27   voxels along the first and the second direction, minus 1, with 5 bits each
+///     bits 32-39   material
+///
+/// The others are 0.
+pub struct ChunkMesh {
+    /// Sorted by side.
+    pub faces: Vec<u64>
+    /// Faces of side `s` are those from `first[s]` up to but not including `first[s + 1]`.
+    pub first: [u32; 7]
+    /// The box around the faces, in voxels of the chunk: from `low` up to `high`.
+    pub low: [u32; 3]
+    pub high: [u32; 3]
+}
+
+fn empty_mesh() -> ChunkMesh {
+    ChunkMesh { faces: [], first: [0u32; 7], low: [32u32; 3], high: [0u32; 3] }
+}
+
+/// Number of a side in a packed face.
+pub fn Side.number(s: Side) -> u64 {
+    match s {
+        .MinusX => 0,
+        .PlusX => 1,
+        .Down => 2,
+        .Up => 3,
+        .MinusZ => 4,
+        .PlusZ => 5,
+    }
+}
+
+/// The side with a number from 0 to 5.
+pub fn side_of_number(n: u64) -> Side {
+    if n == 0 {
+        .MinusX
+    } else if n == 1 {
+        .PlusX
+    } else if n == 2 {
+        .Down
+    } else if n == 3 {
+        .Up
+    } else if n == 4 {
+        .MinusZ
+    } else {
+        .PlusZ
+    }
+}
+
+pub fn unpack_face(bits: u64) -> VoxelFace {
+    VoxelFace {
+        x: (bits & 31).to_u32()
+        y: ((bits >> 5) & 31).to_u32()
+        z: ((bits >> 10) & 31).to_u32()
+        side: side_of_number((bits >> 15) & 7)
+        wide: ((bits >> 18) & 31).to_u32() + 1
+        high: ((bits >> 23) & 31).to_u32() + 1
+        material: ((bits >> 32) & 255).to_u8()
+    }
+}
+
+/// Rows of voxels with one more at either end.
+priv const BORDERED: u64 = 34
+
+/// What the mesher works with. One is enough for any number of chunks, one after another.
+struct Mesher {
+    /// Bit x + 1 of `filled[y + 1 + 34 (z + 1)]` says whether voxel (x, y, z) is filled. x, y and z go
+    /// from -1 to 32. The edges and corners of this cube are never needed and stay 0.
+    filled: Vec<u64>
+    /// Materials: four words of eight voxels for each row of the chunk, row y + 32 z.
+    materials: Vec<u64>
+    /// The one material of the chunk, or 0 if there are several.
+    only: u64
+    /// Faces towards one side that no rectangle has yet: bit u of `open[v + 32 layer]`.
+    open: Vec<u32>
+}
+
+fn Mesher.new() -> Mesher {
+    Mesher {
+        filled: std.Vec.filled(BORDERED * BORDERED, 0u64)
+        materials: std.Vec.filled(4096, 0u64)
+        only: 0
+        open: std.Vec.filled(1024, 0u32)
+    }
+}
+
+/// The surface of the chunk at a place of a volume.
+fn Mesher.mesh(mut m: Mesher, w: VoxelWorld, volume: u64, cx: u64, cy: u64, cz: u64) -> ChunkMesh {
+    let out = empty_mesh()
+    let v = w.store.volumes[volume]
+    let chunk = w.store.chunk_at(volume, v.place(cx, cy, cz))
+    if chunk == 0 {
+        return out
+    }
+    m.read_chunk(w.store, chunk)
+    m.read_border(w, volume, cx, cy, cz)
+    for side in 0u64..6 {
+        out.first[side] = out.faces.len().to_u32()
+        m.find_open(side)
+        m.cover(side, mut out.faces)
+    }
+    out.first[6] = out.faces.len().to_u32()
+    out.measure()
+    out
+}
+
+/// Finds the box around the faces.
+priv fn ChunkMesh.measure(mut mesh: ChunkMesh) {
+    for bits in mesh.faces {
+        let axis = (bits >> 16) & 3
+        // The last voxel under the face, one further on.
+        let far = [1u32; 3]
+        far[if axis == 0 { 1u64 } else { 0 }] += ((bits >> 18) & 31).to_u32()
+        far[if axis == 2 { 1u64 } else { 2 }] += ((bits >> 23) & 31).to_u32()
+        for k in 0u64..3 {
+            let at = ((bits >> (k * 5)) & 31).to_u32()
+            mesh.low[k] = std.num.min(mesh.low[k], at)
+            mesh.high[k] = std.num.max(mesh.high[k], at + far[k])
+        }
+    }
+}
+
+priv fn Mesher.read_chunk(mut m: Mesher, s: Store, chunk: u32) {
+    for k in 0u64..BORDERED * BORDERED {
+        m.filled[k] = 0
+    }
+    m.only = 0
+    let several = false
+    for i in 0u64..64 {
+        let brick = s.brick_of(chunk, i)
+        if brick == 0 {
+            continue
+        }
+        let bx = i & 3
+        let by = (i >> 2) & 3
+        let bz = i >> 4
+        let solid = s.solid_of(brick)
+        for z in 0u64..8 {
+            for y in 0u64..8 {
+                let k = by * 8 + y + 1 + BORDERED * (bz * 8 + z + 1)
+                m.filled[k] = m.filled[k] | (((solid[z] >> (y * 8)) & 255) << (bx * 8 + 1))
+            }
+        }
+        for z in 0u64..8 {
+            for y in 0u64..8 {
+                let row = if brick < STORED { brick.to_u64().wrapping_mul(EVERY_BYTE) } else { s.rows[brick - STORED][z * 8 + y] }
+                m.materials[bx + 4 * (by * 8 + y + 32 * (bz * 8 + z))] = row
+                if several || row == 0 {
+                    continue
+                }
+                // Compare the filled voxels of the row with the first material that was found.
+                if m.only == 0 {
+                    m.only = (row >> (row.trailing_zeros() & 56)) & 255
+                }
+                several = row != (m.only.wrapping_mul(EVERY_BYTE) & spread_bits(filled_bits(row)))
+            }
+        }
+    }
+    if several {
+        m.only = 0
+    }
+}
+
+/// Fills in the voxels of the six neighbours that touch the chunk.
+priv fn Mesher.read_border(mut m: Mesher, w: VoxelWorld, volume: u64, cx: u64, cy: u64, cz: u64) {
+    for n in 0u64..6 {
+        let side = side_of_number(n)
+        let chunk = chunk_beside(w, volume, cx, cy, cz, side)
+        if chunk == 0 {
+            continue
+        }
+        // Bricks a and b along the first and the second direction of the side.
+        for b in 0u64..4 {
+            for a in 0u64..4 {
+                let bits = face_bits(w.store.solid_of(w.store.brick_of(chunk, brick_at_face(side.opposite(), a, b))), side.opposite())
+                for v in 0u64..8 {
+                    let row = (bits >> (v * 8)) & 255
+                    let across = b * 8 + v + 1
+                    match side {
+                        .MinusX => m.add_side_column(row, a, across, 0),
+                        .PlusX => m.add_side_column(row, a, across, 33),
+                        .Down => m.add_row(row, a, BORDERED * across),
+                        .Up => m.add_row(row, a, 33 + BORDERED * across),
+                        .MinusZ => m.add_row(row, a, across),
+                        .PlusZ => m.add_row(row, a, across + BORDERED * 33),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Eight voxels along x.
+priv fn Mesher.add_row(mut m: Mesher, row: u64, brick: u64, at: u64) {
+    m.filled[at] = m.filled[at] | (row << (brick * 8 + 1))
+}
+
+/// Eight voxels along y, which all have the same x.
+priv fn Mesher.add_side_column(mut m: Mesher, row: u64, brick: u64, z: u64, x: u64) {
+    for y in 0u64..8 {
+        let k = brick * 8 + y + 1 + BORDERED * z
+        m.filled[k] = m.filled[k] | (((row >> y) & 1) << x)
+    }
+}
+
+/// Number of the chunk next to another one, or air outside of the volume.
+fn chunk_beside(w: VoxelWorld, volume: u64, cx: u64, cy: u64, cz: u64, side: Side) -> u32 {
+    let v = w.store.volumes[volume]
+    let nx = v.spec.chunks_x.to_u64()
+    let ny = v.spec.chunks_y.to_u64()
+    let nz = v.spec.chunks_z.to_u64()
+    let x = cx
+    let y = cy
+    let z = cz
+    let outside = match side {
+        .MinusX => cx == 0,
+        .PlusX => cx + 1 == nx,
+        .Down => cy == 0,
+        .Up => cy + 1 == ny,
+        .MinusZ => cz == 0,
+        .PlusZ => cz + 1 == nz,
+    }
+    if outside {
+        return 0
+    }
+    match side {
+        .MinusX => { x -= 1 },
+        .PlusX => { x += 1 },
+        .Down => { y -= 1 },
+        .Up => { y += 1 },
+        .MinusZ => { z -= 1 },
+        .PlusZ => { z += 1 },
+    }
+    w.store.chunk_at(volume, v.place(x, y, z))
+}
+
+/// Number of a brick that lies at a side of its chunk, `a` and `b` along the first and the second
+/// direction of that side. `face_bits` gives its voxels in the same order.
+fn brick_at_face(side: Side, a: u64, b: u64) -> u64 {
+    match side {
+        .MinusX => 4 * a + 16 * b,
+        .PlusX => 3 + 4 * a + 16 * b,
+        .Down => a + 16 * b,
+        .Up => a + 12 + 16 * b,
+        .MinusZ => a + 4 * b,
+        .PlusZ => a + 4 * b + 48,
+    }
+}
+
+/// Marks the faces towards a side: filled voxels with air next to them.
+priv fn Mesher.find_open(mut m: Mesher, side: u64) {
+    if side < 2 {
+        for k in 0u64..1024 {
+            m.open[k] = 0
+        }
+    }
+    for z in 0u64..32 {
+        for y in 0u64..32 {
+            let k = y + 1 + BORDERED * (z + 1)
+            let row = m.filled[k]
+            let beside = if side == 0 {
+                row << 1
+            } else if side == 1 {
+                row >> 1
+            } else if side == 2 {
+                m.filled[k - 1]
+            } else if side == 3 {
+                m.filled[k + 1]
+            } else if side == 4 {
+                m.filled[k - BORDERED]
+            } else {
+                m.filled[k + BORDERED]
+            }
+            let faces = ((row & ~beside) >> 1) & 0xffff_ffff
+            if side < 2 {
+                // Layers of x, rows of z, bits of y.
+                while faces != 0 {
+                    let x = faces.trailing_zeros()
+                    faces = faces.clear_lowest()
+                    m.open[z + 32 * x] = m.open[z + 32 * x] | (1u32 << y.to_u32())
+                }
+            } else if side < 4 {
+                m.open[z + 32 * y] = faces.to_u32()
+            } else {
+                m.open[y + 32 * z] = faces.to_u32()
+            }
+        }
+    }
+}
+
+/// Material of the voxel under a face.
+@inline
+priv fn Mesher.under(m: Mesher, axis: u64, layer: u64, u: u64, v: u64) -> u64 {
+    let x = if axis == 0 { layer } else { u }
+    let row = if axis == 0 { u + 32 * v } else if axis == 1 { layer + 32 * v } else { v + 32 * layer }
+    (m.materials[(x >> 3) + 4 * row] >> ((x & 7) * 8)) & 255
+}
+
+/// Covers the marked faces with rectangles.
+priv fn Mesher.cover(mut m: Mesher, side: u64, mut out: Vec<u64>) {
+    let axis = side >> 1
+    for layer in 0u64..32 {
+        for v in 0u64..32 {
+            while m.open[v + 32 * layer] != 0 {
+                let row = m.open[v + 32 * layer].to_u64()
+                let u = row.trailing_zeros()
+                let material = if m.only != 0 { m.only } else { m.under(axis, layer, u, v) }
+                let wide = (~(row >> u)).trailing_zeros()
+                if m.only == 0 {
+                    let same: u64 = 1
+                    while same < wide && m.under(axis, layer, u + same, v) == material {
+                        same += 1
+                    }
+                    wide = same
+                }
+                let run = ((1u64 << wide) - 1) << u
+                m.open[v + 32 * layer] = (row & ~run).to_u32()
+                let high: u64 = 1
+                while v + high < 32 && m.can_grow(axis, layer, v + high, run, material) {
+                    let k = v + high + 32 * layer
+                    m.open[k] = m.open[k] & ~run.to_u32()
+                    high += 1
+                }
+                let (x, y, z) = if axis == 0 { (layer, u, v) } else if axis == 1 { (u, layer, v) } else { (u, v, layer) }
+                out.push(x | (y << 5) | (z << 10) | (side << 15) | ((wide - 1) << 18) | ((high - 1) << 23) | (material << 32))
+            }
+        }
+    }
+}
+
+/// Are the faces of row `v` in `run` all free and of this material?
+@inline
+priv fn Mesher.can_grow(m: Mesher, axis: u64, layer: u64, v: u64, run: u64, material: u64) -> bool {
+    if m.open[v + 32 * layer].to_u64() & run != run {
+        return false
+    }
+    if m.only == 0 {
+        let rest = run
+        while rest != 0 {
+            if m.under(axis, layer, rest.trailing_zeros(), v) != material {
+                return false
+            }
+            rest = rest.clear_lowest()
+        }
+    }
+    true
+}
