@@ -87,6 +87,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - A body that fell asleep on another one went on pushing it, for `pushes_on`, after it had been woken or removed.
 - Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest.
 - A game that was saved after an entity had been removed forgot, when loaded, to report that its touches had ended.
+- A moving building kept its old weight when the density of its material changed.
+- If a moving building was cut, or its material became denser or lighter, before its first tick, the result depended on whether somebody had called `engine.status` in between. A replay of such a session could differ from the original.
 - Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
 - `procedural_materials: false` did nothing in the software renderer. It now draws materials in their average colour, and `capture_preview_draft`, which asks for it, takes less than half the time in a picture full of materials.
