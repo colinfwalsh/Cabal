@@ -69,7 +69,7 @@ The same calls give the same bits on every supported machine. This rests on a fe
 
 The last 155 answers are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
-Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
+Two limits. A saved game contains what physics remembers only if the game has voxels. Without them a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
 ### Judging pictures
 
@@ -156,7 +156,7 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 
 ## Voxels
 
-`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. Screenshots show them. `cabal_physics` can collide with them, but the engine doesn't hand them over yet: bodies pass through them, and what comes off a building stays in the air; see [the roadmap](ROADMAP.md).
+`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. Screenshots show them, and bodies, characters, rays and triggers meet them.
 
 | | |
 | --- | --- |
@@ -193,8 +193,9 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 - The weight first goes to the ground on the shortest ways. Then forces that go round are added until the sum of (load / limit)² over all joints is small, with 12 to 128 steps of conjugate gradients. Those are in floats, in a fixed order; what they leave over is then balanced exactly in integers. Slender columns and arms come out within 3 % of the formula, and a beam between two pillars within 11 % of the one for a beam that is held at both ends and yields.
 - Between two materials on top of each other a joint can be weaker when pulled: `bond_percent` of a material, 0 for timber, cast iron and glass in `common_materials`. The lower number of the two counts. With 0 one just stands on the other, so it falls when it loses its foot, instead of hanging from the floor above, and it tips over when the weight on it leaves its base. Sideways it doesn't count, because beams lie in pockets of the wall. The crack that sets a column free follows the grid of bricks; what then only hangs under the floor falls, too, to the last voxel.
 - Nothing is carried over from the last calculation, because two worlds with the same hash have to break the same way. Wear is state as well.
-- What it can't do: there are no sideways forces such as wind, the weight of bodies that lie on a volume doesn't count, and its cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
+- What it can't do: there are no sideways forces such as wind or a heap that leans on a wall, and its cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
 - The ground, soil and bedrock, carries but isn't part of the structure.
+- `set_weights` says what lies on a volume: up to 1,024 voxels, each with a weight in newtons. It counts like material that is built there. It is state of the volume, like wear, and a change counts from the next calculation (`weights.blood`).
 
 **Coming down.** What comes loose from a volume that something holds falls as floors, walls and columns, not as a box with rooms in it (`joints.blood`). It divides where a material with `bond_percent` 0 touches another one, on any side, and at joints that are worn to three quarters. Lumps beyond `max_pieces`, and lumps below 512 voxels that something holds at the side, go with the largest one that they touch. So do lumps below `min_voxels` that are held at the side or have nothing above them. The others become fragments, such as the end of a column under a floor that falls. What nothing held before, such as a chair, stays whole.
 
@@ -217,7 +218,7 @@ The engine updates this copy just before a picture (`show_voxels` in `voxel_pict
 
 What a material looks like is its `look` (`appearance.blood`), which agents give with `voxel.set_material`. It is stored with the material, so undo, saving, loading and the hash have it, and `cabal_voxel` itself does nothing with it. What a look leaves out comes from the material's name, or from a colour for its number (`voxel_picture.blood`). Bricks and boards are drawn by `voxel_pattern.blood`, in metres of the volume.
 
-**Collapse.** With `voxel.set_collapse` on, or after a rule's action `set_collapse`, every tick lets buildings carry their weight, after physics and before the topics, so that rules hear of it in the same tick (`voxel_collapse.blood`). It is off at first, because pieces don't fall yet.
+**Collapse.** With `voxel.set_collapse` on, or after a rule's action `set_collapse`, every tick lets buildings carry their weight, after physics and before the topics, so that rules hear of it in the same tick (`voxel_collapse.blood`). It is off at first, so that a building nobody checked doesn't fall down on its own.
 
 - A volume is *awake* from a change until a call of `load_step` finds that it stands. Volumes at rest aren't called. Whatever changes the load of a volume calls `wake_volume`: edits, explosions and new volumes do, a changed material wakes all of them.
 - A tick calculates `MAX_VOXEL_LOADS_PER_TICK` volumes. They take turns by rising id, so ten buildings that collapse at once fall more slowly and don't make a tick longer. The setting, the volumes that are awake and the one that had the last turn are state: in the hash, in saved games (`voxel_collapse`), in undo and `sim.rewind`.
@@ -225,8 +226,10 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - If there aren't enough entities, volumes or voxels left for *all* pieces of a tick, none comes off: the building stands as it was before the tick, tries again at its next turn, and `sim.events` says so once.
 - One topic of each kind per volume and tick: `voxels_cracked` with the place, material and kind of the most loaded joint and the number of joints; `voxels_loose` with the new entities and the fragments, up to 16 of each, and their totals.
 - Lumps that an explosion throws become entities in the same way (`settle_split`).
-- `set_piece_body` is the one place where a piece will get a body. It is handed the centre of mass in the world and the inertia.
-- Weight pulls along the volume's own downward axis. Turning the entity or `physics.set_gravity` changes nothing about it.
+- `set_piece_body` gives a piece its body, with the motion of what it came off. From the next tick on it falls.
+- What lies on a building weighs on it (`voxel_weights.blood`): once in 8 ticks each volume that stands is told how hard bodies push it down, and is calculated again if that differs by more than 1,000 N and a twentieth. A body doesn't count in the tick in which it lands, and neither does what presses on soil. Volumes that stand on one another don't feel each other's weight.
+- Rubble stays little enough to move (`voxel_rubble.blood`): when more than `MAX_VOXEL_MOVING_PIECES` pieces move at once, the lightest of them turn to dust, and so does a piece that something pushes with more than 300 times its own weight, or that falls faster than 40 m/s with nothing fixed below it.
+- Weight pulls along the volume's own downward axis. Turning the entity or `physics.set_gravity` changes nothing about that of the volume itself.
 
 **Volumes and entities.** A volume belongs to exactly one entity, through the component `voxel_volume`. The entity's position is the low corner of the volume, and its rotation turns the volume about that corner. Moving, turning, removing or despawning it needs a lease on all the room that the volume takes up. Despawning removes the volume. Refused, with the reason: a scale other than 1, also from a parent; setting the component by hand; a volume in a prefab.
 
@@ -236,7 +239,7 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 
 **Files.** A volume that is what its recipe makes, without a worn joint, is saved as the recipe and its hash. Loading builds it again and refuses the file if the hash differs, which means that another version of the engine reads the recipe differently. A calculation of loads under way, or that the volume stands, is in a section of its own and doesn't change that. Every other volume is saved in full: distinct bricks once and the wear of joints, packed with LZ4 and written as base64 (`save.blood`). The data has a version and named sections, so more can join. Over 64 KB of packed voxels `scene.save` leaves them out and says how many bytes that was, unless `voxels` is true; `project.save_game` always writes them.
 
-**Bodies.** In `cabal_physics` a body can have the shape `Voxels`, with the id of a volume. Its position is the low corner of the volume, also when it moves; physics works out the centre of mass and the inertia itself. The engine makes no such bodies yet.
+**Bodies.** In `cabal_physics` a body can have the shape `Voxels`, with the id of a volume. Its position is the low corner of the volume, also when it moves; physics works out the centre of mass and the inertia itself. The engine makes such a body for every entity with voxels: a static one, or a moving one if the entity has a moving `rigid_body` (`physics_sync.blood`).
 
 - `step_with(voxels, dt)`, `raycast_with`, `spherecast_with` and `overlap_shape_with` borrow the voxels. `step` and the others without that parameter see none.
 - A level is a static body. The solver does no work for those, so a level needs no path of its own through a step.
@@ -248,7 +251,7 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - `pushes_on` lists the forces on a volume with their places, from sleeping bodies too, for the calculation of its loads. Blows are in `StepReport.contacts`.
 - `upsert_voxel_body` refuses a volume that doesn't exist, and for a moving body also one that is empty or too large to weigh. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
-`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, times 256 blows with `blows` and the whole collapse of the mill with landing with `fall`, which `landing` draws, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. Pieces fall and land there by a small stand-in for physics. `game FILE INPUT` plays a game file and times every tick, the states stored for a rewind, and the way back.
+`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, times 256 blows with `blows` and the whole collapse of the mill with landing with `fall`, which `landing` draws, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. Pieces fall and land there by a small stand-in for physics. `game FILE INPUT` plays a game file until all is at rest and times every tick, the states stored for a rewind, and the way back into the middle.
 
 ## Sound
 

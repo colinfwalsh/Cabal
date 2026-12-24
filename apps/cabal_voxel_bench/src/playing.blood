@@ -1,20 +1,27 @@
 namespace cabal_voxel_bench
 
-// A game file as a player would see it: how long it takes to load, what each tick costs after an input, how
-// much the stored states of 15 seconds take, and how long the way back is.
+// A game file as a player would see it: how long it takes to load, what a tick costs before an input and after
+// it until everything lies still, how much the stored states take, and how long the way back is.
 //
 //   build/cabal_voxel_bench game examples/mill/mill.game.json west
+//   build/cabal_voxel_bench game examples/mill/mill.game.json west 1     only with a state stored every tick
 
-/// Ticks before the input, which the game has to itself, and the ticks of 15 seconds after it.
+/// Ticks before the input, which the game has to itself, and the most ticks after it.
 priv const QUIET_TICKS: u64 = 60
-priv const PLAYED_TICKS: u64 = 900
+priv const PLAYED_TICKS: u64 = 2400
+
+/// How long after the input the middle of a collapse is.
+priv const MIDDLE_TICKS: u64 = 360
 
 priv struct Played {
     load: u64
     quiet: Vec<u64>
+    /// One for each tick until everything was at rest.
     ticks: Vec<u64>
-    /// How many of `ticks` it took until every building was at rest for good.
-    moving: u64
+    /// Did it come to rest?
+    rests: bool
+    /// The way back into the middle of the collapse. None if no state of that tick is left.
+    middle: Option<u64>
     /// None if the stored states don't reach back to the input.
     back: Option<u64>
     oldest: u64
@@ -34,44 +41,63 @@ priv fn play_once(text: str, input: str, every: u64) -> Played fails { BenchErro
     let load = ns_since(start)
     if done.is_err() { fail BenchError { what: "the game can't be loaded" } }
     rpc(mut e, "sim.keep_states", "{\"every\":$every}")?
-    let (quiet, _) = timed_ticks(mut e, QUIET_TICKS)
-    let before = cabal_runtime.game_hash(e)
+    let (quiet, _, _) = timed_ticks(mut e, QUIET_TICKS, false)
+    let before = hashes_of(e)
     rpc(mut e, "sim.set_input", "{\"name\":\"$input\",\"value\":1}")?
-    let (ticks, moving) = timed_ticks(mut e, PLAYED_TICKS)
-    if moving == 0 { fail BenchError { what: "nothing happened after the input '$input'" } }
+    let (ticks, rests, middle_hash) = timed_ticks(mut e, PLAYED_TICKS, true)
+    if ticks.len() <= MIDDLE_TICKS { fail BenchError { what: "nothing happened after the input '$input'" } }
     let hash = cabal_runtime.game_hash(e)
     let entities = cabal_core.entity_count(e.world)
     let state_bytes = e.rewind.bytes
     let states = e.rewind.states.len()
     let oldest = if states > 0 { e.rewind.states[0].tick } else { 0u64 }
-    let back: Option<u64> = .None
-    if states > 0 && oldest <= QUIET_TICKS {
-        start = std.perf.now_ns()
-        rpc(mut e, "sim.rewind", "{\"tick\":$QUIET_TICKS}")?
-        back = .Some(ns_since(start))
-        if cabal_runtime.game_hash(e) != before { fail BenchError { what: "the rewind led to another state" } }
-    }
-    Played { load, quiet, ticks, moving, back, oldest, state_bytes, states, facts: "$entities entities at the end, $hash", hash }
+    let middle = way_back(mut e, QUIET_TICKS + MIDDLE_TICKS, middle_hash)?
+    let back = way_back(mut e, QUIET_TICKS, before)?
+    Played { load, quiet, ticks, rests, middle, back, oldest, state_bytes, states, facts: "$entities entities at the end, $hash", hash }
 }
 
-/// The nanoseconds of each tick, and the last tick before which a building wasn't at rest.
-priv fn timed_ticks(mut e: cabal_runtime.Engine, count: u64) -> (Vec<u64>, u64) {
+/// The nanoseconds of a rewind to `tick`, if its state is still stored.
+priv fn way_back(mut e: cabal_runtime.Engine, tick: u64, hash: str) -> Option<u64> fails { BenchError } {
+    if !e.rewind.states.any({ s => s.tick == tick }) { return .None }
+    let start = std.perf.now_ns()
+    rpc(mut e, "sim.rewind", "{\"tick\":$tick}")?
+    let ns = ns_since(start)
+    if hashes_of(e) != hash { fail BenchError { what: "the rewind to tick $tick led to another state" } }
+    .Some(ns)
+}
+
+priv fn hashes_of(e: cabal_runtime.Engine) -> str {
+    "${cabal_runtime.game_hash(e)} ${cabal_physics.state_hash(e.physics)}"
+}
+
+/// The nanoseconds of each tick, whether everything was at rest after the last, and the hashes in the middle of
+/// the collapse.
+priv fn timed_ticks(mut e: cabal_runtime.Engine, count: u64, until_rest: bool) -> (Vec<u64>, bool, str) {
     let ns: Vec<u64> = []
-    let moving: u64 = 0
+    let middle = ""
     for i in 0u64..count {
         let start = std.perf.now_ns()
         let _events = cabal_runtime.step_simulation(mut e, 1)
         ns.push(ns_since(start))
-        if !e.game.collapse.awake.is_empty() { moving = i + 1 }
+        if i + 1 == MIDDLE_TICKS { middle = hashes_of(e) }
+        // The first ticks are quiet too: the input hasn't done anything yet.
+        if until_rest && i > MIDDLE_TICKS && is_at_rest(e) { return (ns, true, middle) }
     }
-    (ns, moving)
+    (ns, false, middle)
+}
+
+priv fn is_at_rest(e: cabal_runtime.Engine) -> bool {
+    e.game.collapse.awake.is_empty() && !e.physics.bodies.any({ b => b.kind is .Dynamic && !b.sleeping })
 }
 
 priv fn measure_playing(text: str, input: str, every: u64) needs { std.sys.Stdio } fails { BenchError } {
+    // The first run warms the machine up and isn't counted.
     let first = play_once(text, input, every)?
     let load = Row { name: "loading the file" }
     let back = Row { name: "sim.rewind to before the input" }
-    let quiet = Row { name: "a tick before the input, the worst" }
+    let middle = Row { name: "sim.rewind into the collapse" }
+    let quiet = Row { name: "a tick of the standing building" }
+    let worst_quiet = Row { name: "the worst of them" }
     let ticks: Vec<Row> = []
     for _ in first.ticks { ticks.push(Row { name: "" }) }
     for _run in 0u64..RUNS {
@@ -79,14 +105,21 @@ priv fn measure_playing(text: str, input: str, every: u64) needs { std.sys.Stdio
         if one.hash != first.hash { fail BenchError { what: "the same game had another result" } }
         load.ns.push(one.load)
         if one.back is .Some(ns) { back.ns.push(ns) }
-        quiet.ns.push(longest(one.quiet))
+        if one.middle is .Some(ns) { middle.ns.push(ns) }
+        worst_quiet.ns.push(longest(one.quiet))
+        // Half the ticks before the input were faster than this.
+        let sorted = one.quiet.clone()
+        sorted.sort_unstable()
+        quiet.ns.push(sorted[sorted.len() / 2])
         for i in 0u64..one.ticks.len() { ticks[i].ns.push(one.ticks[i]) }
     }
-    let kept = if every == 0 { "no states stored" } else { "a state stored every $every ticks: ${first.states} states, ${first.state_bytes} bytes, the oldest of tick ${first.oldest} of ${QUIET_TICKS + PLAYED_TICKS}" }
+    let kept = if every == 0 { "no states stored" } else { "a state stored every $every ticks: ${first.states} states, ${first.state_bytes} bytes, the oldest of tick ${first.oldest} of ${QUIET_TICKS + first.ticks.len()}" }
     print_line("\n'$input', $kept\n  ${first.facts}")
     show(load)
     show(quiet)
+    show(worst_quiet)
     if !back.ns.is_empty() { show(back) }
+    if !middle.ns.is_empty() { show(middle) }
     let best: Vec<u64> = []
     let median: Vec<u64> = []
     for row in mut ticks {
@@ -94,32 +127,38 @@ priv fn measure_playing(text: str, input: str, every: u64) needs { std.sys.Stdio
         best.push(row.ns[0])
         median.push(row.ns[row.ns.len() / 2])
     }
-    show_played("best of $RUNS", best, first.moving)
-    show_played("median of $RUNS", median, first.moving)
+    show_played("best of $RUNS", best, first.rests)
+    show_played("median of $RUNS", median, first.rests)
 }
 
-/// The average is over the ticks until everything was at rest. A quiet end would flatter it.
-priv fn show_played(name: str, ns: Vec<u64>, moving: u64) needs { std.sys.Stdio } {
+priv fn show_played(name: str, ns: Vec<u64>, rests: bool) needs { std.sys.Stdio } {
     let sum: u64 = 0
     let worst: u64 = 0
     let above: u64 = 0
     for i in 0u64..ns.len() {
-        if i < moving { sum += ns[i] }
+        sum += ns[i]
         if ns[i] > ns[worst] { worst = i }
         if ns[i] > 4_000_000 { above += 1 }
     }
-    print_line("  a tick after it, $name: average ${ms_text(sum / moving)} over the $moving until all was at rest, worst ${ms_text(ns[worst])} at tick ${worst + 1}, $above above 4 ms; the last ${ms_text(ns[ns.len() - 1])}")
+    let end = if rests { "until all was at rest" } else { "and it still moved" }
+    print_line("  a tick after it, $name: average ${ms_text(sum / ns.len())} over ${ns.len()} $end, worst ${ms_text(ns[worst])} at tick ${worst + 1}, $above above 4 ms")
 }
 
 fn run_playing(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 3 {
         print_line("game needs a game file and the name of an input, such as: game examples/mill/mill.game.json west")
         return
     }
     try {
         let text = std.sys.Fs.read_text(args[0])?
         print_line("${args[0]}: ${text.len()} bytes")
-        for every in [0u64, 1, 2, 30] { measure_playing(text, args[1], every)? }
+        let intervals: Vec<u64> = [0, 1, 30]
+        if args.len() == 3 {
+            let every: Option<u64> = try std.num.parse_u64(args[2])
+            let .Some(every) = every else { fail BenchError { what: "'${args[2]}' isn't a number of ticks" } }
+            intervals = [every]
+        }
+        for every in intervals { measure_playing(text, args[1], every)? }
     } catch {
         BenchError { what } => print_line("this benchmark is wrong: $what"),
         std.sys.IoError { kind, .. } => print_line("can't read '${args[0]}': $kind"),
