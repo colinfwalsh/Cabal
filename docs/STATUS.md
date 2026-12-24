@@ -62,18 +62,18 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loose parts after a cut through a whole storey, 750,000 voxels come off | 1.3 ms * |
 | Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms * |
 | Explosion of 3 to 4 m radius in a voxel mill, with lumps, loose parts and up to 64 new volumes | 0.4 to 0.8 ms * |
-| Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.2 to 0.3 ms while it collapses, 1.2 ms at worst, 2 ms in the first call after it was built * |
+| Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.4 to 0.5 ms while it collapses, below 2 ms at worst, 3 ms in the first tick after it was built * |
 | 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.8 ms, nothing below 1 m/s * |
 | The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.8 ms at worst * |
-| The mill collapsing in the running engine, per tick, one and ten at once | 3.1 and 4.0 ms, 11 and 15 ms at worst; it takes 20 and 88 s of play until the last joint holds * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 1.6 and 3.6 ms, 3 and 13 ms at worst; it takes 12 and 90 s of play until the last joint holds * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 0.8 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | in the west 2.4 ms, 13 ms at worst, for 32 s; in the east 4.0 ms, 14 ms at worst, for 20 s ** |
-| The same with a state stored for `sim.rewind` at every tick | 0.1 to 0.3 ms more, and 1.3 to 1.4 MB each ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | in the west 3.9 ms, 15 ms at worst, for 24 s; in the east 3.6 ms, 10 ms at worst, for 20 s. Another tick for the first charge gives other rubble and other times ** |
+| The same with a state stored for `sim.rewind` at every tick | 0.3 to 0.4 ms more, and 1.4 to 2.0 MB each ** |
 | `sim.rewind` into the middle of it | 0.4 ms ** |
-| The mill standing, per tick | 0.02 ms, 3.8 ms once, when its loads are calculated for the first time ** |
+| The mill standing, per tick | 0.02 ms, 3.6 ms once, when its loads are calculated for the first time ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
@@ -94,13 +94,13 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a thir
 | Goal | Result |
 | --- | --- |
 | The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | not measured |
-| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The simulation alone takes 2.5 ms, and 6.8 ms and more in the slowest 1% of the ticks |
+| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The simulation alone takes 3.2 to 5.6 ms, and 8 to 16 ms and more in the slowest 1% of the ticks |
 | From a key to the picture in at most 3 pictures | not measured |
 | First picture of the mill in under 1 s | not measured. Loading and the processor's part take 64 to 150 ms, without the GPU's pipelines |
 | Memory doesn't grow in 60 minutes of play | holds without drawing: the mill 67 to 72 MB, `orb_run` 59 to 61 MB. With drawing not measured |
 | Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not measured |
 
-Measured on an M4 Max without the GPU, 900 ticks with the charges in the west, the middle of five runs, at a load of 13; one of the five had 16 ticks above 16.7 ms. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
+Measured on an M4 Max without the GPU, 900 ticks with the charges in the west from tick 1, 30, 60 or 90, the middle of five runs each, at a load of 45 to 7; at most 3 of the 900 ticks took more than 16.7 ms. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
 
 Sound costs a tick nothing that can be measured. The mill coming down at 60 ticks a second, 480 ticks, five runs each in turn, the middle run: with sound (muted) the slowest 1% of the ticks took 6.2 ms and more, without it 5.9 ms. No tick began late with sound, no sample was missing, and the state at the end was the same.
 
@@ -276,8 +276,9 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
-- Rubble can take long to come to rest. A wall that rocks on a narrow foot gains a little energy with each swing, and a jammed heap can tremble for more than a minute. When a collapse rests depends on the tick in which it began: 14 to 33 s in 35 of 36 runs of [the mill](../examples/mill/README.md).
-- What a loose piece carries never breaks it, however long it sticks out. Only blows do.
+- Rubble can take long to come to rest. A wall that rocks on a narrow foot gains a little energy with each swing, and a jammed heap can tremble for more than a minute. When a collapse rests depends on the tick in which it began: 14 to 36 s in 36 runs of [the mill](../examples/mill/README.md).
+- What a loose piece carries never breaks it, however long it sticks out. Only blows do. So a building that has come apart can stand for seconds as a stack of large pieces, and in 2 of 32 runs most of the mill stayed up that way.
+- `voxel.check` can call a building overloaded that stands. The first calculation misses the balance in 13 of 162 simple rooms; the collapse then calculates again and lets them stand.
 - Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.
