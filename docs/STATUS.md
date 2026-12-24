@@ -288,13 +288,13 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - Long chains stretch when they swing or carry a weight, a ball with restitution 1 loses height, and a rare collision adds a little energy: see [the numbers](#correctness).
 - A body can't rest on others that are far lighter. A plate on four boxes holds with 100 times their mass; with 1,000 times it sinks in by 2 cm, or 12 cm after a fall of 4 m, and with 8,000 times it goes through them to the ground.
 - A very large slab of voxels is slow while it lands. A test in which one of 38 x 38 m hits the ground at an angle at 30 m/s takes 1.3 s for four ticks, with setting it up.
-- Volumes that stand on one another don't feel each other's weight when their loads are calculated, and neither does a building feel what pushes it sideways. Boxes and moving pieces that lie on it do count.
-- A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction.
+- Buildings that stand on one another don't feel each other's weight when their loads are calculated, and none feels what pushes it sideways. Boxes and loose pieces that lie on it do count.
+- A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction, as long as each bears what it carries.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
 - Rubble can take long to come to rest: slabs that lie across each other seesaw slowly, and a jammed heap can tremble. When a collapse rests depends on the tick in which it began: 17 to 36 s in 35 of 36 runs of [the mill](../examples/mill/README.md), half of them within 23 s. In the last one a piece still moved after 60 s, by half a thousandth of a millimetre per second.
 - A loose piece that leans more than 14° or lies on its side doesn't break under what it carries, only from blows. And its cracks are flat cuts: a post that is crushed becomes two blocks that stand on each other, where real masonry would crumble.
-- `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 1,500 random ones with other spans, two floors or a post in the middle, 65 get a wrong one: the first calculation puts too much on a joint that could be spared, and the collapse lets it crack a little and then stand.
+- `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 44 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
 - Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.

@@ -70,6 +70,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - `loom.*` leases apply to every method that writes.
 - **How something breaks is drawn from the tick and the place of the blow in the volume,** no longer from the number of the entity. So one more label or lamp in a game doesn't make a wall break differently. Of the stored answers, 65 changed, all from games in which something breaks.
 - A building that collapses alone gives way twice as fast. A tick always had two parts of a load calculation to give, but one building got only one of them. The mill comes apart 1.3 to 1.7 seconds sooner. The most that a tick calculates is the same as before. Of the stored answers, 38 changed, all from games in which a building gives way.
+- **A joint that carries twice its limit cracks at once.** It used to take two calculations at least, because the first could miss the balance that holds a building up. In a loose piece it still takes two: what pushes on it is known for one step only. The mill lets go about a second sooner. Of the stored answers, 55 changed, all of buildings that collapse.
 - `scene.load` checks the whole file before it replaces the world, and holds it to the same limits as calls.
 - `sim.events` refuses a cursor from the future.
 - `net.receive_input` reports refused packets as errors.
@@ -103,7 +104,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - Tall stacks of boxes leaned to one side.
 - A body that fell asleep on another one went on pushing it, for `pushes_on`, after it had been woken or removed.
 - Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest, or trembled where they touched the ground between their corners.
-- `voxel.check` and the collapse called buildings overloaded that stand: the search for the way in which a building carries its loads found it and then lost it again.
+- `voxel.check` and the collapse called buildings overloaded that stand: the search for the way in which a building carries its loads found it and then lost it again, or put too much on one joint although others could spare it that. All 162 simple rooms of the tests get the right verdict now, before it was 149. Of 2,000 random buildings, 22 that fell stand now, and none the other way.
+- Loose pieces carried any load while 128 pieces moved. That is right for blows, but it stopped large collapses halfway for seconds.
 - After a game was loaded, joints between equal parts of a building were missing when its loads were calculated.
 - A piece of voxels that rocked on five or more corners got energy from it, because only four of them were held. It loses energy with every swing now. Games with loose voxels have another `physics_hash`.
 - A box or piece that tumbled through the air turned over up to eight times as often as it should, and its angular momentum was 38% off after 60 s. Both are right now. Every game in which something tumbles has another `physics_hash`.
