@@ -6,7 +6,7 @@ Cabal is under the [MIT license](LICENSE). Parts of it come from other projects,
 
 <https://github.com/erincatto/box3d>, version of commit 804557e. Translated from C to Blood and changed:
 
-- `pkg/cabal_physics/src/solver.blood`, `blocks.blood`, `joint_solver.blood`: the order of the work in a step, the soft constraints, and the formulas for contacts and joints
+- `pkg/cabal_physics/src/solver.blood`, `blocks.blood`, `joint_solver.blood`, `joint_blocks.blood`: the order of the work in a step, the soft constraints, and the formulas for contacts and joints
 - `pkg/cabal_physics/src/coloring.blood`: how contacts and joints are divided into colors
 - `pkg/cabal_physics/src/contacts.blood`: when the contact points of the last step can be used again
 - `pkg/cabal_physics_scenes/src/box3d_scenes.blood`: three benchmark scenes
