@@ -16,6 +16,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Project files:** save and load games below one folder.
 - **`render.screenshot`** from a software renderer, with views for depth, normals and entity ids, and `render.pick`.
 - **`.glb` import** of geometry, materials and textures: colour, normals, roughness and metal, occlusion, emission; cut-outs and glass; `KHR_texture_transform`, `KHR_materials_emissive_strength` and `KHR_materials_unlit`. The software renderer shows all of it. A file that requires another extension is refused, one that only uses it gets a warning.
+- **Materials as data:** `project.import_texture` takes a `.png` or `.jpg` picture of the project, and `material.set` makes a material from such pictures and numbers. `material_slug` names it on any mesh. With `repeat_m` it is laid along three axes, so shapes without texture coordinates show it too. `material.list`, `texture.list` and `render.screenshot` say which texture is missing and why.
 - **Physics:** capsules, hinge, slider, ball, fixed and distance joints with limits and motors, continuous collision, sleeping, collision groups, sweeps.
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with buildings of voxels, shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).

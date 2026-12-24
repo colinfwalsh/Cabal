@@ -1,0 +1,250 @@
+namespace cabal_runtime
+
+// The pixels of the game's textures, and its materials as the renderer reads them. Both lie in `engine.meshes` and
+// follow from the state and the files, so they aren't part of it: undo, rewind and loading change only the state,
+// and the next picture puts the rest right, as `voxel_picture.blood` does for voxels.
+//
+// The renderer keeps a picture differently for a colour, for bumps and for plain numbers. So a file that serves in
+// two ways is there twice.
+
+struct SurfaceLibrary {
+    /// Textures in `engine.meshes`, by what they are for and the SHA-256 of their file.
+    kept: Map<str, u32> = Map.new()
+    /// Why a file couldn't be used, by its SHA-256 and path.
+    problems: Map<str, str> = Map.new()
+    /// What `engine.meshes` shows.
+    shown: SurfaceState = SurfaceState {}
+    /// A texture has come since.
+    stale: bool = false
+    /// Nothing was missing when somebody last asked.
+    complete: bool = false
+}
+
+/// What a material reads a texture for.
+priv fn role_of(field: str, m: GameMaterial) -> cabal_render.TextureRole {
+    match field {
+        "color_texture" => if (m.alpha_mode ?? "opaque") == "opaque" { .Color } else { .ColorAlpha },
+        "glow_texture" => .Color,
+        "normal_texture" => .Normal,
+        _ => .Data,
+    }
+}
+
+priv fn kept_key(role: cabal_render.TextureRole, sha256: str) -> str {
+    let what = match role {
+        .Color => "color",
+        .ColorAlpha => "color with alpha",
+        .Normal => "normal",
+        .Data => "data",
+    }
+    "$what $sha256"
+}
+
+priv fn problem_key(path: str, sha256: str) -> str { "$sha256 $path" }
+
+/// A file in one of the ways that materials use it.
+priv struct WantedTexture {
+    key: str
+    role: cabal_render.TextureRole
+    /// Place in the state's list.
+    at: u64
+}
+
+/// Everything that the materials of the game need, each once.
+priv fn wanted_textures(s: SurfaceState) -> Vec<WantedTexture> {
+    let out: Vec<WantedTexture> = []
+    let seen: Set<str> = Set.new()
+    for m in s.materials {
+        for (field, name) in m.uses() {
+            for i in 0..s.textures.len() {
+                if s.textures[i].name != name { continue }
+                let role = role_of(field, m)
+                let key = kept_key(role, s.textures[i].sha256)
+                if seen.insert(key.clone()) { out.push(WantedTexture { key, role, at: i }) }
+                break
+            }
+        }
+    }
+    out
+}
+
+/// A picture file that materials need and that isn't in memory.
+@derive(Eq, Show)
+pub struct MissingSurfaceFile {
+    pub path: str
+    pub sha256: str
+}
+
+/// Whoever has the files reads these and calls [[load_surface_file]] or [[surface_file_failed]]. Those that failed
+/// before aren't among them.
+pub fn missing_surface_files(mut engine: Engine) -> Vec<MissingSurfaceFile> {
+    // Without what the game no longer needs, there is more room.
+    show_surfaces(mut engine)
+    let out: Vec<MissingSurfaceFile> = []
+    if engine.surface_library.complete { return out }
+    for w in wanted_textures(engine.game.surfaces) {
+        if engine.surface_library.kept.contains(w.key) { continue }
+        let sha256 = engine.game.surfaces.textures[w.at].sha256.clone()
+        if (out.any { file => file.sha256 == sha256 }) { continue }
+        // The same picture may lie in several places, and one of them is enough.
+        for t in engine.game.surfaces.textures {
+            if t.sha256 != sha256 || engine.surface_library.problems.contains(problem_key(t.path, sha256)) { continue }
+            out.push(MissingSurfaceFile { path: t.path.clone(), sha256: sha256.clone() })
+            break
+        }
+    }
+    engine.surface_library.complete = out.is_empty()
+    out
+}
+
+/// Says why a file isn't there, for `texture.list` and pictures. It isn't tried again until a texture or a material
+/// changes or the file is imported.
+pub fn surface_file_failed(mut engine: Engine, path: str, sha256: str, why: str) {
+    if engine.surface_library.problems.len() >= MAX_GAME_TEXTURES { engine.surface_library.problems = Map.new() }
+    engine.surface_library.problems.insert(problem_key(path, sha256), why.clone())
+}
+
+/// Reads a picture file into every texture that the materials make of it. The caller has compared the SHA-256.
+pub fn load_surface_file(mut engine: Engine, path: str, sha256: str, bytes: [u8]) fails { jsonrpc.RpcError } {
+    let wanted: Vec<WantedTexture> = []
+    for w in wanted_textures(engine.game.surfaces) {
+        if engine.game.surfaces.textures[w.at].sha256 == sha256 && !engine.surface_library.kept.contains(w.key) { wanted.push(w.clone()) }
+    }
+    if wanted.is_empty() { return }
+    let picture = read_surface_file(path, bytes)?
+    for t in engine.game.surfaces.textures {
+        if t.sha256 != sha256 || (picture.width.to_u64() == t.width && picture.height.to_u64() == t.height) { continue }
+        fail jsonrpc.RpcError.invalid_params("$path has ${picture.width} x ${picture.height} pixels, and the game says ${t.width} x ${t.height}. Import it again with project.import_texture")
+    }
+    for w in wanted {
+        let number = try {
+            engine.meshes.keep_texture(picture.clone(), w.role)?
+        } catch {
+            cabal_render.TextureFileError { detail } => fail jsonrpc.RpcError.new(-32008i32, "limit_exceeded: $path $detail"),
+        }
+        engine.surface_library.kept.insert(w.key.clone(), number)
+        engine.surface_library.stale = true
+    }
+}
+
+/// Lets a file that couldn't be used be tried again.
+pub fn retry_surface_file(mut engine: Engine, path: str, sha256: str) {
+    let _ = engine.surface_library.problems.remove(problem_key(path, sha256))
+    engine.surface_library.complete = false
+}
+
+/// A PNG or JPEG file as pixels, or what is wrong with it.
+pub fn read_surface_file(path: str, bytes: [u8]) -> cabal_render.PictureFile fails { jsonrpc.RpcError } {
+    try {
+        cabal_render.read_picture_file(bytes)?
+    } catch {
+        cabal_render.TextureFileError { detail } => fail jsonrpc.RpcError.invalid_params("$path $detail"),
+    }
+}
+
+/// Lets the renderer have the materials as the game has them now. Every picture calls this first.
+fn show_surfaces(mut engine: Engine) {
+    let changed = engine.surface_library.shown != engine.game.surfaces
+    if !changed && !engine.surface_library.stale { return }
+    if changed {
+        engine.surface_library.problems = Map.new()
+        engine.surface_library.complete = false
+    }
+    for old in engine.surface_library.shown.materials {
+        if engine.game.surfaces.material_of(old.name) is .None { engine.meshes.unname_material(old.name) }
+    }
+    for m in engine.game.surfaces.materials {
+        // It has room for many more than a game may name.
+        let _ = engine.meshes.name_material(m.name, drawn_material(m, engine.game.surfaces, engine.surface_library))
+    }
+    let wanted: Set<str> = Set.new()
+    for w in wanted_textures(engine.game.surfaces) { wanted.insert(w.key.clone()) }
+    for key in engine.surface_library.kept.keys() {
+        if wanted.contains(key) { continue }
+        if engine.surface_library.kept.remove(key) is .Some(number) { engine.meshes.drop_texture(number) }
+    }
+    engine.surface_library.shown = engine.game.surfaces.clone()
+    engine.surface_library.stale = false
+}
+
+/// A material as the renderer reads it. A texture that isn't in memory is left out.
+priv fn drawn_material(m: GameMaterial, s: SurfaceState, library: SurfaceLibrary) -> cabal_render.SurfaceMaterial {
+    let wrap: cabal_render.TextureWrap = match m.wrap ?? "repeat" {
+        "mirror" => .Mirror,
+        "clamp" => .Clamp,
+        _ => .Repeat,
+    }
+    let sampler = cabal_render.TextureSampler { wrap_u: wrap, wrap_v: wrap, nearest: m.sharp ?? false }
+    let color = m.color ?? cabal_voxel.LookColor { r: 1.0, g: 1.0, b: 1.0 }
+    let usual_glow = if m.glow_texture.is_some() { 1.0 } else { 0.0 }
+    let glow = m.glow ?? cabal_voxel.LookColor { r: usual_glow, g: usual_glow, b: usual_glow }
+    let out = cabal_render.SurfaceMaterial.new()
+    out.base = cabal_render.RgbColor.new(color.r, color.g, color.b)
+    out.alpha = m.alpha ?? 1.0
+    out.metallic = m.metallic ?? 0.0
+    out.roughness = m.roughness ?? (if m.roughness_texture.is_some() { 1.0 } else { USUAL_ROUGHNESS })
+    out.emissive = cabal_render.RgbColor.new(glow.r, glow.g, glow.b)
+    out.normal_scale = m.normal_strength ?? 1.0
+    out.occlusion_strength = m.occlusion_strength ?? 1.0
+    out.alpha_mode = match m.alpha_mode ?? "opaque" {
+        "mask" => .Mask,
+        "blend" => .Blend,
+        _ => .Opaque,
+    }
+    out.alpha_cutoff = m.alpha_cutoff ?? 0.5
+    out.double_sided = m.double_sided ?? false
+    out.unlit = m.unlit ?? false
+    out.repeat_m = m.repeat_m
+    for (field, name) in m.uses() {
+        for t in s.textures {
+            if t.name != name { continue }
+            let .Some(texture) = library.kept.lookup(kept_key(role_of(field, m), t.sha256)) else { break }
+            let use: Option<cabal_render.TextureUse> = .Some(cabal_render.TextureUse { texture, sampler })
+            match field {
+                "color_texture" => out.color_map = use,
+                "normal_texture" => out.normal_map = use,
+                "roughness_texture" => out.metal_map = use,
+                "occlusion_texture" => out.occlusion_map = use,
+                _ => out.emissive_map = use,
+            }
+            break
+        }
+    }
+    out
+}
+
+priv const NOT_READ_YET: str = "the file isn't read yet. An engine with a project folder reads it before the next picture, and material.list says then whether that went well"
+
+/// A texture that materials name and that pictures show nothing of.
+@derive(Eq, Show, std.Json)
+pub struct MissingTexture {
+    pub texture: str
+    pub path: str
+    /// The materials that are drawn without it.
+    pub used_by: Vec<str>
+    pub problem: str
+}
+
+fn missing_textures(engine: Engine) -> Vec<MissingTexture> {
+    let s: view SurfaceState = engine.game.surfaces
+    let library: view SurfaceLibrary = engine.surface_library
+    let out: Vec<MissingTexture> = []
+    for w in wanted_textures(s) {
+        if library.kept.contains(w.key) { continue }
+        // Textures of the same file share its pixels, and lack them together.
+        for t in s.textures {
+            if t.sha256 != s.textures[w.at].sha256 || (out.any { line => line.texture == t.name }) { continue }
+            let used_by = s.users_of(t.name)
+            if used_by.is_empty() { continue }
+            let problem = library.problems.lookup(problem_key(t.path, t.sha256)) ?? NOT_READ_YET
+            out.push(MissingTexture { texture: t.name.clone(), path: t.path.clone(), used_by, problem: problem.clone() })
+        }
+    }
+    out
+}
+
+/// Gives a new engine the meshes and textures of another one, so that it doesn't have to read them again.
+pub fn share_library(mut engine: Engine, from: Engine) {
+    engine.meshes = from.meshes.without_voxels()
+    engine.surface_library = from.surface_library.clone()
+}
