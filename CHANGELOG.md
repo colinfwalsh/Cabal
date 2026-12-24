@@ -93,6 +93,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - Tall stacks of boxes leaned to one side.
 - A body that fell asleep on another one went on pushing it, for `pushes_on`, after it had been woken or removed.
 - Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest.
+- `voxel.check` and the collapse called buildings overloaded that stand: the search for the way in which a building carries its loads found it and then lost it again.
+- After a game was loaded, joints between equal parts of a building were missing when its loads were calculated.
 - A piece of voxels that rocked on five or more corners got energy from it, because only four of them were held. It loses energy with every swing now. Games with loose voxels have another `physics_hash`.
 - A box or piece that tumbled through the air turned over up to eight times as often as it should, and its angular momentum was 38% off after 60 s. Both are right now. Every game in which something tumbles has another `physics_hash`.
 - A game that was saved after an entity had been removed forgot, when loaded, to report that its touches had ended.

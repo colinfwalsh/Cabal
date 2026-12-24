@@ -290,7 +290,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
 - Rubble can take long to come to rest: slabs that lie across each other seesaw slowly, and a jammed heap can tremble. When a collapse rests depends on the tick in which it began: 14 to 34 s in 32 runs of [the mill](../examples/mill/README.md), half of them within 22 s.
 - What a loose piece carries never breaks it, however long it sticks out. Only blows do. So a building that has come apart can go on standing as a stack of large pieces. In 9 of 32 runs most of the mill stayed up that way for good: seen from above, its mean height was still more than 12.5 m of 14.9 m.
-- `voxel.check` can call a building overloaded that stands. The first calculation misses the balance in 13 of 162 simple rooms; the collapse then calculates again and lets them stand.
+- `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 1,500 random ones with other spans, two floors or a post in the middle, 65 get a wrong one: the first calculation puts too much on a joint that could be spared, and the collapse lets it crack a little and then stand.
 - Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.
