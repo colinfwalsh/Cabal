@@ -1,0 +1,636 @@
+namespace cabal_physics
+
+// Where a shape touches the voxels of a volume. Everything happens in the frame of the volume: metres from
+// its lowest corner. A normal points away from the voxels.
+//
+// A shape is compared with each block on its own, and a contact only counts if it is one with the whole
+// volume: in every direction to which the normal leans there must be air. So nothing catches on the inner
+// edges between voxels, blocks, bricks and chunks, because no contact there has air beside it.
+
+/// A normal that leans less than this to one side counts as straight.
+priv const LEAN: f64 = 0.01
+
+/// How far from a corner towards the middle of the touched area, in voxels, the voxel is looked up that the
+/// corner stands on. A box pushed a little into a wall still stands on the floor in front of it.
+priv const NUDGE: f64 = 0.25
+
+/// How much better a side of the volume is than one of the shape that is equally deep, and how much worse
+/// two crossing edges are. Nearly equal depths would otherwise change places from step to step.
+priv const VOLUME_SIDE_BONUS: f64 = 0.001
+priv const EDGE_MALUS: f64 = 0.005
+
+/// What two bodies have to do with each other while the second is seen from the first, a volume.
+@derive(Copy)
+struct Facing {
+    view: cabal_voxel.VolumeView
+    size: f64
+    /// The second body, if it is a volume, too.
+    other: Option<cabal_voxel.VolumeView>
+    other_size: f64
+    /// Turns directions of the second body into the frame of the first.
+    turn: Mat3f
+    margin: f64
+}
+
+/// A box of the second body: all of it if it is a box, or one of its blocks.
+@derive(Copy)
+struct FacingBox {
+    center: Vec3f
+    half: Vec3f
+    /// Its centre in the frame of its own volume.
+    own: Vec3f
+    sides: u32
+    brick: u32
+}
+
+@derive(Copy)
+struct VoxelTouch {
+    /// A point on the surface of the volume.
+    at: Vec3f
+    normal: Vec3f
+    /// How far from there, along the normal, the surface of the other body is. Negative if they overlap.
+    separation: f64
+    feature: u32
+    brick: u32
+    /// Brick of the other body if that is a volume, too.
+    other: u32
+    group: u32
+}
+
+/// The side of a box that faces most in a direction, among those that are not closed: axis * 2, plus 1 for the
+/// higher side. 6 if there is none.
+priv fn facing_side(d: Vec3f, sides: u32) -> u32 {
+    let best: u32 = 6
+    let most: f64 = 0.2
+    for axis in 0u32..3 {
+        let along = d.at(axis)
+        if std.f64.abs(along) > most && side_state(sides, axis, along > 0.0) != SIDE_CLOSED {
+            most = std.f64.abs(along)
+            best = axis * 2 + if along > 0.0 { 1 } else { 0 }
+        }
+    }
+    best
+}
+
+@inline
+priv fn next_axis(axis: u32) -> u32 {
+    if axis == 2 { 0 } else { axis + 1 }
+}
+
+/// A point in the voxel of a block that a point on the block's surface belongs to.
+priv fn point_inside(p: Vec3f, middle: Vec3f, size: f64, lo: Vec3f, hi: Vec3f) -> Vec3f {
+    let d = middle.sub(p)
+    let length = d.length()
+    let reach = NUDGE * size
+    let moved = if length > reach { p.add(d.scale(reach / length)) } else { middle }
+    moved.clamp(lo.add(Vec3f.splat(reach)), hi.sub(Vec3f.splat(reach)))
+}
+
+/// Whether there is air beyond the side of the voxel around `inside`.
+priv fn is_open_beyond(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, size: f64, inside: Vec3f, axis: u32, up: bool) -> bool {
+    let p = inside.with_at(axis, inside.at(axis) + if up { size } else { -size })
+    !filled_at(voxels, view, p.x, p.y, p.z)
+}
+
+/// Whether all neighbours are air that the voxel around `inside` has in the directions of the signs, side by
+/// side and diagonally.
+priv fn is_corner_open(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, size: f64, inside: Vec3f, dx: i64, dy: i64, dz: i64) -> bool {
+    let x = voxel_index(inside.x / size)
+    let y = voxel_index(inside.y / size)
+    let z = voxel_index(inside.z / size)
+    for part in 1u32..8 {
+        if (part & 1 != 0 && dx == 0) || (part & 2 != 0 && dy == 0) || (part & 4 != 0 && dz == 0) {
+            continue
+        }
+        if view.is_filled(
+            voxels, x + if part & 1 != 0 { dx } else { 0 }, y + if part & 2 != 0 { dy } else { 0 },
+            z + if part & 4 != 0 { dz } else { 0 }
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn sign_beyond(v: f64, least: f64) -> i64 {
+    if v > least {
+        1
+    } else if v < -least {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Whether a normal at a point of a block may lean as it does: only over an edge or a corner of the volume.
+priv fn may_lean(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, size: f64, p: Vec3f, inside: Vec3f, side: u32, n: Vec3f) -> bool {
+    let d: [i64; 3] = [sign_beyond(n.x, LEAN), sign_beyond(n.y, LEAN), sign_beyond(n.z, LEAN)]
+    for axis in 0u32..3 {
+        let step = d[axis.to_u64()]
+        if step == 0 || axis == side {
+            continue
+        }
+        let border = (voxel_index(inside.at(axis) / size) + if step > 0 { 1 } else { 0 }).to_f64() * size
+        if std.f64.abs(p.at(axis) - border) > 0.05 * size {
+            return false
+        }
+    }
+    is_corner_open(voxels, view, size, inside, d[0], d[1], d[2])
+}
+
+/// Names a point by the voxel it is on, and by the direction from which it is touched.
+priv fn voxel_feature(inside: Vec3f, size: f64, side: u32) -> u32 {
+    let x = voxel_index(inside.x / size) & 7
+    let y = voxel_index(inside.y / size) & 7
+    let z = voxel_index(inside.z / size) & 7
+    VOXEL_FEATURE | ((x + 8 * (y + 8 * z)).to_u32() << 3) | side
+}
+
+/// Marks the features of a voxel, and those of a corner of the shape that touches it.
+priv const VOXEL_FEATURE: u32 = 0x1_0000
+priv const SHAPE_CORNER_FEATURE: u32 = 0x2_0000
+
+/// Fills `buffers.input` with a rectangle.
+priv fn start_polygon(mut buffers: ClipBuffers, middle: Vec3f, u: Vec3f, v: Vec3f) {
+    buffers.input.clear()
+    buffers.input.push(ClipCorner { at: middle.add(u).add(v), enters: 3, leaves: 0 })
+    buffers.input.push(ClipCorner { at: middle.sub(u).add(v), enters: 0, leaves: 1 })
+    buffers.input.push(ClipCorner { at: middle.sub(u).sub(v), enters: 1, leaves: 2 })
+    buffers.input.push(ClipCorner { at: middle.add(u).sub(v), enters: 2, leaves: 3 })
+}
+
+/// Cuts off what sticks out over the side of a box along `axis`.
+priv fn clip_to_side(mut buffers: ClipBuffers, half: Vec3f, axis: u32) {
+    let u = next_axis(axis)
+    let v = next_axis(u)
+    let (limit_u, limit_v) = (half.at(u) + OVERHANG, half.at(v) + OVERHANG)
+    let inside = true
+    for c in buffers.input {
+        inside = inside && std.f64.abs(c.at.at(u)) <= limit_u && std.f64.abs(c.at.at(v)) <= limit_v
+    }
+    if inside {
+        return
+    }
+    clip_polygon(mut buffers, u, 1.0, limit_u, 4)
+    clip_polygon(mut buffers, u, -1.0, limit_u, 5)
+    clip_polygon(mut buffers, v, 1.0, limit_v, 6)
+    clip_polygon(mut buffers, v, -1.0, limit_v, 7)
+}
+
+priv fn middle_of(corners: Vec<ClipCorner>) -> Vec3f {
+    let sum = Vec3f.ZERO
+    for c in corners {
+        sum = sum.add(c.at)
+    }
+    sum.scale(1.0 / std.num.max(corners.len(), 1).to_f64())
+}
+
+/// Contacts between a side of a block and what the other box holds against it.
+priv fn touch_side_of_block(
+    voxels: cabal_voxel.VoxelWorld,
+    f: Facing,
+    s: FacingBox,
+    b: VoxelBlock,
+    axis: u32,
+    up: bool,
+    mut buffers: ClipBuffers,
+    mut out: Vec<VoxelTouch>,
+) -> bool {
+    let sign = if up { 1.0 } else { -1.0 }
+    let normal = unit_axis(axis, sign)
+    let against = facing_side(f.turn.tmul_vec(normal).neg(), s.sides)
+    if against == 6 {
+        return false
+    }
+    let (j, j_up) = (against >> 1, against & 1 != 0)
+    let (u, v) = (next_axis(j), next_axis(next_axis(j)))
+    let middle = b.lo.add(b.hi).scale(0.5)
+    let half = b.hi.sub(b.lo).scale(0.5)
+    let face = s.center.sub(middle).add(f.turn.col(j).scale(if j_up { s.half.at(j) } else { -s.half.at(j) }))
+    start_polygon(mut buffers, face, f.turn.col(u).scale(s.half.at(u)), f.turn.col(v).scale(s.half.at(v)))
+    clip_to_side(mut buffers, half, axis)
+    let center = middle_of(buffers.input)
+    let state = side_state(b.sides, axis, up)
+    let state_against = side_state(s.sides, j, j_up)
+    let before = out.len()
+    for c in buffers.input {
+        let separation = c.at.at(axis) * sign - half.at(axis)
+        if separation >= f.margin {
+            continue
+        }
+        let at = c.at.with_at(axis, sign * half.at(axis)).add(middle)
+        let inside = point_inside(at, center.add(middle), f.size, b.lo, b.hi)
+        if state == SIDE_MIXED && !is_open_beyond(voxels, f.view, f.size, inside, axis, up) {
+            continue
+        }
+        if state_against == SIDE_MIXED && f.other is .Some(other) {
+            let p = f.turn.tmul_vec(c.at.add(middle).sub(s.center)).add(s.own)
+            let q = f.turn.tmul_vec(center.add(middle).sub(s.center)).add(s.own)
+            let own = point_inside(p, q, f.other_size, s.own.sub(s.half), s.own.add(s.half))
+            if !is_open_beyond(voxels, other, f.other_size, own, j, j_up) {
+                continue
+            }
+        }
+        let feature = if c.enters < 4 && c.leaves < 4 {
+            SHAPE_CORNER_FEATURE | against << 2 | c.leaves
+        } else {
+            voxel_feature(inside, f.size, axis * 2 + if up { 1 } else { 0 })
+        }
+        out.push(VoxelTouch { at, normal, separation, feature, brick: b.brick, other: s.brick, group: 0 })
+    }
+    out.len() > before
+}
+
+/// Contacts between a side of the other box and what a block holds against it. At least one of them must be
+/// at an edge of the volume that is as sharp as the normal says.
+priv fn touch_side_of_box(
+    voxels: cabal_voxel.VoxelWorld,
+    f: Facing,
+    s: FacingBox,
+    b: VoxelBlock,
+    axis: u32,
+    up: bool,
+    mut buffers: ClipBuffers,
+    mut out: Vec<VoxelTouch>,
+) -> bool {
+    let sign = if up { 1.0 } else { -1.0 }
+    let normal = f.turn.col(axis).scale(-sign)
+    let against = facing_side(normal, b.sides)
+    if against == 6 {
+        return false
+    }
+    let (i, i_up) = (against >> 1, against & 1 != 0)
+    let (u, v) = (next_axis(i), next_axis(next_axis(i)))
+    let middle = b.lo.add(b.hi).scale(0.5)
+    let half = b.hi.sub(b.lo).scale(0.5)
+    let face = middle.with_at(i, if i_up { b.hi.at(i) } else { b.lo.at(i) }).sub(s.center)
+    start_polygon(
+        mut buffers, f.turn.tmul_vec(face), f.turn.tmul_vec(unit_axis(u, half.at(u))),
+        f.turn.tmul_vec(unit_axis(v, half.at(v)))
+    )
+    clip_to_side(mut buffers, s.half, axis)
+    let center = f.turn.mul_vec(middle_of(buffers.input)).add(s.center)
+    let state = side_state(s.sides, axis, up)
+    let state_against = side_state(b.sides, i, i_up)
+    let before = out.len()
+    let proper = false
+    for c in buffers.input {
+        let separation = c.at.at(axis) * sign - s.half.at(axis)
+        if separation >= f.margin {
+            continue
+        }
+        let at = f.turn.mul_vec(c.at).add(s.center)
+        let inside = point_inside(at, center, f.size, b.lo, b.hi)
+        if state_against == SIDE_MIXED && !is_open_beyond(voxels, f.view, f.size, inside, i, i_up) {
+            continue
+        }
+        if state == SIDE_MIXED && f.other is .Some(other) {
+            let q = f.turn.tmul_vec(center.sub(s.center)).add(s.own)
+            let own = point_inside(c.at.add(s.own), q, f.other_size, s.own.sub(s.half), s.own.add(s.half))
+            if !is_open_beyond(voxels, other, f.other_size, own, axis, up) {
+                continue
+            }
+        }
+        proper = proper || may_lean(voxels, f.view, f.size, at, inside, i, normal)
+        out.push(VoxelTouch {
+            at
+            normal
+            separation
+            feature: voxel_feature(inside, f.size, against)
+            brick: b.brick
+            other: s.brick
+            group: 0
+        })
+    }
+    if !proper {
+        out.truncate(before)
+    }
+    out.len() > before
+}
+
+/// The contact between the edge of a block along `i` and the edge of the other box along its axis `j`.
+priv fn touch_edges(voxels: cabal_voxel.VoxelWorld, f: Facing, s: FacingBox, b: VoxelBlock, i: u32, j: u32, mut out: Vec<VoxelTouch>) -> bool {
+    let along = unit_axis(i, 1.0)
+    let across = f.turn.col(j)
+    let middle = b.lo.add(b.hi).scale(0.5)
+    let raw = along.cross(across).normalize_or_zero()
+    let normal = if raw.dot(s.center.sub(middle)) < 0.0 { raw.neg() } else { raw }
+    let seen = f.turn.tmul_vec(normal)
+    let (u, v) = (next_axis(i), next_axis(next_axis(i)))
+    let (ju, jv) = (next_axis(j), next_axis(next_axis(j)))
+    let least = min_f64(
+        min_f64(std.f64.abs(normal.at(u)), std.f64.abs(normal.at(v))), min_f64(std.f64.abs(seen.at(ju)), std.f64.abs(seen.at(jv)))
+    )
+    if least < LEAN
+        || side_state(b.sides, u, normal.at(u) > 0.0) == SIDE_CLOSED
+        || side_state(b.sides, v, normal.at(v) > 0.0) == SIDE_CLOSED
+        || side_state(s.sides, ju, seen.at(ju) < 0.0) == SIDE_CLOSED
+        || side_state(s.sides, jv, seen.at(jv) < 0.0) == SIDE_CLOSED
+    {
+        return false
+    }
+    let start = middle.with_at(u, if normal.at(u) > 0.0 { b.hi.at(u) } else { b.lo.at(u) }).with_at(v, if normal.at(v) > 0.0 { b.hi.at(v) } else { b.lo.at(v) })
+    let corner = Vec3f.ZERO.with_at(ju, std.f64.copysign(s.half.at(ju), -seen.at(ju))).with_at(jv, std.f64.copysign(s.half.at(jv), -seen.at(jv)))
+    let other_start = s.center.add(f.turn.mul_vec(corner))
+    let r = other_start.sub(start)
+    let c = across.at(i)
+    let (re, rw) = (r.at(i), r.dot(across))
+    let x = (re - c * rw) / (1.0 - c * c)
+    let y = (c * re - rw) / (1.0 - c * c)
+    if std.f64.abs(x) > 0.5 * (b.hi.at(i) - b.lo.at(i)) + OVERHANG || std.f64.abs(y) > s.half.at(j) + OVERHANG {
+        return false
+    }
+    let at = start.add(along.scale(x))
+    let separation = other_start.add(across.scale(y)).sub(at).dot(normal)
+    if separation >= f.margin {
+        return false
+    }
+    let quarter = Vec3f.splat(NUDGE * f.size)
+    let inside = at.clamp(b.lo.add(quarter), b.hi.sub(quarter))
+    let straight = normal.with_at(i, 0.0)
+    if !is_corner_open(voxels, f.view, f.size, inside, sign_beyond(straight.x, 0.0), sign_beyond(straight.y, 0.0), sign_beyond(straight.z, 0.0)) {
+        return false
+    }
+    if f.other is .Some(other) {
+        let shift = Vec3f.splat(NUDGE * f.other_size)
+        let own = corner.with_at(j, y).add(s.own).clamp(s.own.sub(s.half).add(shift), s.own.add(s.half).sub(shift))
+        let lean = seen.with_at(j, 0.0).neg()
+        if !is_corner_open(voxels, other, f.other_size, own, sign_beyond(lean.x, 0.0), sign_beyond(lean.y, 0.0), sign_beyond(lean.z, 0.0)) {
+            return false
+        }
+    }
+    let feature = EDGE_FEATURE | voxel_feature(inside, f.size, i * 2)
+    out.push(VoxelTouch { at, normal, separation, feature, brick: b.brick, other: s.brick, group: 0 })
+    true
+}
+
+/// Contacts between a block and a box that may be turned. They are looked for in the direction of the least
+/// overlap first. A direction is only taken if it is not much worse than the best, unless `any_depth` says so.
+///
+/// If the two overlap and no direction was good enough, the answer is how deep they are, as a negative number.
+/// The block next to this one should have the contact then.
+priv fn touch_box(
+    voxels: cabal_voxel.VoxelWorld,
+    f: Facing,
+    s: FacingBox,
+    b: VoxelBlock,
+    any_depth: bool,
+    mut buffers: ClipBuffers,
+    mut out: Vec<VoxelTouch>,
+) -> f64 {
+    let half = b.hi.sub(b.lo).scale(0.5)
+    let d = s.center.sub(b.lo.add(half))
+    let score: [f64; 15] = [-1.0e30; 15]
+    // The least overlap along any direction, whether something may touch there or not.
+    let least: f64 = -1.0e30
+    for i in 0u32..3 {
+        let reach = half.at(i) + std.f64.abs(f.turn.c0.at(i)) * s.half.x + std.f64.abs(f.turn.c1.at(i)) * s.half.y + std.f64.abs(f.turn.c2.at(i)) * s.half.z
+        let separation = std.f64.abs(d.at(i)) - reach
+        if separation >= f.margin {
+            return 0.0
+        }
+        least = max_f64(least, separation)
+        if side_state(b.sides, i, d.at(i) >= 0.0) != SIDE_CLOSED {
+            score[i.to_u64()] = separation + VOLUME_SIDE_BONUS
+        }
+    }
+    let seen = f.turn.tmul_vec(d)
+    for j in 0u32..3 {
+        let axis = f.turn.col(j)
+        let reach = s.half.at(j) + std.f64.abs(axis.x) * half.x + std.f64.abs(axis.y) * half.y + std.f64.abs(axis.z) * half.z
+        let separation = std.f64.abs(seen.at(j)) - reach
+        if separation >= f.margin {
+            return 0.0
+        }
+        least = max_f64(least, separation)
+        // The side of the other box that looks at the block.
+        if side_state(s.sides, j, seen.at(j) < 0.0) != SIDE_CLOSED {
+            score[3 + j.to_u64()] = separation
+        }
+    }
+    for i in 0u32..3 {
+        for j in 0u32..3 {
+            let axis = unit_axis(i, 1.0).cross(f.turn.col(j))
+            let square = axis.length_sq()
+            if square < 1.0e-4 {
+                continue
+            }
+            let inverse = 1.0 / std.f64.sqrt(square)
+            let turned = f.turn.tmul_vec(axis)
+            let separation = (std.f64.abs(d.dot(axis)) - axis.abs().dot(half) - turned.abs().dot(s.half)) * inverse
+            if separation >= f.margin {
+                return 0.0
+            }
+            least = max_f64(least, separation)
+            score[6 + (i * 3 + j).to_u64()] = 0.95 * separation - EDGE_MALUS
+        }
+    }
+    // A box that rests on the floor and leans on a wall also overlaps the block under the wall a little. That one
+    // has no open side there, and the open side at its far end is no way out.
+    let limit = if any_depth { -1.0e20 } else { 3.0 * min_f64(least, 0.0) - 0.01 }
+    for _try in 0..15 {
+        let best: u64 = 0
+        for k in 1u64..15 {
+            if score[k] > score[best] {
+                best = k
+            }
+        }
+        if score[best] < limit {
+            return if score[best] > -1.0e20 { min_f64(least, 0.0) } else { 0.0 }
+        }
+        let k = best.to_u32()
+        let found = if k < 3 {
+            touch_side_of_block(voxels, f, s, b, k, d.at(k) >= 0.0, mut buffers, mut out)
+        } else if k < 6 {
+            touch_side_of_box(voxels, f, s, b, k - 3, seen.at(k - 3) < 0.0, mut buffers, mut out)
+        } else {
+            touch_edges(voxels, f, s, b, (k - 6) / 3, (k - 6) % 3, mut out)
+        }
+        if found {
+            return 0.0
+        }
+        score[best] = -1.0e30
+    }
+    0.0
+}
+
+/// Whether a surface point of a block, with the direction from it to something outside, belongs to the surface
+/// of the volume. The direction has a zero for each axis along which the thing is beside the block.
+priv fn is_surface(voxels: cabal_voxel.VoxelWorld, f: Facing, b: VoxelBlock, p: Vec3f, d: Vec3f) -> bool {
+    let quarter = Vec3f.splat(NUDGE * f.size)
+    let inside = p.clamp(b.lo.add(quarter), b.hi.sub(quarter))
+    is_corner_open(voxels, f.view, f.size, inside, sign_beyond(d.x, 0.0), sign_beyond(d.y, 0.0), sign_beyond(d.z, 0.0))
+}
+
+/// The open side of a block that a point inside of it can leave the soonest, as `facing_side` names it.
+priv fn nearest_open_side(voxels: cabal_voxel.VoxelWorld, f: Facing, b: VoxelBlock, p: Vec3f) -> (u32, f64) {
+    let best: u32 = 6
+    let depth: f64 = 1.0e30
+    let quarter = Vec3f.splat(NUDGE * f.size)
+    let inside = p.clamp(b.lo.add(quarter), b.hi.sub(quarter))
+    for side in 0u32..6 {
+        let (axis, up) = (side >> 1, side & 1 != 0)
+        let far = if up { b.hi.at(axis) - p.at(axis) } else { p.at(axis) - b.lo.at(axis) }
+        let state = side_state(b.sides, axis, up)
+        if far >= depth || state == SIDE_CLOSED {
+            continue
+        }
+        let last = inside.with_at(axis, if up { b.hi.at(axis) - NUDGE * f.size } else { b.lo.at(axis) + NUDGE * f.size })
+        if state == SIDE_OPEN || is_open_beyond(voxels, f.view, f.size, last, axis, up) {
+            best = side
+            depth = far
+        }
+    }
+    (best, depth)
+}
+
+priv fn touch_ball(voxels: cabal_voxel.VoxelWorld, f: Facing, c: Vec3f, r: f64, b: VoxelBlock, mut out: Vec<VoxelTouch>) {
+    let p = c.clamp(b.lo, b.hi)
+    let d = c.sub(p)
+    let distance = d.length()
+    if distance - r >= f.margin {
+        return
+    }
+    if distance > 0.0 {
+        if is_surface(voxels, f, b, p, d) {
+            out.push(VoxelTouch { at: p, normal: d.scale(1.0 / distance), separation: distance - r, feature: 0, brick: b.brick, other: 0, group: 0 })
+        }
+        return
+    }
+    let (side, depth) = nearest_open_side(voxels, f, b, c)
+    if side != 6 {
+        let axis = side >> 1
+        let up = side & 1 != 0
+        let at = c.with_at(axis, if up { b.hi.at(axis) } else { b.lo.at(axis) })
+        out.push(VoxelTouch { at, normal: unit_axis(axis, if up { 1.0 } else { -1.0 }), separation: -(depth + r), feature: 0, brick: b.brick, other: 0, group: 0 })
+    }
+}
+
+/// Contacts of the part of a rounded segment that lies over a side of a block, at the ends of that part.
+priv fn touch_segment_over_side(
+    voxels: cabal_voxel.VoxelWorld,
+    f: Facing,
+    p0: Vec3f,
+    d: Vec3f,
+    r: f64,
+    b: VoxelBlock,
+    axis: u32,
+    up: bool,
+    mut out: Vec<VoxelTouch>,
+) -> bool {
+    let state = side_state(b.sides, axis, up)
+    if state == SIDE_CLOSED {
+        return false
+    }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for i in 0u32..3 {
+        if i == axis {
+            continue
+        }
+        let start = p0.at(i)
+        let slope = d.at(i)
+        if std.f64.abs(slope) <= 1e-12 {
+            if start < b.lo.at(i) || start > b.hi.at(i) {
+                return false
+            }
+        } else {
+            let t0 = (b.lo.at(i) - start) / slope
+            let t1 = (b.hi.at(i) - start) / slope
+            lo = max_f64(lo, min_f64(t0, t1))
+            hi = min_f64(hi, max_f64(t0, t1))
+        }
+    }
+    if lo > hi {
+        return false
+    }
+    let sign = if up { 1.0 } else { -1.0 }
+    let level = if up { b.hi.at(axis) } else { b.lo.at(axis) }
+    let quarter = Vec3f.splat(NUDGE * f.size)
+    let before = out.len()
+    let ends: u32 = if hi - lo > 1e-3 { 2 } else { 1 }
+    for k in 0u32..ends {
+        let p = p0.add(d.scale(if k == 0 { lo } else { hi }))
+        let separation = (p.at(axis) - level) * sign - r
+        let at = p.with_at(axis, level)
+        if separation >= f.margin {
+            continue
+        }
+        let inside = at.clamp(b.lo.add(quarter), b.hi.sub(quarter))
+        if state == SIDE_OPEN || is_open_beyond(voxels, f.view, f.size, inside, axis, up) {
+            out.push(VoxelTouch { at, normal: unit_axis(axis, sign), separation, feature: k, brick: b.brick, other: 0, group: 0 })
+        }
+    }
+    out.len() > before
+}
+
+/// How much farther away than the nearest point the ends of a segment over a side may be to stand for it.
+priv const SEGMENT_SLACK: f64 = 0.001
+
+/// Contacts of a capsule, given by one end of its segment and the way to the other.
+priv fn touch_capsule(voxels: cabal_voxel.VoxelWorld, f: Facing, p0: Vec3f, d: Vec3f, r: f64, b: VoxelBlock, mut out: Vec<VoxelTouch>) {
+    let half = b.hi.sub(b.lo).scale(0.5)
+    let middle = b.lo.add(half)
+    let (t0, t1) = nearest_span_to_box(p0.sub(middle), d, half)
+    let near = p0.add(d.scale(0.5 * (t0 + t1)))
+    let p = near.clamp(b.lo, b.hi)
+    let gap = near.sub(p)
+    let distance = gap.length()
+    if distance - r >= f.margin {
+        return
+    }
+    if distance > 1e-9 {
+        let normal = gap.scale(1.0 / distance)
+        // Lying nearly flat, both ends count and not only the nearest point.
+        let before = out.len()
+        for axis in 0u32..3 {
+            if std.f64.abs(normal.at(axis)) > 0.98 && touch_segment_over_side(voxels, f, p0, d, r, b, axis, normal.at(axis) > 0.0, mut out) {
+                for k in before..out.len() {
+                    if out[k].separation <= distance - r + SEGMENT_SLACK {
+                        return
+                    }
+                }
+                // What is nearest lies beyond the edge of the side, and the part over the side is far above it.
+                out.truncate(before)
+            }
+        }
+        if is_surface(voxels, f, b, p, gap) {
+            out.push(VoxelTouch { at: p, normal, separation: distance - r, feature: 0, brick: b.brick, other: 0, group: 0 })
+        }
+        return
+    }
+    // The segment passes through the block.
+    let p1 = p0.add(d)
+    let best: u32 = 6
+    let depth: f64 = 1.0e30
+    for side in 0u32..6 {
+        let axis = side >> 1
+        let up = side & 1 != 0
+        let far = if up { b.hi.at(axis) - min_f64(p0.at(axis), p1.at(axis)) } else { max_f64(p0.at(axis), p1.at(axis)) - b.lo.at(axis) }
+        if far < depth && side_state(b.sides, axis, up) != SIDE_CLOSED {
+            best = side
+            depth = far
+        }
+    }
+    if best != 6 {
+        let _found = touch_segment_over_side(voxels, f, p0, d, r, b, best >> 1, best & 1 != 0, mut out)
+    }
+}
+
+/// Contacts of a plane with the corners of a block. The plane is solid where `normal · p < offset`.
+priv fn touch_plane(f: Facing, normal: Vec3f, offset: f64, b: VoxelBlock, mut out: Vec<VoxelTouch>) {
+    for corner in 0u32..8 {
+        let p = Vec3f {
+            x: if corner & 1 == 0 { b.lo.x } else { b.hi.x }
+            y: if corner & 2 == 0 { b.lo.y } else { b.hi.y }
+            z: if corner & 4 == 0 { b.lo.z } else { b.hi.z }
+        }
+        let separation = p.dot(normal) - offset
+        if separation < f.margin {
+            let quarter = Vec3f.splat(NUDGE * f.size)
+            let inside = p.clamp(b.lo.add(quarter), b.hi.sub(quarter))
+            out.push(VoxelTouch { at: p, normal: normal.neg(), separation, feature: voxel_feature(inside, f.size, 0) << 3 | corner, brick: b.brick, other: 0, group: 0 })
+        }
+    }
+}

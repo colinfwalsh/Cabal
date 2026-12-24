@@ -11,14 +11,14 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, bloom | drawing games in a window with the GPU (there is an [experimental GPU renderer](specs/gpu-renderer.md) for screenshots on Macs), textures, transparency, anti-aliasing, global illumination |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | drawing games in a window with the GPU (there is an [experimental GPU renderer](specs/gpu-renderer.md) for screenshots on Macs, without the bounced light and the mirrors), textures, transparency, anti-aliasing |
 | Models | `.glb` geometry and material factors | skins, animation, textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
 | Sound | analysis and synthesis of files | playing anything |
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose pieces become entities; undo, saving, recordings | drawing, collision, bodies for fragments and pieces |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose pieces become entities; undo, saving, recordings. The software renderer can draw volumes | screenshots that show them, collision, bodies for fragments and pieces |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -27,7 +27,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 805 unit and property tests | every package |
+| 878 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 312 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -152,33 +152,35 @@ What the limits don't show:
 A path tracer computes the correct light of a scene, so a renderer can be judged without a person looking. Measured in December 2026 with the scenes in `pkg/cabal_render_scenes`; `--json` prints JSON.
 
 ```sh
-blood run --release cabal_bench.main -- pictures  # about 20 seconds with 8 threads; --out FOLDER writes PNG files
-blood run --release cabal_bench.main -- frames    # about 12 seconds
+blood run --release cabal_bench.main -- pictures  # about 35 seconds with 8 threads; --out FOLDER writes PNG files
+blood run --release cabal_bench.main -- frames    # about 20 seconds
 ```
 
 How far the software renderer is from correct light, at 320 × 180 with 256 paths for each pixel of the reference. Brightness is the mean before tone mapping. The error is the mean over tiles of 16 × 16 pixels, as a share of the correct brightness; chance in the reference explains at most 0.4 points of it. FLIP compares the finished pictures: 0 is equal, 1 is black against white.
 
 | Scene | Brightness | Correct | Error | FLIP |
 | --- | --- | --- | --- | --- |
-| Simple shapes in the open | 0.79 | 0.85 | 8% | 0.05 |
-| A crowd of 100 objects | 0.71 | 0.74 | 5% | 0.06 |
-| One million triangles | 0.58 | 0.62 | 6% | 0.09 |
-| 4,096 lamps | 0.30 | 0.34 | 12% | 0.12 |
-| Mirrors | 0.34 | 0.41 | 21% | 0.12 |
-| White and metal balls in even light, which should vanish | 0.77 | 1.00 | 23% | 0.25 |
-| A room, lit only through a hole in its wall | 0.34 | 0.13 | 179% | 0.85 |
-| The same room, closed | 0.28 | 0 | – | 0.96 |
+| Simple shapes in the open | 0.85 | 0.85 | 0.6% | 0.01 |
+| A crowd of 100 objects | 0.74 | 0.74 | 0.4% | 0.02 |
+| One million triangles | 0.62 | 0.62 | 0.3% | 0.02 |
+| 4,096 lamps | 0.34 | 0.34 | 1.1% | 0.03 |
+| Mirrors | 0.41 | 0.41 | 2.0% | 0.03 |
+| White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
+| A room, lit only through a hole in its wall | 0.134 | 0.132 | 3.8% | 0.12 |
+| The same room, closed | 0 | 0 | – | 0 |
+| A room of voxels with a hole in its wall | 0.38 | 0.37 | 2.7% | 0.12 |
+| A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
 
-The light that surfaces send straight from the lamps to the camera is right to about 4% in the mean of a picture, except in the broken room, where it is a fifth too low. The rest is missing by design:
+In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10. What is still wrong or missing:
 
-- **Walls don't hold back the light of the sky.** Closed rooms are bright, and a hole in a wall changes little.
-- **Light doesn't bounce,** and glowing objects light nothing.
-- **Reflections show the sky,** never other objects.
-- **Highlights are approximate.** The roughest metal sends back less than half of the light it should, and smoother metal up to 1.4 times the light that arrives.
+- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays. A sharp mirror can show that as soft blotches.
+- **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
+- **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
+- **The experimental GPU renderer has none of this light yet.** Its closed rooms are bright.
 
 The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.
 
-Most of the time goes into lighting. At 1280 × 720 most scenes take 80 to 110 ms, 150 ms with textured materials, 310 ms with a million triangles, and 460 ms with 4,096 lamps. About 50 ms of each are bloom and tone mapping.
+Most of the time goes into lighting. At 1280 × 720 most scenes take 75 to 140 ms, 205 ms with textured materials, 390 ms with a million triangles, and 570 ms with 4,096 lamps. 8 to 22 ms of each are bloom and tone mapping. A picture of 100 objects at 320 × 240 takes 27 ms, 17 of them for the rays that look for light.
 
 ## What the others offer agents
 
