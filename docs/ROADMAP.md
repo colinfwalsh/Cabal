@@ -29,7 +29,7 @@ An item is done when its checks pass in CI, its methods are described in `engine
 
 | | Outcome | Basis |
 | --- | --- | --- |
-| 2.1 | **A renderer that measures itself:** time per pass, picture difference, a slow path tracer as the truth. Done for the software renderer; the new GPU driver has to join the same tables | [rendering](research/rendering.md), step 1 |
+| 2.1 | **A renderer that measures itself:** time per pass, picture difference, a slow path tracer as the truth. Done for the software renderer, which also draws with several threads: with 8 of them the drawing of 1280 × 720 takes about a sixth of the time, while packing the PNG file still has one thread. The new GPU driver has to join the same tables | [rendering](research/rendering.md), step 1 |
 | 2.2 | **Done: a new GPU driver** on Metal 4. A frame is a list of passes that Blood checks before the GPU sees it. The mill takes 0.7 to 0.8 ms of GPU time at 1920 × 1080, and 3.0 to 3.2 ms in a slow state whose cause isn't known. Rays through the voxels are fast enough for light from probes, not for one bounced ray per pixel. Still to come: coarser voxels for the distance, because 144 mills take 8 to 22 ms | [gpu-renderer](specs/gpu-renderer.md), [rendering](research/rendering.md), steps 2 and 3 |
 | 2.3 | **Player.** `cabal play GAME.json` opens a window with keyboard, mouse and gamepad | [gpu-renderer](specs/gpu-renderer.md#the-player) |
 | 2.4 | **Physics on several cores.** 10,000 awake bodies in 4 ms on 8 threads, with the same bits as on one | [core](research/core-performance.md), steps 4 and 5 |
