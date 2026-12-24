@@ -1,0 +1,221 @@
+namespace cabal_render
+
+// Rays through voxels on the GPU, in plain compute: the grid of `cabal_voxel.VoxelGeometry` in tables that
+// stay there, and a frame that traces a list of rays through it. The kernel is in `ray_shaders.blood` of
+// `pkg/cabal_metal` and finds what `VoxelGeometry.trace` finds. Nothing that draws uses this yet: it
+// measures how many rays bounced light and reflections could have. No hardware ray tracing is involved.
+
+/// Rays of one frame. A frame should stay below 50 ms of GPU time.
+pub const MAX_GPU_RAYS: u64 = 2_097_152
+/// Chunks of all volumes together, empty ones included. A volume counts its whole box.
+pub const MAX_GPU_GRID_CHUNKS: u64 = 4_194_304
+
+/// Words of a volume's row: the first of its places, its size in chunks, the low corner of what is in it,
+/// the high corner, and two spare ones.
+priv const GRID_VOLUME_WORDS: u64 = 12
+/// Words of a stored chunk's row: which of its 64 bricks hold anything, then the number of each.
+priv const GRID_CHUNK_WORDS: u64 = 66
+/// Words of a stored brick's row: `VoxelGeometry.solid`.
+priv const GRID_BRICK_WORDS: u64 = 16
+priv const RAY_WORDS: u64 = 8
+priv const RAY_END_WORDS: u64 = 2
+
+/// A ray in the voxels of one volume, whose low corner is (0, 0, 0). The GPU calculates in f32, so that is
+/// what a ray is made of.
+@derive(Copy, Eq, Show)
+pub struct GpuRay {
+    /// Counts `VoxelGeometry.volumes`.
+    pub volume: u32
+    pub origin: [f32; 3]
+    pub direction: [f32; 3]
+    /// The farthest hit, in lengths of the direction.
+    pub t_max: f32
+}
+
+/// How a ray ended.
+@derive(Copy, Eq, Show)
+pub enum GpuRayEnd {
+    /// The voxel, and the side it came through as in `cabal_voxel.VoxelHit`.
+    Hit { voxel: cabal_voxel.Voxel, side: u64 }
+    Nothing
+    /// The ray needed more steps than the kernel takes.
+    GaveUp
+}
+
+/// Why a grid or a list of rays was refused.
+@derive(Eq, Show)
+pub struct GpuGridError {
+    pub message: str
+}
+
+/// The voxels of a `VoxelGeometry` for rays on the GPU. Each belongs to one geometry and one open device.
+pub struct GpuGrid {
+    numbers: GpuNumbers
+    volumes: GpuTable
+    places: GpuTable
+    chunks: GpuTable
+    bricks: GpuTable
+    /// Id and number of chunks of the volumes whose places are in the table.
+    laid_out: Vec<(u32, u64)> = []
+    volume_count: u64 = 0
+    /// `VoxelGeometry.edit` of what is in the tables.
+    edit: u64 = 0
+    rays: GpuTable
+    ray_count: u64 = 0
+    /// How many volumes the rays need: the highest one that a ray names, and one.
+    rays_reach: u64 = 0
+}
+
+/// A frame that traces the rays of a grid.
+pub struct GpuRayFrame {
+    pub list: FrameList
+    /// The resource that holds how each ray ended; `gpu_ray_end` reads it.
+    pub ends: u64
+}
+
+pub fn GpuGrid.new() -> GpuGrid {
+    GpuGrid {
+        numbers: GpuNumbers {}
+        volumes: new_table("grid volumes", GRID_VOLUME_WORDS, 8, MAX_SCENE_VOLUMES)
+        places: new_table("grid chunks", 1, 64, MAX_GPU_GRID_CHUNKS)
+        chunks: new_table("grid bricks", GRID_CHUNK_WORDS, 16, cabal_voxel.MAX_VOXEL_GEOMETRY_BRICKS)
+        bricks: new_table("grid voxels", GRID_BRICK_WORDS, 64, cabal_voxel.MAX_VOXEL_GEOMETRY_BRICKS)
+        rays: new_table("rays", RAY_WORDS, 0, MAX_GPU_RAYS)
+    }
+}
+
+/// Makes the tables equal to the geometry. Only what changed is sent with the next frame. When it is
+/// refused, the tables stay what they were.
+pub fn GpuGrid.follow(mut grid: GpuGrid, g: cabal_voxel.VoxelGeometry) fails { GpuGridError } {
+    let all: u64 = 0
+    for v in g.volumes { all += v.places.len() }
+    if g.volumes.len() > MAX_SCENE_VOLUMES {
+        fail GpuGridError { message: "${g.volumes.len()} voxel volumes are too many for the ray grid; it has room for $MAX_SCENE_VOLUMES" }
+    }
+    if all > MAX_GPU_GRID_CHUNKS {
+        fail GpuGridError { message: "the voxel volumes span $all chunks of 32 voxels a side; the ray grid has room for $MAX_GPU_GRID_CHUNKS, so make the volumes smaller" }
+    }
+    // The limits of the other tables are those of the geometry.
+    let _ = reserve_rows(mut grid.volumes, mut grid.numbers, g.volumes.len())
+    let _ = reserve_rows(mut grid.places, mut grid.numbers, all)
+    let _ = reserve_rows(mut grid.chunks, mut grid.numbers, g.chunks.len())
+    let _ = reserve_rows(mut grid.bricks, mut grid.numbers, g.solid.len())
+    for i in 0..g.chunks.len() {
+        if g.chunk_edits[i] <= grid.edit { continue }
+        let filled: u64 = 0
+        for k in 0..64u64 {
+            if g.chunks[i].bricks[k] != 0 { filled = filled | (1u64 << k) }
+        }
+        let row = halves_of([filled])
+        for b in g.chunks[i].bricks { row.push(b) }
+        set_row(mut grid.chunks, i, row)
+    }
+    for i in 0..g.solid.len() {
+        if g.brick_edits[i] > grid.edit { set_row(mut grid.bricks, i, halves_of(g.solid[i])) }
+    }
+    // A volume that comes, goes or gets another size moves the places of those after it.
+    let first: u64 = 0
+    for i in 0..g.volumes.len() {
+        let v: view cabal_voxel.VolumeGeometry = g.volumes[i]
+        let entry = (v.id, v.places.len())
+        let moved = i >= grid.laid_out.len() || grid.laid_out[i] != entry
+        if moved {
+            grid.laid_out.truncate(i)
+            grid.laid_out.push(entry)
+        }
+        if moved || v.edit > grid.edit {
+            for p in 0..v.places.len() { set_row(mut grid.places, first + p, [v.places[p]]) }
+            set_row(mut grid.volumes, i, [
+                first.to_u32(), v.spec.chunks_x, v.spec.chunks_y, v.spec.chunks_z
+                v.low[0], v.low[1], v.low[2], 0
+                v.high[0], v.high[1], v.high[2], 0
+            ])
+        }
+        first += v.places.len()
+    }
+    grid.laid_out.truncate(g.volumes.len())
+    grid.volume_count = g.volumes.len()
+    grid.edit = g.edit
+}
+
+/// Takes the rays of the next frames. They are sent once. A refused list changes nothing.
+pub fn GpuGrid.set_rays(mut grid: GpuGrid, rays: [GpuRay]) fails { GpuGridError } {
+    if rays.len() == 0 || rays.len() > MAX_GPU_RAYS {
+        fail GpuGridError { message: "a frame takes from 1 to $MAX_GPU_RAYS rays, not ${rays.len()}; divide them" }
+    }
+    let reach: u64 = 0
+    for i in 0..rays.len() {
+        let r = rays[i]
+        reach = std.num.max(reach, r.volume.to_u64() + 1)
+        if r.volume.to_u64() >= grid.volume_count {
+            fail GpuGridError { message: "ray $i is in volume ${r.volume}, but the grid has ${grid.volume_count}; volumes count from 0" }
+        }
+        let sum = r.origin[0] + r.origin[1] + r.origin[2] + r.direction[0] + r.direction[1] + r.direction[2] + r.t_max
+        if !sum.is_finite() { fail GpuGridError { message: "ray $i has a number that isn't finite: $r" } }
+    }
+    let words: Vec<u32> = Vec.with_capacity(rays.len() * RAY_WORDS)
+    for r in rays {
+        for x in r.origin { words.push(x.to_bits()) }
+        words.push(r.t_max.to_bits())
+        for x in r.direction { words.push(x.to_bits()) }
+        words.push(r.volume)
+    }
+    give_up_number(mut grid.numbers, grid.rays.id)
+    grid.rays = GpuTable { name: "rays", width: RAY_WORDS, max_rows: MAX_GPU_RAYS, words: move words }
+    grid.ray_count = rays.len()
+    grid.rays_reach = reach
+}
+
+/// The frame that traces them.
+pub fn GpuGrid.frame(mut grid: GpuGrid) -> GpuRayFrame fails { GpuGridError } {
+    if grid.ray_count == 0 { fail GpuGridError { message: "there are no rays; give them to GpuGrid.set_rays first" } }
+    if grid.rays_reach > grid.volume_count {
+        fail GpuGridError { message: "the rays are for ${grid.rays_reach} volumes, but the grid now has ${grid.volume_count}; give new ones to GpuGrid.set_rays" }
+    }
+    let list = FrameList.new()
+    let numbers = list.constants("ray numbers", [
+        grid.ray_count.to_u32(), grid.volume_count.to_u32()
+        table_rows(grid.places).to_u32(), table_rows(grid.chunks).to_u32(), table_rows(grid.bricks).to_u32(), 0, 0, 0
+    ])
+    let places = [
+        numbers
+        add_table(mut grid.volumes, mut grid.numbers, mut list)
+        add_table(mut grid.places, mut grid.numbers, mut list)
+        add_table(mut grid.chunks, mut grid.numbers, mut list)
+        add_table(mut grid.bricks, mut grid.numbers, mut list)
+        add_table(mut grid.rays, mut grid.numbers, mut list)
+    ]
+    let ends = list.answer("ends of rays", grid.ray_count * RAY_END_WORDS * 4)
+    list.given_up = std.mem.replace(mut grid.numbers.old, [])
+    // What the kernel reads at once from each.
+    let least = [32u64, 48, 4, 4, 8, 32]
+    let slots: Vec<PipelineSlot> = []
+    let uses: Vec<PassUse> = []
+    for k in 0..places.len() {
+        slots.push(PipelineSlot { slot: k.to_u32(), stages: STAGE_COMPUTE, min_bytes: least[k] })
+        uses.push(PassUse { resource: places[k], slot: k.to_u32(), access: .Read, stages: STAGE_COMPUTE })
+    }
+    slots.push(PipelineSlot { slot: places.len().to_u32(), stages: STAGE_COMPUTE, access: .Write, min_bytes: 8 })
+    uses.push(PassUse { resource: ends, slot: places.len().to_u32(), access: .Write, stages: STAGE_COMPUTE })
+    list.pipelines.push(FramePipeline {
+        name: "trace_rays", id: 1, kind: .Compute, main: "trace_rays", slots: move slots, group: GroupSize { x: BATCH_SIZE.to_u32() }
+    })
+    list.passes.push(FramePass {
+        name: "rays", kind: .Compute, uses: move uses
+        dispatches: [PassDispatch { pipeline: 0, groups: GroupSize { x: ((grid.ray_count + BATCH_SIZE - 1) / BATCH_SIZE).to_u32() } }]
+    })
+    GpuRayFrame { list: move list, ends }
+}
+
+/// How ray `i` ended, from the words of `GpuRayFrame.ends`.
+pub fn gpu_ray_end(words: [u32], i: u64) -> GpuRayEnd {
+    let (a, b) = (words[RAY_END_WORDS * i], words[RAY_END_WORDS * i + 1])
+    match (b >> 20) & 3 {
+        1 => .Hit { voxel: cabal_voxel.Voxel { x: a & 0xFFFF, y: a >> 16, z: b & 0xFFFF }, side: ((b >> 16) & 7).to_u64() }
+        0 => .Nothing
+        _ => .GaveUp
+    }
+}
+
+/// How many steps ray `i` took, up to 1023.
+pub fn gpu_ray_steps(words: [u32], i: u64) -> u64 { (words[RAY_END_WORDS * i + 1] >> 22).to_u64() }
