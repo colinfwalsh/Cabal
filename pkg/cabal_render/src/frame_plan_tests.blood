@@ -1,0 +1,400 @@
+namespace cabal_render
+
+priv const PICTURE: TextureShape = TextureShape { format: .Rgba16Float, width: 640, height: 360 }
+
+priv fn reads(resource: u64, slot: u32, stages: u32) -> PassUse { PassUse { resource, slot, stages } }
+priv fn writes(resource: u64, slot: u32) -> PassUse { PassUse { resource, slot, stages: STAGE_COMPUTE, access: .Write } }
+priv fn cleared(resource: u64) -> PassTarget { PassTarget { resource, start: .Clear([0.0; 4]) } }
+
+/// The places of the resources of `usual_frame`.
+priv struct Usual {
+    list: FrameList
+    rows: u64
+    visible: u64
+    counts: u64
+    shadow: u64
+    color: u64
+    hdr: u64
+    small: u64
+    last: u64
+    answer: u64
+}
+
+/// A frame like those of the renderer: counting what is visible, a shadow map with two layers, a scene
+/// with four samples per pixel, two passes over the picture and a copy for the processor.
+priv fn usual_frame() -> Usual {
+    let list = FrameList.new()
+    let rows = list.add(FrameResource { name: "rows", shape: .Buffer(4096), id: 7 })
+    let table: Vec<u32> = Vec.filled(1024, 3)
+    list.upload(rows, 0, table)
+    let view_words: Vec<u32> = Vec.filled(64, 1)
+    let camera = list.constants("camera", view_words)
+    let visible = list.buffer("visible", 4096)
+    let counts = list.buffer("counts", 40)
+    let shadow = list.texture("shadow", TextureShape { format: .Depth32, width: 256, height: 256, layers: 2 })
+    let color = list.texture("color", TextureShape { samples: 4, ..PICTURE })
+    let depth = list.texture("depth", TextureShape { format: .Depth32, samples: 4, ..PICTURE })
+    let hdr = list.texture("hdr", PICTURE)
+    let small = list.texture("small", TextureShape { width: 160, height: 90, ..PICTURE })
+    let last = list.texture("last", TextureShape { format: .Rgba8, ..PICTURE })
+    let answer = list.answer("answer", 640 * 360 * 4)
+
+    let cull = list.pipeline(FramePipeline {
+        name: "cull", id: 1, kind: .Compute, main: "cull_kernel", group: GroupSize { x: 64 }
+        slots: [
+            PipelineSlot { slot: 0, stages: STAGE_COMPUTE }
+            PipelineSlot { slot: 1, stages: STAGE_COMPUTE, access: .Write }
+            PipelineSlot { slot: 2, stages: STAGE_COMPUTE, access: .Write, min_bytes: 40 }
+        ]
+    })
+    let shade_slots: Vec<PipelineSlot> = [
+        PipelineSlot { slot: 0, stages: STAGE_VERTEX }
+        PipelineSlot { slot: 1, stages: STAGE_VERTEX }
+    ]
+    let caster = list.pipeline(FramePipeline { name: "caster", id: 2, kind: .Draw, main: "caster_vertex", slots: shade_slots.clone(), depth: true })
+    let lit_slots = shade_slots.clone()
+    lit_slots.push(PipelineSlot { slot: 0, texture: true, stages: STAGE_FRAGMENT })
+    let lit = list.pipeline(FramePipeline {
+        name: "lit", id: 3, kind: .Draw, main: "lit_vertex", fragment: "lit_fragment"
+        slots: move lit_slots, colors: [.Rgba16Float], depth: true, samples: 4
+    })
+    let over = list.pipeline(FramePipeline {
+        name: "over", id: 4, kind: .Draw, main: "over_vertex", fragment: "bright_fragment"
+        slots: [PipelineSlot { slot: 0, texture: true, stages: STAGE_FRAGMENT }], colors: [.Rgba16Float]
+    })
+    let finish = list.pipeline(FramePipeline {
+        name: "finish", id: 5, kind: .Draw, main: "over_vertex", fragment: "finish_fragment"
+        slots: [
+            PipelineSlot { slot: 0, texture: true, stages: STAGE_FRAGMENT }
+            PipelineSlot { slot: 1, texture: true, stages: STAGE_FRAGMENT }
+        ]
+        colors: [.Rgba8]
+    })
+
+    list.passes.push(FramePass {
+        name: "cull", kind: .Compute
+        uses: [reads(rows, 0, STAGE_COMPUTE), writes(visible, 1), writes(counts, 2)]
+        dispatches: [PassDispatch { pipeline: cull, groups: GroupSize { x: 16 } }]
+    })
+    for layer in 0u32..2 {
+        list.passes.push(FramePass {
+            name: "shadow $layer", kind: .Draw
+            uses: [reads(rows, 0, STAGE_VERTEX), reads(visible, 1, STAGE_VERTEX)]
+            depth: .Some(PassTarget { layer, ..cleared(shadow) })
+            draws: [PassDraw { pipeline: caster, depth: .Nearer, index: rows, indirect: counts, indirect_from: layer.to_u64() * 20 }]
+        })
+    }
+    list.passes.push(FramePass {
+        name: "scene", kind: .Draw
+        uses: [reads(rows, 0, STAGE_VERTEX), reads(visible, 1, STAGE_VERTEX), reads(shadow, 0, STAGE_FRAGMENT), reads(camera, 3, STAGE_FRAGMENT)]
+        colors: [PassTarget { resolve: hdr, ..cleared(color) }]
+        depth: .Some(cleared(depth))
+        draws: [PassDraw { pipeline: lit, depth: .Nearer, index: rows, count: 36, instances: 4 }]
+    })
+    list.passes.push(FramePass {
+        name: "bright", kind: .Draw, uses: [reads(hdr, 0, STAGE_FRAGMENT)], colors: [cleared(small)]
+        draws: [PassDraw { pipeline: over, count: 3 }]
+    })
+    list.passes.push(FramePass {
+        name: "finish", kind: .Draw, uses: [reads(hdr, 0, STAGE_FRAGMENT), reads(small, 1, STAGE_FRAGMENT)], colors: [cleared(last)]
+        draws: [PassDraw { pipeline: finish, count: 3 }]
+    })
+    list.passes.push(FramePass { name: "read back", kind: .Copy, copies: [.ToBuffer { from: last, layer: 0, to: answer, to_byte: 0 }] })
+    Usual { list: move list, rows, visible, counts, shadow, color, hdr, small, last, answer }
+}
+
+priv fn refusal(list: FrameList) -> str {
+    try {
+        let _ = plan_frame_list(list)?
+        ""
+    } catch { FrameError { pass_name, message } => "$pass_name: $message" }
+}
+
+test "a usual frame passes, and its waits name the real stages" {
+    let f = usual_frame()
+    let plan = plan_frame_list(f.list)?
+    // Uploads, cull, two shadow maps, scene, bright, finish, read back.
+    assert plan.waits.len() == 8
+    assert plan.waits[0] == PassWait { after: EVERY_STAGE, before: EVERY_STAGE, new_owner: true }
+    assert plan.waits[1] == PassWait { after: STAGE_COPY, before: STAGE_COMPUTE }
+    // The first shadow map waits for the uploads and for the counts; the second has nothing new to wait for.
+    assert plan.waits[2] == PassWait { after: STAGE_COPY | STAGE_COMPUTE, before: STAGE_VERTEX }
+    assert plan.waits[3] == PassWait {}
+    assert plan.waits[4] == PassWait { after: STAGE_FRAGMENT, before: STAGE_FRAGMENT }
+    assert plan.waits[5] == PassWait { after: STAGE_FRAGMENT, before: STAGE_FRAGMENT }
+    assert plan.waits[7] == PassWait { after: STAGE_FRAGMENT, before: STAGE_COPY }
+}
+
+test "a target that nobody reads needs no memory, and textures take turns" {
+    let f = usual_frame()
+    let plan = plan_frame_list(f.list)?
+    assert plan.tile_only[f.color]
+    assert plan.blocks[f.color] == NO_RESOURCE
+    assert plan.ends[3] == [TargetEnd.Resolve, TargetEnd.Forget]
+    assert plan.ends[1] == [TargetEnd.Store]
+    // The shadow maps are done when the last picture begins, but the scene reads them while it draws.
+    assert !plan.tile_only[f.shadow]
+    assert plan.blocks[f.shadow] != plan.blocks[f.hdr]
+    assert plan.blocks[f.last] == plan.blocks[f.shadow]
+    assert plan.waits[6].new_owner && !plan.waits[5].new_owner
+    assert plan.shared_bytes < plan.texture_bytes
+}
+
+test "constants lie where they were staged, and other buffers behind them" {
+    let f = usual_frame()
+    let plan = plan_frame_list(f.list)?
+    let taken: Vec<(u64, u64)> = []
+    for i in 0..f.list.resources.len() {
+        let r: view FrameResource = f.list.resources[i]
+        if r.id != 0 { continue }
+        if r.shape is .Buffer(bytes) {
+            assert plan.buffer_from[i] % FRAME_USE_ALIGN == 0
+            assert plan.buffer_from[i] + bytes <= plan.buffer_bytes
+            for t in taken { assert plan.buffer_from[i] >= t.0 + t.1 || plan.buffer_from[i] + bytes <= t.0 }
+            taken.push((plan.buffer_from[i], bytes))
+        }
+    }
+    assert taken.len() == 4
+}
+
+test "a frame that reads what nobody wrote is refused" {
+    let f = usual_frame()
+    let list = f.list.clone()
+    list.passes.remove(0)?
+    assert refusal(list).starts_with("shadow 0: It reads \"visible\", which nobody has written.")
+
+    list = f.list.clone()
+    list.passes.remove(2)?
+    assert refusal(list).starts_with("scene: It reads layer 1 of \"shadow\", which nobody has written.")
+
+    list = f.list.clone()
+    list.passes[3].colors[0].start = .Keep
+    assert refusal(list).starts_with("scene: It reads \"color\"")
+
+    list = f.list.clone()
+    list.passes.truncate(6)
+    assert refusal(list).contains("The processor wants to read \"answer\", but no pass writes it")
+
+    // Content of an earlier frame counts.
+    list = f.list.clone()
+    list.uploads.clear()
+    let empty_staging: Vec<u32> = []
+    list.staging = move empty_staging
+    list.resources[f.rows].filled = true
+    assert refusal(list).contains("\"camera\"")
+}
+
+test "a pass can't read and write the same thing" {
+    let f = usual_frame()
+    let list = f.list.clone()
+    list.passes[4].colors[0].resource = f.hdr
+    assert refusal(list).starts_with("bright: It reads and writes \"hdr\"")
+
+    list = f.list.clone()
+    list.passes[0].uses[2].resource = f.visible
+    assert refusal(list).starts_with("cull: It reads and writes \"visible\", or writes it twice")
+
+    list = f.list.clone()
+    list.passes[6].copies.push(list.passes[6].copies[0])
+    assert refusal(list).starts_with("read back: It reads and writes \"answer\"")
+}
+
+test "indices, ranges and formats are checked, and the refusal names the pass" {
+    let f = usual_frame()
+    let list = f.list.clone()
+    list.passes[3].draws[0].first_index = 1000
+    assert refusal(list) == "scene: A draw reads 36 indices from index 1000, but \"rows\" has only 1024. Correct the range."
+
+    list = f.list.clone()
+    list.passes[1].draws[0].indirect_from = 24
+    assert refusal(list).starts_with("shadow 0: Its indirect draw takes 20 bytes from byte 24 of \"counts\", which has only 40.")
+
+    list = f.list.clone()
+    list.passes[2].draws[0].pipeline = 9
+    assert refusal(list).starts_with("shadow 1: It names the pipeline 9")
+
+    list = f.list.clone()
+    list.passes[0].uses[0].resource = 99
+    assert refusal(list).starts_with("cull: Its use names the resource 99")
+
+    list = f.list.clone()
+    list.passes[4].colors[0].layer = 1
+    assert refusal(list).starts_with("bright: Its target is layer 1 of \"small\", which has 1.")
+
+    list = f.list.clone()
+    list.passes[5].draws[0].pipeline = list.passes[4].draws[0].pipeline
+    assert refusal(list).starts_with("finish: The pipeline \"over\" draws into 1 color targets")
+
+    list = f.list.clone()
+    let _ = list.passes[3].uses.remove(2)?
+    assert refusal(list).starts_with("scene: The pipeline \"lit\" needs a texture in slot 0")
+
+    list = f.list.clone()
+    list.resources[f.counts].shape = .Buffer(36)
+    assert refusal(list).starts_with("cull: The pipeline \"cull\" needs 40 bytes in slot 2, but \"counts\" has 36")
+
+    list = f.list.clone()
+    list.passes[3].draws[0].count = 35
+    assert refusal(list).starts_with("scene: A draw has 35 vertices")
+
+    list = f.list.clone()
+    list.passes[0].uses[0].from = 100
+    assert refusal(list).starts_with("cull: It binds \"rows\" from byte 100.")
+
+    list = f.list.clone()
+    list.uploads.push(FrameUpload { resource: f.rows, to_byte: 4092, first_word: 0, words: 1 })
+    assert refusal(list).contains("Two uploads go to the same place of \"rows\"")
+
+    list = f.list.clone()
+    list.uploads[0].to_byte = 4
+    assert refusal(list).contains("upload takes 4096 bytes from byte 4 of \"rows\", which has only 4096")
+}
+
+test "limits are checked before anything is calculated with a size" {
+    let f = usual_frame()
+    let list = f.list.clone()
+    while list.passes.len() <= MAX_FRAME_PASSES { list.passes.push(f.list.passes[4].clone()) }
+    assert refusal(list).contains("The frame has 257 passes; at most 256 fit.")
+
+    list = f.list.clone()
+    list.resources[f.hdr].shape = .Texture(TextureShape { width: 0xFFFF_FFFF, ..PICTURE })
+    assert refusal(list).contains("each side needs 1 to 8192")
+
+    list = f.list.clone()
+    list.resources[f.hdr].shape = .Texture(TextureShape { mips: 11, ..PICTURE })
+    assert refusal(list).contains("can have 1 to 10")
+
+    list = f.list.clone()
+    list.resources[f.visible].shape = .Buffer(0xFFFF_FFFF_FFFF_FFFC)
+    assert refusal(list).contains("The buffer \"visible\" has")
+
+    list = f.list.clone()
+    list.passes[0].dispatches[0].groups = GroupSize { x: 0xFFFF_FFFF, y: 0xFFFF_FFFF, z: 0xFFFF_FFFF }
+    assert refusal(list).starts_with("cull: A dispatch of \"cull\" has 4294967295 x 4294967295 x 4294967295 groups")
+
+    list = f.list.clone()
+    list.passes[0].dispatches[0].groups = GroupSize { x: 0 }
+    assert refusal(list).starts_with("cull: A dispatch")
+
+    list = f.list.clone()
+    for i in 0..MAX_PASS_WORK { list.passes[4].draws.push(PassDraw { pipeline: 3, count: 3 }) }
+    assert refusal(list).starts_with("bright: It has 16385 draws")
+}
+
+test "the recorder keeps what stays, and a refused frame changes nothing" {
+    let recorder = FrameRecorder.new()
+    let list = FrameList.new()
+    let a = list.add(FrameResource { name: "a", shape: .Buffer(32), id: 1 })
+    let b = list.add(FrameResource { name: "b", shape: .Buffer(16), id: 2 })
+    let words: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8]
+    list.upload(a, 0, words)
+    list.passes.push(FramePass { name: "copy", kind: .Copy, copies: [.Bytes { from: a, from_byte: 8, to: b, to_byte: 0, bytes: 16 }] })
+    let record = recorder.run(list)?
+    assert record.steps.len() == 2
+    assert record.steps[1].wait == PassWait { after: STAGE_COPY, before: STAGE_COPY }
+    assert record.kept_upload_bytes == 32
+    assert recorder.words(2) == [3u32, 4, 5, 6]
+
+    // Only a part changes.
+    let next = FrameList.new()
+    let again = next.add(FrameResource { name: "a", shape: .Buffer(32), id: 1, filled: true })
+    let one: Vec<u32> = [70]
+    next.upload(again, 24, one)
+    assert recorder.run(next)?.kept_upload_bytes == 4
+    assert recorder.words(1) == [1u32, 2, 3, 4, 5, 6, 70, 8]
+
+    // A wrong size, an unknown number and a second farewell are refused.
+    let wrong = next.clone()
+    wrong.resources[0].shape = .Buffer(64)
+    assert (try recorder.run(wrong)).ok() is .None
+    wrong = next.clone()
+    wrong.resources[0].id = 5
+    assert (try recorder.run(wrong)).ok() is .None
+    wrong = next.clone()
+    wrong.given_up = [1, 9]
+    wrong.staging[0] = 71
+    assert (try recorder.run(wrong)).ok() is .None
+    assert recorder.words(1) == [1u32, 2, 3, 4, 5, 6, 70, 8]
+    assert recorder.kept_count() == 2
+
+    let farewell = FrameList.new()
+    farewell.given_up = [1]
+    let _ = recorder.run(farewell)?
+    assert recorder.kept_count() == 1
+}
+
+test "in random frames, waits put every pair of uses in order" {
+    // A small generator with a fixed start, so that a failure can be repeated.
+    let state: u64 = 77
+    let planned: u64 = 0
+    for _ in 0..300u64 {
+        let list = FrameList.new()
+        let kernel_slots: Vec<PipelineSlot> = [
+            PipelineSlot { slot: 0, stages: STAGE_COMPUTE }
+            PipelineSlot { slot: 1, stages: STAGE_COMPUTE, access: .Write }
+        ]
+        let kernel = list.pipeline(FramePipeline { name: "k", id: 1, kind: .Compute, main: "k", slots: move kernel_slots })
+        let over = list.pipeline(FramePipeline {
+            name: "o", id: 2, kind: .Draw, main: "v", fragment: "f", colors: [.Rgba16Float]
+            slots: [PipelineSlot { slot: 0, texture: true, stages: STAGE_FRAGMENT }]
+        })
+        for i in 0..5u64 {
+            let buffer = list.add(FrameResource { name: "b$i", shape: .Buffer(1024), id: i + 1, filled: true })
+            assert buffer == i
+        }
+        for i in 0..6u64 { let _ = list.texture("t$i", TextureShape { width: 64 + i.to_u32(), height: 64, ..PICTURE }) }
+        list.passes.push(FramePass { name: "first", kind: .Draw, colors: [cleared(5)] })
+        let filled: Vec<u64> = [5]
+        for p in 0..12u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let x = state >> 33
+            let from = x % 5
+            let to = (from + 1 + x / 5 % 4) % 5
+            if x / 20 % 3 == 0 {
+                list.passes.push(FramePass {
+                    name: "p$p", kind: .Compute, uses: [reads(from, 0, STAGE_COMPUTE), writes(to, 1)]
+                    dispatches: [PassDispatch { pipeline: kernel, groups: GroupSize {} }]
+                })
+            } else if x / 20 % 3 == 1 {
+                list.passes.push(FramePass { name: "p$p", kind: .Copy, copies: [.Bytes { from, from_byte: 0, to, to_byte: 512, bytes: 64 }] })
+            } else {
+                let source = filled[x / 60 % filled.len()]
+                let target = 5 + (source - 5 + 1 + x / 400 % 5) % 6
+                list.passes.push(FramePass {
+                    name: "p$p", kind: .Draw, uses: [reads(source, 0, STAGE_FRAGMENT), reads(from, 1, STAGE_VERTEX | STAGE_FRAGMENT)]
+                    colors: [cleared(target)], draws: [PassDraw { pipeline: over, count: 3 }]
+                })
+                if !filled.contains(target) { filled.push(target) }
+            }
+        }
+        let recorder = FrameRecorder.new()
+        let first = FrameList.new()
+        for i in 0..5u64 {
+            let place = first.add(FrameResource { name: "b$i", shape: .Buffer(1024), id: i + 1 })
+            let zeros: Vec<u32> = Vec.filled(256, 0)
+            first.upload(place, 0, zeros)
+        }
+        let _ = recorder.run(first)?
+        assert refusal(list) == ""
+        let record = recorder.run(list)?
+        for w in record.plan.waits { if w.after != 0 { planned += 1 } }
+        assert record.plan.block_count <= 6
+    }
+    // Enough of the frames had something to wait for, and not every pass had to.
+    assert planned > 300 * 3 && planned < 300 * 13
+}
+
+test "the recorder notices when any single wait is missing" {
+    let f = usual_frame()
+    let whole = plan_frame_list(f.list)?
+    assert unordered_touch(f.list, whole)? is .None
+    let noticed: u64 = 0
+    for p in 1..whole.waits.len() {
+        if whole.waits[p].after == 0 { continue }
+        let plan = whole.clone()
+        plan.waits[p] = PassWait {}
+        assert unordered_touch(f.list, plan)? is .Some(_)
+        noticed += 1
+    }
+    assert noticed == 6
+}

@@ -1,0 +1,165 @@
+namespace cabal_render
+
+// A driver without a graphics processor. It checks a frame like every driver, keeps the buffers that
+// stay as real words, does the uploads and the copies between buffers, and writes down what a real
+// driver would do. It calculates no picture: what shaders would write stays as it was.
+
+/// One step as a driver would run it.
+@derive(Eq, Show)
+pub struct RecordedStep {
+    pub name: str
+    pub wait: PassWait
+    /// Draws, dispatches, copies or uploads.
+    pub work: u64
+}
+
+@derive(Eq, Show)
+pub struct FrameRecord {
+    pub steps: Vec<RecordedStep>
+    pub plan: FramePlan
+    /// Bytes sent to resources that stay.
+    pub kept_upload_bytes: u64
+}
+
+priv struct KeptResource {
+    shape: ResourceShape
+    words: Vec<u32>
+}
+
+pub struct FrameRecorder {
+    priv kept: Map<u64, KeptResource>
+}
+
+pub fn FrameRecorder.new() -> FrameRecorder { FrameRecorder { kept: Map.new() } }
+
+/// The words of a buffer that stays, or nothing when the recorder doesn't have it.
+pub fn FrameRecorder.words(r: FrameRecorder, id: u64) -> Vec<u32> {
+    if r.kept.get_view(id) is .Some(k) { k.words.clone() } else { [] }
+}
+
+/// How many buffers and textures stay at the moment.
+pub fn FrameRecorder.kept_count(r: FrameRecorder) -> u64 { r.kept.len() }
+
+/// Runs a frame, or refuses it and changes nothing.
+pub fn FrameRecorder.run(mut r: FrameRecorder, list: FrameList) -> FrameRecord fails { FrameError } {
+    let plan = plan_frame_list(list)?
+    for x in list.resources {
+        if x.id == 0 { continue }
+        if r.kept.get_view(x.id) is .Some(k) {
+            if !(k.shape == x.shape) {
+                fail refuse("", "\"${x.name}\" has another size or format than when it was made. Give up its number and use a new one.")
+            }
+        } else if x.filled {
+            fail refuse("", "\"${x.name}\" is said to have content from before, but the driver doesn't know its number ${x.id}. Upload it, with `filled: false`.")
+        }
+    }
+    for id in list.given_up {
+        if !r.kept.contains(id) {
+            fail refuse("", "The frame gives up the resource $id, which the driver doesn't have. Give up each number once.")
+        }
+    }
+    if unordered_touch(list, plan)? is .Some(what) { fail move what }
+
+    for x in list.resources {
+        if x.id == 0 || r.kept.contains(x.id) { continue }
+        let words: Vec<u32> = match x.shape { .Buffer(bytes) => Vec.filled(bytes / 4, 0), .Texture(_) => [] }
+        r.kept.insert(x.id, KeptResource { shape: x.shape, words: move words })
+    }
+    let steps: Vec<RecordedStep> = []
+    if list.copies_uploads() {
+        steps.push(RecordedStep { name: "uploads", wait: plan.waits[0], work: list.uploads.len() })
+    }
+    for u in list.uploads {
+        let x: view FrameResource = list.resources[u.resource]
+        if x.id == 0 || x.shape is .Texture(_) { continue }
+        let k = r.kept.remove(x.id) ?? KeptResource { shape: x.shape, words: [] }
+        for i in 0..u.words { k.words[u.to_byte / 4 + i] = list.staging[u.first_word + i] }
+        r.kept.insert(x.id, move k)
+    }
+    for p in 0..list.passes.len() {
+        let pass: view FramePass = list.passes[p]
+        steps.push(RecordedStep {
+            name: pass.name.clone()
+            wait: plan.waits[p + 1]
+            work: pass.draws.len() + pass.dispatches.len() + pass.copies.len()
+        })
+        for c in pass.copies {
+            if c is .Bytes { from, from_byte, to, to_byte, bytes } {
+                let source = list.resources[from].id
+                let target = list.resources[to].id
+                if source == 0 || target == 0 { continue }
+                let part: Vec<u32> = r.words(source).slice(from_byte / 4, (from_byte + bytes) / 4)
+                let k = r.kept.remove(target) ?? KeptResource { shape: list.resources[to].shape, words: [] }
+                for i in 0..part.len() { k.words[to_byte / 4 + i] = part[i] }
+                r.kept.insert(target, move k)
+            }
+        }
+    }
+    for id in list.given_up { let _ = r.kept.remove(id) }
+    FrameRecord { steps: move steps, plan: move plan, kept_upload_bytes: list.kept_upload_bytes() }
+}
+
+/// Looks at every pair of touches in the plain way and finds one that no wait puts in order. It is
+/// slower than the planner and shares no thought with it, so that each checks the other.
+priv fn unordered_touch(list: FrameList, plan: FramePlan) -> Option<FrameError> fails { FrameError } {
+    let touches: Vec<Vec<Touch>> = [upload_touches(list)]
+    for pass in list.passes { touches.push(check_pass(list, pass)?) }
+    let before = work_before(touches, plan)
+    for later in 1..touches.len() {
+        for earlier in 0..later {
+            let new_owner = false
+            for k in earlier + 1..later + 1 { if plan.waits[k].new_owner { new_owner = true } }
+            for a in touches[earlier] {
+                for b in touches[later] {
+                    let same = a.resource == b.resource
+                    let block = plan.blocks[a.resource]
+                    let shares = !same && block != NO_RESOURCE && block == plan.blocks[b.resource]
+                    if !same && !shares { continue }
+                    if same && !a.write && !b.write { continue }
+                    if same && a.layer != ALL_LAYERS && b.layer != ALL_LAYERS && a.layer != b.layer { continue }
+                    let ordered = same || new_owner
+                    for s in 0..4 {
+                        for t in 0..4 {
+                            if a.stages & (1u32 << s.to_u32()) == 0 || b.stages & (1u32 << t.to_u32()) == 0 { continue }
+                            if !before[later * 4 + t][earlier * 4 + s] { ordered = false }
+                        }
+                    }
+                    if !ordered {
+                        return .Some(refuse(list.passes[later - 1].name, "Nothing puts its use of \"${list.resources[b.resource].name}\" after the one before. That is a fault of the planner, not of the list: report it."))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// For each step and stage, which work has certainly ended when it begins. Work counts as 4 * step +
+/// stage. One wait orders two pieces of work directly; several do it in a chain only when there is
+/// work at each link, because a wait orders work and not other waits.
+priv fn work_before(touches: Vec<Vec<Touch>>, plan: FramePlan) -> Vec<Vec<bool>> {
+    let count = touches.len() * 4
+    let busy: Vec<bool> = Vec.filled(count, false)
+    for p in 0..touches.len() {
+        for t in touches[p] {
+            for s in 0..4 { if t.stages & (1u32 << s.to_u32()) != 0 { busy[p * 4 + s] = true } }
+        }
+    }
+    let out: Vec<Vec<bool>> = []
+    for later in 0..count {
+        let row: Vec<bool> = Vec.filled(count, false)
+        for earlier in 0..later / 4 * 4 {
+            if !busy[earlier] || !busy[later] { continue }
+            let direct = false
+            for k in earlier / 4 + 1..later / 4 + 1 {
+                let w = plan.waits[k]
+                if w.after & (1u32 << (earlier % 4).to_u32()) != 0 && w.before & (1u32 << (later % 4).to_u32()) != 0 { direct = true }
+            }
+            if !direct { continue }
+            row[earlier] = true
+            for i in 0..earlier { if out[earlier][i] { row[i] = true } }
+        }
+        out.push(move row)
+    }
+    out
+}

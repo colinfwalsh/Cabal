@@ -1,0 +1,855 @@
+namespace cabal_render
+
+// Checks a frame list and works out what a driver needs besides: which pass waits for which stages, what
+// must be stored, and which textures can share memory. A list that passes this has no read of something
+// that nobody wrote, no index out of range and no pass that reads and writes the same thing.
+
+/// Why a frame list was refused.
+@derive(Eq, Show)
+pub struct FrameError {
+    /// Name of the pass, or empty when the fault is not in a pass.
+    pub pass_name: str
+    pub message: str
+}
+
+/// What a pass waits for: all work before it in the stages `after` ends before its own work, and that of
+/// every later pass, begins in the stages `before`. Both are 0 when it waits for nothing.
+@derive(Copy, Eq, Show)
+pub struct PassWait {
+    pub after: u32 = 0
+    pub before: u32 = 0
+    /// Whether memory changes from one texture to another here.
+    pub new_owner: bool = false
+}
+
+/// What becomes of a target when its pass has ended.
+@derive(Copy, Eq, Show)
+pub enum TargetEnd {
+    Store
+    /// Only the mean of its samples is kept.
+    Resolve
+    Forget
+}
+
+@derive(Eq, Show)
+pub struct FramePlan {
+    /// One for the uploads, then one for each pass.
+    pub waits: Vec<PassWait>
+    /// For each pass, the ends of its color targets and then of its depth target.
+    pub ends: Vec<Vec<TargetEnd>>
+    /// For each resource: the block of memory it lies in, or `NO_RESOURCE` when it isn't a texture of
+    /// this frame or needs no memory.
+    pub blocks: Vec<u64>
+    pub block_count: u64
+    /// Textures that never leave the memory of the tiles.
+    pub tile_only: Vec<bool>
+    /// For each buffer that lives for this frame: its first byte in the frame's memory for buffers. The
+    /// staging words come first.
+    pub buffer_from: Vec<u64>
+    pub buffer_bytes: u64
+    /// Bytes of all textures of this frame, and of the memory they share.
+    pub texture_bytes: u64
+    pub shared_bytes: u64
+}
+
+/// One thing that a pass does to a resource. `layer` is `ALL_LAYERS` for a whole texture or a buffer.
+priv struct Touch {
+    resource: u64
+    layer: u32
+    write: bool
+    stages: u32
+}
+
+priv const ALL_LAYERS: u32 = 0xFFFF_FFFF
+priv const EVERY_STAGE: u32 = 15
+
+priv fn refuse(pass_name: str, move message: str) -> FrameError {
+    FrameError { pass_name: pass_name.clone(), message: move message }
+}
+
+/// Checks a whole frame, and plans it if nothing is wrong.
+pub fn plan_frame_list(list: FrameList) -> FramePlan fails { FrameError } {
+    check_sizes(list)?
+    check_resources(list)?
+    check_pipelines(list)?
+    check_uploads(list)?
+    let touches: Vec<Vec<Touch>> = [upload_touches(list)]
+    for pass in list.passes { touches.push(check_pass(list, pass)?) }
+    check_written(list, touches)?
+    lay_out(list, touches)?
+}
+
+priv fn check_sizes(list: FrameList) fails { FrameError } {
+    let counts: Vec<(str, u64, u64)> = [
+        ("passes", list.passes.len(), MAX_FRAME_PASSES)
+        ("resources", list.resources.len(), MAX_FRAME_RESOURCES)
+        ("pipelines", list.pipelines.len(), MAX_FRAME_PIPELINES)
+        ("uploads", list.uploads.len(), MAX_FRAME_UPLOADS)
+        ("bytes to upload", list.staging.len() * 4, MAX_FRAME_UPLOAD_BYTES)
+    ]
+    for c in counts {
+        if c.1 > c.2 {
+            fail refuse("", "The frame has ${c.1} ${c.0}; at most ${c.2} fit. Divide the work over several frames.")
+        }
+    }
+}
+
+priv fn check_resources(list: FrameList) fails { FrameError } {
+    let ids: Set<u64> = Set.new()
+    let buffers: u64 = 0
+    let textures: u64 = 0
+    for r in list.resources {
+        let name: view str = r.name
+        if name.len() == 0 {
+            fail refuse("", "A resource has no name. Name it, so that errors can speak of it.")
+        }
+        if r.id != 0 && !ids.insert(r.id) {
+            fail refuse("", "\"$name\" has the number ${r.id}, which another resource of the frame has too. Add each lasting resource once.")
+        }
+        if r.id == 0 && r.filled {
+            fail refuse("", "\"$name\" lives for this frame only, so it can't have content from before. Give it a number or leave `filled` out.")
+        }
+        match r.shape {
+            .Buffer(bytes) => {
+                if bytes == 0 || bytes % 4 != 0 || bytes > MAX_FRAME_BUFFER_BYTES {
+                    fail refuse("", "The buffer \"$name\" has $bytes bytes; it needs a multiple of 4 from 4 to $MAX_FRAME_BUFFER_BYTES.")
+                }
+                if r.id == 0 { buffers += bytes }
+                if r.read_back && r.id != 0 {
+                    fail refuse("", "\"$name\" stays on the GPU and can't be read back itself. Copy it to a buffer of this frame with `read_back`.")
+                }
+            }
+            .Texture(shape) => {
+                check_texture(name, shape)?
+                if r.id == 0 { textures += shape.bytes() }
+                if r.read_back {
+                    fail refuse("", "The texture \"$name\" can't be read back itself. Copy it to a buffer with `read_back`.")
+                }
+            }
+        }
+        if buffers > MAX_FRAME_TEMPORARY_BYTES || textures > MAX_FRAME_TEMPORARY_BYTES {
+            fail refuse("", "With \"$name\", the resources of this frame need more than $MAX_FRAME_TEMPORARY_BYTES bytes. Make the picture smaller.")
+        }
+    }
+    for id in list.given_up {
+        if id == 0 {
+            fail refuse("", "The frame gives up the resource 0, which stands for none. Give up only numbers of lasting resources.")
+        }
+    }
+}
+
+priv fn check_texture(name: str, t: TextureShape) fails { FrameError } {
+    let side = MAX_FRAME_TEXTURE_SIDE
+    if t.width == 0 || t.height == 0 || t.width > side || t.height > side {
+        fail refuse("", "The texture \"$name\" has ${t.width} x ${t.height} texels; each side needs 1 to $side.")
+    }
+    if t.layers == 0 || t.layers > MAX_FRAME_TEXTURE_LAYERS {
+        fail refuse("", "The texture \"$name\" has ${t.layers} layers; it needs 1 to $MAX_FRAME_TEXTURE_LAYERS.")
+    }
+    let most: u32 = 1
+    let longest = std.num.max(t.width, t.height)
+    while longest > 1 {
+        longest = longest / 2
+        most += 1
+    }
+    if t.mips == 0 || t.mips > most {
+        fail refuse("", "The texture \"$name\" has ${t.mips} sizes; one of ${t.width} x ${t.height} can have 1 to $most.")
+    }
+    if !(t.samples == 1 || t.samples == 2 || t.samples == 4 || t.samples == 8) {
+        fail refuse("", "The texture \"$name\" has ${t.samples} samples per pixel; it needs 1, 2, 4 or 8.")
+    }
+    if t.samples > 1 && (t.layers > 1 || t.mips > 1) {
+        fail refuse("", "The texture \"$name\" has several samples per pixel and also layers or smaller sizes. Use one layer and one size.")
+    }
+}
+
+priv fn check_pipelines(list: FrameList) fails { FrameError } {
+    let ids: Set<u64> = Set.new()
+    for p in list.pipelines {
+        let name: view str = p.name
+        if p.id == 0 || !ids.insert(p.id) {
+            fail refuse("", "The pipeline \"$name\" has the number ${p.id}; each needs one of its own, from 1.")
+        }
+        if p.main.len() == 0 {
+            fail refuse("", "The pipeline \"$name\" names no shader function in `main`.")
+        }
+        if p.kind is .Copy {
+            fail refuse("", "The pipeline \"$name\" is for copies, which need none. Make it .Draw or .Compute.")
+        }
+        if p.kind is .Compute && (p.colors.len() > 0 || p.depth || p.fragment.len() > 0) {
+            fail refuse("", "The kernel \"$name\" has targets or a fragment function. Only pipelines that draw have them.")
+        }
+        if p.colors.len() > MAX_PASS_COLORS {
+            fail refuse("", "The pipeline \"$name\" has ${p.colors.len()} color targets; at most $MAX_PASS_COLORS fit.")
+        }
+        let threads = p.group.x.to_u64() * p.group.y.to_u64()
+        if threads == 0 || p.group.z == 0 || threads > MAX_GROUP_THREADS || threads * p.group.z.to_u64() > MAX_GROUP_THREADS {
+            fail refuse("", "The kernel \"$name\" has groups of ${p.group.x} x ${p.group.y} x ${p.group.z} threads; a group needs 1 to $MAX_GROUP_THREADS.")
+        }
+        let taken: [u32; 2] = [0; 2]
+        for s in p.slots {
+            if s.slot >= FRAME_SLOTS {
+                fail refuse("", "The pipeline \"$name\" expects something in slot ${s.slot}; slots go from 0 to ${FRAME_SLOTS - 1}.")
+            }
+            let k: u64 = if s.texture { 1 } else { 0 }
+            let bit = 1u32 << s.slot
+            if taken[k] & bit != 0 {
+                fail refuse("", "The pipeline \"$name\" expects two things in slot ${s.slot}. Give each its own slot.")
+            }
+            taken[k] = taken[k] | bit
+            check_stages("", name, p.kind, s.stages)?
+            if s.texture && s.access is .Write {
+                fail refuse("", "The pipeline \"$name\" writes the texture in slot ${s.slot}. Shaders write buffers; draw into textures or copy to them.")
+            }
+        }
+    }
+}
+
+priv fn check_stages(pass_name: str, what: str, kind: PassKind, stages: u32) fails { FrameError } {
+    let allowed = match kind {
+        .Draw => STAGE_VERTEX | STAGE_FRAGMENT,
+        .Compute => STAGE_COMPUTE,
+        .Copy => 0,
+    }
+    if stages == 0 || stages & ~allowed != 0 {
+        fail refuse(pass_name, "\"$what\" is used in the stages $stages, which such a pass doesn't have. Draws have STAGE_VERTEX and STAGE_FRAGMENT, kernels STAGE_COMPUTE.")
+    }
+}
+
+priv fn resource_of(list: FrameList, pass_name: str, what: str, place: u64) fails { FrameError } {
+    if place >= list.resources.len() {
+        fail refuse(pass_name, "Its $what names the resource $place, but the frame has ${list.resources.len()}. Add the resource first and use the place that `add` gives.")
+    }
+}
+
+/// The size of a buffer, or a refusal when the resource isn't one.
+priv fn buffer_size(list: FrameList, pass_name: str, what: str, place: u64) -> u64 fails { FrameError } {
+    resource_of(list, pass_name, what, place)?
+    match list.resources[place].shape {
+        .Buffer(bytes) => bytes,
+        .Texture(_) => {
+            fail refuse(pass_name, "Its $what is the texture \"${list.resources[place].name}\", but only a buffer works there.")
+        }
+    }
+}
+
+priv fn texture_shape(list: FrameList, pass_name: str, what: str, place: u64) -> TextureShape fails { FrameError } {
+    resource_of(list, pass_name, what, place)?
+    match list.resources[place].shape {
+        .Texture(shape) => shape,
+        .Buffer(_) => {
+            fail refuse(pass_name, "Its $what is the buffer \"${list.resources[place].name}\", but only a texture works there.")
+        }
+    }
+}
+
+/// Fails unless `bytes` from `from` on are whole words inside a buffer.
+priv fn check_range(list: FrameList, pass_name: str, what: str, place: u64, from: u64, bytes: u64) fails { FrameError } {
+    let size = buffer_size(list, pass_name, what, place)?
+    let name: view str = list.resources[place].name
+    if from % 4 != 0 || bytes % 4 != 0 || bytes == 0 {
+        fail refuse(pass_name, "Its $what takes $bytes bytes from byte $from of \"$name\". Use whole words: multiples of 4, and at least one.")
+    }
+    if from > size || bytes > size - from {
+        fail refuse(pass_name, "Its $what takes $bytes bytes from byte $from of \"$name\", which has only $size. Make the buffer larger or the range smaller.")
+    }
+}
+
+priv fn check_layer(pass_name: str, what: str, name: str, shape: TextureShape, layer: u32) fails { FrameError } {
+    if layer >= shape.layers {
+        fail refuse(pass_name, "Its $what is layer $layer of \"$name\", which has ${shape.layers}. Layers count from 0.")
+    }
+}
+
+priv fn check_uploads(list: FrameList) fails { FrameError } {
+    // Resource, first byte or layer, and how many.
+    let order: Vec<(u64, u64, u64)> = Vec.with_capacity(list.uploads.len())
+    for u in list.uploads {
+        resource_of(list, "", "upload", u.resource)?
+        let r: view FrameResource = list.resources[u.resource]
+        let words = list.staging.len()
+        if u.words == 0 || u.first_word > words || u.words > words - u.first_word {
+            fail refuse("", "The upload to \"${r.name}\" takes ${u.words} words from word ${u.first_word}, but `staging` has $words. Use `FrameList.upload`.")
+        }
+        let bytes = u.words * 4
+        match r.shape {
+            .Buffer(size) => {
+                check_range(list, "", "upload", u.resource, u.to_byte, bytes)?
+                if r.id == 0 && (bytes != size || u.first_word % (FRAME_USE_ALIGN / 4) != 0) {
+                    fail refuse("", "\"${r.name}\" lives for this frame and gets $bytes of its $size bytes. Upload all of it at once, with `FrameList.constants`.")
+                }
+                order.push((u.resource, u.to_byte, bytes))
+            }
+            .Texture(shape) => {
+                check_layer("", "upload", r.name, shape, u.layer)?
+                if shape.format is .Depth32 || shape.samples > 1 || r.id == 0 {
+                    fail refuse("", "\"${r.name}\" can't be uploaded. Only textures that stay, with one sample per pixel and no depth, can.")
+                }
+                if u.to_byte != 0 || bytes != shape.layer_bytes() {
+                    fail refuse("", "The upload to \"${r.name}\" has $bytes bytes from byte ${u.to_byte}. A texture gets one whole layer, ${shape.layer_bytes()} bytes from byte 0.")
+                }
+                order.push((u.resource, u.layer.to_u64(), 1))
+            }
+        }
+    }
+    order.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for i in 1..std.num.max(order.len(), 1) {
+        let a = order[i - 1]
+        let b = order[i]
+        if a.0 == b.0 && b.1 < a.1 + a.2 {
+            fail refuse("", "Two uploads go to the same place of \"${list.resources[a.0].name}\", and the order between uploads isn't fixed. Send each place once.")
+        }
+    }
+}
+
+/// What the uploads write. The content of a buffer of this frame is in place before the GPU begins, so
+/// it takes no stage.
+priv fn upload_touches(list: FrameList) -> Vec<Touch> {
+    let out: Vec<Touch> = []
+    for u in list.uploads {
+        let r: view FrameResource = list.resources[u.resource]
+        let layer = match r.shape { .Buffer(_) => ALL_LAYERS, .Texture(_) => u.layer }
+        let n = out.len()
+        if n > 0 && out[n - 1].resource == u.resource && out[n - 1].layer == layer { continue }
+        out.push(Touch { resource: u.resource, layer, write: true, stages: if r.id == 0 { 0 } else { STAGE_COPY } })
+    }
+    out
+}
+
+/// Whether the uploads need a step of their own on the GPU.
+pub fn FrameList.copies_uploads(list: FrameList) -> bool {
+    for u in list.uploads {
+        if list.resources[u.resource].id != 0 { return true }
+    }
+    false
+}
+
+priv fn check_pass(list: FrameList, pass: FramePass) -> Vec<Touch> fails { FrameError } {
+    let name = pass.name.clone()
+    if name.len() == 0 {
+        fail refuse("", "A pass has no name. Name it, so that errors and times can speak of it.")
+    }
+    let touches: Vec<Touch> = []
+    let other = match pass.kind {
+        .Draw => pass.dispatches.len() + pass.copies.len(),
+        .Compute => pass.draws.len() + pass.copies.len() + pass.colors.len() + (if pass.depth is .Some(_) { 1u64 } else { 0u64 }),
+        .Copy => pass.draws.len() + pass.dispatches.len() + pass.uses.len() + pass.colors.len() + (if pass.depth is .Some(_) { 1u64 } else { 0u64 }),
+    }
+    if other > 0 {
+        fail refuse(name, "It is a pass of the kind ${pass.kind} but also has work or targets of another kind. Put them into a pass of their own.")
+    }
+    let work = pass.draws.len() + pass.dispatches.len() + pass.copies.len()
+    if work > MAX_PASS_WORK {
+        fail refuse(name, "It has $work draws, dispatches or copies; at most $MAX_PASS_WORK fit. Divide it.")
+    }
+    if work == 0 && !(pass.kind is .Draw) {
+        fail refuse(name, "It does nothing. Leave the pass out.")
+    }
+    check_uses(list, pass, mut touches)?
+    match pass.kind {
+        .Draw => {
+            let samples = check_targets(list, pass, mut touches)?
+            for d in pass.draws { check_draw(list, pass, d, samples, mut touches)? }
+        }
+        .Compute => {
+            for d in pass.dispatches { check_dispatch(list, pass, d)? }
+        }
+        .Copy => {
+            for c in pass.copies { check_copy(list, name, c, mut touches)? }
+        }
+    }
+    check_conflicts(list, name, mut touches)?
+    touches
+}
+
+priv fn check_uses(list: FrameList, pass: FramePass, mut touches: Vec<Touch>) fails { FrameError } {
+    let taken: [u32; 2] = [0; 2]
+    let name = pass.name.clone()
+    for u in pass.uses {
+        resource_of(list, name, "use", u.resource)?
+        let r: view FrameResource = list.resources[u.resource]
+        check_stages(name, r.name, pass.kind, u.stages)?
+        if u.slot >= FRAME_SLOTS {
+            fail refuse(name, "It binds \"${r.name}\" to slot ${u.slot}; slots go from 0 to ${FRAME_SLOTS - 1}.")
+        }
+        let k: u64 = 0
+        match r.shape {
+            .Buffer(size) => {
+                if u.from % FRAME_USE_ALIGN != 0 || u.from >= size {
+                    fail refuse(name, "It binds \"${r.name}\" from byte ${u.from}. That must be a multiple of $FRAME_USE_ALIGN below its size of $size.")
+                }
+            }
+            .Texture(shape) => {
+                k = 1
+                if u.from != 0 {
+                    fail refuse(name, "It binds the texture \"${r.name}\" from byte ${u.from}. Only buffers have a first byte.")
+                }
+                if u.access is .Write {
+                    fail refuse(name, "It writes the texture \"${r.name}\" from a shader. Draw into it or copy to it instead.")
+                }
+                if shape.samples > 1 {
+                    fail refuse(name, "It reads \"${r.name}\", which has ${shape.samples} samples per pixel. Resolve it into a texture with one and read that.")
+                }
+            }
+        }
+        let bit = 1u32 << u.slot
+        if taken[k] & bit != 0 {
+            fail refuse(name, "It binds two things to slot ${u.slot}, the second is \"${r.name}\". Give each its own slot.")
+        }
+        taken[k] = taken[k] | bit
+        touches.push(Touch { resource: u.resource, layer: ALL_LAYERS, write: u.access is .Write, stages: u.stages })
+    }
+}
+
+/// Checks the targets of a drawing pass and gives their samples per pixel.
+priv fn check_targets(list: FrameList, pass: FramePass, mut touches: Vec<Touch>) -> u32 fails { FrameError } {
+    let name = pass.name.clone()
+    if pass.colors.len() > MAX_PASS_COLORS {
+        fail refuse(name, "It has ${pass.colors.len()} color targets; at most $MAX_PASS_COLORS fit.")
+    }
+    let all: Vec<PassTarget> = pass.colors.clone()
+    if pass.depth is .Some(d) { all.push(d) }
+    if all.len() == 0 {
+        fail refuse(name, "It draws but has no target. Give it a color or a depth target.")
+    }
+    let first = texture_shape(list, name, "target", all[0].resource)?
+    for i in 0..all.len() {
+        let t = all[i]
+        let is_depth = i == pass.colors.len()
+        let shape = texture_shape(list, name, "target", t.resource)?
+        let r: view FrameResource = list.resources[t.resource]
+        check_layer(name, "target", r.name, shape, t.layer)?
+        if (shape.format is .Depth32) != is_depth {
+            fail refuse(name, "\"${r.name}\" has the format ${shape.format}. Depth targets need Depth32, and color targets anything else.")
+        }
+        if shape.width != first.width || shape.height != first.height || shape.samples != first.samples {
+            fail refuse(name, "Its targets differ: \"${r.name}\" has ${shape.width} x ${shape.height} texels with ${shape.samples} samples, the first one ${first.width} x ${first.height} with ${first.samples}. Make them equal.")
+        }
+        if t.start is .Clear(c) {
+            for v in c {
+                if !v.is_finite() { fail refuse(name, "\"${r.name}\" starts with a number that isn't finite. Use an ordinary color or depth.") }
+            }
+        } else {
+            touches.push(Touch { resource: t.resource, layer: t.layer, write: false, stages: STAGE_FRAGMENT })
+        }
+        touches.push(Touch { resource: t.resource, layer: t.layer, write: true, stages: STAGE_FRAGMENT })
+        if t.resolve != NO_RESOURCE {
+            let to = texture_shape(list, name, "resolve target", t.resolve)?
+            let to_name: view str = list.resources[t.resolve].name
+            if is_depth || shape.samples == 1 || to.samples != 1 || !(to.format == shape.format) || to.width != shape.width || to.height != shape.height {
+                fail refuse(name, "\"${r.name}\" can't be resolved into \"$to_name\". That takes a color target with several samples and a texture with one, of the same size and format.")
+            }
+            touches.push(Touch { resource: t.resolve, layer: 0, write: true, stages: STAGE_FRAGMENT })
+        }
+    }
+    first.samples
+}
+
+priv fn pipeline_of(list: FrameList, pass: FramePass, place: u64) fails { FrameError } {
+    let name = pass.name.clone()
+    if place >= list.pipelines.len() {
+        fail refuse(name, "It names the pipeline $place, but the frame has ${list.pipelines.len()}. Add the pipeline first and use the place that `pipeline` gives.")
+    }
+    let p: view FramePipeline = list.pipelines[place]
+    if !(p.kind == pass.kind) {
+        fail refuse(name, "The pipeline \"${p.name}\" is of the kind ${p.kind}, but the pass is ${pass.kind}. Use one that fits.")
+    }
+    for s in p.slots {
+        let found = false
+        for u in pass.uses {
+            if u.slot != s.slot { continue }
+            let size = match list.resources[u.resource].shape { .Buffer(b) => b - u.from, .Texture(_) => 0 }
+            if (size == 0) != s.texture { continue }
+            found = true
+            let what: view str = list.resources[u.resource].name
+            if u.stages & s.stages != s.stages {
+                fail refuse(name, "The pipeline \"${p.name}\" uses \"$what\" in the stages ${s.stages}, but the pass allows only ${u.stages}. Add the missing stages to the use.")
+            }
+            if s.access is .Write && u.access is .Read {
+                fail refuse(name, "The pipeline \"${p.name}\" writes \"$what\", but the pass only reads it. Make the use a .Write.")
+            }
+            if !s.texture && size < s.min_bytes {
+                fail refuse(name, "The pipeline \"${p.name}\" needs ${s.min_bytes} bytes in slot ${s.slot}, but \"$what\" has $size there. Make it larger.")
+            }
+        }
+        if !found {
+            let what = if s.texture { "a texture" } else { "a buffer" }
+            fail refuse(name, "The pipeline \"${p.name}\" needs $what in slot ${s.slot}, and the pass binds none. Add a use for it.")
+        }
+    }
+}
+
+priv fn check_draw(list: FrameList, pass: FramePass, d: PassDraw, samples: u32, mut touches: Vec<Touch>) fails { FrameError } {
+    let name = pass.name.clone()
+    pipeline_of(list, pass, d.pipeline)?
+    let p: view FramePipeline = list.pipelines[d.pipeline]
+    let fits = p.colors.len() == pass.colors.len() && p.samples == samples
+    if fits {
+        for i in 0..p.colors.len() {
+            let shape = texture_shape(list, name, "target", pass.colors[i].resource)?
+            if !(shape.format == p.colors[i]) { fits = false }
+        }
+    }
+    if !fits {
+        fail refuse(name, "The pipeline \"${p.name}\" draws into ${p.colors.len()} color targets with ${p.samples} samples; those of the pass have another number, format or samples. Make them equal.")
+    }
+    let has_depth = pass.depth is .Some(_)
+    if p.depth != has_depth || (!has_depth && !(d.depth is .Ignore)) {
+        fail refuse(name, "The pipeline \"${p.name}\" and the pass don't agree about depth. Give the pass a depth target if the pipeline or a draw uses depth, and none otherwise.")
+    }
+    if d.index != NO_RESOURCE {
+        let size = buffer_size(list, name, "index buffer", d.index)?
+        if d.indirect == NO_RESOURCE && d.first_index.to_u64() + d.count.to_u64() > size / 4 {
+            fail refuse(name, "A draw reads ${d.count} indices from index ${d.first_index}, but \"${list.resources[d.index].name}\" has only ${size / 4}. Correct the range.")
+        }
+        touch_once(mut touches, d.index)
+    }
+    if d.indirect != NO_RESOURCE {
+        if d.index == NO_RESOURCE {
+            fail refuse(name, "A draw takes its counts from the GPU but has no index buffer. Give it one.")
+        }
+        check_range(list, name, "indirect draw", d.indirect, d.indirect_from, INDIRECT_DRAW_BYTES)?
+        touch_once(mut touches, d.indirect)
+        return
+    }
+    if d.count == 0 || d.count % 3 != 0 || d.instances == 0 {
+        fail refuse(name, "A draw has ${d.count} vertices and ${d.instances} instances. It needs three for each triangle and at least one instance; leave empty draws out.")
+    }
+    if d.count.to_u64() * d.instances.to_u64() > MAX_DRAW_VERTICES || d.first_instance.to_u64() + d.instances.to_u64() > 0xFFFF_FFFF {
+        fail refuse(name, "A draw has ${d.count} vertices and ${d.instances} instances from ${d.first_instance}; together at most $MAX_DRAW_VERTICES vertices fit. Divide it.")
+    }
+}
+
+/// Notes that the vertex stage reads a buffer, unless that is already noted.
+priv fn touch_once(mut touches: Vec<Touch>, resource: u64) {
+    for t in touches {
+        if t.resource == resource && !t.write && t.stages & STAGE_VERTEX != 0 { return }
+    }
+    touches.push(Touch { resource, layer: ALL_LAYERS, write: false, stages: STAGE_VERTEX })
+}
+
+priv fn check_dispatch(list: FrameList, pass: FramePass, d: PassDispatch) fails { FrameError } {
+    pipeline_of(list, pass, d.pipeline)?
+    let g = d.groups
+    let most = MAX_DISPATCH_GROUPS
+    let area = g.x.to_u64() * g.y.to_u64()
+    if area == 0 || g.z == 0 || area > most || area * g.z.to_u64() > most {
+        fail refuse(pass.name, "A dispatch of \"${list.pipelines[d.pipeline].name}\" has ${g.x} x ${g.y} x ${g.z} groups; it needs 1 to $most in all. Leave empty ones out and divide large ones.")
+    }
+}
+
+priv fn check_copy(list: FrameList, name: str, c: PassCopy, mut touches: Vec<Touch>) fails { FrameError } {
+    match c {
+        .Bytes { from, from_byte, to, to_byte, bytes } => {
+            check_range(list, name, "copy", from, from_byte, bytes)?
+            check_range(list, name, "copy", to, to_byte, bytes)?
+            touches.push(Touch { resource: from, layer: ALL_LAYERS, write: false, stages: STAGE_COPY })
+            touches.push(Touch { resource: to, layer: ALL_LAYERS, write: true, stages: STAGE_COPY })
+        }
+        .ToTexture { from, from_byte, to, layer } => {
+            let shape = copied_texture(list, name, to, layer)?
+            check_range(list, name, "copy", from, from_byte, shape.layer_bytes())?
+            touches.push(Touch { resource: from, layer: ALL_LAYERS, write: false, stages: STAGE_COPY })
+            touches.push(Touch { resource: to, layer, write: true, stages: STAGE_COPY })
+        }
+        .ToBuffer { from, layer, to, to_byte } => {
+            let shape = copied_texture(list, name, from, layer)?
+            check_range(list, name, "copy", to, to_byte, shape.layer_bytes())?
+            touches.push(Touch { resource: from, layer, write: false, stages: STAGE_COPY })
+            touches.push(Touch { resource: to, layer: ALL_LAYERS, write: true, stages: STAGE_COPY })
+        }
+        .Mips(texture) => {
+            let shape = copied_texture(list, name, texture, 0)?
+            let filtered = !(shape.format is .R32Uint | .R32Float)
+            if shape.mips < 2 || !filtered {
+                fail refuse(name, "It calculates smaller sizes of \"${list.resources[texture].name}\", which has ${shape.mips} and the format ${shape.format}. That takes 2 or more and a format that can be averaged.")
+            }
+            touches.push(Touch { resource: texture, layer: ALL_LAYERS, write: false, stages: STAGE_COPY })
+            touches.push(Touch { resource: texture, layer: ALL_LAYERS, write: true, stages: STAGE_COPY })
+        }
+    }
+}
+
+priv fn copied_texture(list: FrameList, name: str, place: u64, layer: u32) -> TextureShape fails { FrameError } {
+    let shape = texture_shape(list, name, "copy", place)?
+    let what: view str = list.resources[place].name
+    check_layer(name, "copy", what, shape, layer)?
+    if shape.format is .Depth32 || shape.samples > 1 {
+        fail refuse(name, "It copies \"$what\", which holds depth or several samples per pixel. Draw the values into a texture of the format R32Float and copy that.")
+    }
+    shape
+}
+
+/// Fails when a pass does two things to one resource that don't go together. Reading and writing is
+/// fine only within one use, one target or one calculation of smaller sizes.
+priv fn check_conflicts(list: FrameList, name: str, mut touches: Vec<Touch>) fails { FrameError } {
+    let whole: Map<u64, u32> = Map.new()
+    for i in 0..touches.len() {
+        let a: view Touch = touches[i]
+        // Bit 0: read, bit 1: written. A target that goes on, and `Mips`, read what they then write.
+        let own = i > 0 && a.write && !touches[i - 1].write
+            && touches[i - 1].resource == a.resource && touches[i - 1].layer == a.layer
+            && !(match list.resources[a.resource].shape { .Buffer(_) => true, .Texture(_) => false })
+        let bits: u32 = if a.write { 2 } else { 1 }
+        let before = whole.lookup(a.resource) ?? 0
+        let clash = (before & 2 != 0) || (a.write && before != 0 && !(own && before == 1))
+        if clash && layers_meet(touches, i, own) {
+            let what: view str = list.resources[a.resource].name
+            fail refuse(name, "It reads and writes \"$what\", or writes it twice, and the order inside a pass isn't fixed. Divide it into two passes or use a second resource.")
+        }
+        whole.insert(a.resource, before | bits)
+    }
+}
+
+/// Whether touch `i` meets an earlier one that it can't go together with: same resource, a layer in
+/// common, and at least one of them writes.
+priv fn layers_meet(touches: Vec<Touch>, i: u64, own: bool) -> bool {
+    let a: view Touch = touches[i]
+    for k in 0..i {
+        let b: view Touch = touches[k]
+        if b.resource != a.resource || !(a.write || b.write) { continue }
+        if own && k + 1 == i { continue }
+        if a.layer == ALL_LAYERS || b.layer == ALL_LAYERS || a.layer == b.layer { return true }
+    }
+    false
+}
+
+/// Fails when a pass reads something that nobody wrote.
+priv fn check_written(list: FrameList, touches: Vec<Vec<Touch>>) fails { FrameError } {
+    let written: Vec<Vec<bool>> = []
+    for r in list.resources {
+        let layers: u64 = match r.shape { .Buffer(_) => 1, .Texture(shape) => shape.layers.to_u64() }
+        written.push(Vec.filled(layers, r.filled))
+    }
+    for p in 0..touches.len() {
+        for t in touches[p] {
+            if t.write { continue }
+            let one = t.layer != ALL_LAYERS
+            for layer in 0..written[t.resource].len() {
+                if (one && layer != t.layer.to_u64()) || written[t.resource][layer] { continue }
+                let r: view FrameResource = list.resources[t.resource]
+                let which = if written[t.resource].len() > 1 { "layer $layer of \"${r.name}\"" } else { "\"${r.name}\"" }
+                fail refuse(list.passes[p - 1].name, "It reads $which, which nobody has written. Add a pass before it that does, upload the content, or start the target with .Clear.")
+            }
+        }
+        for t in touches[p] {
+            if !t.write { continue }
+            if t.layer == ALL_LAYERS {
+                for layer in 0..written[t.resource].len() { written[t.resource][layer] = true }
+            } else {
+                written[t.resource][t.layer.to_u64()] = true
+            }
+        }
+    }
+    for i in 0..list.resources.len() {
+        if !list.resources[i].read_back { continue }
+        if !written[i][0] {
+            fail refuse("", "The processor wants to read \"${list.resources[i].name}\", but no pass writes it. Add a copy to it.")
+        }
+    }
+}
+
+/// First and last step in which each resource is used; step 0 is the uploads. (1, 0) when it isn't.
+priv fn lifetimes(list: FrameList, touches: Vec<Vec<Touch>>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.filled(list.resources.len(), (1, 0))
+    for p in 0..touches.len() {
+        for t in touches[p] {
+            let (from, to) = out[t.resource]
+            out[t.resource] = if to < from { (p, p) } else { (from, p) }
+        }
+    }
+    out
+}
+
+priv fn align_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+priv fn lay_out(list: FrameList, touches: Vec<Vec<Touch>>) -> FramePlan fails { FrameError } {
+    let n = list.resources.len()
+    let lives = lifetimes(list, touches)
+    let read_later = later_reads(list, touches)
+
+    // The ends of targets, and with them which textures need no memory of their own.
+    let ends: Vec<Vec<TargetEnd>> = []
+    let tile_only: Vec<bool> = Vec.filled(n, false)
+    for p in 0..list.passes.len() {
+        let pass: view FramePass = list.passes[p]
+        let targets: Vec<PassTarget> = pass.colors.clone()
+        if pass.depth is .Some(d) { targets.push(d) }
+        let of_pass: Vec<TargetEnd> = []
+        for t in targets {
+            let kept = list.resources[t.resource].id != 0 || read_later[t.resource] > p + 1
+            of_pass.push(if kept { .Store } else { if t.resolve != NO_RESOURCE { .Resolve } else { .Forget } })
+            let (from, to) = lives[t.resource]
+            if !kept && from == to && !(t.start is .Keep) { tile_only[t.resource] = true }
+        }
+        ends.push(move of_pass)
+    }
+
+    let order: Vec<u64> = []
+    let sizes: Vec<u64> = Vec.filled(n, 0)
+    let texture_bytes: u64 = 0
+    for i in 0..n {
+        if list.resources[i].id != 0 { continue }
+        if list.resources[i].shape is .Texture(shape) {
+            sizes[i] = shape.bytes()
+            texture_bytes += sizes[i]
+            let (from, to) = lives[i]
+            if !tile_only[i] && from <= to { order.push(i) }
+        }
+    }
+    // Large ones first; each goes into the first block that is free while it lives.
+    order.sort_by { a, b => if sizes[a] == sizes[b] { a.cmp(b) } else { sizes[b].cmp(sizes[a]) } }
+    let blocks: Vec<u64> = Vec.filled(n, NO_RESOURCE)
+    let members: Vec<Vec<u64>> = []
+    let shared_bytes: u64 = 0
+    for i in order {
+        let (from, to) = lives[i]
+        let found = NO_RESOURCE
+        for b in 0..members.len() {
+            let free = true
+            for m in members[b] {
+                let (mf, mt) = lives[m]
+                if from <= mt && mf <= to { free = false }
+            }
+            if free {
+                found = b
+                break
+            }
+        }
+        if found == NO_RESOURCE {
+            found = members.len()
+            members.push([])
+            shared_bytes += sizes[i]
+        }
+        members[found].push(i)
+        blocks[i] = found
+    }
+
+    let buffer_from: Vec<u64> = Vec.filled(n, 0)
+    let bytes = align_up(list.staging.len() * 4, FRAME_USE_ALIGN)
+    let in_staging: Vec<bool> = Vec.filled(n, false)
+    for u in list.uploads {
+        if list.resources[u.resource].id != 0 { continue }
+        buffer_from[u.resource] = u.first_word * 4
+        in_staging[u.resource] = true
+    }
+    for i in 0..n {
+        if list.resources[i].id != 0 || in_staging[i] { continue }
+        if list.resources[i].shape is .Buffer(size) {
+            buffer_from[i] = bytes
+            bytes = align_up(bytes + size, FRAME_USE_ALIGN)
+        }
+    }
+    let waits = plan_waits(list, touches, blocks, members, lives)
+    FramePlan {
+        waits: move waits
+        ends: move ends
+        block_count: members.len()
+        blocks: move blocks
+        tile_only: move tile_only
+        buffer_from: move buffer_from
+        buffer_bytes: bytes
+        texture_bytes
+        shared_bytes
+    }
+}
+
+/// The last step that reads each resource, 0 when none does.
+priv fn later_reads(list: FrameList, touches: Vec<Vec<Touch>>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(list.resources.len(), 0)
+    for p in 0..touches.len() {
+        for t in touches[p] { if !t.write { out[t.resource] = p } }
+    }
+    out
+}
+
+/// Who touched one layer last.
+priv struct LastTouch {
+    /// Step and stages of the last write; the step counts from 1 so that 0 means never.
+    write_step: u64
+    write_stages: u32
+    /// For each stage bit, the last step + 1 that read there.
+    reads: [u64; 4]
+}
+
+/// Works out what each step waits for. The first one waits for the whole frame before, because that
+/// one used the same memory. A later one waits when it touches what an earlier one wrote, writes what
+/// one read, or begins to use memory that another texture had, unless an earlier wait covers it.
+priv fn plan_waits(list: FrameList, touches: Vec<Vec<Touch>>, blocks: Vec<u64>, members: Vec<Vec<u64>>, lives: Vec<(u64, u64)>) -> Vec<PassWait> {
+    let steps = touches.len()
+    let waits: Vec<PassWait> = Vec.filled(steps, PassWait {})
+    let first: u64 = if list.copies_uploads() { 0 } else { 1 }
+    if first < steps { waits[first] = PassWait { after: EVERY_STAGE, before: EVERY_STAGE, new_owner: true } }
+    // covered[a][b]: the latest step + 1 whose wait orders stage a before stage b.
+    let covered: [[u64; 4]; 4] = [[0; 4]; 4]
+    let last: Vec<Vec<LastTouch>> = []
+    for r in list.resources {
+        let layers: u64 = match r.shape { .Buffer(_) => 1, .Texture(shape) => shape.layers.to_u64() }
+        last.push(Vec.filled(layers, LastTouch { write_step: 0, write_stages: 0, reads: [0; 4] }))
+    }
+    for p in 0..steps {
+        let wait = waits[p]
+        for t in touches[p] {
+            for layer in 0..last[t.resource].len() {
+                if t.layer != ALL_LAYERS && layer != t.layer.to_u64() { continue }
+                let l: view LastTouch = last[t.resource][layer]
+                if l.write_step > 0 && l.write_step <= p {
+                    need(mut wait, covered, l.write_step, l.write_stages, t.stages)
+                }
+                if t.write {
+                    for s in 0..4 {
+                        if l.reads[s] > 0 && l.reads[s] <= p { need(mut wait, covered, l.reads[s], 1u32 << s.to_u32(), t.stages) }
+                    }
+                }
+            }
+            // The texture that had this memory before.
+            if blocks[t.resource] != NO_RESOURCE && lives[t.resource].0 == p {
+                for m in members[blocks[t.resource]] {
+                    if lives[m].1 >= p || m == t.resource { continue }
+                    for old in touches[lives[m].1] {
+                        if old.resource != m { continue }
+                        // Never left to an earlier wait: the driver has to see the change of owner here.
+                        wait = PassWait { after: wait.after | old.stages, before: wait.before | t.stages, new_owner: true }
+                    }
+                }
+            }
+        }
+        waits[p] = wait
+        for a in 0..4 {
+            for b in 0..4 {
+                if wait.after & (1u32 << a.to_u32()) != 0 && wait.before & (1u32 << b.to_u32()) != 0 { covered[a][b] = p + 1 }
+            }
+        }
+        for t in touches[p] {
+            for layer in 0..last[t.resource].len() {
+                if t.layer != ALL_LAYERS && layer != t.layer.to_u64() { continue }
+                if t.write {
+                    if last[t.resource][layer].write_step != p + 1 {
+                        last[t.resource][layer] = LastTouch { write_step: p + 1, write_stages: t.stages, reads: [0; 4] }
+                    } else {
+                        last[t.resource][layer].write_stages = last[t.resource][layer].write_stages | t.stages
+                    }
+                } else {
+                    for s in 0..4 {
+                        if t.stages & (1u32 << s.to_u32()) != 0 { last[t.resource][layer].reads[s] = p + 1 }
+                    }
+                }
+            }
+        }
+    }
+    waits
+}
+
+/// Adds to a wait the stages of `after` that no wait since step `since` (counted from 1) orders before
+/// the stages `before`. Waits don't add up over a third stage, so only a direct one counts.
+priv fn need(mut wait: PassWait, covered: [[u64; 4]; 4], since: u64, after: u32, before: u32) {
+    for a in 0..4 {
+        for b in 0..4 {
+            let ab = 1u32 << a.to_u32()
+            let bb = 1u32 << b.to_u32()
+            if after & ab == 0 || before & bb == 0 || covered[a][b] > since { continue }
+            wait.after = wait.after | ab
+            wait.before = wait.before | bb
+        }
+    }
+}
