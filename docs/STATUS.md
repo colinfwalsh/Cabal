@@ -6,15 +6,16 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 146 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 150 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | drawing games in a window with the GPU (there is an [experimental GPU renderer](specs/gpu-renderer.md) for screenshots on Macs, without the bounced light and the mirrors), textures, transparency, anti-aliasing |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, textures, transparency, anti-aliasing |
 | Models | `.glb` geometry and material factors | skins, animation, textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
 | Sound | analysis and synthesis of files | playing anything |
+| Input | keys, mouse and gamepad set a game's inputs, by a mapping in the game file | touch, more than one gamepad, changing the keys while playing |
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
@@ -75,7 +76,25 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 
 \*\* `cabal_voxel_bench game examples/mill/mill.game.json west`, best of 5 runs on the same busy machine. A third argument says how many ticks lie between two stored states.
 
-A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The renderer doesn't fit play at all, and isn't meant to.
+A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The software renderer doesn't fit play at all, and isn't meant to.
+
+### A game in a window
+
+`cabal play` runs a game for a person, on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
+
+**No window has been opened on a display yet.** A test program ran out of time on 2026-12-24, and [the rules for the GPU](specs/gpu-renderer.md#checks) then allow no more runs until a person has looked. The cause was a build without `--release`, not the GPU.
+
+| Goal | Result |
+| --- | --- |
+| The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | not measured |
+| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The simulation alone took 3.8 ms, and 46 ms for the slowest 1% of the ticks, on a computer with a load of 26 |
+| From a key to the picture in at most 3 pictures | not measured |
+| First picture of the mill in under 1 s | not measured. Loading and the processor's part take 64 to 150 ms, without the GPU's pipelines |
+| Memory doesn't grow in 60 minutes of play | holds without drawing: the mill 67 to 72 MB, `orb_run` 59 to 61 MB. With drawing not measured |
+| Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not measured |
+
+Measured on an M4 Max without the GPU, 900 ticks with the charges in the west, the middle of five runs. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
+
 
 ## Physics in detail
 

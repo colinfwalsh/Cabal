@@ -8,7 +8,7 @@ An agent can build a game with Cabal, play it, look at it and prove that it work
 
 ![Orb Run, built and rendered through the API](docs/assets/orb_run.png)
 
-> **Status: 0.1, pre-release.** The simulation, the API and the tooling are tested hard. There is no GPU renderer inside the engine yet, no sound output, no skinned characters and no console support. [docs/STATUS.md](docs/STATUS.md) says what works, what doesn't and how that compares with Unity and Unreal. [docs/ROADMAP.md](docs/ROADMAP.md) says what comes next.
+> **Status: 0.1, pre-release.** The simulation, the API and the tooling are tested hard. On a Mac with Metal 4, `cabal play` is made to open a game in a window; it is new, and nobody has seen it on a display yet. There is no sound output, no skinned characters and no console support. [docs/STATUS.md](docs/STATUS.md) says what works, what doesn't and how that compares with Unity and Unreal. [docs/ROADMAP.md](docs/ROADMAP.md) says what comes next.
 
 ## Why agents get further with it
 
@@ -73,10 +73,24 @@ build/cabal_cli describe --category physics            # methods with their para
 | --- | --- |
 | `mcp`, `serve` | the agent servers, on stdio or with `--http PORT` |
 | `test [PATH]` | runs `*.test.json` play tests; exit code 1 if one fails or none are found |
+| `play GAME.json` | plays a game in a window, on a Mac with macOS 26 and Metal 4; see [below](#play) |
 | `run GAME.json` | runs a game without a window |
 | `replay RECORDING.json` | replays a session and checks the hashes of the world and of physics after every `sim.step` and `sim.expect` |
 | `screenshot GAME.json OUT.png` | renders a game |
 | `describe`, `call METHOD` | explore the API by hand |
+
+## Play
+
+```sh
+build/cabal_cli play examples/mill/mill.game.json                                  # the arrow keys fire the charges
+build/cabal_cli play examples/orb_run/orb_run.game.json --http 8787 --record my.json   # with agents in the same game
+```
+
+It prints which keys, mouse buttons and gamepad controls the game has. A game says so itself with `sim.set_controls`, which is saved in the game file; without that, inputs with usual names such as `move_x`, `jump` or `fire` get the usual keys. A game without a player has a free camera: click, then fly with the mouse, W A S D, Q and E. Escape lets go of the mouse, F1 shows the frame time, F2 stops the game and lets it go on, F3 is the free camera.
+
+- **`--http PORT`** lets agents call the same game while you play, with the token and the rules of `serve --http`. They see what you do, and you see at once what they change.
+- **`--record FILE.json`** writes what happened, and `cabal replay FILE.json` plays it to the same state hash. It holds 100,000 commands, about 14 minutes of steering with the mouse; then it is saved and the game goes on.
+- **`--no-gpu`** plays without a window and draws nothing. It works on every computer.
 
 ## What's in the repository
 
@@ -90,6 +104,8 @@ build/cabal_cli describe --category physics            # methods with their para
 | `pkg/cabal_render_scenes` | scenes that show how fast a renderer is and how far from correct light |
 | `pkg/cabal_reference` | the path tracer on several CPU cores |
 | `pkg/cabal_painter` | the software renderer on several CPU cores |
+| `pkg/cabal_metal` | the driver for the GPU of a Mac: checked lists of passes, windows, keys and gamepads |
+| `pkg/cabal_play` | a person's game while it runs: ticks against the clock, input, the free camera, what a picture shows between two ticks |
 | `pkg/cabal_media` | clips, springs, audio analysis |
 | `pkg/cabal_ai` | navigation mesh, crowds, behavior trees |
 | `pkg/cabal_vfx` | particles, terrain, inverse kinematics |
