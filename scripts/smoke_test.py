@@ -242,7 +242,7 @@ class AgentsOverHttp(unittest.TestCase):
         self.assertTrue(any("a..............a" in row for row in front), front)  # a window of 1.4 m
         built = world()
 
-        blast = {"at": {"x": 3, "y": 1.5, "z": 0}, "radius": 1.5, "power": 1500}
+        blast = {"at": {"x": 1, "y": 0.5, "z": 0}, "radius": 5, "power": 1500}
         planned = engine("voxel.explode", dry_run=True, **blast)
         self.assertEqual(world(), built)
         engine("tx.begin")

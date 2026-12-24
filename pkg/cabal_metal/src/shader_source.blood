@@ -1,11 +1,23 @@
 namespace cabal_metal
 
 // The Metal shaders. The lighting is that of `pkg/cabal_render/src/soft_surface.blood` and
-// `soft_render.blood`, function by function: change both or neither. Shadows are not: there they are rays,
-// here they are maps, because tracing rays locked up the GPU (docs/specs/gpu-renderer.md).
-priv const SHADER_SOURCE: str = """
-#include <metal_stdlib>
-using namespace metal;
+// `path_material.blood`, and voxels look as in `soft_voxel.blood`, function by function: change both or neither. Shadows are not: there they are
+// rays, here they are maps, because tracing rays locked up the GPU (docs/specs/gpu-renderer.md).
+//
+// The tables are described in `gpu_scene.blood`, `gpu_instances.blood`, `gpu_voxels.blood` and
+// `gpu_assets.blood` of `pkg/cabal_render`. A wrong index can stop the GPU for every program on the computer. So every index
+// into a buffer is held below its length, and every loop has a fixed end.
+
+/// The whole text: the tables of the material model come from the software renderer.
+priv fn scene_shaders() -> str {
+    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}$SCENE_SHADERS"
+}
+
+priv const SCENE_SHADERS: str = """
+constant uint NONE = 0xFFFFFFFFu;
+constant uint BATCH = 64;
+constant uint CASTS_SHADOW = 1;
+constant uint MIRRORED = 2;
 
 struct Frame {
     float4 right;    // w: tangent of half the horizontal view angle
@@ -13,44 +25,197 @@ struct Frame {
     float4 forward;  // w: near distance
     float4 ambient;  // w: far distance
     float4 back;     // w: 1 for a plain background, 0 for the sky
-    float4 size;     // width, height, number of lights, view (0 shaded, 1 unlit, 2 normals)
     float4 fx;       // exposure, bloom threshold, bloom strength, vignette
-    float4 flags;    // ACES, effects on, shadow bias
-    float4 extra;    // metres per pixel at distance 1, material tiles per metre
+    float4 flags;    // ACES, effects on, shadow bias, metres per pixel at distance 1
+    // The camera's place in the world is the sum of the two.
+    float4 origin;   // w: width
+    float4 origin_rest; // w: height
+    // Lengths of the tables, for holding every index inside.
+    uint lights, view, maps, vertices;
+    uint instances, meshes, materials, members;
+    uint batches, views, camera_draws, shadow_draws;
+    uint camera_pairs, shadow_pairs, camera_room, shadow_room;
+    // Clusters of voxels in the scene and in the table, volumes, groups of 64 clusters, chunks, bricks.
+    uint shown, clusters, volumes, voxel_batches;
+    uint chunks, worn, spare0, spare1;
 };
 
 struct Light {
-    float4 position; // w: 0 directional, 1 point, 2 spot
-    float4 axis;     // w: range, 0 for unlimited
-    float4 color;
-    float4 cone;     // cosines of the inner and outer angle, first shadow map, number of shadow maps
+    packed_float3 position;
+    uint kind;       // 0 directional, 1 point, 2 spot
+    packed_float3 axis;
+    float range;     // 0 for unlimited
+    packed_float3 color;
+    float cos_inner;
+    packed_float3 position_rest;
+    float cos_outer;
+    uint first_map, map_count, spare0, spare1;
 };
 
-// Rows of a matrix; pkg/cabal_render/src/gpu_shadow.blood explains it.
-struct ShadowMap {
+// Rows of a matrix (gpu_shadow.blood explains it), and the planes around what it shows. The first is the
+// camera's, the others belong to shadow maps.
+struct View {
     float4 x, y, z, w;
+    float4 planes[6];
+    float4 eye;  // from where it is seen, or with w = 0 from which direction
+    float size;  // pixels across
+    float spare[19];
 };
 
 struct Instance {
-    float4 x, y, z;     // rows of the matrix from mesh to world, relative to the camera
-    float4 nx, ny, nz;  // rows of the normal matrix; w: roughness or -1, metallic or -1, analytic shape
-    float4 tint;        // w: 1 when the averages below replace the mesh's material
-    float4 emissive;    // w: layer of the baked material, or -1
-    float4 mean;        // average colour; w: roughness
-    float4 half_size;   // w: average metallic
-    float4 center;      // w: average ambient occlusion
-    float4 unit_m;      // metres per mesh unit; w: layer of the shader texture, or -1
+    float4 x, y, z;     // rows of the matrix from mesh to world
+    packed_float3 rest; // what is lost of its place in those numbers
+    uint mesh;
+    float4 tint;        // w: roughness, or -1 for that of the material
+    float4 emissive;    // w: metallic, or -1
+    packed_float3 unit_m; // metres per mesh unit
+    uint recipe;        // material that replaces the mesh's own, or NONE
+    uint flags;
+    uint texture;       // layer of the shader texture, or NONE
+    float radius;
+    uint spare;
+};
+
+struct Mesh {
+    float4 center;
+    float4 half_size;
 };
 
 struct Material {
     float4 base;     // w: roughness
     float4 emissive; // w: metallic
+    float ao;
+    uint layer;      // of the baked detail, or NONE
+    uint spare0, spare1;
 };
 
 struct Vertex {
     packed_float3 position;
     packed_float3 normal;
 };
+
+struct Batch {
+    uint first, count, spare0, spare1;
+};
+
+struct Draw {
+    uint indices, first_index, first_vertex, material;
+    uint first_batch, batches, first_pair, first_visible;
+};
+
+// ---------------------------------------------------------------------------- which instances are seen
+
+// `at` minus the camera's place. In the usual fast arithmetic the compiler may change the order of
+// these sums, and far from the middle of the world the small parts would be lost.
+static float3 from_camera(constant Frame& f, float3 at, float3 rest) {
+    #pragma METAL fp math_mode(safe)
+    float3 far_part = at - f.origin.xyz;
+    float3 near_part = rest - f.origin_rest.xyz;
+    return far_part + near_part;
+}
+
+static float3 origin_of(constant Frame& f, const device Instance& i) {
+    return from_camera(f, float3(i.x.w, i.y.w, i.z.w), i.rest);
+}
+
+static float3 turned(const device Instance& i, float3 p) {
+    return float3(dot(i.x.xyz, p), dot(i.y.xyz, p), dot(i.z.xyz, p));
+}
+
+// One bit for each instance of a batch that a view sees.
+kernel void find_visible(uint t [[thread_position_in_grid]],
+                         constant Frame& f [[buffer(3)]],
+                         constant View* views [[buffer(7)]],
+                         const device Instance* instances [[buffer(1)]],
+                         const device Mesh* meshes [[buffer(4)]],
+                         const device uint* members [[buffer(9)]],
+                         const device Batch* batches [[buffer(10)]],
+                         device uint2* masks [[buffer(13)]]) {
+    if (f.batches == 0 || t >= f.batches * f.views) { return; }
+    uint view = t / f.batches;
+    constant View& v = views[view];
+    Batch b = batches[t % f.batches];
+    uint2 mask = uint2(0);
+    for (uint k = 0; k < BATCH; k++) {
+        if (k >= b.count) { break; }
+        const device Instance& i = instances[min(members[min(b.first + k, f.members - 1)], f.instances - 1)];
+        if (view > 0 && (i.flags & CASTS_SHADOW) == 0) { continue; }
+        float3 c = turned(i, meshes[min(i.mesh, f.meshes - 1)].center.xyz) + origin_of(f, i);
+        bool inside = true;
+        for (uint p = 0; p < 6; p++) { inside = inside && dot(v.planes[p].xyz, c) + v.planes[p].w >= -i.radius; }
+        if (inside) { mask[k / 32] |= 1u << (k % 32); }
+    }
+    masks[t] = mask;
+}
+
+// Which draw a job is, in which view. Jobs of the camera come first, then those of each shadow map.
+struct Job {
+    uint view, row;
+};
+
+static Job job_of(uint t, uint camera, uint shadow) {
+    if (t < camera || shadow == 0) { return Job { 0, t }; }
+    return Job { 1 + (t - camera) / shadow, camera + (t - camera) % shadow };
+}
+
+// How many instances each draw has, and where each of its batches begins in the list.
+kernel void count_visible(uint t [[thread_position_in_grid]],
+                          constant Frame& f [[buffer(3)]],
+                          const device Draw* draws [[buffer(11)]],
+                          const device uint2* masks [[buffer(13)]],
+                          device uint* starts [[buffer(14)]],
+                          device uint* arguments [[buffer(15)]]) {
+    uint maps = f.views - 1;
+    if (t >= f.camera_draws + f.shadow_draws * maps) { return; }
+    Job j = job_of(t, f.camera_draws, f.shadow_draws);
+    Draw d = draws[j.row];
+    uint later = j.view == 0 ? 0 : j.view - 1;
+    uint pairs = f.camera_pairs + f.shadow_pairs * maps;
+    uint pair = d.first_pair + later * f.shadow_pairs;
+    uint sum = 0;
+    for (uint k = 0; k < 16384; k++) {
+        if (k >= d.batches || pair + k >= pairs) { break; }
+        uint2 mask = masks[j.view * f.batches + min(d.first_batch + k, f.batches - 1)];
+        starts[pair + k] = sum;
+        sum += popcount(mask.x) + popcount(mask.y);
+    }
+    device uint* a = arguments + 5 * t;
+    a[0] = d.indices;
+    a[1] = sum;
+    a[2] = d.first_index;
+    a[3] = d.first_vertex;
+    a[4] = d.first_visible + (j.view == 0 ? 0 : f.camera_room + later * f.shadow_room);
+}
+
+// Writes the instances of each batch of each draw, and the material that it has there.
+kernel void list_visible(uint t [[thread_position_in_grid]],
+                         constant Frame& f [[buffer(3)]],
+                         const device uint* members [[buffer(9)]],
+                         const device Batch* batches [[buffer(10)]],
+                         const device Draw* draws [[buffer(11)]],
+                         const device uint* draw_of_pair [[buffer(12)]],
+                         const device uint2* masks [[buffer(13)]],
+                         const device uint* starts [[buffer(14)]],
+                         device uint2* visible [[buffer(2)]]) {
+    uint maps = f.views - 1;
+    if (t >= f.camera_pairs + f.shadow_pairs * maps) { return; }
+    Job j = job_of(t, f.camera_pairs, f.shadow_pairs);
+    uint later = j.view == 0 ? 0 : j.view - 1;
+    Draw d = draws[min(draw_of_pair[j.row], f.camera_draws + f.shadow_draws - 1)];
+    uint batch = min(d.first_batch + (j.row - d.first_pair), f.batches - 1);
+    Batch b = batches[batch];
+    uint2 mask = masks[j.view * f.batches + batch];
+    uint at = d.first_visible + (j.view == 0 ? 0 : f.camera_room + later * f.shadow_room) + starts[t];
+    uint room = f.camera_room + f.shadow_room * maps;
+    for (uint k = 0; k < BATCH; k++) {
+        if ((mask[k / 32] >> (k % 32) & 1) == 0) { continue; }
+        if (at >= room) { break; }
+        visible[at] = uint2(members[min(b.first + k, f.members - 1)], d.material);
+        at += 1;
+    }
+}
+
+// ------------------------------------------------------------------------------------------- instances
 
 struct Surface {
     float4 clip [[position]];
@@ -62,6 +227,7 @@ struct Surface {
     float3 local [[centroid_perspective]];
     float3 local_normal [[centroid_perspective]];
     uint index [[flat]];
+    uint material [[flat]];
 };
 
 struct IdSurface {
@@ -70,48 +236,58 @@ struct IdSurface {
     uint index [[flat]];
 };
 
-static float3 place(const device Instance& i, float3 p) {
-    float4 q = float4(p, 1.0);
-    return float3(dot(i.x, q), dot(i.y, q), dot(i.z, q));
+static float4 project(constant View& v, float3 world) {
+    float4 p = float4(world, 1.0);
+    return float4(dot(v.x, p), dot(v.y, p), dot(v.z, p), dot(v.w, p));
 }
 
-// Depth runs from 1 at the near plane to 0 at the far one, which keeps it precise far away.
-static float4 project(constant Frame& f, float3 world, float z) {
-    float near = f.forward.w;
-    float far = f.ambient.w;
-    return float4(dot(world, f.right.xyz) / f.right.w, dot(world, f.up.xyz) / f.up.w, near * (far - z) / (far - near), z);
+static uint2 seen(constant Frame& f, const device uint2* visible, uint iid) {
+    uint2 v = visible[min(iid, f.camera_room + f.shadow_room * (f.views - 1) - 1)];
+    return uint2(min(v.x, f.instances - 1), v.y);
 }
 
 vertex Surface scene_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Vertex* vertices [[buffer(0)]],
                             const device Instance* instances [[buffer(1)]],
-                            const device uint* visible [[buffer(2)]],
-                            constant Frame& f [[buffer(3)]]) {
-    uint index = visible[iid];
-    const device Instance& i = instances[index];
-    float3 p = vertices[vid].position;
-    float3 n = vertices[vid].normal;
+                            const device uint2* visible [[buffer(2)]],
+                            constant Frame& f [[buffer(3)]],
+                            constant View& view [[buffer(8)]]) {
+    uint2 which = seen(f, visible, iid);
+    const device Instance& i = instances[which.x];
+    const device Vertex& v = vertices[min(vid, f.vertices - 1)];
+    float3 p = v.position;
+    float3 n = v.normal;
     Surface out;
-    out.world = place(i, p);
+    out.world = turned(i, p) + origin_of(f, i);
     out.middle = out.world;
-    out.clip = project(f, out.world, dot(out.world, f.forward.xyz));
-    out.normal = float3(dot(i.nx.xyz, n), dot(i.ny.xyz, n), dot(i.nz.xyz, n));
+    out.clip = project(view, out.world);
+    // The cofactors of the matrix, which keep normals upright on stretched and mirrored things. Without
+    // the scale the products of a tiny thing would be too small for a float.
+    float3 most = max(abs(i.x.xyz), max(abs(i.y.xyz), abs(i.z.xyz)));
+    float scale = 1.0 / max(max(most.x, max(most.y, most.z)), 1e-30);
+    if (i.flags & MIRRORED) { n = -n; }
+    float3 x = i.x.xyz * scale;
+    float3 y = i.y.xyz * scale;
+    float3 z = i.z.xyz * scale;
+    out.normal = float3(dot(cross(y, z), n), dot(cross(z, x), n), dot(cross(x, y), n));
     out.local = p;
-    out.local_normal = n;
-    out.index = index;
+    out.local_normal = v.normal;
+    out.index = which.x;
+    out.material = which.y;
     return out;
 }
 
 vertex IdSurface id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                            const device Vertex* vertices [[buffer(0)]],
                            const device Instance* instances [[buffer(1)]],
-                           const device uint* visible [[buffer(2)]],
-                           constant Frame& f [[buffer(3)]]) {
-    uint index = visible[iid];
-    float3 world = place(instances[index], vertices[vid].position);
+                           const device uint2* visible [[buffer(2)]],
+                           constant Frame& f [[buffer(3)]],
+                           constant View& view [[buffer(8)]]) {
+    uint index = seen(f, visible, iid).x;
+    float3 world = turned(instances[index], vertices[min(vid, f.vertices - 1)].position) + origin_of(f, instances[index]);
     IdSurface out;
-    out.depth = dot(world, f.forward.xyz);
-    out.clip = project(f, world, out.depth);
+    out.clip = project(view, world);
+    out.depth = out.clip.w;
     out.index = index;
     return out;
 }
@@ -120,10 +296,11 @@ vertex IdSurface id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
 vertex float4 shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Vertex* vertices [[buffer(0)]],
                             const device Instance* instances [[buffer(1)]],
-                            const device uint* visible [[buffer(2)]],
-                            constant ShadowMap& v [[buffer(3)]]) {
-    float4 p = float4(place(instances[visible[iid]], vertices[vid].position), 1.0);
-    return float4(dot(v.x, p), dot(v.y, p), dot(v.z, p), dot(v.w, p));
+                            const device uint2* visible [[buffer(2)]],
+                            constant Frame& f [[buffer(3)]],
+                            constant View& view [[buffer(8)]]) {
+    const device Instance& i = instances[seen(f, visible, iid).x];
+    return project(view, turned(i, vertices[min(vid, f.vertices - 1)].position) + origin_of(f, i));
 }
 
 struct IdPixel {
@@ -135,22 +312,81 @@ fragment IdPixel id_fragment(IdSurface in [[stage_in]]) {
     return IdPixel { in.index + 1, in.depth };
 }
 
-struct Reflectance {
-    float3 diffuse;
-    float3 specular;
-    float roughness;
-};
+// -------------------------------------------------------------------------------------------- material
 
-static Reflectance reflectance(float3 base, float metallic, float roughness) {
-    float metal = saturate(metallic);
-    return Reflectance { base * 0.96 * (1.0 - metal), mix(float3(0.04), base, metal), clamp(roughness, 0.05, 1.0) };
+// How much a mirror of this roughness gives back, seen at this cosine: the part that has the mirror's
+// own colour, and the part that turns white toward the rim. `mirror_table.blood` made the numbers.
+static float2 mirror_sums(float nv, float rough) {
+    float x = clamp(sqrt(max(nv, 0.0)), 0.0, 1.0) * 19.0;
+    float y = clamp((rough - 0.05) / 0.95, 0.0, 1.0) * 11.0;
+    int i = min(int(x), 18);
+    int j = min(int(y), 10);
+    float fx = x - float(i);
+    float fy = y - float(j);
+    int k = clamp(j * 20 + i, 0, 218);
+    return float2(mix(mix(MIRROR_PLAIN[k], MIRROR_PLAIN[k + 1], fx), mix(MIRROR_PLAIN[k + 20], MIRROR_PLAIN[k + 21], fx), fy),
+                  mix(mix(MIRROR_RIM[k], MIRROR_RIM[k + 1], fx), mix(MIRROR_RIM[k + 20], MIRROR_RIM[k + 21], fx), fy));
 }
 
-static float highlight(Reflectance s, float n_dot_h, float l_dot_h) {
+// Factor that puts back the light lost between facets, for mirror colour `f0`.
+static float3 regained(float2 sums, float3 f0) {
+    float whole = max(sums.x + sums.y, 1e-3);
+    return 1.0 + f0 * ((1.0 - whole) / whole);
+}
+
+// Share of light that the clear coat of everything but metal mirrors away from the colour below it.
+static float coat_share(float2 sums) {
+    return (0.04 * sums.x + sums.y) * regained(sums, float3(0.04)).x;
+}
+
+struct Lobes {
+    float3 normal, to_viewer;
+    float nv, roughness, a2;
+    float3 steep, grazing;  // mirror colour at a steep and at a grazing angle
+    float3 scatter;         // colour of scattered light, without the factor for the incoming angle
+    float3 mirror_total, scatter_total;
+};
+
+static Lobes lobes(float3 normal, float3 to_viewer, float3 base, float metallic, float roughness) {
+    Lobes s;
+    float metal = saturate(metallic);
+    s.normal = normal;
+    s.to_viewer = to_viewer;
+    s.roughness = clamp(roughness, 0.05, 1.0);
+    s.nv = max(dot(normal, to_viewer), 1e-4);
     float a = s.roughness * s.roughness;
-    float a2 = a * a;
-    float d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return min(a2 / (d * d * max(0.1, l_dot_h * l_dot_h) * (4.0 * a + 2.0)), 40.0);
+    s.a2 = a * a;
+    float2 sums = mirror_sums(s.nv, s.roughness);
+    float coat = (1.0 - metal) * regained(sums, float3(0.04)).x;
+    // A black metal mirrors nothing, at no angle.
+    float edge = metal * min(1.0, 50.0 * max(base.r, max(base.g, base.b)));
+    float3 gain = regained(sums, base);
+    s.steep = coat * 0.04 + metal * base * gain;
+    s.grazing = coat + edge * gain;
+    float below = (1.0 - metal) * (1.0 - coat_share(sums));
+    float y = clamp((s.roughness - 0.05) / 0.95, 0.0, 1.0) * 11.0;
+    int j = clamp(int(y), 0, 10);
+    float mean = mix(COAT_MEAN[j], COAT_MEAN[j + 1], y - float(j));
+    s.scatter = base * (below / (1.0 - mean));
+    s.mirror_total = s.steep * sums.x + s.grazing * sums.y;
+    s.scatter_total = base * below;
+    return s;
+}
+
+// The whole BRDF times pi for light from unit direction `dir` at cosine `nl`.
+static float3 lobes_toward(thread const Lobes& s, float3 dir, float nl) {
+    float3 out = s.scatter * (1.0 - coat_share(mirror_sums(nl, s.roughness)));
+    float3 h = normalize(dir + s.to_viewer);
+    // 1 - nh^2, from the cross product: with rounded numbers the difference is wrong for smooth things.
+    float3 off = cross(s.normal, h);
+    float nh = saturate(dot(s.normal, h));
+    float d = nh * nh * s.a2 + (nh > 0.0 ? dot(off, off) : 1.0);
+    float gv = sqrt(s.a2 + (1.0 - s.a2) * s.nv * s.nv);
+    float gl = sqrt(s.a2 + (1.0 - s.a2) * nl * nl);
+    float peak = s.a2 / (d * d) * 0.5 / (nl * gv + s.nv * gl);
+    float f = 1.0 - saturate(dot(dir, h));
+    float f2 = f * f;
+    return out + mix(s.steep, s.grazing, f2 * f2 * f) * peak;
 }
 
 static float surroundings(float up, float blur) {
@@ -158,14 +394,11 @@ static float surroundings(float up, float blur) {
     return mix(0.8, 2.3, t * t * (3.0 - 2.0 * t));
 }
 
-static float3 sky_light(Reflectance s, float3 normal, float3 to_viewer, float3 ambient) {
-    float facing = saturate(dot(normal, to_viewer));
-    float mirrored_up = 2.0 * facing * normal.y - to_viewer.y;
-    float grazing = 1.0 - facing;
-    float rim = grazing * grazing * grazing * grazing * grazing * (1.0 - s.roughness);
-    float scattered = surroundings(normal.y, 1.0);
+static float3 sky_light(thread const Lobes& s, float3 ambient) {
+    float mirrored_up = 2.0 * s.nv * s.normal.y - s.to_viewer.y;
+    float scattered = surroundings(s.normal.y, 1.0);
     float mirrored = surroundings(mirrored_up, s.roughness);
-    return ambient * (s.diffuse * scattered + mix(s.specular, float3(1.0), rim) * mirrored);
+    return ambient * (s.scatter_total * scattered + s.mirror_total * mirrored);
 }
 
 static float3 sky_color(float3 dir, float3 ambient) {
@@ -175,13 +408,15 @@ static float3 sky_color(float3 dir, float3 ambient) {
 }
 
 // The share of a light that reaches a point: 1 in the open, 0 in shadow.
-static float reach(depth2d_array<float> maps, constant ShadowMap* views, int first, int count, float3 world, float3 face, float3 dir, float bias) {
+static float reach(depth2d_array<float> maps, constant View* views, uint first, uint count, float3 world, float3 face, float3 dir, float bias) {
     float side = float(maps.get_width());
     // Two steps along the surface.
     float3 along = normalize(abs(face.y) < 0.9 ? cross(face, float3(0.0, 1.0, 0.0)) : cross(face, float3(1.0, 0.0, 0.0)));
     float3 across = cross(face, along);
-    for (int k = first; k < first + count; k++) {
-        constant ShadowMap& v = views[k];
+    for (uint n = 0; n < 6; n++) {
+        if (n >= count) { break; }
+        uint k = min(first + n, maps.get_array_size() - 1);
+        constant View& v = views[1 + k];
         float w = dot(v.w, float4(world, 1.0));
         if (!(w > 0.0)) { continue; }
         float texel = 2.0 * w / (length(v.x.xyz) * side);
@@ -215,7 +450,7 @@ static float reach(depth2d_array<float> maps, constant ShadowMap* views, int fir
             for (int x = 0; x < 4; x++) {
                 float2 t = corner + float2(x - 1, y - 1);
                 // What is behind the far end of the map has the depth 0 in it.
-                if (max(c.z + dot(slope, t - at), 0.0) >= maps.read(uint2(t), uint(k))) { open += wx[x] * wy[y]; }
+                if (max(c.z + dot(slope, t - at), 0.0) >= maps.read(uint2(t), k)) { open += wx[x] * wy[y]; }
             }
         }
         return open / 9.0;
@@ -223,17 +458,75 @@ static float reach(depth2d_array<float> maps, constant ShadowMap* views, int fir
     return 1.0;
 }
 
+// The light that leaves a surface toward the viewer.
+static float3 shade(thread const Lobes& s, float3 world, float3 face, float ao, constant Frame& f, constant Light* lights,
+                    constant View* views, depth2d_array<float> shadow_maps) {
+    float3 lit = sky_light(s, f.ambient.rgb) * ao;
+    float bias = min(f.flags.z, length(world) * 1e-3);
+    for (uint k = 0; k < 32; k++) {
+        if (k >= f.lights) { break; }
+        constant Light& light = lights[k];
+        float3 dir = light.axis;
+        float power = 1.0;
+        if (light.kind > 0) {
+            float3 d = from_camera(f, light.position, light.position_rest) - world;
+            float dist = length(d);
+            float range = light.range > 0.0 ? light.range : INFINITY;
+            if (dist >= range || !(dist > 1e-9)) { continue; }
+            dir = d / dist;
+            power = (1.0 - dist / range) / (1.0 + 0.15 * dist * dist);
+            if (light.kind > 1) {
+                float c = -dot(dir, float3(light.axis));
+                if (c <= light.cos_outer) { continue; }
+                if (c < light.cos_inner) { power *= (c - light.cos_outer) / (light.cos_inner - light.cos_outer); }
+            }
+        }
+        float n_dot_l = dot(s.normal, dir);
+        if (!(n_dot_l > 0.0)) { continue; }
+        if (light.map_count > 0) {
+            float open = reach(shadow_maps, views, light.first_map, light.map_count, world, face, dir, bias);
+            if (open <= 0.0) { continue; }
+            power *= open;
+        }
+        lit += lobes_toward(s, dir, n_dot_l) * light.color * (n_dot_l * power);
+    }
+    return lit;
+}
+
+// What the light falls on.
+struct Skin {
+    float3 color;
+    float roughness, metallic, ao;
+};
+
+// Near the camera a recipe's texture takes the place of its mean.
+static void add_detail(thread Skin& s, uint layer, float2 metres, float footprint,
+                       texture2d_array<float> recipe_color, texture2d_array<float> recipe_surface) {
+    float detail = saturate((0.06 - footprint) / 0.05);
+    if (detail <= 0.0) { return; }
+    constexpr sampler fine(address::mirrored_repeat, filter::linear, mip_filter::linear);
+    float2 uv = metres / RECIPE_METERS;
+    float lod = log2(max(footprint / RECIPE_METERS * float(recipe_color.get_width()), 1.0));
+    float4 a = recipe_color.sample(fine, uv, layer, level(lod));
+    float4 b = recipe_surface.sample(fine, uv, layer, level(lod));
+    s.color = mix(s.color, a.rgb, detail);
+    s.ao = mix(s.ao, a.a, detail);
+    s.roughness = mix(s.roughness, b.r, detail);
+    s.metallic = mix(s.metallic, b.g, detail);
+}
+
 fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facing]],
                                const device Instance* instances [[buffer(1)]],
                                constant Frame& f [[buffer(3)]],
-                               constant Material& m [[buffer(4)]],
-                               constant Light* lights [[buffer(5)]],
-                               constant ShadowMap* shadow_views [[buffer(6)]],
+                               const device Mesh* meshes [[buffer(4)]],
+                               const device Material* materials [[buffer(5)]],
+                               constant Light* lights [[buffer(6)]],
+                               constant View* views [[buffer(7)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
                                texture2d_array<float> recipe_surface [[texture(1)]],
                                texture2d_array<float> shader_texture [[texture(2)]],
                                depth2d_array<float> shadow_maps [[texture(3)]]) {
-    const device Instance& i = instances[in.index];
+    const device Instance& i = instances[min(in.index, f.instances - 1)];
     float3 step_x = dfdx(in.middle);
     float3 step_y = dfdy(in.middle);
     float3 to_viewer = -normalize(in.world);
@@ -242,91 +535,414 @@ fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facin
     face = face_length > 0.0 ? face / face_length : to_viewer;
     if (dot(face, to_viewer) < 0.0) { face = -face; }
     float3 normal = length_squared(in.normal) > 1e-30 ? normalize(in.normal) : face;
-    if (!front) { normal = -normal; }
+    // Mirroring turns triangles over.
+    if (front == ((i.flags & MIRRORED) != 0)) { normal = -normal; }
 
-    float3 color = m.base.rgb;
-    float roughness = m.base.w;
-    float metallic = m.emissive.w;
-    float ao = 1.0;
-    float view_z = dot(in.world, f.forward.xyz);
-    if (i.tint.w > 0.5) {
-        color = i.mean.rgb;
-        roughness = i.mean.w;
-        metallic = i.half_size.w;
-        ao = i.center.w;
-    }
-    if (i.emissive.w >= 0.0 || i.unit_m.w >= 0.0) {
+    const device Material& own = materials[min(in.material, f.materials - 1)];
+    const device Material& m = i.recipe == NONE ? own : materials[min(i.recipe, f.materials - 1)];
+    Skin skin = Skin { m.base.rgb, m.base.w, m.emissive.w, m.ao };
+    if (m.layer != NONE || i.texture != NONE) {
+        const device Mesh& mesh = meshes[min(i.mesh, f.meshes - 1)];
         float3 n = abs(in.local_normal);
-        float3 c = in.local - i.center.xyz;
-        float3 h = i.half_size.xyz;
+        float3 c = in.local - mesh.center.xyz;
+        float3 h = mesh.half_size.xyz;
+        float3 unit = i.unit_m;
         float2 cc, hh, mm;
         if (n.x > n.y && n.x > n.z) {
-            cc = c.zy; hh = h.zy; mm = i.unit_m.zy;
+            cc = c.zy; hh = h.zy; mm = unit.zy;
         } else if (n.y > n.z) {
-            cc = c.xz; hh = h.xz; mm = i.unit_m.xz;
+            cc = c.xz; hh = h.xz; mm = unit.xz;
         } else {
-            cc = c.xy; hh = h.xy; mm = i.unit_m.xy;
+            cc = c.xy; hh = h.xy; mm = unit.xy;
         }
-        if (i.emissive.w >= 0.0) {
-            float footprint = view_z * f.extra.x;
-            float detail = saturate((0.06 - footprint) / 0.05);
-            if (detail > 0.0) {
-                constexpr sampler fine(address::mirrored_repeat, filter::linear, mip_filter::linear);
-                float2 uv = (cc + hh) * mm * f.extra.y;
-                float lod = log2(max(footprint * f.extra.y * float(recipe_color.get_width()), 1.0));
-                float4 a = recipe_color.sample(fine, uv, uint(i.emissive.w), level(lod));
-                float4 b = recipe_surface.sample(fine, uv, uint(i.emissive.w), level(lod));
-                color = mix(color, a.rgb, detail);
-                ao = mix(ao, a.a, detail);
-                roughness = mix(roughness, b.r, detail);
-                metallic = mix(metallic, b.g, detail);
-            }
+        if (m.layer != NONE) {
+            add_detail(skin, m.layer, (cc + hh) * mm, dot(in.world, f.forward.xyz) * f.flags.w, recipe_color, recipe_surface);
         }
-        if (i.unit_m.w >= 0.0) {
+        if (i.texture != NONE) {
             constexpr sampler blocky(address::repeat, filter::nearest);
             float2 uv = 0.5 * (cc / max(hh, 1e-12) + 1.0);
-            color = mix(color, shader_texture.sample(blocky, uv, uint(i.unit_m.w), level(0.0)).rgb, 0.5);
+            skin.color = mix(skin.color, shader_texture.sample(blocky, uv, i.texture, level(0.0)).rgb, 0.5);
         }
     }
-    float3 base = color * i.tint.rgb;
-    float3 emissive = m.emissive.rgb + i.emissive.rgb;
-    if (f.size.w > 1.5) { return float4(normal * 0.5 + 0.5, 1.0); }
-    if (f.size.w > 0.5) { return float4(base + emissive, 1.0); }
-
-    Reflectance s = reflectance(base, i.ny.w >= 0.0 ? i.ny.w : metallic, i.nx.w >= 0.0 ? i.nx.w : roughness);
-    float3 lit = sky_light(s, normal, to_viewer, f.ambient.rgb) * ao + emissive;
-    float bias = min(f.flags.z, length(in.world) * 1e-3);
-    for (int k = 0; k < int(f.size.z); k++) {
-        constant Light& light = lights[k];
-        float3 dir = light.axis.xyz;
-        float dist = INFINITY;
-        float power = 1.0;
-        if (light.position.w > 0.5) {
-            float3 d = light.position.xyz - in.world;
-            dist = length(d);
-            float range = light.axis.w > 0.0 ? light.axis.w : INFINITY;
-            if (dist >= range || !(dist > 1e-9)) { continue; }
-            dir = d / dist;
-            power = (1.0 - dist / range) / (1.0 + 0.15 * dist * dist);
-            if (light.position.w > 1.5) {
-                float c = -dot(dir, light.axis.xyz);
-                if (c <= light.cone.y) { continue; }
-                if (c < light.cone.x) { power *= (c - light.cone.y) / (light.cone.x - light.cone.y); }
-            }
-        }
-        float n_dot_l = dot(normal, dir);
-        if (!(n_dot_l > 0.0)) { continue; }
-        if (light.cone.w > 0.0) {
-            float open = reach(shadow_maps, shadow_views, int(light.cone.z), int(light.cone.w), in.world, face, dir, bias);
-            if (open <= 0.0) { continue; }
-            power *= open;
-        }
-        float3 halfway = normalize(dir + to_viewer);
-        float peak = highlight(s, max(dot(normal, halfway), 0.0), max(dot(dir, halfway), 0.0));
-        lit += (s.diffuse + s.specular * peak) * light.color.rgb * n_dot_l * power;
-    }
-    return float4(lit, 1.0);
+    float3 base = skin.color * i.tint.rgb;
+    float3 emissive = own.emissive.rgb + i.emissive.rgb;
+    if (f.view == 2) { return float4(normal * 0.5 + 0.5, 1.0); }
+    if (f.view == 1) { return float4(base + emissive, 1.0); }
+    Lobes s = lobes(normal, to_viewer, base, i.emissive.w >= 0.0 ? i.emissive.w : skin.metallic, i.tint.w >= 0.0 ? i.tint.w : skin.roughness);
+    return float4(shade(s, in.world, face, skin.ao, f, lights, views, shadow_maps) + emissive, 1.0);
 }
+
+// --------------------------------------------------------------------------------------------- voxels
+
+// `gpu_voxels.blood` in `pkg/cabal_render` describes these tables.
+struct Cluster {
+    uint chunk; // which chunk of its volume: 10 bits each for x, y and z
+    uint faces; // how many, and from bit 8 on one bit for each side that they look to
+    uint low, high; // the box around them, in voxels of the chunk, 8 bits each
+    uint bricks; // the chunk's number, as in VolumeGeometry.places
+};
+
+struct Volume {
+    float4 x, y, z; // rows of the matrix from voxels to the world
+    float4 rest;    // what is lost of its place in those numbers; w: metres per voxel
+    uint flags, spare0, spare1, spare2;
+};
+
+struct Look {
+    float4 tint;   // colour, or what a recipe is multiplied with; w: roughness, or -1
+    float4 inside; // of broken voxels; w: roughness
+    float metallic; // or -1
+    float inside_metallic;
+    uint recipe;   // material, or NONE
+    uint pattern;  // 0 none, 1 bricks, 2 boards
+};
+
+constant uint CLUSTER_FACES = 64;
+constant uint STORED = 256; // chunk and brick numbers below this one stand for a single material
+
+static float3 origin_of(constant Frame& f, const device Volume& o) {
+    return from_camera(f, float3(o.x.w, o.y.w, o.z.w), o.rest.xyz);
+}
+
+static float3 turned(const device Volume& o, float3 p) {
+    return float3(dot(o.x.xyz, p), dot(o.y.xyz, p), dot(o.z.xyz, p));
+}
+
+// Where one voxel along an axis leads to in the world.
+static float3 axis_of(const device Volume& o, uint axis) {
+    uint a = min(axis, 2u);
+    return float3(o.x[a], o.y[a], o.z[a]);
+}
+
+static float3 chunk_of(uint chunk) {
+    return float3(uint3(chunk & 1023, chunk >> 10 & 1023, chunk >> 20 & 1023) * 32);
+}
+
+static float3 bytes_of(uint n) {
+    return float3(uint3(n & 255, n >> 8 & 255, n >> 16 & 255));
+}
+
+// One bit for each cluster of a batch that a view sees, and how many faces they have.
+kernel void find_clusters(uint t [[thread_position_in_grid]],
+                          constant Frame& f [[buffer(3)]],
+                          constant View* views [[buffer(7)]],
+                          const device uint2* shown [[buffer(16)]],
+                          const device Cluster* clusters [[buffer(17)]],
+                          const device Volume* volumes [[buffer(19)]],
+                          device uint4* masks [[buffer(21)]]) {
+    if (f.voxel_batches == 0 || t >= f.voxel_batches * f.views) { return; }
+    uint view = t / f.voxel_batches;
+    constant View& v = views[view];
+    uint first = t % f.voxel_batches * BATCH;
+    uint2 mask = uint2(0);
+    uint faces = 0;
+    for (uint k = 0; k < BATCH; k++) {
+        if (first + k >= f.shown) { break; }
+        uint2 which = shown[first + k];
+        const device Volume& o = volumes[min(which.y, f.volumes - 1)];
+        if (view > 0 && (o.flags & CASTS_SHADOW) == 0) { continue; }
+        const device Cluster& c = clusters[min(which.x, f.clusters - 1)];
+        float3 chunk = chunk_of(c.chunk);
+        float3 low = chunk + bytes_of(c.low);
+        float3 high = chunk + bytes_of(c.high);
+        float3 place = origin_of(f, o);
+        float3 middle = turned(o, 0.5 * (low + high)) + place;
+        float3 size = 0.5 * (high - low);
+        float3 a[3] = { axis_of(o, 0), axis_of(o, 1), axis_of(o, 2) };
+        bool inside = true;
+        for (uint p = 0; p < 6; p++) {
+            float3 n = v.planes[p].xyz;
+            float reaches = dot(abs(float3(dot(n, a[0]), dot(n, a[1]), dot(n, a[2]))), size);
+            inside = inside && dot(n, middle) + v.planes[p].w >= -1.0001 * reaches;
+        }
+        if (!inside) { continue; }
+        // Faces are seen from outside only: those toward larger numbers from beyond the box's low side.
+        float3 from_low = v.eye.xyz - (turned(o, low) + place) * v.eye.w;
+        float3 from_high = v.eye.xyz - (turned(o, high) + place) * v.eye.w;
+        uint sides = 0;
+        for (uint n = 0; n < 3; n++) {
+            if (dot(a[n], from_high) < 0.0) { sides |= 1u << (2 * n); }
+            if (dot(a[n], from_low) > 0.0) { sides |= 2u << (2 * n); }
+        }
+        if ((c.faces >> 8 & sides) == 0) { continue; }
+        mask[k / 32] |= 1u << (k % 32);
+        faces += min(c.faces & 255, CLUSTER_FACES);
+    }
+    masks[t] = uint4(mask, faces, 0);
+}
+
+// How many clusters each view sees, and where those of each batch begin in the view's list.
+kernel void count_clusters(uint t [[thread_position_in_grid]],
+                           constant Frame& f [[buffer(3)]],
+                           const device uint4* masks [[buffer(21)]],
+                           device uint* starts [[buffer(22)]],
+                           device uint* arguments [[buffer(23)]]) {
+    if (t >= f.views) { return; }
+    uint sum = 0;
+    uint faces = 0;
+    for (uint k = 0; k < 16384; k++) {
+        if (k >= f.voxel_batches) { break; }
+        uint4 mask = masks[t * f.voxel_batches + k];
+        starts[t * f.voxel_batches + k] = sum;
+        sum += popcount(mask.x) + popcount(mask.y);
+        faces += mask.z;
+    }
+    device uint* a = arguments + 8 * t;
+    a[0] = 6 * CLUSTER_FACES;
+    a[1] = min(sum, f.shown);
+    a[2] = 0;
+    a[3] = 0;
+    a[4] = t * f.shown;
+    a[5] = 0;
+    a[6] = 0;
+    a[7] = faces;
+}
+
+kernel void list_clusters(uint t [[thread_position_in_grid]],
+                          constant Frame& f [[buffer(3)]],
+                          const device uint2* shown [[buffer(16)]],
+                          const device uint4* masks [[buffer(21)]],
+                          const device uint* starts [[buffer(22)]],
+                          device uint2* visible [[buffer(24)]]) {
+    if (f.voxel_batches == 0 || t >= f.voxel_batches * f.views) { return; }
+    uint first = t % f.voxel_batches * BATCH;
+    uint2 mask = masks[t].xy;
+    uint at = t / f.voxel_batches * f.shown + starts[t];
+    uint room = f.views * f.shown;
+    for (uint k = 0; k < BATCH; k++) {
+        if ((mask[k / 32] >> (k % 32) & 1) == 0) { continue; }
+        if (at >= room || first + k >= f.shown) { break; }
+        visible[at] = shown[first + k];
+        at += 1;
+    }
+}
+
+// One corner of a face.
+struct Corner {
+    float4 clip;
+    float3 world;
+    float3 cell; // in voxels of the chunk
+    uint2 face;
+    uint cluster, volume;
+};
+
+static Corner corner_of(uint vid, uint iid, constant Frame& f, constant View& view, const device uint2* visible,
+                        const device Cluster* clusters, const device uint2* faces, const device Volume* volumes) {
+    uint2 which = visible[min(iid, f.shown * f.views - 1)];
+    Corner out;
+    out.cluster = min(which.x, f.clusters - 1);
+    out.volume = min(which.y, f.volumes - 1);
+    const device Cluster& c = clusters[out.cluster];
+    const device Volume& o = volumes[out.volume];
+    uint k = min(vid >> 2, CLUSTER_FACES - 1);
+    uint2 face = faces[out.cluster * CLUSTER_FACES + k];
+    out.face = face;
+    uint side = face.x >> 15 & 7;
+    uint a = min(side >> 1, 2u);
+    uint u = a == 0 ? 1 : 0;
+    uint v = a == 2 ? 1 : 2;
+    float3 p = float3(uint3(face.x & 31, face.x >> 5 & 31, face.x >> 10 & 31));
+    p[a] += float(side & 1);
+    float3 chunk = chunk_of(c.chunk);
+    float3 place = origin_of(f, o);
+    float3 normal = axis_of(o, a) / o.rest.w * ((side & 1) != 0 ? 1.0 : -1.0);
+    // All four corners must come to the same answer, so it is asked for the first of them.
+    float3 to_eye = view.eye.xyz - (turned(o, chunk + p) + place) * view.eye.w;
+    if (k >= (c.faces & 255) || !(dot(normal, to_eye) > 0.0)) {
+        out.clip = float4(0.0, 0.0, 0.0, 1.0);
+        out.world = float3(0.0);
+        out.cell = float3(0.0);
+        return out;
+    }
+    uint corner = vid & 3;
+    bool far_u = corner == 1 || corner == 2;
+    bool far_v = corner >= 2;
+    if (far_u) { p[u] += float((face.x >> 18 & 31) + 1); }
+    if (far_v) { p[v] += float((face.x >> 23 & 31) + 1); }
+
+    // A corner of one face often lies in the middle of another's edge, and rounded to the grid of the
+    // rasterizer the two leave gaps. So each edge moves outward by 1/64 of a pixel.
+    float3 world = turned(o, chunk + p) + place;
+    to_eye = view.eye.xyz - world * view.eye.w;
+    float3 dir = to_eye / max(length(to_eye), 1e-20);
+    float texel = 2.0 * max(dot(view.w, float4(world, 1.0)), 0.0) / (length(view.x.xyz) * view.size);
+    float grow = texel / 64.0 / (max(dot(normal, dir), 0.02) * o.rest.w);
+    p[u] += (far_u ? grow : -grow) * length(cross(axis_of(o, v), dir)) / o.rest.w;
+    p[v] += (far_v ? grow : -grow) * length(cross(axis_of(o, u), dir)) / o.rest.w;
+    out.cell = p;
+    out.world = turned(o, chunk + p) + place;
+    out.clip = project(view, out.world);
+    return out;
+}
+
+struct VoxelPoint {
+    float4 clip [[position]];
+    float3 world [[centroid_perspective]];
+    float3 cell [[centroid_perspective]];
+    uint2 face [[flat]];
+    uint cluster [[flat]];
+    uint volume [[flat]];
+};
+
+vertex VoxelPoint voxel_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                               constant Frame& f [[buffer(3)]],
+                               constant View& view [[buffer(8)]],
+                               const device Cluster* clusters [[buffer(17)]],
+                               const device uint2* faces [[buffer(18)]],
+                               const device Volume* volumes [[buffer(19)]],
+                               const device uint2* visible [[buffer(24)]]) {
+    Corner c = corner_of(vid, iid, f, view, visible, clusters, faces, volumes);
+    return VoxelPoint { c.clip, c.world, c.cell, c.face, c.cluster, c.volume };
+}
+
+vertex float4 voxel_shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                  constant Frame& f [[buffer(3)]],
+                                  constant View& view [[buffer(8)]],
+                                  const device Cluster* clusters [[buffer(17)]],
+                                  const device uint2* faces [[buffer(18)]],
+                                  const device Volume* volumes [[buffer(19)]],
+                                  const device uint2* visible [[buffer(24)]]) {
+    return corner_of(vid, iid, f, view, visible, clusters, faces, volumes).clip;
+}
+
+vertex IdSurface voxel_id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                 constant Frame& f [[buffer(3)]],
+                                 constant View& view [[buffer(8)]],
+                                 const device Cluster* clusters [[buffer(17)]],
+                                 const device uint2* faces [[buffer(18)]],
+                                 const device Volume* volumes [[buffer(19)]],
+                                 const device uint2* visible [[buffer(24)]]) {
+    Corner c = corner_of(vid, iid, f, view, visible, clusters, faces, volumes);
+    return IdSurface { c.clip, c.clip.w, 0x80000000u + c.volume };
+}
+
+// A number from -1 to 1 that belongs to a voxel: `voxel_chance` in `soft_voxel.blood`.
+static float voxel_chance(uint x, uint y, uint z) {
+    ulong h = (ulong(x) + 1) * 0x9E3779B97F4A7C15ul;
+    h = (h ^ (h >> 29) ^ ulong(y)) * 0xBF58476D1CE4E5B9ul;
+    h = (h ^ (h >> 31) ^ ulong(z)) * 0x94D049BB133111EBul;
+    return float(uint(h >> 32) & 0xFFFFu) / 32767.5 - 1.0;
+}
+
+// The drawings of `voxel_pattern.blood`, function by function.
+
+// How much of a stretch of `width` around `x` lies in lines of width `line` that begin at every multiple
+// of `period`. There it is a difference of two sums from 0 on; here both are counted from the last line.
+static float share_of_lines(float x, float period, float line, float width) {
+    float w = max(width, 0.001);
+    float from = x - 0.5 * w;
+    from -= floor(from / period) * period;
+    float to = from + w;
+    float whole = floor(to / period);
+    return (whole * line + min(to - whole * period, line) - min(from, line)) / w;
+}
+
+static float near(float footprint, float size) { return saturate(1.5 - footprint / size); }
+
+static float3 without_share(float3 mean, float3 other, float share) {
+    return max(mean + (mean - other) * (share / (1.0 - share)), 0.0);
+}
+
+static float3 bricks(float3 mean, uint side, float2 at, float footprint) {
+    uint course = uint(at.y / COURSE_M);
+    float from = at.x + (course % 2 == 1 ? 0.5 * BRICK_M : 0.0);
+    float open = (1.0 - share_of_lines(at.y, COURSE_M, MORTAR_M, footprint)) * (1.0 - share_of_lines(from, BRICK_M, MORTAR_M, footprint));
+    float3 mortar = mix(mean, float3(0.42, 0.4, 0.37), 0.5);
+    float in_mean = 1.0 - (1.0 - MORTAR_M / COURSE_M) * (1.0 - MORTAR_M / BRICK_M);
+    float own = voxel_chance(uint(from / BRICK_M), course, side);
+    float3 brick = without_share(mean, mortar, in_mean);
+    return mix(mortar, brick * (1.0 + 0.16 * own * near(footprint, COURSE_M)), open);
+}
+
+static float3 boards(float3 mean, uint side, float2 at, float footprint) {
+    uint board = uint(at.y / BOARD_M);
+    float along = at.x + (voxel_chance(7, board, side) + 1.0) * 0.5 * BOARD_LENGTH_M;
+    float open = (1.0 - share_of_lines(at.y, BOARD_M, GAP_M, footprint)) * (1.0 - share_of_lines(along, BOARD_LENGTH_M, GAP_M, footprint));
+    float3 gap = mean * 0.25;
+    float in_mean = 1.0 - (1.0 - GAP_M / BOARD_M) * (1.0 - GAP_M / BOARD_LENGTH_M);
+    uint piece = uint(along / BOARD_LENGTH_M);
+    float own = voxel_chance(piece, board, side);
+    float grain = voxel_chance(piece, uint(at.y / GRAIN_M), 6 + side);
+    float light = 1.0 + 0.14 * own * near(footprint, BOARD_M) + 0.12 * grain * near(footprint, GRAIN_M);
+    return mix(gap, without_share(mean, gap, in_mean) * light, open);
+}
+
+// Whether a voxel of a chunk is broken open.
+static bool is_worn(constant Frame& f, const device uint* chunks, const device uint* worn, uint number, uint3 at) {
+    if (number < STORED || number - STORED >= f.chunks) { return false; }
+    uint3 b = at >> 3;
+    uint brick = chunks[(number - STORED) * 64 + min(b.x | b.y << 2 | b.z << 4, 63u)];
+    if (brick < STORED || brick - STORED >= f.worn) { return false; }
+    uint bit = (at.x & 7) + 8 * (at.y & 7);
+    return (worn[(brick - STORED) * 16 + 2 * (at.z & 7) + bit / 32] >> (bit % 32) & 1) != 0;
+}
+
+fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
+                               constant Frame& f [[buffer(3)]],
+                               const device Material* materials [[buffer(5)]],
+                               constant Light* lights [[buffer(6)]],
+                               constant View* views [[buffer(7)]],
+                               const device Cluster* clusters [[buffer(17)]],
+                               const device Volume* volumes [[buffer(19)]],
+                               const device Look* looks [[buffer(20)]],
+                               const device uint* worn [[buffer(25)]],
+                               const device uint* chunks [[buffer(26)]],
+                               texture2d_array<float> recipe_color [[texture(0)]],
+                               texture2d_array<float> recipe_surface [[texture(1)]],
+                               depth2d_array<float> shadow_maps [[texture(3)]]) {
+    const device Volume& o = volumes[min(in.volume, f.volumes - 1)];
+    const device Cluster& c = clusters[min(in.cluster, f.clusters - 1)];
+    uint side = in.face.x >> 15 & 7;
+    uint a = min(side >> 1, 2u);
+    uint u = a == 0 ? 1 : 0;
+    uint v = a == 2 ? 1 : 2;
+    float3 normal = normalize(axis_of(o, a)) * ((side & 1) != 0 ? 1.0 : -1.0);
+
+    // Pixels on an edge can fall just outside of the face; pull them back in.
+    uint3 low = uint3(in.face.x & 31, in.face.x >> 5 & 31, in.face.x >> 10 & 31);
+    uint2 more = uint2(in.face.x >> 18 & 31, in.face.x >> 23 & 31);
+    float3 at = in.cell;
+    at[u] = clamp(at[u], float(low[u]), float(low[u] + more.x + 1));
+    at[v] = clamp(at[v], float(low[v]), float(low[v] + more.y + 1));
+    uint3 voxel = low;
+    voxel[u] = min(uint(at[u]), low[u] + more.x);
+    voxel[v] = min(uint(at[v]), low[v] + more.y);
+    voxel = min(voxel, 31u);
+
+    const device Look& look = looks[in.face.y & 255];
+    float voxel_m = o.rest.w;
+    float footprint = dot(in.world, f.forward.xyz) * f.flags.w;
+    bool broken = is_worn(f, chunks, worn, c.bricks, voxel);
+    Skin s;
+    if (broken) {
+        s = Skin { look.inside.rgb, look.inside.w, look.inside_metallic, 1.0 };
+    } else {
+        s = Skin { float3(1.0), 0.9, 0.0, 1.0 };
+        float3 inside = chunk_of(c.chunk) + at;
+        float2 metres = float2(a == 0 ? inside.z : inside.x, a == 1 ? inside.z : inside.y) * voxel_m;
+        if (look.recipe != NONE) {
+            const device Material& m = materials[min(look.recipe, f.materials - 1)];
+            s = Skin { m.base.rgb, m.base.w, m.emissive.w, m.ao };
+            if (m.layer != NONE) { add_detail(s, m.layer, metres, footprint, recipe_color, recipe_surface); }
+        }
+        s.color *= look.tint.rgb;
+        if (look.tint.w >= 0.0) { s.roughness = look.tint.w; }
+        if (look.metallic >= 0.0) { s.metallic = look.metallic; }
+        if (look.pattern == 1) { s.color = bricks(s.color, side, max(metres, 0.0), footprint); }
+        if (look.pattern == 2) { s.color = boards(s.color, side, max(metres, 0.0), footprint); }
+    }
+    if (broken || look.pattern == 0) {
+        // No two voxels are quite the same. From far away the differences would only flicker.
+        uint3 whole = uint3(c.chunk & 1023, c.chunk >> 10 & 1023, c.chunk >> 20 & 1023) * 32 + voxel;
+        s.color *= 1.0 + voxel_chance(whole.x, whole.y, whole.z) * near(footprint, voxel_m) * (broken ? 0.15 : 0.06);
+    }
+    if (f.view == 2) { return float4(normal * 0.5 + 0.5, 1.0); }
+    if (f.view == 1) { return float4(s.color, 1.0); }
+    Lobes l = lobes(normal, -normalize(in.world), s.color, s.metallic, s.roughness);
+    return float4(shade(l, in.world, normal, s.ao, f, lights, views, shadow_maps), 1.0);
+}
+
+// ----------------------------------------------------------------------------------- the whole picture
 
 // One triangle that covers the picture.
 vertex float4 cover_vertex(uint vid [[vertex_id]]) {
@@ -334,9 +950,9 @@ vertex float4 cover_vertex(uint vid [[vertex_id]]) {
 }
 
 fragment float4 sky_fragment(float4 at [[position]], constant Frame& f [[buffer(3)]]) {
-    if (f.size.w > 1.5) { return float4(0.0, 0.0, 0.0, 1.0); }
+    if (f.view == 2) { return float4(0.0, 0.0, 0.0, 1.0); }
     if (f.back.w > 0.5) { return float4(f.back.rgb, 1.0); }
-    float2 ndc = float2(at.x / f.size.x * 2.0 - 1.0, 1.0 - at.y / f.size.y * 2.0);
+    float2 ndc = float2(at.x / f.origin.w * 2.0 - 1.0, 1.0 - at.y / f.origin_rest.w * 2.0);
     float3 dir = f.forward.xyz + f.right.xyz * (ndc.x * f.right.w) + f.up.xyz * (ndc.y * f.up.w);
     return float4(sky_color(normalize(dir), f.ambient.rgb), 1.0);
 }
@@ -347,15 +963,15 @@ static float3 clean(float3 c) {
 
 constant float BLUR[5] = { 0.06136, 0.24477, 0.38774, 0.24477, 0.06136 };
 
-static uint2 inside(int2 p, texture2d<float> t) {
+static uint2 inside(int2 p, texture2d_array<float> t) {
     return uint2(clamp(p, int2(0), int2(t.get_width(), t.get_height()) - 1));
 }
 
 // What is brighter than the bloom threshold, blurred sideways.
-fragment float4 bright_fragment(float4 at [[position]], texture2d<float> hdr [[texture(0)]], constant Frame& f [[buffer(3)]]) {
+fragment float4 bright_fragment(float4 at [[position]], texture2d_array<float> hdr [[texture(4)]], constant Frame& f [[buffer(3)]]) {
     float3 sum = float3(0.0);
     for (int k = 0; k < 5; k++) {
-        float3 c = clean(hdr.read(inside(int2(at.xy) + int2(k - 2, 0), hdr)).rgb) * f.fx.x;
+        float3 c = clean(hdr.read(inside(int2(at.xy) + int2(k - 2, 0), hdr), 0).rgb) * f.fx.x;
         float energy = max(dot(c, float3(0.2126, 0.7152, 0.0722)), max(c.r, max(c.g, c.b)));
         if (energy > f.fx.y && energy > 1e-6) { sum += c * ((energy - f.fx.y) / energy) * BLUR[k]; }
     }
@@ -366,17 +982,17 @@ static float3 aces(float3 x) {
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 
-fragment float4 finish_fragment(float4 at [[position]], texture2d<float> hdr [[texture(0)]],
-                                texture2d<float> bright [[texture(1)]], constant Frame& f [[buffer(3)]]) {
-    float3 c = clean(hdr.read(uint2(at.xy)).rgb);
-    if (f.size.w > 1.5) { return float4(c, 1.0); }
+fragment float4 finish_fragment(float4 at [[position]], texture2d_array<float> hdr [[texture(4)]],
+                                texture2d_array<float> bright [[texture(5)]], constant Frame& f [[buffer(3)]]) {
+    float3 c = clean(hdr.read(inside(int2(at.xy), hdr), 0).rgb);
+    if (f.view == 2) { return float4(c, 1.0); }
     if (f.flags.y > 0.5) {
         c *= f.fx.x;
         if (f.fx.z > 0.0) {
-            for (int k = 0; k < 5; k++) { c += bright.read(inside(int2(at.xy) + int2(0, k - 2), bright)).rgb * BLUR[k] * f.fx.z; }
+            for (int k = 0; k < 5; k++) { c += bright.read(inside(int2(at.xy) + int2(0, k - 2), bright), 0).rgb * BLUR[k] * f.fx.z; }
         }
         c = f.flags.x > 0.5 ? aces(c) : c / (1.0 + c);
-        float2 n = at.xy / f.size.xy * 2.0 - 1.0;
+        float2 n = at.xy / float2(f.origin.w, f.origin_rest.w) * 2.0 - 1.0;
         c *= saturate(1.0 - f.fx.w * dot(n, n) * 0.5);
     }
     return float4(pow(saturate(c), 1.0 / 2.2), 1.0);

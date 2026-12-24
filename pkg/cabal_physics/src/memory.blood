@@ -1,0 +1,416 @@
+namespace cabal_physics
+
+// What a world knows beyond the descriptions of its bodies and joints: who sleeps, where bodies touch and with
+// which impulses, and what the voxels weighed when they were last looked at. A saved game describes the bodies
+// again and hands this back to them, so that it goes on exactly like the game that was saved.
+
+/// Largest memory that is written or read.
+pub const MAX_PHYSICS_MEMORY_BYTES: u64 = 67_108_864
+
+const MEMORY_VERSION: u32 = 1
+/// Bytes that a contact without points takes, and those of a point.
+const CONTACT_BYTES: u64 = 105
+/// How far a pose may be from the one that is remembered and still be the same one, after some rounding.
+const SAME_POSE: f64 = 1e-9
+/// The same for a velocity, as a part of it.
+const SAME_MOTION: f64 = 1e-12
+/// A body can be as far away and as fast as a number can say.
+const ANY_NUMBER: f64 = 1.7976931348623157e308
+/// Contacts are kept in single precision, where a length that a body can have may be infinite.
+const ANY_LENGTH: f64 = f64.INFINITY
+
+/// Why a memory can't be read. Nothing has changed then.
+@derive(Eq, Show)
+pub enum PhysicsMemoryError {
+    /// `at` counts bytes.
+    Broken { at: u64, detail: str }
+}
+
+pub fn PhysicsMemoryError.message(e: PhysicsMemoryError) -> str {
+    match e {
+        .Broken { at, detail } => "at byte $at: $detail"
+    }
+}
+
+/// A hash of what the caller has said about the bodies and joints, which a memory belongs to. Where the bodies are
+/// and how they move isn't in it: a file may have rounded that.
+priv fn told_hash(pw: PhysicsWorld) -> [u8; 32] {
+    let buf = std.bytes.Bytes.with_capacity(64 + pw.bodies.len() * 256)
+    push_vec3_le(mut buf, pw.config.gravity)
+    buf.push_u32_le(pw.config.substeps)
+    push_flag(mut buf, pw.config.allow_sleep)
+    buf.push_u64_le(pw.bodies.len())
+    for i in 0..pw.bodies.len() {
+        let kind_tag: u8 = match pw.bodies[i].kind {
+            .Dynamic => 0,
+            .Static => 1,
+            .Kinematic => 2,
+        }
+        buf.push_u64_le(pw.bodies[i].entity_id)
+        buf.push_byte(kind_tag)
+        push_f64_le(mut buf, pw.bodies[i].restitution)
+        push_f64_le(mut buf, pw.bodies[i].friction)
+        push_f64_le(mut buf, pw.bodies[i].linear_damping)
+        push_f64_le(mut buf, pw.bodies[i].angular_damping)
+        push_f64_le(mut buf, pw.bodies[i].gravity_scale)
+        for flag in [pw.bodies[i].use_gravity, pw.bodies[i].is_trigger, pw.bodies[i].fixed_rotation, pw.bodies[i].ccd] {
+            push_flag(mut buf, flag)
+        }
+        buf.push_u32_le(pw.bodies[i].group)
+        buf.push_u32_le(pw.bodies[i].mask)
+        push_flag(mut buf, pw.bodies[i].family is .Some(_))
+        buf.push_u64_le(pw.bodies[i].family ?? 0u64)
+        push_shape(mut buf, pw.bodies[i].shape)
+        // What voxels weigh is part of the memory.
+        if !(pw.bodies[i].shape is .Voxels { .. }) {
+            push_f64_le(mut buf, pw.bodies[i].mass)
+        }
+    }
+    buf.push_u64_le(pw.joints.len())
+    for i in 0..pw.joints.len() {
+        push_joint(mut buf, JointState { desc: pw.joints[i].desc })
+    }
+    buf.push_u64_le(pw.forms.len())
+    for i in 0..pw.forms.len() {
+        buf.push_u64_le(pw.forms[i].entity_id)
+    }
+    std.hash.blake3(buf)
+}
+
+/// What this world remembers, for `recall`. Ask between two steps.
+pub fn PhysicsWorld.memory(pw: PhysicsWorld) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(256 + pw.bodies.len() * 32 + (pw.contacts.len() + pw.sleeping_contacts.len()) * 260)
+    buf.push_u32_le(MEMORY_VERSION)
+    for byte in told_hash(pw) {
+        buf.push_byte(byte)
+    }
+    buf.push_u64_le(pw.step_count)
+    push_f64_le(mut buf, pw.last_dt)
+    for i in 0..pw.bodies.len() {
+        buf.push_byte(
+            (if pw.bodies[i].grounded { 1u8 } else { 0u8 }) |
+            (if pw.bodies[i].sleeping { 2u8 } else { 0u8 }) |
+            (if pw.bodies[i].reshaped { 4u8 } else { 0u8 })
+        )
+        push_f64_le(mut buf, pw.bodies[i].rest_time)
+        push_vec3_le(mut buf, pw.bodies[i].position)
+        push_quat_le(mut buf, pw.bodies[i].rotation)
+        push_vec3_le(mut buf, pw.bodies[i].velocity)
+        push_vec3_le(mut buf, pw.bodies[i].angular_velocity)
+    }
+    for i in 0..pw.joints.len() {
+        push_vec3_le(mut buf, pw.joints[i].linear_impulse)
+        push_vec3_le(mut buf, pw.joints[i].angular_impulse)
+        push_f64_le(mut buf, pw.joints[i].motor_impulse)
+        push_f64_le(mut buf, pw.joints[i].lower_impulse)
+        push_f64_le(mut buf, pw.joints[i].upper_impulse)
+    }
+    for i in 0..pw.forms.len() {
+        let f = pw.forms[i]
+        push_flag(mut buf, f.known)
+        push_vec3_le(mut buf, f.center)
+        push_quat_le(mut buf, f.axes)
+        push_vec3_le(mut buf, f.lo)
+        push_vec3_le(mut buf, f.hi)
+        buf.push_u64_le(f.seen_a)
+        buf.push_u64_le(f.seen_b)
+        let (found, slot) = find_body_slot(pw, f.entity_id)
+        push_f64_le(mut buf, if found { pw.bodies[slot].mass } else { 0.0 })
+        push_f64_le(mut buf, if found { pw.bodies[slot].inv_mass } else { 0.0 })
+        push_vec3_le(mut buf, if found { pw.bodies[slot].inv_inertia } else { Vec3f.ZERO })
+    }
+    push_contacts(mut buf, pw.contacts)
+    push_contacts(mut buf, pw.sleeping_contacts)
+    buf.push_u64_le(pw.sleeping_bodies.len())
+    for id in pw.sleeping_bodies {
+        buf.push_u64_le(id)
+    }
+    buf.push_u64_le(pw.islands.len())
+    for island in pw.islands {
+        buf.push_u64_le(island.first_body)
+        buf.push_u64_le(island.body_count)
+        buf.push_u64_le(island.first_contact)
+        buf.push_u64_le(island.contact_count)
+    }
+    buf
+}
+
+/// Gives the world back what `memory` wrote. False, and nothing has changed, if the bodies and joints are not
+/// described as they were then: somebody has moved, added or removed one, and the memory means nothing any more.
+/// `restore_touching` is still up to the caller.
+pub fn PhysicsWorld.recall(mut pw: PhysicsWorld, bytes: [u8]) -> bool fails { PhysicsMemoryError } {
+    let r = MemoryReader { at: 0 }
+    if bytes.len() > MAX_PHYSICS_MEMORY_BYTES {
+        fail r.broken("it has ${bytes.len()} bytes; at most ${MAX_PHYSICS_MEMORY_BYTES} are read")
+    }
+    let version = r.word(bytes)?
+    if version != MEMORY_VERSION {
+        fail r.broken("it has version $version, and this engine reads version ${MEMORY_VERSION}")
+    }
+    let same = true
+    for byte in told_hash(pw) {
+        same = r.byte(bytes)? == byte && same
+    }
+    if !same {
+        return false
+    }
+    let next = pw.snapshot()
+    next.step_count = r.long(bytes)?
+    next.last_dt = r.number(bytes, 1.0)?
+    if next.last_dt < 0.0 {
+        fail r.broken("a step can't be shorter than nothing")
+    }
+    for i in 0..next.bodies.len() {
+        let flags = r.byte(bytes)?
+        next.bodies[i].grounded = flags & 1 != 0
+        next.bodies[i].sleeping = flags & 2 != 0
+        next.bodies[i].reshaped = flags & 4 != 0
+        next.bodies[i].rest_time = r.number(bytes, ANY_NUMBER)?
+        let position = r.vector(bytes, ANY_NUMBER)?
+        let rotation = r.rotation(bytes)?
+        let velocity = r.vector(bytes, ANY_NUMBER)?
+        let spin = r.vector(bytes, ANY_NUMBER)?
+        same = same && position.sub(next.bodies[i].position).length() <= SAME_POSE * (1.0 + position.length()) &&
+            std.f64.abs(rotation.x - next.bodies[i].rotation.x) <= SAME_POSE &&
+            std.f64.abs(rotation.y - next.bodies[i].rotation.y) <= SAME_POSE &&
+            std.f64.abs(rotation.z - next.bodies[i].rotation.z) <= SAME_POSE &&
+            std.f64.abs(rotation.w - next.bodies[i].rotation.w) <= SAME_POSE
+        // Describing a body limits its speed again, which can change the last bit, and a file may drop the sign of a zero.
+        if same_motion(velocity, next.bodies[i].velocity) && same_motion(spin, next.bodies[i].angular_velocity) {
+            next.bodies[i].velocity = velocity
+            next.bodies[i].angular_velocity = spin
+        } else if next.bodies[i].kind is .Dynamic {
+            same = false
+        }
+        next.bodies[i].position = position
+        next.bodies[i].rotation = rotation
+        next.bodies[i].bounds = body_bounds(pw, next.bodies[i].entity_id, next.bodies[i].shape, position, rotation)
+    }
+    if !same {
+        return false
+    }
+    for i in 0..next.joints.len() {
+        next.joints[i].linear_impulse = r.vector(bytes, ANY_NUMBER)?
+        next.joints[i].angular_impulse = r.vector(bytes, ANY_NUMBER)?
+        next.joints[i].motor_impulse = r.number(bytes, ANY_NUMBER)?
+        next.joints[i].lower_impulse = r.number(bytes, ANY_NUMBER)?
+        next.joints[i].upper_impulse = r.number(bytes, ANY_NUMBER)?
+    }
+    for i in 0..next.forms.len() {
+        r.form(bytes, mut next, i)?
+    }
+    next.contacts = r.contacts(bytes, true)?
+    next.sleeping_contacts = r.contacts(bytes, false)?
+    next.sleeping_bodies = []
+    for _ in 0u64..r.count(bytes, 8)? {
+        next.sleeping_bodies.push(r.long(bytes)?)
+    }
+    next.islands = []
+    let (bodies, contacts): (u64, u64) = (0, 0)
+    for _ in 0u64..r.count(bytes, 32)? {
+        let island = SleepingIsland {
+            first_body: r.long(bytes)?
+            body_count: r.long(bytes)?
+            first_contact: r.long(bytes)?
+            contact_count: r.long(bytes)?
+        }
+        // An island that woke up keeps its place without having any bodies.
+        if island.body_count > 0 {
+            if island.first_body < bodies || island.first_body > next.sleeping_bodies.len() ||
+                island.body_count > next.sleeping_bodies.len() - island.first_body {
+                fail r.broken("a group of sleeping bodies is not in the list of ${next.sleeping_bodies.len()}")
+            }
+            if island.first_contact < contacts || island.first_contact > next.sleeping_contacts.len() ||
+                island.contact_count > next.sleeping_contacts.len() - island.first_contact {
+                fail r.broken("contacts of sleeping bodies are not in the list of ${next.sleeping_contacts.len()}")
+            }
+            bodies = island.first_body + island.body_count
+            contacts = island.first_contact + island.contact_count
+        } else if island.contact_count > 0 {
+            fail r.broken("a group without bodies has contacts")
+        }
+        next.islands.push(island)
+    }
+    if r.at != bytes.len() {
+        fail r.broken("${bytes.len() - r.at} bytes are left over")
+    }
+    let asleep: Vec<u64> = []
+    for island in next.islands {
+        for k in island.first_body..(island.first_body + island.body_count) {
+            asleep.push(next.sleeping_bodies[k])
+        }
+    }
+    asleep.sort()
+    for i in 1u64..std.num.max(asleep.len(), 1) {
+        if asleep[i - 1] == asleep[i] {
+            fail r.broken("body ${asleep[i]} sleeps in two groups")
+        }
+    }
+    // A body that moves sleeps in a group, because something has to be able to wake it.
+    for i in 0..next.bodies.len() {
+        if is_movable(next.bodies[i]) && !contains_key(asleep, next.bodies[i].entity_id) {
+            next.bodies[i].sleeping = false
+        }
+    }
+    pw = next
+    true
+}
+
+priv fn same_motion(a: Vec3f, b: Vec3f) -> bool {
+    a == b || a.sub(b).length() <= SAME_MOTION * a.length()
+}
+
+priv struct MemoryReader {
+    at: u64
+}
+
+priv fn MemoryReader.broken(r: MemoryReader, detail: str) -> PhysicsMemoryError {
+    PhysicsMemoryError.Broken { at: r.at, detail: detail.clone() }
+}
+
+/// Goes on by so many bytes and returns where they begin.
+priv fn MemoryReader.skip(mut r: MemoryReader, bytes: [u8], count: u64) -> u64 fails { PhysicsMemoryError } {
+    if count > bytes.len() - r.at {
+        fail r.broken("it ends too early")
+    }
+    r.at += count
+    r.at - count
+}
+
+priv fn MemoryReader.byte(mut r: MemoryReader, bytes: [u8]) -> u8 fails { PhysicsMemoryError } {
+    bytes[r.skip(bytes, 1)?]
+}
+
+priv fn MemoryReader.word(mut r: MemoryReader, bytes: [u8]) -> u32 fails { PhysicsMemoryError } {
+    std.bytes.load_u32_le(bytes, r.skip(bytes, 4)?)
+}
+
+priv fn MemoryReader.long(mut r: MemoryReader, bytes: [u8]) -> u64 fails { PhysicsMemoryError } {
+    std.bytes.load_u64_le(bytes, r.skip(bytes, 8)?)
+}
+
+/// Length of a list whose entries take at least `each` bytes.
+priv fn MemoryReader.count(mut r: MemoryReader, bytes: [u8], each: u64) -> u64 fails { PhysicsMemoryError } {
+    let n = r.long(bytes)?
+    if n > (bytes.len() - r.at) / each {
+        fail r.broken("$n entries don't fit into the rest of it")
+    }
+    n
+}
+
+priv fn MemoryReader.number(mut r: MemoryReader, bytes: [u8], most: f64) -> f64 fails { PhysicsMemoryError } {
+    let x = f64.from_bits(r.long(bytes)?)
+    if !(x >= -most && x <= most) {
+        fail r.broken("a number is not between ${-most} and $most")
+    }
+    x
+}
+
+priv fn MemoryReader.vector(mut r: MemoryReader, bytes: [u8], most: f64) -> Vec3f fails { PhysicsMemoryError } {
+    Vec3f { x: r.number(bytes, most)?, y: r.number(bytes, most)?, z: r.number(bytes, most)? }
+}
+
+priv fn MemoryReader.single(mut r: MemoryReader, bytes: [u8], most: f64) -> f32 fails { PhysicsMemoryError } {
+    let x = f32.from_bits(r.word(bytes)?)
+    if !(x.to_f64() >= -most && x.to_f64() <= most) {
+        fail r.broken("a number is not between ${-most} and $most")
+    }
+    x
+}
+
+priv fn MemoryReader.v3(mut r: MemoryReader, bytes: [u8], most: f64) -> V3 fails { PhysicsMemoryError } {
+    V3 { x: r.single(bytes, most)?, y: r.single(bytes, most)?, z: r.single(bytes, most)? }
+}
+
+priv fn MemoryReader.q4(mut r: MemoryReader, bytes: [u8]) -> Q4 fails { PhysicsMemoryError } {
+    let q = Q4 { x: r.single(bytes, 2.0)?, y: r.single(bytes, 2.0)?, z: r.single(bytes, 2.0)?, w: r.single(bytes, 2.0)? }
+    if !((q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0f32).abs() < 0.001f32) {
+        fail r.broken("a rotation doesn't have the length 1")
+    }
+    q
+}
+
+priv fn MemoryReader.rotation(mut r: MemoryReader, bytes: [u8]) -> Quatf fails { PhysicsMemoryError } {
+    let q = Quatf { x: r.number(bytes, 2.0)?, y: r.number(bytes, 2.0)?, z: r.number(bytes, 2.0)?, w: r.number(bytes, 2.0)? }
+    if !(std.f64.abs(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0) < 1e-9) {
+        fail r.broken("a rotation doesn't have the length 1")
+    }
+    q
+}
+
+priv fn MemoryReader.form(mut r: MemoryReader, bytes: [u8], mut pw: PhysicsWorld, at: u64) fails { PhysicsMemoryError } {
+    let known = r.byte(bytes)? != 0
+    let center = r.vector(bytes, ANY_NUMBER)?
+    let axes = r.rotation(bytes)?
+    let lo = r.vector(bytes, ANY_NUMBER)?
+    let hi = r.vector(bytes, ANY_NUMBER)?
+    let (seen_a, seen_b) = (r.long(bytes)?, r.long(bytes)?)
+    let mass = r.number(bytes, MAX_MASS)?
+    let inv_mass = r.number(bytes, 1.0 / MIN_MASS)?
+    let inv_inertia = r.vector(bytes, ANY_NUMBER)?
+    if mass < 0.0 || inv_mass < 0.0 || inv_inertia.x < 0.0 || inv_inertia.y < 0.0 || inv_inertia.z < 0.0 || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+        fail r.broken("a weight, an inertia or a size is negative")
+    }
+    let entity_id = pw.forms[at].entity_id
+    pw.forms[at] = VoxelForm { entity_id, known, center, axes, lo, hi, seen_a, seen_b }
+    let (found, slot) = find_body_slot(pw, entity_id)
+    if found {
+        pw.bodies[slot].mass = mass
+        pw.bodies[slot].inv_mass = inv_mass
+        pw.bodies[slot].inv_inertia = inv_inertia
+        pw.bodies[slot].bounds = turned_bounds(pw.bodies[slot].position, pw.bodies[slot].rotation, lo, hi)
+    }
+}
+
+priv fn MemoryReader.contacts(mut r: MemoryReader, bytes: [u8], is_sorted: bool) -> Vec<ContactRecord> fails { PhysicsMemoryError } {
+    let n = r.count(bytes, CONTACT_BYTES)?
+    let list: Vec<ContactRecord> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let (entity_a, entity_b) = (r.long(bytes)?, r.long(bytes)?)
+        let (child_a, child_b) = (r.word(bytes)?, r.word(bytes)?)
+        let count = r.word(bytes)?
+        if entity_a >= entity_b || count == 0 || count > 4 {
+            fail r.broken("a contact of $entity_a with $entity_b has $count points; the smaller id is first, and there are 1 to 4")
+        }
+        let touched = r.byte(bytes)? != 0
+        let normal = r.v3(bytes, 2.0)?
+        if !((normal.dot(normal) - 1.0f32).abs() < 0.001f32) {
+            fail r.broken("a normal doesn't have the length 1")
+        }
+        let one = ContactRecord {
+            entity_a
+            entity_b
+            child_a
+            child_b
+            count
+            touched
+            normal
+            friction: r.v3(bytes, ANY_NUMBER)?
+            twist: r.single(bytes, ANY_NUMBER)?
+            radius_a: r.single(bytes, ANY_LENGTH)?
+            radius_b: r.single(bytes, ANY_LENGTH)?
+            offset: r.v3(bytes, ANY_LENGTH)?
+            spin_a: r.q4(bytes)?
+            spin_b: r.q4(bytes)?
+            points: ContactPoints.NONE
+        }
+        for k in 0u64..count.to_u64() {
+            one.points.at[k] = ContactPoint {
+                core_a: r.v3(bytes, ANY_LENGTH)?
+                core_b: r.v3(bytes, ANY_LENGTH)?
+                separation: r.single(bytes, ANY_LENGTH)?
+                impulse: r.single(bytes, ANY_NUMBER)?
+                feature: r.word(bytes)?
+            }
+        }
+        list.push(one)
+    }
+    if is_sorted {
+        for i in 1u64..std.num.max(list.len(), 1) {
+            if compare_records(list[i - 1], list[i]) is .Greater {
+                fail r.broken("contact $i belongs before the one before it")
+            }
+        }
+    }
+    list
+}

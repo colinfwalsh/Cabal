@@ -1,0 +1,413 @@
+namespace cabal_render
+
+// Instances on the GPU. Each has a row that stays its own while the entity exists, so a frame sends only
+// the rows that changed. Instances with the same mesh form a group; the GPU itself finds which of them
+// are in view, 64 at a time, and writes how often to draw each mesh.
+
+/// Most instances in one GPU picture.
+pub const MAX_GPU_INSTANCES: u64 = 1_000_000
+/// Most meshes, counted once for each material and handedness, that the camera sees, and the same for
+/// each shadow map.
+pub const MAX_GPU_DRAWS: u64 = MAX_PASS_WORK
+
+/// Instances that the GPU tests together. The shaders know this number too.
+priv const BATCH_SIZE: u64 = 64
+priv const INSTANCE_WORDS: u64 = 32
+priv const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Bits in an instance's row.
+priv const CASTS_SHADOW: u32 = 1
+priv const MIRRORED: u32 = 2
+
+/// Where an instance row stands in its group.
+@derive(Copy)
+priv struct GpuMember {
+    group: u64
+    place: u64
+    casts: bool
+}
+
+/// Instances that share a mesh and handedness.
+priv struct GpuGroup {
+    slot: u64
+    mirrored: bool
+    /// Its run in the table of members.
+    first: u64 = 0
+    room: u64 = 0
+    count: u64 = 0
+}
+
+/// What the processor must know of a draw whose instances the GPU counts.
+@derive(Copy)
+priv struct GpuDraw {
+    double_sided: bool
+    mirrored: bool
+    triangles: u64
+}
+
+priv struct GpuInstances {
+    /// `Instance` in the shaders; `write` lists the words.
+    table: GpuTable
+    seen: Vec<SoftInstance> = []
+    member_of: Vec<GpuMember> = []
+    /// Middle in the world and radius of each row; the radius is negative when nothing is drawn.
+    spheres: Vec<f64> = []
+    /// The row of each instance of the scene shown last.
+    order: Vec<u64> = []
+    free: Vec<u64> = []
+    casters: u64 = 0
+    /// True when something changed since the caller set it to false.
+    moved: bool = true
+    /// What is wrong with a row.
+    complaints: Map<u64, Vec<str>>
+
+    groups: Vec<GpuGroup> = []
+    /// By twice the mesh slot, and one more for mirrored ones.
+    group_of: Map<u64, u64>
+    runs: GpuRuns
+    /// Instance rows, group after group.
+    members: GpuTable
+
+    /// True when groups changed since the three tables below were made.
+    regrouped: bool = true
+    /// First member, how many.
+    batches: GpuTable
+    batch_count: u64 = 0
+    /// `Draw` in the shaders: those of the camera first, then those of one shadow map.
+    draws: GpuTable
+    camera_draws: Vec<GpuDraw> = []
+    shadow_draws: u64 = 0
+    /// The draw of each pair of a draw and one of its batches.
+    pairs: GpuTable
+    camera_pairs: u64 = 0
+    shadow_pairs: u64 = 0
+    /// How many instances the camera's draws can have in all, and those of one shadow map.
+    camera_room: u64 = 0
+    shadow_room: u64 = 0
+    draws_left_out: u64 = 0
+}
+
+priv fn new_gpu_instances() -> GpuInstances {
+    GpuInstances {
+        table: new_table("instances", INSTANCE_WORDS, 256, MAX_GPU_INSTANCES)
+        complaints: Map.new()
+        group_of: Map.new()
+        runs: GpuRuns { unit: BATCH_SIZE }
+        members: new_table("members", 1, 1024, MAX_GPU_INSTANCES * 4)
+        batches: new_table("batches", 4, 64, MAX_GPU_INSTANCES)
+        draws: new_table("draws", 8, 64, MAX_GPU_DRAWS * 2)
+        pairs: new_table("pairs", 1, 64, MAX_GPU_INSTANCES)
+    }
+}
+
+/// The camera at the origin of the world, for placing things there.
+priv fn world_frame() -> CameraFrame {
+    CameraFrame {
+        origin: Vec3r.new(0.0, 0.0, 0.0)
+        right: Vec3r.new(1.0, 0.0, 0.0)
+        up: Vec3r.new(0.0, 1.0, 0.0)
+        forward: Vec3r.new(0.0, 0.0, 1.0)
+    }
+}
+
+/// `x` as two numbers of the GPU, whose sum is closer to it than one alone.
+priv fn halves(x: f64) -> (u32, u32) {
+    let high = x.to_f32()
+    (high.to_bits(), (x - high.to_f64()).to_f32().to_bits())
+}
+
+priv fn bits(x: f64) -> u32 { x.to_f32().to_bits() }
+
+priv fn GpuInstances.leave_group(mut g: GpuInstances, row: u64) {
+    let m = g.member_of[row]
+    if m.group == NOWHERE { return }
+    // The last one of the group fills the gap.
+    let last = g.groups[m.group].count - 1
+    let first = g.groups[m.group].first
+    let moved = g.members.words[first + last]
+    set_row(mut g.members, first + m.place, [moved])
+    g.member_of[moved.to_u64()].place = m.place
+    g.groups[m.group].count = last
+    if m.casts { g.casters -= 1 }
+    g.member_of[row] = GpuMember { group: NOWHERE, place: 0, casts: false }
+    g.regrouped = true
+}
+
+priv fn GpuInstances.join_group(mut g: GpuInstances, mut numbers: GpuNumbers, row: u64, slot: u64, mirrored: bool) -> bool {
+    let key = slot * 2 + (if mirrored { 1u64 } else { 0u64 })
+    let group = g.group_of.lookup(key) ?? g.groups.len()
+    if group == g.groups.len() {
+        g.group_of.insert(key, group)
+        g.groups.push(GpuGroup { slot, mirrored })
+    }
+    let count = g.groups[group].count
+    if count == g.groups[group].room {
+        let (first, room) = take_run(mut g.runs, count + 1)
+        if !reserve_rows(mut g.members, mut numbers, first + room) { return false }
+        let old = g.groups[group].first
+        for k in 0..count { set_row(mut g.members, first + k, [g.members.words[old + k]]) }
+        if count > 0 { give_back_run(mut g.runs, old, g.groups[group].room) }
+        g.groups[group].first = first
+        g.groups[group].room = room
+    }
+    set_row(mut g.members, g.groups[group].first + count, [row.to_u32()])
+    g.groups[group].count = count + 1
+    g.member_of[row].group = group
+    g.member_of[row].place = count
+    g.regrouped = true
+    true
+}
+
+priv fn GpuInstances.complain(mut g: GpuInstances, row: u64, move what: str) {
+    let all = g.complaints.lookup(row) ?? []
+    all.push(move what)
+    g.complaints.insert(row, move all)
+}
+
+priv fn forget_complaints(mut g: GpuInstances, row: u64) {
+    if g.complaints.len() > 0 { let _ = g.complaints.remove(row) }
+}
+
+/// Stops drawing what a row says.
+priv fn GpuInstances.clear(mut g: GpuInstances, row: u64) {
+    g.leave_group(row)
+    g.moved = true
+    g.spheres[4 * row + 3] = -1.0
+    forget_complaints(mut g, row)
+}
+
+/// Writes one instance into its row. False when there is no room for its mesh.
+priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets: GpuAssets, library: MeshLibrary, row: u64, inst: SoftInstance) -> bool {
+    g.seen[row] = inst.clone()
+    g.moved = true
+    forget_complaints(mut g, row)
+    if !inst.visible {
+        g.clear(row)
+        return true
+    }
+    let (mesh_index, source) = resolve_mesh_index(library, inst.mesh_asset)
+    let item = place_instance(inst, mesh_index, library.meshes[mesh_index], world_frame(), 0, NO_SURFACE_SLOT, NO_SURFACE_SLOT)
+    if item is .None {
+        g.clear(row)
+        g.complain(row, "entity ${inst.entity_id} has an unusable transform")
+        return true
+    }
+    let .Some(d) = item else { return true }
+    let slot = match gpu_mesh_slot(mut assets, mut numbers, library, mesh_index, d.shaft) {
+        .Ok(s) => s.to_u64()
+        .Err(why) => {
+            g.clear(row)
+            g.complain(row, "entity ${inst.entity_id} is not drawn: $why")
+            return false
+        }
+    }
+    if source == MeshSource.Unresolved {
+        g.complain(row, "missing mesh '${inst.mesh_asset}' drawn as a box for entity ${inst.entity_id}")
+    }
+
+    let w = d.to_world
+    let (x, x_rest) = halves(w.tx)
+    let (y, y_rest) = halves(w.ty)
+    let (z, z_rest) = halves(w.tz)
+    let flags = (if inst.cast_shadows { CASTS_SHADOW } else { 0u32 }) | (if d.mirrored { MIRRORED } else { 0u32 })
+    let recipe = gpu_recipe_row(mut assets, mut numbers, inst.material_slug)
+    let texture = gpu_shader_layer(mut assets, inst.shader_id)
+    set_row(mut g.table, row, [
+        bits(w.xx), bits(w.xy), bits(w.xz), x
+        bits(w.yx), bits(w.yy), bits(w.yz), y
+        bits(w.zx), bits(w.zy), bits(w.zz), z
+        x_rest, y_rest, z_rest, slot.to_u32()
+        bits(d.tint.r), bits(d.tint.g), bits(d.tint.b), bits(d.roughness ?? -1.0)
+        bits(d.emissive.r), bits(d.emissive.g), bits(d.emissive.b), bits(d.metallic ?? -1.0)
+        bits(d.unit_m.x), bits(d.unit_m.y), bits(d.unit_m.z), recipe
+        // A hair more, because the GPU's numbers are rounded.
+        flags, texture, bits(d.radius * 1.00001), 0
+    ])
+    g.spheres[4 * row] = d.center.x
+    g.spheres[4 * row + 1] = d.center.y
+    g.spheres[4 * row + 2] = d.center.z
+    g.spheres[4 * row + 3] = d.radius
+
+    let m = g.member_of[row]
+    let stays = m.group != NOWHERE && g.groups[m.group].slot == slot && g.groups[m.group].mirrored == d.mirrored
+    if stays && m.casts == inst.cast_shadows { return true }
+    if !stays {
+        g.leave_group(row)
+        if !g.join_group(mut numbers, row, slot, d.mirrored) {
+            g.clear(row)
+            g.complain(row, "entity ${inst.entity_id} is not drawn: the table of instances is full")
+            return false
+        }
+    } else if m.casts {
+        g.casters -= 1
+    }
+    g.member_of[row].casts = inst.cast_shadows
+    if inst.cast_shadows { g.casters += 1 }
+    true
+}
+
+/// Finds the row of each instance when entities came, went or changed places. New rows get `is_new`.
+priv fn GpuInstances.match_rows(mut g: GpuInstances, mut numbers: GpuNumbers, instances: [SoftInstance], count: u64) -> Vec<bool> {
+    // The rows of an entity, as a chain: more than one instance can have the same number.
+    let waiting: Map<u64, u64> = Map.new()
+    let next: Vec<u64> = Vec.filled(g.seen.len(), NOWHERE)
+    for k in 0..g.order.len() {
+        let row = g.order[g.order.len() - 1 - k]
+        let id = g.seen[row].entity_id
+        next[row] = waiting.lookup(id) ?? NOWHERE
+        waiting.insert(id, row)
+    }
+    let taken: Vec<bool> = Vec.filled(g.seen.len(), false)
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let row = waiting.lookup(instances[i].entity_id) ?? NOWHERE
+        order.push(row)
+        if row == NOWHERE { continue }
+        waiting.insert(instances[i].entity_id, next[row])
+        taken[row] = true
+    }
+    // Rows of entities that are gone first, so that new ones can have them.
+    for row in g.order.clone() {
+        if taken[row] { continue }
+        g.clear(row)
+        g.free.push(row)
+    }
+    let is_new: Vec<bool> = Vec.filled(count, false)
+    for i in 0..count {
+        if order[i] != NOWHERE { continue }
+        is_new[i] = true
+        if g.free.len() > 0 {
+            order[i] = g.free[g.free.len() - 1]
+            g.free.truncate(g.free.len() - 1)
+            continue
+        }
+        order[i] = g.seen.len()
+        g.seen.push(SoftInstance { entity_id: 0 })
+        g.member_of.push(GpuMember { group: NOWHERE, place: 0, casts: false })
+        for x in [0.0f64, 0.0, 0.0, -1.0] { g.spheres.push(x) }
+        let _ = reserve_rows(mut g.table, mut numbers, g.seen.len())
+    }
+    g.order = move order
+    is_new
+}
+
+/// Brings the rows up to date with a scene. False when a mesh had no room.
+priv fn show_instances(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets: GpuAssets, library: MeshLibrary, instances: [SoftInstance]) -> bool {
+    let count = std.num.min(instances.len(), MAX_GPU_INSTANCES)
+    let same = count == g.order.len()
+    let i: u64 = 0
+    let all_fit = true
+    while same && i < count {
+        let row = g.order[i]
+        let now: view SoftInstance = instances[i]
+        let before: view SoftInstance = g.seen[row]
+        if before.entity_id != now.entity_id {
+            same = false
+        } else {
+            if before != now { all_fit = write_instance(mut g, mut numbers, mut assets, library, row, now) && all_fit }
+            i += 1
+        }
+    }
+    if same { return all_fit }
+    let is_new = g.match_rows(mut numbers, instances, count)
+    for k in 0..count {
+        let row = g.order[k]
+        if is_new[k] || g.seen[row] != instances[k] {
+            all_fit = write_instance(mut g, mut numbers, mut assets, library, row, instances[k]) && all_fit
+        }
+    }
+    all_fit
+}
+
+/// Adds a draw with the batches of a group.
+priv fn GpuInstances.add_draw(mut g: GpuInstances, mut numbers: GpuNumbers, move head: Vec<u32>, first_batch: u64, group: u64, first_visible: u64) {
+    let draw = g.camera_draws.len() + g.shadow_draws
+    let first_pair = g.camera_pairs + g.shadow_pairs
+    let count = (g.groups[group].count + BATCH_SIZE - 1) / BATCH_SIZE
+    for x in [first_batch, count, first_pair, first_visible] { head.push(x.to_u32()) }
+    let _ = reserve_rows(mut g.draws, mut numbers, draw + 1)
+    set_row(mut g.draws, draw, head)
+    let _ = reserve_rows(mut g.pairs, mut numbers, first_pair + count)
+    for k in 0..count { set_row(mut g.pairs, first_pair + k, [draw.to_u32()]) }
+}
+
+/// Lists batches and draws again after groups changed.
+priv fn arrange_draws(mut g: GpuInstances, mut numbers: GpuNumbers, assets: GpuAssets, library: MeshLibrary) {
+    if !g.regrouped { return }
+    g.regrouped = false
+    g.batch_count = 0
+    g.camera_draws.clear()
+    g.shadow_draws = 0
+    g.camera_pairs = 0
+    g.shadow_pairs = 0
+    g.camera_room = 0
+    g.shadow_room = 0
+    g.draws_left_out = 0
+    let first_batch: Vec<u64> = Vec.with_capacity(g.groups.len())
+    for i in 0..g.groups.len() {
+        let (first, count) = (g.groups[i].first, g.groups[i].count)
+        first_batch.push(g.batch_count)
+        let done: u64 = 0
+        while done < count {
+            let some = std.num.min(count - done, BATCH_SIZE)
+            let _ = reserve_rows(mut g.batches, mut numbers, g.batch_count + 1)
+            set_row(mut g.batches, g.batch_count, [(first + done).to_u32(), some.to_u32(), 0, 0])
+            g.batch_count += 1
+            done += some
+        }
+    }
+    // Room in the table of pairs: every draw of a group lists all its batches.
+    for i in 0..g.groups.len() {
+        let count = g.groups[i].count
+        if count == 0 { continue }
+        let batches = (count + BATCH_SIZE - 1) / BATCH_SIZE
+        let slot: view GpuMeshSlot = assets.slots[g.groups[i].slot]
+        let submeshes: view Vec<SoftSubmesh> = library.meshes[slot.mesh].submeshes
+        for s in 0..submeshes.len() {
+            let triangles = submeshes[s].triangle_count
+            if triangles == 0 { continue }
+            if g.camera_draws.len() == MAX_GPU_DRAWS || (g.camera_pairs + batches) * 2 > MAX_GPU_INSTANCES {
+                g.draws_left_out += 1
+                continue
+            }
+            let first = slot.first_index + submeshes[s].first_triangle * 3
+            g.add_draw(mut numbers, [(triangles * 3).to_u32(), first.to_u32(), slot.first_vertex.to_u32(), slot.materials[s]], first_batch[i], i, g.camera_room)
+            g.camera_draws.push(GpuDraw { double_sided: submeshes[s].double_sided, mirrored: g.groups[i].mirrored, triangles })
+            g.camera_pairs += batches
+            g.camera_room += count
+        }
+    }
+    for i in 0..g.groups.len() {
+        let count = g.groups[i].count
+        if count == 0 { continue }
+        let slot: view GpuMeshSlot = assets.slots[g.groups[i].slot]
+        if slot.indices == 0 { continue }
+        let batches = (count + BATCH_SIZE - 1) / BATCH_SIZE
+        if g.shadow_draws == MAX_GPU_DRAWS || g.camera_pairs + g.shadow_pairs + batches > MAX_GPU_INSTANCES {
+            g.draws_left_out += 1
+            continue
+        }
+        g.add_draw(mut numbers, [slot.indices.to_u32(), slot.first_index.to_u32(), slot.first_vertex.to_u32(), 0], first_batch[i], i, g.shadow_room)
+        g.shadow_draws += 1
+        g.shadow_pairs += batches
+        g.shadow_room += count
+    }
+}
+
+/// How far in front of the camera the things in view begin and end, in metres; nothing is
+/// `(INFINITY, -INFINITY)`. `spheres` has a middle and a radius for each thing; a negative radius means
+/// that it isn't drawn.
+priv fn sphere_reach(spheres: [f64], camera: CameraFrame, p: Projection) -> (f64, f64) {
+    let nearest = std.f64.INFINITY
+    let farthest = -std.f64.INFINITY
+    for k in 0..spheres.len() / 4 {
+        let radius = spheres[4 * k + 3]
+        if radius < 0.0 { continue }
+        let at = Vec3r.new(spheres[4 * k], spheres[4 * k + 1], spheres[4 * k + 2]).sub(camera.origin)
+        let seen_at = Vec3r.new(at.dot(camera.right), at.dot(camera.up), at.dot(camera.forward))
+        if sphere_outside_view(p, seen_at, radius) { continue }
+        nearest = std.f64.min(nearest, seen_at.z - radius)
+        farthest = std.f64.max(farthest, seen_at.z + radius)
+    }
+    (nearest, farthest)
+}

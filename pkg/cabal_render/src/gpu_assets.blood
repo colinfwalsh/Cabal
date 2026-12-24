@@ -1,0 +1,305 @@
+namespace cabal_render
+
+// What instances share and what rarely changes: vertices, materials, baked recipes, shader textures.
+
+/// Most procedural materials in one GPU picture.
+pub const MAX_GPU_RECIPES: u64 = 32
+/// Most animated `shader_id` textures in one GPU picture.
+pub const MAX_GPU_SHADER_TEXTURES: u64 = 32
+/// Meshes that the driver keeps between frames. Capsules need one for each proportion.
+pub const MAX_GPU_MESH_SLOTS: u64 = 8192
+/// Vertices and indices of all these meshes together.
+pub const MAX_GPU_VERTICES: u64 = 16_777_216
+pub const MAX_GPU_INDICES: u64 = 67_108_864
+pub const MAX_GPU_MATERIALS: u64 = 65_536
+
+/// Pixels along one side of a baked material, which covers `GPU_RECIPE_METERS` and is mirrored beyond.
+priv const RECIPE_SIDE: u64 = 512
+priv const RECIPE_MIPS: u32 = 10
+priv const RECIPE_METERS: f64 = 2.0
+
+/// Stands for "none" in a row of a table.
+priv const NO_ROW: u32 = 0xFFFF_FFFF
+
+/// A mesh on the GPU. A capsule's caps are moved apart, so each length of shaft is a mesh of its own.
+priv struct GpuMeshSlot {
+    mesh: u64
+    first_vertex: u64
+    first_index: u64
+    indices: u64
+    /// The row in `materials` of each submesh.
+    materials: Vec<u32>
+}
+
+priv struct GpuAssets {
+    /// Position and normal: six numbers. `Vertex` in the shaders.
+    vertices: GpuTable
+    vertex_count: u64 = 0
+    indices: GpuTable
+    index_count: u64 = 0
+    /// Middle, whether the shape is a built-in one, half size: `Mesh` in the shaders.
+    meshes: GpuTable
+    slots: Vec<GpuMeshSlot> = []
+    /// The slot of each mesh of the library as it is, or `NO_ROW`.
+    plain: Vec<u32> = []
+    /// Slots of capsules by mesh and length of the shaft.
+    stretched: Map<str, u32>
+
+    /// Colour and roughness, emission and metallic, ambient occlusion and baked layer: `Material`.
+    materials: GpuTable
+    material_rows: Map<str, u32>
+
+    surfaces: SurfaceCache
+    /// Row of each entry of `surfaces.recipes`.
+    recipe_rows: Vec<u32> = []
+    /// Layer of each entry of `surfaces.recipes`, or `NO_ROW` for flat ones.
+    recipe_layers: Vec<u32> = []
+    /// Whether baked detail is wanted; it is a choice of the picture.
+    detailed: bool = true
+    /// Red, green, blue, ambient occlusion: two words for each pixel.
+    baked_color: Vec<u32> = []
+    /// Roughness and metallic: one word for each pixel.
+    baked_surface: Vec<u32> = []
+    baked: u64 = 0
+    /// Numbers of the textures that hold the baked materials, and how many layers they have.
+    color_id: u64 = 0
+    surface_id: u64 = 0
+    baked_there: u64 = 0
+
+    shader_layers: Map<str, u32>
+    shader_names: Vec<str> = []
+    shader_id: u64 = 0
+    /// The time that the shader textures show, and how many are up to date.
+    drawn_at: f64 = 0.0
+    drawn: u64 = 0
+}
+
+priv fn new_gpu_assets() -> GpuAssets {
+    GpuAssets {
+        vertices: new_table("vertices", 6, 4096, MAX_GPU_VERTICES)
+        indices: new_table("indices", 1, 16_384, MAX_GPU_INDICES)
+        meshes: new_table("meshes", 8, 64, MAX_GPU_MESH_SLOTS)
+        stretched: Map.new()
+        materials: new_table("materials", 12, 64, MAX_GPU_MATERIALS)
+        material_rows: Map.new()
+        surfaces: new_surface_cache(true)
+        shader_layers: Map.new()
+    }
+}
+
+/// The slot of a mesh with this shaft, or a reason why there is no room for it.
+priv fn gpu_mesh_slot(mut a: GpuAssets, mut numbers: GpuNumbers, library: MeshLibrary, mesh_index: u64, shaft: f64) -> Result<u32, str> {
+    while a.plain.len() < library.meshes.len() { a.plain.push(NO_ROW) }
+    if shaft == 0.0 && a.plain[mesh_index] != NO_ROW { return .Ok(a.plain[mesh_index]) }
+    let key = if shaft == 0.0 { "" } else { "$mesh_index/${shaft.to_bits()}" }
+    if shaft != 0.0 {
+        if a.stretched.lookup(key) is .Some(found) { return .Ok(found) }
+    }
+
+    let mesh: view SoftMesh = library.meshes[mesh_index]
+    let count = mesh.positions.len() / 3
+    let slot = a.slots.len()
+    if a.vertex_count + count > MAX_GPU_VERTICES || a.index_count + mesh.indices.len() > MAX_GPU_INDICES {
+        return .Err("the meshes of a picture can have $MAX_GPU_VERTICES vertices and $MAX_GPU_INDICES indices in all")
+    }
+    if !reserve_rows(mut a.meshes, mut numbers, slot + 1) {
+        return .Err("a picture can have $MAX_GPU_MESH_SLOTS meshes, and each proportion of a capsule counts")
+    }
+    if !reserve_rows(mut a.vertices, mut numbers, a.vertex_count + count) || !reserve_rows(mut a.indices, mut numbers, a.index_count + mesh.indices.len()) {
+        return .Err("its vertices don't fit")
+    }
+    for v in 0..count {
+        let p = capsule_vertex(mesh, v, shaft)
+        let n = vec3_at(mesh.normals, v)
+        set_row(mut a.vertices, a.vertex_count + v, [
+            p.x.to_f32().to_bits(), p.y.to_f32().to_bits(), p.z.to_f32().to_bits()
+            n.x.to_f32().to_bits(), n.y.to_f32().to_bits(), n.z.to_f32().to_bits()
+        ])
+    }
+    for i in 0..mesh.indices.len() { set_row(mut a.indices, a.index_count + i, [mesh.indices[i]]) }
+    let half = mesh.bounds_max.sub(mesh.bounds_min).scale(0.5)
+    set_row(mut a.meshes, slot, [
+        mesh.center.x.to_f32().to_bits(), mesh.center.y.to_f32().to_bits(), mesh.center.z.to_f32().to_bits(), 0
+        half.x.to_f32().to_bits(), (half.y + shaft).to_f32().to_bits(), half.z.to_f32().to_bits(), 0
+    ])
+    let made = GpuMeshSlot { mesh: mesh_index, first_vertex: a.vertex_count, first_index: a.index_count, indices: mesh.indices.len(), materials: [] }
+    a.vertex_count += count
+    a.index_count += mesh.indices.len()
+    for sub in mesh.submeshes {
+        let m = sub.material
+        let base = RgbColor { r: m.base_r, g: m.base_g, b: m.base_b }
+        let s = SurfaceSample { color: base, roughness: m.roughness, metallic: m.metallic, ao: 1.0 }
+        made.materials.push(gpu_material_row(mut a, mut numbers, s, sub.emissive))
+    }
+    a.slots.push(move made)
+    if shaft == 0.0 { a.plain[mesh_index] = slot.to_u32() } else { a.stretched.insert(key, slot.to_u32()) }
+    .Ok(slot.to_u32())
+}
+
+priv fn material_words(s: SurfaceSample, emissive: RgbColor, layer: u32) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for x in [s.color.r, s.color.g, s.color.b, s.roughness, emissive.r, emissive.g, emissive.b, s.metallic, s.ao] {
+        words.push(x.to_f32().to_bits())
+    }
+    for x in [layer, 0u32, 0u32] { words.push(x) }
+    words
+}
+
+/// The row of a material without baked detail; equal ones share it. Beyond the limit everything has the
+/// first one's, which a picture of 65,536 different materials hides well.
+priv fn gpu_material_row(mut a: GpuAssets, mut numbers: GpuNumbers, s: SurfaceSample, emissive: RgbColor) -> u32 {
+    let words = material_words(s, emissive, NO_ROW)
+    let key = "$words"
+    if a.material_rows.lookup(key) is .Some(found) { return found }
+    let row = a.material_rows.len() + a.recipe_rows.len()
+    if !reserve_rows(mut a.materials, mut numbers, row + 1) { return 0 }
+    set_row(mut a.materials, row, words)
+    a.material_rows.insert(key, row.to_u32())
+    row.to_u32()
+}
+
+priv fn to_unorm16(v: f64) -> u32 {
+    (std.f64.clamp(v, 0.0, 1.0) * 65535.0 + 0.5).to_u32()
+}
+
+/// Samples a recipe over a square of `RECIPE_METERS`.
+priv fn bake_recipe(mut a: GpuAssets, recipe: materials.RecipeId) {
+    let step = RECIPE_METERS / RECIPE_SIDE.to_f64()
+    for y in 0..RECIPE_SIDE {
+        for x in 0..RECIPE_SIDE {
+            let s = recipe_sample(recipe, (x.to_f64() + 0.5) * step, (y.to_f64() + 0.5) * step)
+            a.baked_color.push(to_unorm16(s.color.r) | to_unorm16(s.color.g) << 16)
+            a.baked_color.push(to_unorm16(s.color.b) | to_unorm16(s.ao) << 16)
+            a.baked_surface.push(to_unorm16(s.roughness) | to_unorm16(s.metallic) << 16)
+        }
+    }
+    a.baked += 1
+}
+
+/// The material row of a recipe, or `NO_ROW` when there is no such recipe.
+priv fn gpu_recipe_row(mut a: GpuAssets, mut numbers: GpuNumbers, slug: str) -> u32 {
+    let recipe = recipe_slot(mut a.surfaces, slug)
+    if recipe == NO_SURFACE_SLOT { return NO_ROW }
+    while a.recipe_rows.len() <= recipe {
+        let k = a.recipe_rows.len()
+        let made = a.surfaces.recipes[k]
+        let layer = NO_ROW
+        if made.has_detail && a.detailed && a.baked < MAX_GPU_RECIPES {
+            layer = a.baked.to_u32()
+            bake_recipe(mut a, made.recipe)
+        }
+        let row = a.material_rows.len() + k
+        if reserve_rows(mut a.materials, mut numbers, row + 1) {
+            set_row(mut a.materials, row, material_words(made.mean, RgbColor {}, layer))
+        } else {
+            row = 0
+        }
+        a.recipe_rows.push(row.to_u32())
+        a.recipe_layers.push(layer)
+    }
+    a.recipe_rows[recipe]
+}
+
+/// The layer of a shader texture, or `NO_ROW` when there is no such shader or no room.
+priv fn gpu_shader_layer(mut a: GpuAssets, name: str) -> u32 {
+    if name.is_empty() { return NO_ROW }
+    if a.shader_layers.lookup(name) is .Some(found) { return found }
+    let layer = NO_ROW
+    if a.shader_names.len() < MAX_GPU_SHADER_TEXTURES && render_shader_texture(name, 0.0) is .Some(_) {
+        layer = a.shader_names.len().to_u32()
+        a.shader_names.push(name.clone())
+    }
+    a.shader_layers.insert(name.clone(), layer)
+    layer
+}
+
+priv struct GpuAssetPlaces {
+    vertices: u64
+    indices: u64
+    meshes: u64
+    materials: u64
+    recipe_color: u64
+    recipe_surface: u64
+    shader_texture: u64
+}
+
+/// Uploads whole layers, `words` for each, to a texture that stays.
+priv fn upload_layers(mut list: FrameList, resource: u64, layers: u64, words: [u32]) {
+    let each = words.len() / layers
+    let first_word = list.staging.len()
+    for w in words { list.staging.push(w) }
+    for k in 0..layers {
+        list.uploads.push(FrameUpload { resource, layer: k.to_u32(), first_word: first_word + k * each, words: each })
+    }
+}
+
+/// Adds everything to a frame, with what changed. New baked materials get their smaller sizes in a pass.
+priv fn add_gpu_assets(mut a: GpuAssets, mut numbers: GpuNumbers, mut list: FrameList, time_sec: f64) -> GpuAssetPlaces {
+    let bake_again = a.color_id == 0 || a.baked != a.baked_there
+    if bake_again {
+        give_up_number(mut numbers, a.color_id)
+        give_up_number(mut numbers, a.surface_id)
+        a.color_id = new_number(mut numbers)
+        a.surface_id = new_number(mut numbers)
+        a.baked_there = a.baked
+    }
+    // Shaders need a texture to bind also when there is no baked material.
+    let side = if a.baked == 0 { 1u32 } else { RECIPE_SIDE.to_u32() }
+    let shape = TextureShape {
+        format: .Rgba16
+        width: side
+        height: side
+        layers: std.num.max(a.baked, 1).to_u32()
+        mips: if a.baked == 0 { 1u32 } else { RECIPE_MIPS }
+    }
+    let surface_shape = shape
+    surface_shape.format = .Rg16
+    let color = list.add(FrameResource { name: "baked colors", shape: .Texture(shape), id: a.color_id, filled: !bake_again })
+    let surface = list.add(FrameResource { name: "baked surfaces", shape: .Texture(surface_shape), id: a.surface_id, filled: !bake_again })
+    if bake_again && a.baked == 0 {
+        upload_layers(mut list, color, 1, [0, 0])
+        upload_layers(mut list, surface, 1, [0])
+    } else if bake_again {
+        upload_layers(mut list, color, a.baked, a.baked_color)
+        upload_layers(mut list, surface, a.baked, a.baked_surface)
+        list.passes.push(FramePass { name: "smaller sizes of materials", kind: .Copy, copies: [.Mips(color), .Mips(surface)] })
+    }
+
+    let texture_shape = TextureShape {
+        format: .Rgba8
+        width: SHADER_TEX_SIDE.to_u32()
+        height: SHADER_TEX_SIDE.to_u32()
+        layers: MAX_GPU_SHADER_TEXTURES.to_u32()
+    }
+    let is_new = a.shader_id == 0
+    if is_new { a.shader_id = new_number(mut numbers) }
+    let texture = list.add(FrameResource { name: "shader textures", shape: .Texture(texture_shape), id: a.shader_id, filled: !is_new })
+    let texels = SHADER_TEX_SIDE * SHADER_TEX_SIDE
+    // Shader textures move with time. Those that nobody uses yet are black.
+    let from = if is_new || a.drawn_at != time_sec { 0u64 } else { a.drawn }
+    for k in from..(if is_new { MAX_GPU_SHADER_TEXTURES } else { a.shader_names.len() }) {
+        let words: Vec<u32> = Vec.filled(texels, 0u32)
+        if k < a.shader_names.len() {
+            if render_shader_texture(a.shader_names[k], time_sec) is .Some(t) {
+                for i in 0..texels {
+                    words[i] = t.rgba[4 * i].to_u32() | t.rgba[4 * i + 1].to_u32() << 8
+                        | t.rgba[4 * i + 2].to_u32() << 16 | t.rgba[4 * i + 3].to_u32() << 24
+                }
+            }
+        }
+        list.uploads.push(FrameUpload { resource: texture, layer: k.to_u32(), first_word: list.staging.len(), words: texels })
+        for w in words { list.staging.push(w) }
+    }
+    a.drawn = a.shader_names.len()
+    a.drawn_at = time_sec
+
+    GpuAssetPlaces {
+        vertices: add_table(mut a.vertices, mut numbers, mut list)
+        indices: add_table(mut a.indices, mut numbers, mut list)
+        meshes: add_table(mut a.meshes, mut numbers, mut list)
+        materials: add_table(mut a.materials, mut numbers, mut list)
+        recipe_color: color
+        recipe_surface: surface
+        shader_texture: texture
+    }
+}
