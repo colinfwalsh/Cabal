@@ -67,6 +67,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Changed
 
+- A play test and `sim.expect` fail when something goes wrong in the game, such as a rule whose action can't happen. The answer names the tick, the rule and the sentence. `expect_problems` lists words of the problems that have to occur. `problems` in the answers of `sim.step` and `sim.expect` begins with the tick and has the problems of that run, also those that occurred before.
 - Physics sorts contacts into 32 groups that can be solved side by side, not 24. Where a body touches more than 20 others that move, as in the first tick of a collapse, the contacts are solved in another order, and the `physics_hash` is another one. The first tick with 5,000 new pieces takes a fifth less time with 8 threads.
 - A refused call or a failed batch changes nothing.
 - Unknown parameters, wrong types and values out of range are refused. They used to be ignored or replaced by defaults.
