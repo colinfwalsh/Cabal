@@ -18,7 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose pieces become entities; undo, saving, recordings | drawing, collision, bodies for fragments and pieces, a collapse that fits a tick |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose pieces become entities; undo, saving, recordings | drawing, collision, bodies for fragments and pieces |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -55,14 +55,15 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms * |
 | Explosion of 3 to 4 m radius in a voxel mill, with lumps, loose parts and up to 64 new volumes | 0.4 to 0.8 ms * |
 | Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.2 to 0.3 ms while it collapses, 0.8 ms at worst, 2 ms in the first call after it was built * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 0.2 and 0.4 ms, 1.0 and 1.8 ms at worst; it takes 18 and 89 s of play until the last joint holds * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
-| `voxel.explode` in that game | 0.2 to 0.9 ms * |
+| `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 1.0 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
-\* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine`, best and median of 5 runs, on a machine busy with other work.
+\* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine` and the one above them `cabal_voxel_bench falling`, best and median of 5 runs, on a machine busy with other work.
 
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The renderer doesn't fit play at all, and isn't meant to.
 
