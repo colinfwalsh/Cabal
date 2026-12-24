@@ -1,0 +1,476 @@
+namespace cabal_runtime
+
+// The interface as somebody sees it: entities with the component `ui` become elements, their texts get the values
+// of this moment, and `cabal_ui` says where everything is. Nothing of it is kept. `ui.tree`, `ui.press`, the checks
+// and the pictures all begin here, so they can't disagree.
+
+/// Bytes of the pictures in memory.
+pub const MAX_UI_PICTURE_BYTES: u64 = 268_435_456
+
+/// Fonts and pictures that are in memory, by the SHA-256 of their file.
+struct UiLibrary {
+    /// One, as soon as somebody needed it.
+    fonts: Vec<cabal_ui.Fonts> = []
+    /// Which files it was made of. Empty for a built-in font.
+    regular_is: str = ""
+    bold_is: str = ""
+    font_files: Map<str, cabal_ui.Font> = Map.new()
+    picture_files: Vec<str> = []
+    pictures: Vec<cabal_ui.Picture> = []
+    /// Stands for which pictures those are, for a copy that has to know when it is old.
+    pictures_are: u64 = 1
+    /// Why a file couldn't be used, by its path.
+    problems: Map<str, str> = Map.new()
+    sheet: cabal_ui.LetterSheet
+}
+
+fn UiLibrary.new() -> UiLibrary { UiLibrary { sheet: cabal_ui.LetterSheet.new() } }
+
+struct UiScreen {
+    elements: Vec<cabal_ui.Element>
+    layout: cabal_ui.Layout
+    /// For each element what is wrong with what it shows. Empty when nothing is.
+    problems: Vec<str>
+}
+
+/// An element on its way from the component.
+priv struct UiNode {
+    id: cabal_core.EntityId
+    parent: Option<u64>
+    comp: cabal_core.UiComp
+    text: Vec<UiPart>
+    value: Option<UiPart>
+    max: Option<UiPart>
+}
+
+// --- From entities to elements ---
+
+/// All elements, parents before what is in them, and those of one parent by `order` and then by id. Texts of
+/// hidden ones are only read if `all`.
+priv fn ui_nodes(engine: Engine, all: bool) -> Vec<UiNode> {
+    let w = engine.world
+    let sorted: Vec<(i64, u64)> = []
+    cabal_core.uis(w).for_each { id, c => sorted.push((c.order ?? 0, id.to_u64())) }
+    sorted.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let places: Map<u64, u64> = Map.with_capacity(sorted.len())
+    for i in 0..sorted.len() { places.insert(sorted[i].1, i) }
+    // First child and next one of the same parent, plus one; the last entry is for those without a parent.
+    let first: Vec<u64> = Vec.filled(sorted.len() + 1, 0u64)
+    let last: Vec<u64> = Vec.filled(sorted.len() + 1, 0u64)
+    let next: Vec<u64> = Vec.filled(sorted.len(), 0u64)
+    for i in 0..sorted.len() {
+        let up = sorted.len()
+        if cabal_core.parent_of(w, cabal_core.EntityId.from_u64(sorted[i].1)) is .Some(parent) {
+            up = places.lookup(parent.to_u64()) ?? up
+        }
+        if first[up] == 0 { first[up] = i + 1 } else { next[last[up] - 1] = i + 1 }
+        last[up] = i + 1
+    }
+    let out: Vec<UiNode> = Vec.with_capacity(sorted.len())
+    let shown: Vec<bool> = Vec.with_capacity(sorted.len())
+    // One brother or sister after the other, each with all that is in it before the next.
+    let open: Vec<(u64, Option<u64>)> = []
+    if first[sorted.len()] != 0 { open.push((first[sorted.len()] - 1, .None)) }
+    while (try open.pop()) is .Ok((i, parent)) {
+        if next[i] != 0 { open.push((next[i] - 1, parent)) }
+        let id = cabal_core.EntityId.from_u64(sorted[i].1)
+        let comp = cabal_core.get_ui(w, id) ?? cabal_core.UiComp {}
+        let seen = (comp.show ?? true) && (match parent { .Some(p) => shown[p], .None => true })
+        let text: Vec<UiPart> = []
+        let value: Option<UiPart> = .None
+        let max: Option<UiPart> = .None
+        if seen || all {
+            let read: Option<Vec<UiPart>> = try read_ui_text(comp.text)
+            text = read ?? []
+            if !comp.value.is_empty() { value = try read_ui_number(comp.value) }
+            if !comp.max.is_empty() { max = try read_ui_number(comp.max) }
+        }
+        if first[i] != 0 { open.push((first[i] - 1, .Some(out.len()))) }
+        out.push(UiNode { id, parent, comp, text, value, max })
+        shown.push(seen)
+    }
+    out
+}
+
+fn UiFinder.want_all(mut f: UiFinder, parts: Vec<UiPart>) {
+    for part in parts {
+        if part.source is .Some(source) { f.want(source) }
+    }
+}
+
+priv fn UiFinder.want_one(mut f: UiFinder, part: Option<UiPart>) {
+    if part is .Some(p) {
+        if p.source is .Some(source) { f.want(source) }
+    }
+}
+
+/// What a text says now. What is wrong with it goes to `problem`.
+priv fn UiFinder.shown_text(mut f: UiFinder, mut engine: Engine, parts: Vec<UiPart>, me: cabal_core.EntityId, mut problem: Vec<str>) -> str {
+    let out = ""
+    for part in parts {
+        out.push(part.words)
+        let .Some(source) = part.source else { continue }
+        let value = f.value(mut engine, source, me)
+        match value {
+            .Nothing => problem.push("${source.name()} has no value now"),
+            .Number { .. } => {},
+            _ => if part.format != .Plain { problem.push("${source.name()} is no number now, so its format is left out") },
+        }
+        out.push(value.text(part.format))
+        if out.len() > MAX_UI_SHOWN_BYTES * 2 { break }
+    }
+    out
+}
+
+fn UiSource.name(s: UiSource) -> str {
+    let whom = match s.whom {
+        .Game => return "{${s.path}}",
+        .Id { raw } => "id:$raw",
+        .Tag => "tag:${s.who}",
+        _ => s.who.clone(),
+    }
+    "{$whom.${s.path}}"
+}
+
+priv fn UiFinder.number(mut f: UiFinder, mut engine: Engine, part: Option<UiPart>, me: cabal_core.EntityId, missing: f64, mut problem: Vec<str>) -> f64 {
+    let .Some(p) = part else { return missing }
+    let .Some(source) = p.source else {
+        let given: Option<f64> = try std.num.parse_f64(p.words)
+        return given ?? missing
+    }
+    match f.value(mut engine, source, me) {
+        .Number { value } => value,
+        .Nothing => { problem.push("${source.name()} has no value now"); 0.0 },
+        _ => { problem.push("${source.name()} is no number now"); 0.0 },
+    }
+}
+
+/// How full a bar is, in millionths.
+priv fn UiFinder.part(mut f: UiFinder, mut engine: Engine, node: UiNode, mut problem: Vec<str>) -> u64 {
+    let value = f.number(mut engine, node.value, node.id, 0.0, mut problem)
+    let max = f.number(mut engine, node.max, node.id, 1.0, mut problem)
+    if !(max > 0.0) {
+        problem.push("max is $max, and a bar needs more than 0")
+        return 0
+    }
+    let part = value / max
+    if !(part > 0.0) { return 0 }
+    if part >= 1.0 { 1_000_000 } else { (part * 1_000_000.0 + 0.5).to_u64() }
+}
+
+priv fn ui_side(text: str, missing: cabal_ui.Side) -> cabal_ui.Side {
+    match text {
+        "start" => .Start,
+        "middle" => .Middle,
+        "end" => .End,
+        _ => missing,
+    }
+}
+
+/// The component with the defaults of its kind.
+priv fn ui_element(engine: Engine, node: UiNode) -> cabal_ui.Element {
+    let c = node.comp
+    let button = c.kind == "button"
+    let bar = c.kind == "bar"
+    let kind: cabal_ui.ElementKind = match c.kind {
+        "text" => .Text,
+        "image" => .Image,
+        "bar" => .Bar,
+        "button" => .Button,
+        _ => .Panel,
+    }
+    let across: cabal_ui.Side = match c.anchor {
+        "top" | "center" | "bottom" => .Middle,
+        "top_right" | "right" | "bottom_right" => .End,
+        _ => .Start,
+    }
+    let down: cabal_ui.Side = match c.anchor {
+        "left" | "center" | "right" => .Middle,
+        "bottom_left" | "bottom" | "bottom_right" => .End,
+        _ => .Start,
+    }
+    let own = if button { "button" } else if bar { "track" } else { "none" }
+    let background = cabal_ui.color_of(c.background) ?? cabal_ui.built_in_color(own)
+    let ink = if button { "button_text" } else if bar { "accent" } else { "text" }
+    let e = cabal_ui.Element {
+        key: node.id.to_u64(), parent: node.parent, kind, show: c.show ?? true, enabled: c.enabled ?? true
+        across, down, x: c.x ?? 0, y: c.y ?? 0, margin: c.margin ?? 0
+        width: c.width ?? 0, height: c.height ?? 0, min_width: c.min_width ?? 0, min_height: c.min_height ?? 0
+        max_width: c.max_width ?? cabal_ui.MAX_UI_LENGTH, max_height: c.max_height ?? cabal_ui.MAX_UI_LENGTH
+        fill_width: c.fill == "width" || c.fill == "both", fill_height: c.fill == "height" || c.fill == "both"
+        arrange: match c.arrange { "row" => .Row, "column" => .Column, _ => .Free }
+        gap: c.gap ?? 0, padding: c.padding ?? (if button { 16 } else { 0 })
+        align: ui_side(c.align, .Start), justify: ui_side(c.justify, .Start)
+        size: c.size ?? 32, bold: c.bold ?? false, text_align: ui_side(c.text_align, if button { .Middle } else { .Start })
+        wrap: c.wrap ?? true
+        color: cabal_ui.color_of(c.color) ?? cabal_ui.built_in_color(ink)
+        background, background_to: cabal_ui.color_of(c.background_to) ?? background, gradient_across: c.gradient == "across"
+        border: c.border ?? 0, border_color: cabal_ui.color_of(c.border_color) ?? cabal_ui.built_in_color("muted")
+        radius: c.radius ?? (if button || bar { 12 } else { 0 })
+        opacity: ((c.opacity ?? 1.0) * 255.0 + 0.5).to_u64()
+    }
+    if kind == .Image {
+        if engine.game.ui.image_of(c.image) is .Some(at) {
+            let image = engine.game.ui.images[at]
+            e.picture_width = image.width.to_i64()
+            e.picture_height = image.height.to_i64()
+            for k in 0..engine.ui_library.picture_files.len() {
+                if engine.ui_library.picture_files[k] == image.sha256 { e.picture = .Some(k) }
+            }
+        }
+    }
+    e
+}
+
+priv fn image_trouble(engine: Engine, name: str) -> Option<str> {
+    if name.is_empty() { return .Some("it has no picture. Name one in `image`") }
+    let .Some(at) = engine.game.ui.image_of(name) else { return .Some(no_such_image(engine, name)) }
+    let image = engine.game.ui.images[at]
+    for known in engine.ui_library.picture_files {
+        if known == image.sha256 { return .None }
+    }
+    let why = engine.ui_library.problems.lookup(image.path) ?? "nobody has read it. It needs a host with a project"
+    .Some("the picture ${image.path} isn't in memory: $why")
+}
+
+/// The interface in a picture that is `width` units wide; see [[cabal_ui.picture_units]]. `all` for the texts of
+/// hidden elements too.
+fn read_screen(mut engine: Engine, width: i64, all: bool) -> UiScreen {
+    use_ui_fonts(mut engine)
+    let nodes = ui_nodes(engine, all)
+    let finder = UiFinder {}
+    for i in 0..nodes.len() {
+        finder.want_all(nodes[i].text)
+        finder.want_one(nodes[i].value)
+        finder.want_one(nodes[i].max)
+    }
+    finder.look(engine.world)
+    let elements: Vec<cabal_ui.Element> = Vec.with_capacity(nodes.len())
+    let problems: Vec<str> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let e = ui_element(engine, node)
+        let problem: Vec<str> = []
+        e.text = cut_ui_text(finder.shown_text(mut engine, node.text, node.id, mut problem))
+        if e.kind == .Bar { e.part = finder.part(mut engine, node, mut problem) }
+        if e.kind == .Image {
+            if image_trouble(engine, node.comp.image) is .Some(trouble) { problem.push(trouble) }
+        }
+        problems.push(std.text.join(problem, "; "))
+        elements.push(e)
+    }
+    let layout = cabal_ui.lay_out(elements.view_of(), engine.ui_library.fonts[0], width)
+    UiScreen { elements, layout, problems }
+}
+
+/// The place of an entity among the elements.
+fn UiScreen.find(s: UiScreen, id: u64) -> Option<u64> {
+    for i in 0..s.elements.len() {
+        if s.elements[i].key == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The elements of a list of entities as a rule about `ui_changed` compares them: a number for the text that each
+/// shows and how full it is. The hash of the state doesn't count, because it changes in every tick.
+fn shown_numbers(mut engine: Engine, ids: Vec<u64>) -> Vec<UiSeen> {
+    let nodes: Vec<UiNode> = []
+    let finder = UiFinder { hash: .Some("") }
+    for raw in ids {
+        let id = cabal_core.EntityId.from_u64(raw)
+        let .Some(comp) = cabal_core.get_ui(engine.world, id) else { continue }
+        let read: Option<Vec<UiPart>> = try read_ui_text(comp.text)
+        let value: Option<UiPart> = if comp.value.is_empty() { .None } else { try read_ui_number(comp.value) }
+        let max: Option<UiPart> = if comp.max.is_empty() { .None } else { try read_ui_number(comp.max) }
+        let node = UiNode { id, parent: .None, comp, text: read ?? [], value, max }
+        finder.want_all(node.text)
+        finder.want_one(node.value)
+        finder.want_one(node.max)
+        nodes.push(node)
+    }
+    finder.look(engine.world)
+    let out: Vec<UiSeen> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let problem: Vec<str> = []
+        let text = finder.shown_text(mut engine, nodes[i].text, nodes[i].id, mut problem)
+        let part = if nodes[i].comp.kind == "bar" { finder.part(mut engine, nodes[i], mut problem) } else { 0 }
+        out.push(UiSeen { entity: nodes[i].id.to_u64(), shown: text_number(text, part) })
+    }
+    out
+}
+
+/// A number for a text, that another text hardly ever has. It fits the numbers of JSON.
+@overflow(wrap)
+priv fn text_number(text: str, part: u64) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()) * 0x100_0000_01B3 }
+    for k in 0u64..4 { h = (h ^ ((part >> (k * 8)) & 0xFF)) * 0x100_0000_01B3 }
+    (h ^ (h >> 53)) & 0x1F_FFFF_FFFF_FFFF
+}
+
+/// Leaves out what is over the limit, at the end of a letter.
+fn cut_ui_text(text: str) -> str {
+    if text.len() <= MAX_UI_SHOWN_BYTES { return text.clone() }
+    let end = MAX_UI_SHOWN_BYTES
+    while end > 0 && (std.text.byte(text, end) & 0xC0) == 0x80 { end -= 1 }
+    "${substring(text, 0, end)}…"
+}
+
+// --- Fonts and pictures from files ---
+
+/// Makes sure that `ui_library.fonts` has the fonts of this game, or the built-in ones for what isn't there.
+priv fn use_ui_fonts(mut engine: Engine) {
+    let regular_is = ""
+    let bold_is = ""
+    if engine.game.ui.font is .Some(f) && engine.ui_library.font_files.contains(f.sha256) { regular_is = f.sha256.clone() }
+    if engine.game.ui.bold_font is .Some(f) && engine.ui_library.font_files.contains(f.sha256) { bold_is = f.sha256.clone() }
+    if !engine.ui_library.fonts.is_empty() && engine.ui_library.regular_is == regular_is && engine.ui_library.bold_is == bold_is { return }
+    let regular = match engine.ui_library.font_files.lookup(regular_is) { .Some(f) => f, .None => cabal_ui.built_in_font(false) }
+    let bold = match engine.ui_library.font_files.lookup(bold_is) { .Some(f) => f, .None => cabal_ui.built_in_font(true) }
+    engine.ui_library.fonts = [cabal_ui.Fonts { regular, bold }]
+    engine.ui_library.regular_is = regular_is
+    engine.ui_library.bold_is = bold_is
+    // The letters on it are those of the fonts before.
+    engine.ui_library.sheet = cabal_ui.LetterSheet.new()
+}
+
+/// A file that the interface needs and that isn't in memory.
+@derive(Eq, Show)
+pub struct MissingUiFile {
+    pub path: str
+    pub sha256: str
+    pub font: bool
+}
+
+/// Whoever has the files reads these and calls [[load_ui_font]], [[load_ui_image]] or [[ui_file_failed]].
+/// Those that failed before aren't among them.
+pub fn missing_ui_files(engine: Engine) -> Vec<MissingUiFile> {
+    let out: Vec<MissingUiFile> = []
+    let library = engine.ui_library
+    for font in [engine.game.ui.font.clone(), engine.game.ui.bold_font.clone()] {
+        let .Some(f) = font else { continue }
+        if !library.font_files.contains(f.sha256) && !library.problems.contains(f.path) {
+            out.push(MissingUiFile { path: f.path.clone(), sha256: f.sha256.clone(), font: true })
+        }
+    }
+    for image in engine.game.ui.images {
+        if !library.picture_files.contains(image.sha256) && !library.problems.contains(image.path) {
+            out.push(MissingUiFile { path: image.path.clone(), sha256: image.sha256.clone(), font: false })
+        }
+    }
+    out
+}
+
+pub fn fonts_of_recording(engine: Engine, recording: std.json.Value) -> Vec<MissingUiFile> {
+    let out: Vec<MissingUiFile> = []
+    if recording.get_view("start") is .Some(start) {
+        if start.get_view("interface") is .Some(interface) {
+            if interface.get_view("font") is .Some(font) { add_font_file(mut out, engine, font) }
+            if interface.get_view("bold_font") is .Some(font) { add_font_file(mut out, engine, font) }
+        }
+    }
+    let count = if recording.get_view("calls") is .Some(calls) { calls.len() } else { 0 }
+    for i in 0u64..count {
+        if recording.get_view("calls") is .Some(calls) {
+            if calls.at_view(i) is .Some(call) {
+                if call.get_view("method") is .Some(method) {
+                    if method.as_str() == .Some("ui.set_font") {
+                        if call.get_view("params") is .Some(font) { add_font_file(mut out, engine, font) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// At most 8: a recording is data from strangers, and no more fonts than that stay in memory.
+priv fn add_font_file(mut out: Vec<MissingUiFile>, engine: Engine, font: std.json.Value) {
+    let path = if font.get_view("path") is .Some(p) { p.as_str() ?? "" } else { "" }
+    let sha256 = if font.get_view("sha256") is .Some(h) { h.as_str() ?? "" } else { "" }
+    if path.is_empty() || out.len() >= 8 || engine.ui_library.font_files.contains(sha256) { return }
+    if (out.any { file => file.sha256 == sha256 }) { return }
+    out.push(MissingUiFile { path, sha256, font: true })
+}
+
+/// Says why a file isn't there, for `ui.tree` and `ui.list_files`. It isn't tried again until it is imported.
+pub fn ui_file_failed(mut engine: Engine, path: str, why: str) {
+    if engine.ui_library.problems.len() >= MAX_UI_IMAGES + 2 { engine.ui_library.problems = Map.new() }
+    engine.ui_library.problems.insert(path.clone(), why.clone())
+}
+
+/// Reads a font file and keeps it. Says what is wrong with it if it is none.
+pub fn load_ui_font(mut engine: Engine, path: str, sha256: str, move bytes: Vec<u8>) fails { jsonrpc.RpcError } {
+    let font = try {
+        cabal_ui.Font.read(move bytes)?
+    } catch {
+        cabal_ui.FontError { detail } => fail jsonrpc.RpcError.invalid_params("$path: $detail"),
+    }
+    let _ = engine.ui_library.problems.remove(path)
+    if engine.ui_library.font_files.len() >= 8 && !engine.ui_library.font_files.contains(sha256) {
+        // Those of games before.
+        engine.ui_library.font_files = Map.new()
+    }
+    engine.ui_library.font_files.insert(sha256.clone(), font)
+}
+
+/// Keeps a picture, four bytes for each pixel.
+pub fn load_ui_image(mut engine: Engine, path: str, sha256: str, width: u64, height: u64, rgba: [u8]) fails { jsonrpc.RpcError } {
+    let _ = engine.ui_library.problems.remove(path)
+    if engine.ui_library.picture_files.contains(sha256) { return }
+    let .Some(picture) = cabal_ui.Picture.new(width, height, rgba) else {
+        fail jsonrpc.RpcError.invalid_params("$path: a picture of $width x $height pixels is too large. Use at most ${cabal_ui.MAX_PICTURE_SIDE} on each side")
+    }
+    let used = picture.bytes.len()
+    for p in engine.ui_library.pictures { used += p.bytes.len() }
+    if used > MAX_UI_PICTURE_BYTES {
+        // Without those that the game doesn't name.
+        let i: u64 = 0
+        while i < engine.ui_library.pictures.len() {
+            let file = engine.ui_library.picture_files[i].clone()
+            let wanted = engine.game.ui.images.any { image => image.sha256 == file }
+            if wanted {
+                i += 1
+                continue
+            }
+            used -= engine.ui_library.pictures[i].bytes.len()
+            let _ = try engine.ui_library.picture_files.remove(i)
+            let _ = try engine.ui_library.pictures.remove(i)
+        }
+        engine.ui_library.pictures_are = number_of_pictures(engine.ui_library.picture_files)
+        if used > MAX_UI_PICTURE_BYTES { fail limit_exceeded("bytes of pictures in memory, about 5 for each pixel", MAX_UI_PICTURE_BYTES) }
+    }
+    engine.ui_library.picture_files.push(sha256.clone())
+    engine.ui_library.pictures.push(picture)
+    engine.ui_library.pictures_are = number_of_pictures(engine.ui_library.picture_files)
+}
+
+/// Another number for other pictures or another order, and never 0.
+priv fn number_of_pictures(files: Vec<str>) -> u64 {
+    let hash = std.crypto.sha256(std.bytes.of_str(std.text.join(files, " ")))
+    std.num.max(std.bytes.load_u64_be(hash, 0), 1)
+}
+
+// --- Drawing ---
+
+/// The boxes, letters and pictures of the interface at this moment, from the back to the front.
+priv fn interface_shapes(mut engine: Engine, width: u64, height: u64, looks: cabal_ui.Looks) -> (cabal_ui.ShapeList, u64) {
+    if cabal_core.uis(engine.world).is_empty() || width == 0 || height == 0 { return (cabal_ui.ShapeList { shapes: [], left_out: 0 }, 0) }
+    let screen = read_screen(mut engine, cabal_ui.picture_units(width, height), false)
+    let list = cabal_ui.list_shapes(screen.layout, screen.elements.view_of(), engine.ui_library.fonts[0], mut engine.ui_library.sheet, looks, width, height)
+    (move list, screen.elements.len())
+}
+
+/// Lets the GPU draw the interface over its next pictures. Gives the number of elements.
+pub fn show_interface(mut engine: Engine, mut scene: cabal_render.GpuScene, width: u64, height: u64, looks: cabal_ui.Looks) -> u64 {
+    let (list, count) = interface_shapes(mut engine, width, height, looks)
+    scene.show_interface(list, engine.ui_library.sheet, engine.ui_library.pictures.view_of(), engine.ui_library.pictures_are)
+    count
+}
+
+/// Draws the interface over a finished picture, four bytes for each pixel. Without elements it does nothing.
+pub fn draw_interface(mut engine: Engine, mut rgba: Vec<u8>, width: u64, height: u64, looks: cabal_ui.Looks) -> u64 {
+    let (list, count) = interface_shapes(mut engine, width, height, looks)
+    cabal_ui.draw_shapes(mut rgba, width, height, list, engine.ui_library.sheet, engine.ui_library.pictures.view_of())
+    count
+}
