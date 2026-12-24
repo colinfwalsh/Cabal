@@ -6,6 +6,7 @@
 import http.client
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -299,6 +300,82 @@ class AgentsOverHttp(unittest.TestCase):
                               timeout=10, env=environment(CABAL_TOKEN="short"))
         self.assertEqual(done.returncode, 1)
         self.assertIn("at least 16", done.stderr)
+
+
+@unittest.skipIf(os.name == "nt", "`cabal play` watches for SIGTERM")
+class APersonAndAgents(unittest.TestCase):
+    """`cabal play` without its pictures: the game runs by itself while agents call it."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        shutil.copy(os.path.join(MILL, "mill.game.json"), self.folder.name)
+        self.port = free_port()
+        self.token = "a-token-for-the-smoke-test"
+        self.game = subprocess.Popen(
+            [BINARY, "play", "mill.game.json", "--no-gpu", "--http", str(self.port), "--record", "played.json",
+             "--press", "left@30", "--project", self.folder.name],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment(CABAL_TOKEN=self.token))
+        while "JSON-RPC" not in (line := self.game.stdout.readline()):
+            self.assertNotEqual(line, "", self.game.poll())
+
+    def tearDown(self):
+        self.game.kill()
+        self.game.communicate()
+        self.folder.cleanup()
+
+    def agent(self, name, token=None):
+        return Client(self.port, token or self.token, name)
+
+    def test_the_game_goes_on_while_agents_look_and_change_it(self):
+        ann, ben = self.agent("ann"), self.agent("ben")
+        self.assertEqual(self.agent("eve", "a-wrong-token-just-as-long").post("/rpc", {})[0], 401)
+        start = ann.call("sim.player")["tick"]
+        made = ann.call("world.spawn", **BALL)
+        self.assertIn("id", made)
+        # Two agents that never pause between two calls don't stop the game, and it doesn't stop them.
+        calls = [0, 0]
+
+        def keep_calling(who, client):
+            end = time.monotonic() + 1.5
+            while time.monotonic() < end:
+                client.call("sim.player")
+                calls[who] += 1
+
+        threads = [threading.Thread(target=keep_calling, args=(i, c)) for i, c in enumerate((ann, ben))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        now = ben.call("sim.player")["tick"]
+        self.assertGreater(now - start, 30)
+        self.assertGreater(min(calls), 15)
+        # What the person did reaches the agent: `left` lets the ram go.
+        self.assertIn("west", json.dumps(ben.call("sim.list_controls")))
+
+        self.assertTrue(ann.call("sim.pause", paused=True)["paused"])
+        still = ann.call("sim.player")["tick"]
+        time.sleep(0.2)
+        self.assertEqual(ann.call("sim.player")["tick"], still)
+        ann.call("sim.step", ticks=5)
+        self.assertEqual(ann.call("sim.player")["tick"], still + 5)
+        ann.call("sim.pause", paused=False)
+        time.sleep(0.2)
+        self.assertGreater(ann.call("sim.player")["tick"], still + 5)
+
+        self.game.send_signal(signal.SIGTERM)
+        out, err = self.game.communicate(timeout=20)
+        self.assertEqual((self.game.returncode, err), (0, ""), out)
+        done = cabal("replay", "played.json", "--project", self.folder.name)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+
+class PlayingWithoutAWindow(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "darwin", "a Mac may have what a window needs")
+    def test_a_computer_without_metal_says_what_works_there(self):
+        done = cabal("play", "orb_run.game.json", "--project", EXAMPLE)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("--no-gpu", done.stderr)
+        self.assertNotIn("panic", done.stderr)
 
 
 if __name__ == "__main__":

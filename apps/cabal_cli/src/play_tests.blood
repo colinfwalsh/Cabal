@@ -1,0 +1,158 @@
+namespace cabal_cli
+
+// `cabal play` with a stand-in for the window and the graphics processor, so that these tests run everywhere
+// and nobody sees them.
+
+priv fn refusal(line: str) -> str {
+    match (try parse_args(words(line))) {
+        .Err(UsageError.Usage { message }) => message.clone(),
+        .Ok(o) => match (try play_plan(o)) {
+            .Err(UsageError.Usage { message }) => message.clone(),
+            .Ok(_) => "",
+        },
+    }
+}
+
+test "play says what is wrong with its options" {
+    let good = play_plan(parse_args(words("play a.json --width 640 --height 360 --press w@30 --press space@5:9 --http 7070"))?)?
+    assert good.mode == .Window && good.width == 640 && good.height == 360 && good.ticks == .None && !good.fast
+    assert good.presses == [Press { control: "w", from: 30, to: 36 }, Press { control: "space", from: 5, to: 9 }]
+    assert play_plan(parse_args(words("play a.json --bench b.json"))?)?.ticks == .Some(600)
+    assert play_plan(parse_args(words("play a.json --bench b.json --no-gpu"))?)?.fast
+    for (line, part) in [
+        ("play", "usage: cabal play"),
+        ("play a.json b.json", "usage: cabal play"),
+        ("play a.json --width 0", "from 1 to 8192"),
+        ("play a.json --height 8193", "from 1 to 8192"),
+        ("play a.json --hidden", "--bench"),
+        ("play a.json --hidden --no-gpu --bench b.json", "choose one"),
+        ("play a.json --behind --no-gpu", "--behind"),
+        ("play a.json --ticks 0", "at least 1"),
+        ("play a.json --bench b.json --ticks 216001", "at most 216000"),
+        ("play a.json --press space", "KEY@FROM"),
+        ("play a.json --press space@x", "KEY@FROM"),
+        ("play a.json --press space@1:2:3", "KEY@FROM"),
+        ("play a.json --press space@9:9", "after it goes down"),
+        ("play a.json --press jump@9", "pad_left_shoulder"),
+        ("run a.json --press space@9", "--press"),
+    ] {
+        assert refusal(line).contains(part)
+    }
+}
+
+/// A computer whose clock only sleeping moves, so that a minute of play takes no minute.
+priv layer QuickComputer = {
+    std.sys.SystemFs, std.sim.SimClockStore, std.sim.SimClock, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live,
+    std.sys.Random.Live, std.sys.Signals.Test, std.tasks.PoolTasks, cabal_render.Painter.Alone
+}
+
+priv fn play_line(line: str) -> (u8, str, str) needs {
+    cabal_metal.MetalC,
+    cabal_render.Painter,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.tasks.Tasks,
+} fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = match read_options(words(line)) {
+            .Some(o) => run_play(o),
+            .None => 2u8,
+        }
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+/// A ball that `w`, `a`, `s` and `d` push over a floor.
+priv fn write_game(dir: str) needs { cabal_render.Painter, std.sys.Fs, std.sys.Stdio } fails { jsonrpc.RpcError } {
+    let .Some(host) = open_host(dir) else { return }
+    let _ = host.call("world.spawn", r#"{"name":"Floor","position":{"x":0,"y":-0.5,"z":0},"components":{"collider":{"shape":{"Box":{"half_extents":{"x":10,"y":0.5,"z":10}}}}}}"#)?
+    let _ = host.call("world.spawn", r#"{"name":"Ball","position":{"x":0,"y":0.5,"z":0},"components":{"rigid_body":{},"collider":{"shape":{"Sphere":{"radius":0.5}}}}}"#)?
+    let _ = host.call("logic.add_rule", r#"{"rule":{"id":"roll","on":{"event":"tick"},"each":"name:Ball","actions":[{"action":"drive","speed":5,"x_input":"move_x","z_input":"move_z"}]}}"#)?
+    let _ = host.call("project.save_game", r#"{"path":"game.json"}"#)?
+}
+
+priv fn field(text: str, name: str) -> str {
+    let v: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(v) = v else { return "" }
+    if v.get_view(name) is .Some(x) { std.json.encode(x) } else { "" }
+}
+
+test "a person plays in a window, closes it, and the recording has the same end" {
+    provide { QuickComputer } {
+        let t = std.test.TempDir.new_in("/tmp", "cabal-play")?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Stdio.Capture } { write_game(t.path())? }
+        let events: Vec<cabal_metal.PretendEvent> = [
+            cabal_metal.PretendEvent { poll: 20, event: .KeyDown(13) }
+            cabal_metal.PretendEvent { poll: 50, event: .KeyDown(2) }
+            cabal_metal.PretendEvent { poll: 90, event: .Released }
+            cabal_metal.PretendEvent { poll: 200, event: .Closed }
+        ]
+        provide { cabal_metal.NoMetal(move events, .None) } {
+            let (code, out, err) = play_line("play game.json --record played.json --project ${t.path()}")?
+            assert code == 0 && err == ""
+            assert out.contains("move_x") && out.contains("recorded: played.json")
+        }
+        let (code, text) = output_of("replay played.json --project ${t.path()}")?
+        assert code == 0
+        // Two keys went down and, when the window lost the keyboard, up again; ticks passed before, between and after.
+        assert field(text, "calls_run") == "8"
+        assert field(text, "end_tick") == "199" || field(text, "end_tick") == "200"
+    }
+}
+
+test "the same keys at the same ticks end the same with a window, without one, and as fast as possible" {
+    provide { QuickComputer } {
+        let t = std.test.TempDir.new_in("/tmp", "cabal-play")?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Stdio.Capture } { write_game(t.path())? }
+        let ends: Vec<str> = []
+        for (way, pace) in [("", "display"), ("--hidden", "free"), ("--no-gpu", "free")] {
+            let file = "bench${way}.json"
+            provide { cabal_metal.NoMetal([], .None) } {
+                let (code, _, err) = play_line("play game.json --press w@10:60 --ticks 150 --bench ${file} --project ${t.path()} ${way}".trim().clone())?
+                assert code == 0 && err == ""
+            }
+            let text = std.sys.Fs.read_text(t.join(file)?)?
+            assert field(text, "pace") == "\"${pace}\"" && field(text, "ticks") == "150"
+            // The clock stands still where nothing waits for a display.
+            if pace == "display" { assert field(text, "press_to_picture_ms") != "[]" && field(text, "late_pictures") == "0" }
+            ends.push(field(text, "end_hash"))
+        }
+        assert ends[0].contains(":") && ends[0] == ends[1] && ends[1] == ends[2]
+    }
+}
+
+test "after a failed frame the program saves the recording, says why and ends" {
+    provide { QuickComputer } {
+        let t = std.test.TempDir.new_in("/tmp", "cabal-play")?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Stdio.Capture } { write_game(t.path())? }
+        provide { cabal_metal.NoMetal([], .Some(30)) } {
+            let (code, _, err) = play_line("play game.json --record played.json --project ${t.path()}")?
+            assert code == 1 && err.starts_with("cabal: ")
+        }
+        let (code, text) = output_of("replay played.json --project ${t.path()}")?
+        assert code == 0
+        let tick: Option<u64> = try std.num.parse_u64(field(text, "end_tick"))
+        assert (tick ?? 0) >= 29 && (tick ?? 0) <= 34
+    }
+}
+
+test "a file that isn't a measurement stays, and a game that isn't there ends with 1" {
+    provide { QuickComputer, cabal_metal.NoMetal([], .None) } {
+        let t = std.test.TempDir.new_in("/tmp", "cabal-play")?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { std.sys.Stdio.Capture } { write_game(t.path())? }
+        let (code, _, err) = play_line("play game.json --no-gpu --ticks 5 --bench game.json --project ${t.path()}")?
+        assert code == 1 && err.contains("game.json")
+        assert std.sys.Fs.read_text(t.join("game.json")?)?.contains("cabal.game")
+        let (absent, _, _) = play_line("play nothing.json --project ${t.path()}")?
+        assert absent == 1
+    }
+}
