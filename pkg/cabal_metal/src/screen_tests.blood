@@ -1,0 +1,197 @@
+namespace cabal_metal
+
+// Several frames at once, and pictures for a screen that nobody sees. They run on the GPU only when asked:
+// CABAL_GPU=1 blood test pkg/cabal_metal -k "on their way"
+
+priv const SCREEN_TEST_SHADERS: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void multiply(device uint *out [[buffer(0)]], const device uint *in [[buffer(1)]], constant uint4 &c [[buffer(2)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i < 256) out[i] = in[i] * c.x;
+}
+
+struct Cover { float4 position [[position]]; };
+
+vertex Cover cover_vertex(uint v [[vertex_id]]) {
+    return { float4(v == 1 ? 3.0 : -1.0, v == 2 ? 3.0 : -1.0, 0, 1) };
+}
+
+fragment float4 plain_fragment(Cover in [[stage_in]], constant float4 &color [[buffer(0)]]) { return color; }
+"""
+
+/// Multiplies the 256 numbers of a kept table by `factor`. With `fresh` the table is made by this frame.
+priv fn multiplying_frame(id: u64, fresh: bool, factor: u32) -> (cabal_render.FrameList, u64) {
+    let list = cabal_render.FrameList.new()
+    let table = list.add(cabal_render.FrameResource { name: "table", shape: .Buffer(1024), id, filled: !fresh })
+    if fresh {
+        let numbers: Vec<u32> = []
+        for i in 0..256u32 { numbers.push(i + id.to_u32()) }
+        list.upload(table, 0, numbers)
+    }
+    let rule = list.constants("rule", [factor, 0, 0, 0])
+    let answer = list.answer("answer", 1024)
+    let multiply = list.pipeline(kernel_pipeline(1, "multiply", [
+        cabal_render.PipelineSlot { slot: 0, access: .Write, stages: IN_COMPUTE }
+        cabal_render.PipelineSlot { slot: 1, stages: IN_COMPUTE }
+        cabal_render.PipelineSlot { slot: 2, stages: IN_COMPUTE, min_bytes: 16 }
+    ], 64))
+    list.passes.push(cabal_render.FramePass {
+        name: "multiply"
+        kind: .Compute
+        uses: [
+            cabal_render.PassUse { resource: answer, slot: 0, access: .Write, stages: IN_COMPUTE }
+            cabal_render.PassUse { resource: table, slot: 1, stages: IN_COMPUTE }
+            cabal_render.PassUse { resource: rule, slot: 2, stages: IN_COMPUTE }
+        ]
+        dispatches: [cabal_render.PassDispatch { pipeline: multiply, groups: cabal_render.GroupSize { x: 4 } }]
+    })
+    (list, answer)
+}
+
+priv fn send_refusal(mut gpu: GpuDevice, list: cabal_render.FrameList) -> str needs { MetalC } {
+    match (try gpu.send(list)) {
+        .Ok(_) => "the frame was sent"
+        .Err(e) => e.message
+    }
+}
+
+test "three frames are on their way at once, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, MetalC } {
+        if !gpu_wanted() { return }
+        let gpu = GpuDevice.open(SCREEN_TEST_SHADERS)?
+        defer { GpuDevice.close(move gpu) }
+        assert (try gpu.finish()) is .Err(_)
+
+        // Each has constants and an answer of its own. The table is replaced while two frames that read the
+        // old one are still on their way.
+        let (first, first_answer) = multiplying_frame(1, true, 2)
+        let (second, second_answer) = multiplying_frame(1, false, 3)
+        second.given_up.push(1)
+        let (third, third_answer) = multiplying_frame(2, true, 5)
+        assert gpu.send(first)? == 0
+        assert gpu.send(second)? == 1
+        assert gpu.send(third)? == 2
+        assert gpu.in_flight() == 3
+        assert send_refusal(mut gpu, first).contains("call GpuDevice.finish first")
+        for (frame, answer, base, factor) in [(0u64, first_answer, 1u32, 2u32), (1u64, second_answer, 1u32, 3u32), (2u64, third_answer, 2u32, 5u32)] {
+            let run = gpu.finish()?
+            assert run.frame == frame
+            let got = gpu.words(run, answer)?
+            for i in 0..256u32 { assert got[i.to_u64()] == (i + base) * factor }
+        }
+        assert gpu.in_flight() == 0 && gpu.frames == 3
+
+        // Many more than there are places for, and one that is refused in between.
+        for i in 0..40u32 {
+            if gpu.in_flight() == 2 {
+                let done = gpu.finish()?
+                assert gpu.words(done, third_answer)?[255] == 257 * (i - 1)
+            }
+            let (list, _) = multiplying_frame(2, false, i + 1)
+            if i == 20 {
+                let wrong = cabal_render.FrameList.new()
+                let narrow = wrong.add(cabal_render.FrameResource { name: "narrow", shape: .Buffer(16), id: 2 })
+                wrong.upload(narrow, 0, [0, 0, 0, 0])
+                assert send_refusal(mut gpu, wrong).contains("give a changed thing a new number")
+            }
+            gpu.send(list)?
+        }
+        gpu.finish_all()?
+        assert gpu.frames == 43
+    }
+}
+
+/// One colour all over the next picture.
+priv fn plain_frame(width: u32, height: u32) -> cabal_render.FrameList {
+    let list = cabal_render.FrameList.new()
+    let color = list.constants("color", floats_as_words([0.2, 0.4, 0.6, 1.0]))
+    let screen = list.screen(width, height)
+    let fragment_slot = cabal_render.STAGE_FRAGMENT
+    let plain = list.pipeline(cabal_render.FramePipeline {
+        name: "plain"
+        id: 2
+        kind: .Draw
+        main: "cover_vertex"
+        fragment: "plain_fragment"
+        slots: [cabal_render.PipelineSlot { slot: 0, stages: fragment_slot, min_bytes: 16 }]
+        colors: [.Bgra8]
+    })
+    list.passes.push(cabal_render.FramePass {
+        name: "plain"
+        kind: .Draw
+        uses: [cabal_render.PassUse { resource: color, slot: 0, stages: fragment_slot }]
+        colors: [ending(screen)]
+        draws: [cabal_render.PassDraw { pipeline: plain, count: 3 }]
+    })
+    list
+}
+
+test "a hidden screen takes pictures and changes its size with frames on their way, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, MetalC } {
+        if !gpu_wanted() { return }
+        let gpu = GpuDevice.open(SCREEN_TEST_SHADERS)?
+        defer { GpuDevice.close(move gpu) }
+        assert send_refusal(mut gpu, plain_frame(64, 64)).contains("GpuScreen.next")
+        let screen = GpuScreen.open_hidden(64, 64, ScreenOptions { sync: false })?
+        defer { screen.close(mut gpu) }
+        assert send_refusal(mut gpu, plain_frame(64, 64)).contains("GpuScreen.next")
+        for i in 0..24u32 {
+            if gpu.in_flight() == 2 {
+                let done = gpu.finish()?
+                assert done.steps.len() == 1 && done.steps[0].name == "plain"
+            }
+            // A person who pulls at the corner of a window.
+            let side = 64 + 8 * (i / 6)
+            if i % 6 == 0 { screen.resize(side, 64)? }
+            let got = screen.next()
+            assert got is .Some(_)
+            let size = got ?? (0, 0)
+            assert size.0 == side && size.1 == 64
+            if i == 9 {
+                // The list was made for a size that is no longer true. The picture can still be used.
+                assert send_refusal(mut gpu, plain_frame(64, 65)).contains("GpuScreen.next")
+            }
+            gpu.send(plain_frame(size.0, size.1))?
+            assert screen.events().len() == 0
+        }
+        assert screen.display_rate() == 0
+        assert (try screen.resize(0, 64)) is .Err(_)
+        assert screen.gamepad() is .None
+    }
+}
+
+test "a scene goes to the screen while the one before is still drawn, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, MetalC } {
+        if !gpu_wanted() { return }
+        let library = cabal_render.MeshLibrary.new()
+        let scene = cabal_render.SoftScene { lights: [cabal_render_scenes.sun()], instances: [] }
+        scene.camera.position = cabal_render.Vec3r.new(0.0, 0.0, 6.0)
+        for i in 0..5u64 {
+            scene.instances.push(cabal_render.SoftInstance { entity_id: i + 1, mesh_asset: "sphere", material_slug: "" })
+        }
+        let gpu = open_aloud()?
+        defer { GpuRenderer.close(move gpu) }
+        let screen = GpuScreen.open_hidden(64, 64, ScreenOptions { sync: false })?
+        defer { screen.close(mut gpu.device) }
+        let options = cabal_render.SoftRenderOptions {}
+        for i in 0..12u64 {
+            if gpu.device.in_flight() == 2 { gpu.device.finish()? }
+            let size = screen.next() ?? (0, 0)
+            assert size == (64, 64)
+            let x = i.to_f64() * 0.1
+            for k in 0..scene.instances.len() { scene.instances[k].position = cabal_render.Vec3r.new(x, k.to_f64() - 2.0, 0.0) }
+            // A ball fewer in the end, so that tables are made anew with a frame on its way.
+            if i == 9 { scene.instances.pop()? }
+            gpu.scene.show(scene, library, options.procedural_materials)
+            assert gpu.present(scene, size.0, size.1, options)? == i
+        }
+        // What was sent bit by bit is what a new renderer would show.
+        let here = draw_aloud(mut gpu, scene, library, 64, 64, options)?
+        let soft = cabal_render.render_soft_scene(scene, library, 64, 64, options)?
+        let (difference, same) = compare(soft, here)
+        std.sys.Stdio.eprintln("after twelve pictures: $difference % different, $same the same entity")
+        assert difference < 1.0 && same > 0.98
+    }
+}

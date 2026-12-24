@@ -29,6 +29,10 @@ enum {
     MAX_PIPELINES = 64,
     MAX_COLORS = 4,
     MAX_WORK = 16384,
+    // Frames on their way at the same time, at most.
+    FRAMES = 3,
+    // The window's pictures: `Bgra8` in FORMATS.
+    SCREEN_FORMAT = 1,
     // A frame that takes longer has gone wrong. The system itself ends one after a few seconds.
     LIMIT_SECONDS = 10,
     // How long to wait until another program of this engine has closed the GPU.
@@ -51,7 +55,7 @@ typedef struct {
     uint64_t bytes, from;
     Shape shape;
     uint32_t block;
-    BOOL tileOnly, used;
+    BOOL tileOnly, used, isScreen;
     NSString *name;
     id<MTLBuffer> buffer;
     id<MTLTexture> texture;
@@ -83,29 +87,60 @@ typedef struct {
 @implementation CabalAnswer
 @end
 
+// One of the frames that can be on their way at the same time. It has for itself what the processor
+// writes, so that the next one can be prepared while the GPU still reads this one.
+@interface CabalFrame : NSObject {
+  @public
+    id<MTL4CommandAllocator> allocator;
+    id<MTL4CommandBuffer> commands;
+    id<MTL4CounterHeap> stamps;
+    // The frame's own buffers, one after the other, with the staging words in front.
+    id<MTLBuffer> arena;
+    uint64_t arenaUsed;
+    // Everything the frame uses. The GPU doesn't keep it alive, so this does until the frame is done.
+    NSArray<CabalResource *> *all;
+    CabalAnswer *answer;
+    // Uploads and passes.
+    uint32_t steps;
+    // GPU time, the clock when the frame was handed over, and begin and end of each step.
+    uint64_t times[2 * (MAX_PASSES + 1) + 2];
+    size_t timeCount;
+}
+@end
+@implementation CabalFrame
+@end
+
+// Memory that nothing new uses, but that frame number `until` or an earlier one may still read.
+@interface CabalRetired : NSObject {
+  @public
+    id<MTLAllocation> memory;
+    uint64_t until;
+}
+@end
+@implementation CabalRetired
+@end
+
 @interface CabalGpu : NSObject {
   @public
     id<MTLDevice> device;
     id<MTL4CommandQueue> queue;
-    id<MTL4CommandAllocator> allocator;
-    id<MTL4CommandBuffer> commands;
     id<MTL4ArgumentTable> table;
-    id<MTL4CounterHeap> stamps;
+    // Frames sent and frames finished so far. Number n, counted from 0, uses `frames[n % FRAMES]`. Each
+    // waits on the GPU for the one before it, so they can share everything that only the GPU writes.
+    NSArray<CabalFrame *> *frames;
+    uint64_t sent, done;
+    // The one being written, and the one that finished last, whose answers can be read.
+    CabalFrame *now, *last;
+    NSMutableArray<CabalRetired *> *retired;
     id<MTL4Compiler> compiler;
     id<MTLResidencySet> residents;
     id<MTLLibrary> library;
     id<MTLDepthStencilState> depthRules[3];
-    // The frame's own buffers, one after the other, with the staging words in front.
-    id<MTLBuffer> arena;
-    uint64_t arenaUsed;
     NSMutableDictionary<NSNumber *, CabalResource *> *kept;
     NSMutableDictionary<NSNumber *, CabalPipeline *> *pipelines;
     // Memory for textures of one frame, by block, and the textures made in it so far.
     NSMutableArray<id<MTLHeap>> *blocks;
     NSMutableArray<CabalResource *> *textures;
-    // GPU time, the clock when the frame was handed over, and begin and end of each step.
-    uint64_t times[2 * (MAX_PASSES + 1) + 2];
-    size_t timeCount;
     // Which slots of `table` the pass before filled.
     uint32_t boundBuffers, boundTextures;
     // Why nothing more can be drawn, once a frame went wrong.
@@ -136,6 +171,12 @@ static uint64_t putText(NSString *text, uint8_t *out, size_t out_len) {
 }
 
 id<MTLDevice> cabal_metal_opened(void) { return gpu ? gpu->device : nil; }
+
+void cabal_metal_use_layer(CAMetalLayer *layer, BOOL use) {
+    if (!gpu) return;
+    if (use) [gpu->queue addResidencySet:layer.residencySet];
+    else [gpu->queue removeResidencySet:layer.residencySet];
+}
 
 uint64_t cabal_metal_failed(NSString *why) { return failWith(why); }
 
@@ -174,7 +215,11 @@ static void endTurn(void) {
     turn = -1;
 }
 
+static uint64_t finishFrame(CabalGpu *g);
+
 void cabal_metal_gpu_close(void) {
+    // Nothing that the GPU still reads may be freed.
+    while (gpu && !stuck && gpu->done < gpu->sent) finishFrame(gpu);
     gpu = nil;
     // A frame that never came back may still be running: then nobody gets a turn before this program ends.
     if (!stuck) endTurn();
@@ -194,9 +239,7 @@ static uint64_t openGpu(const uint8_t *source, size_t source_len) {
         // No `feedbackQueue`: macOS 27.3 releases one it was given without having retained it, and the
         // program ends in a trap when the command queue goes. Metal's own queue does the same work.
         g->queue = [g->device newMTL4CommandQueueWithDescriptor:q error:&error];
-        g->allocator = [g->device newCommandAllocator];
-        g->commands = [g->device newCommandBuffer];
-        if (!g->queue || !g->allocator || !g->commands) return failWith([NSString stringWithFormat:@"Metal refused a command queue: %@", orUnknown(error)]);
+        if (!g->queue) return failWith([NSString stringWithFormat:@"Metal refused a command queue: %@", orUnknown(error)]);
 
         MTL4ArgumentTableDescriptor *t = [MTL4ArgumentTableDescriptor new];
         t.maxBufferBindCount = SLOTS;
@@ -208,8 +251,17 @@ static uint64_t openGpu(const uint8_t *source, size_t source_len) {
         MTL4CounterHeapDescriptor *c = [MTL4CounterHeapDescriptor new];
         c.type = MTL4CounterHeapTypeTimestamp;
         c.count = 2 * (MAX_PASSES + 1);
-        g->stamps = [g->device newCounterHeapWithDescriptor:c error:&error];
-        if (!g->stamps) return failWith([NSString stringWithFormat:@"Metal refused a heap for times: %@", orUnknown(error)]);
+        NSMutableArray<CabalFrame *> *frames = [NSMutableArray new];
+        for (uint32_t i = 0; i < FRAMES; i++) {
+            CabalFrame *f = [CabalFrame new];
+            f->allocator = [g->device newCommandAllocator];
+            f->commands = [g->device newCommandBuffer];
+            f->stamps = [g->device newCounterHeapWithDescriptor:c error:&error];
+            if (!f->allocator || !f->commands || !f->stamps) return failWith([NSString stringWithFormat:@"Metal refused what a frame needs: %@", orUnknown(error)]);
+            [frames addObject:f];
+        }
+        g->frames = frames;
+        g->retired = [NSMutableArray new];
 
         MTLResidencySetDescriptor *r = [MTLResidencySetDescriptor new];
         r.initialCapacity = 64;
@@ -366,10 +418,22 @@ static uint64_t keep(CabalGpu *g, CabalResource *r, NSMutableArray<NSNumber *> *
     return 0;
 }
 
+// Lets go of memory as soon as no frame on its way can read it any more.
+static void retire(CabalGpu *g, id<MTLAllocation> memory) {
+    if (g->done == g->sent) {
+        [g->residents removeAllocation:memory];
+        return;
+    }
+    CabalRetired *r = [CabalRetired new];
+    r->memory = memory;
+    r->until = g->sent;
+    [g->retired addObject:r];
+}
+
 static void forget(CabalGpu *g, NSNumber *key) {
     CabalResource *r = g->kept[key];
     if (!r) return;
-    [g->residents removeAllocation:r->isTexture ? (id<MTLAllocation>)r->texture : (id<MTLAllocation>)r->buffer];
+    retire(g, r->isTexture ? (id<MTLAllocation>)r->texture : (id<MTLAllocation>)r->buffer);
     [g->kept removeObjectForKey:key];
 }
 
@@ -378,7 +442,7 @@ static uint64_t placeTextures(CabalGpu *g, NSArray<CabalResource *> *all, uint32
     NSMutableArray<NSNumber *> *need = [NSMutableArray new];
     for (uint32_t b = 0; b < blockCount; b++) [need addObject:@0];
     for (CabalResource *r in all) {
-        if (!r->isTexture || r->key != 0 || r->block == NOTHING) continue;
+        if (!r->isTexture || r->isScreen || r->key != 0 || r->block == NOTHING) continue;
         MTLSizeAndAlign s = [g->device heapTextureSizeAndAlignWithDescriptor:describe(r->shape, NO)];
         if (s.size > need[r->block].unsignedLongLongValue) need[r->block] = @(s.size);
     }
@@ -391,7 +455,7 @@ static uint64_t placeTextures(CabalGpu *g, NSArray<CabalResource *> *all, uint32
           return t->block == b;
         }];
         [g->textures removeObjectsAtIndexes:stale];
-        if (have) [g->residents removeAllocation:g->blocks[b]];
+        if (have) retire(g, g->blocks[b]);
         if (size == 0) continue;
         MTLHeapDescriptor *d = [MTLHeapDescriptor new];
         d.type = MTLHeapTypePlacement;
@@ -402,8 +466,8 @@ static uint64_t placeTextures(CabalGpu *g, NSArray<CabalResource *> *all, uint32
         if (!heap) {
             // What stood here is no longer resident: start over with the next frame.
             [g->textures removeAllObjects];
-            for (NSUInteger i = b + 1; i < g->blocks.count; i++) [g->residents removeAllocation:g->blocks[i]];
-            for (NSUInteger i = 0; i < MIN((NSUInteger)b, g->blocks.count); i++) [g->residents removeAllocation:g->blocks[i]];
+            for (NSUInteger i = b + 1; i < g->blocks.count; i++) retire(g, g->blocks[i]);
+            for (NSUInteger i = 0; i < MIN((NSUInteger)b, g->blocks.count); i++) retire(g, g->blocks[i]);
             [g->blocks removeAllObjects];
             return failWith([NSString stringWithFormat:@"the GPU has no room for the textures of this frame (%llu MB); draw a smaller picture", (unsigned long long)(size >> 20)]);
         }
@@ -415,7 +479,7 @@ static uint64_t placeTextures(CabalGpu *g, NSArray<CabalResource *> *all, uint32
     if (g->blocks.count > blockCount) [g->blocks removeObjectsInRange:NSMakeRange(blockCount, g->blocks.count - blockCount)];
 
     for (CabalResource *r in all) {
-        if (!r->isTexture || r->key != 0 || (r->block == NOTHING && !r->tileOnly)) continue;
+        if (!r->isTexture || r->isScreen || r->key != 0 || (r->block == NOTHING && !r->tileOnly)) continue;
         for (CabalResource *t in g->textures) {
             if (t->used || t->block != r->block || t->tileOnly != r->tileOnly || !sameShape(t->shape, r->shape)) continue;
             t->used = YES;
@@ -436,19 +500,21 @@ static uint64_t placeTextures(CabalGpu *g, NSArray<CabalResource *> *all, uint32
     return 0;
 }
 
+// The memory of `now`, which no frame on its way uses.
 static uint64_t growArena(CabalGpu *g, uint64_t bytes) {
-    if (!g->arena || g->arena.length < bytes) {
-        uint64_t size = g->arena ? g->arena.length : 1 << 20;
+    CabalFrame *f = g->now;
+    if (!f->arena || f->arena.length < bytes) {
+        uint64_t size = f->arena ? f->arena.length : 1 << 20;
         while (size < bytes) size *= 2;
         size = MIN(size, (uint64_t)g->device.maxBufferLength);
         id<MTLBuffer> b = size < bytes ? nil : [g->device newBufferWithLength:size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (!b) return failWith([NSString stringWithFormat:@"the GPU has no room for the buffers of this frame (%llu MB); draw a smaller scene or upload it in parts", (unsigned long long)(bytes >> 20)]);
         b.label = @"frame buffers";
-        if (g->arena) [g->residents removeAllocation:g->arena];
+        if (f->arena) [g->residents removeAllocation:f->arena];
         [g->residents addAllocation:b];
-        g->arena = b;
+        f->arena = b;
     }
-    g->arenaUsed = bytes;
+    f->arenaUsed = bytes;
     return 0;
 }
 
@@ -585,7 +651,7 @@ static void waitFor(id<MTL4CommandEncoder> e, Wait a) {
 // The buffer of a resource and where the resource begins in it.
 static id<MTLBuffer> bufferOf(CabalGpu *g, CabalResource *r, uint64_t *from) {
     *from = r->key == 0 ? r->from : 0;
-    return r->key == 0 ? g->arena : r->buffer;
+    return r->key == 0 ? g->now->arena : r->buffer;
 }
 
 typedef struct {
@@ -752,10 +818,10 @@ static uint64_t encodeUploads(CabalGpu *g, Words *uploads, uint32_t count, uint6
             Shape s = r->shape;
             uint64_t row = (uint64_t)s.width * TEXEL_BYTES[s.format], image = row * s.height;
             if (image != words * 4 || layer >= s.layers) return badWords(@"an upload to a texture");
-            [e copyFromBuffer:g->arena sourceOffset:first * 4 sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:MTLSizeMake(s.width, s.height, 1) toTexture:r->texture destinationSlice:layer destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [e copyFromBuffer:g->now->arena sourceOffset:first * 4 sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:MTLSizeMake(s.width, s.height, 1) toTexture:r->texture destinationSlice:layer destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         } else {
             if (to + words * 4 > r->bytes) return badWords(@"an upload to a buffer");
-            [e copyFromBuffer:g->arena sourceOffset:first * 4 toBuffer:r->buffer destinationOffset:to size:words * 4];
+            [e copyFromBuffer:g->now->arena sourceOffset:first * 4 toBuffer:r->buffer destinationOffset:to size:words * 4];
         }
     }
     return 0;
@@ -786,22 +852,22 @@ static uint64_t encodePass(CabalGpu *g, Words *w, uint32_t p, NSArray<CabalResou
     uint64_t failed = 0;
     NSUInteger from = 2 * (p + 1);
     if (kind == PASS_DRAW) {
-        id<MTL4RenderCommandEncoder> e = [g->commands renderCommandEncoderWithDescriptor:d];
+        id<MTL4RenderCommandEncoder> e = [g->now->commands renderCommandEncoderWithDescriptor:d];
         if (!e) return failWith([NSString stringWithFormat:@"Metal refused the pass \"%@\"", name]);
         e.label = name;
         waitFor(e, wait);
-        [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:g->stamps atIndex:from];
+        [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:g->now->stamps atIndex:from];
         [e setArgumentTable:g->table atStages:MTLRenderStageVertex | MTLRenderStageFragment];
         failed = encodeDraws(g, w, e, all, pipes);
-        [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:g->stamps atIndex:from + 1];
+        [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:g->now->stamps atIndex:from + 1];
         [e endEncoding];
         if (nextBelow(w, 1) + nextBelow(w, 1) > 0) w->bad = YES;
     } else {
-        id<MTL4ComputeCommandEncoder> e = [g->commands computeCommandEncoder];
+        id<MTL4ComputeCommandEncoder> e = [g->now->commands computeCommandEncoder];
         if (!e) return failWith([NSString stringWithFormat:@"Metal refused the pass \"%@\"", name]);
         e.label = name;
         waitFor(e, wait);
-        [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g->stamps atIndex:from];
+        [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g->now->stamps atIndex:from];
         [e setArgumentTable:g->table];
         nextBelow(w, 1);
         uint32_t count = nextBelow(w, MAX_WORK + 1);
@@ -815,7 +881,7 @@ static uint64_t encodePass(CabalGpu *g, Words *w, uint32_t p, NSArray<CabalResou
             [e dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:pipes[pipe]->group];
         }
         if (!failed) failed = encodeCopies(g, w, e, all);
-        [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g->stamps atIndex:from + 1];
+        [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g->now->stamps atIndex:from + 1];
         [e endEncoding];
     }
     if (failed) return failed;
@@ -827,9 +893,16 @@ static uint64_t encodePass(CabalGpu *g, Words *w, uint32_t p, NSArray<CabalResou
 static uint64_t readResource(CabalGpu *g, Words *w, uint64_t arenaBytes, uint32_t blockCount, NSMutableArray<CabalResource *> *all, NSMutableArray<NSNumber *> *made) {
     CabalResource *r = [CabalResource new];
     r->key = nextLong(w);
-    r->isTexture = nextBelow(w, 2) == 1;
+    uint32_t type = nextBelow(w, 3);
+    r->isTexture = type != 0;
+    r->isScreen = type == 2;
     r->block = NOTHING;
-    if (r->isTexture) {
+    if (r->isScreen) {
+        uint32_t width = next(w);
+        uint32_t height = next(w);
+        r->shape = (Shape){ SCREEN_FORMAT, width, height, 1, 1, 1 };
+        r->key = 0;
+    } else if (r->isTexture) {
         r->shape.format = nextBelow(w, 8);
         r->shape.width = next(w);
         r->shape.height = next(w);
@@ -847,58 +920,92 @@ static uint64_t readResource(CabalGpu *g, Words *w, uint64_t arenaBytes, uint32_
     r->name = nextText(w);
     if (w->bad) return badWords(@"a resource");
     [all addObject:r];
+    if (r->isScreen) {
+        id<MTLTexture> t = cabal_metal_drawable().texture;
+        if (!t) return failWith(@"the frame draws into the window, but there is no picture for it; ask for one with GpuScreen.next before listing the frame");
+        if (t.width != r->shape.width || t.height != r->shape.height || t.pixelFormat != FORMATS[SCREEN_FORMAT]) {
+            return failWith([NSString stringWithFormat:@"the frame draws %u x %u pixels for the window, whose next picture has %lu x %lu; list the frame with the size that GpuScreen.next gave", r->shape.width, r->shape.height, (unsigned long)t.width, (unsigned long)t.height]);
+        }
+        r->texture = t;
+    }
     return r->key != 0 ? keep(g, r, made) : 0;
 }
 
-// Hands the encoded frame over and waits for it.
-static uint64_t submit(CabalGpu *g, uint32_t steps) {
+// Hands the frame that was written to the GPU, and its picture to the window if it has one.
+static void submit(CabalGpu *g, BOOL shows) {
+    CabalFrame *f = g->now;
     CabalAnswer *answer = [CabalAnswer new];
     answer->arrived = dispatch_semaphore_create(0);
     MTL4CommitOptions *options = [MTL4CommitOptions new];
-    [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-      answer->error = f.error;
-      answer->seconds = f.GPUEndTime - f.GPUStartTime;
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      answer->error = feedback.error;
+      answer->seconds = feedback.GPUEndTime - feedback.GPUStartTime;
       dispatch_semaphore_signal(answer->arrived);
     }];
-    const id<MTL4CommandBuffer> one[1] = { g->commands };
+    f->answer = answer;
+    const id<MTL4CommandBuffer> one[1] = { f->commands };
+    if (shows) [g->queue waitForDrawable:cabal_metal_drawable()];
     [g->queue commit:one count:1 options:options];
-    g->times[1] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (dispatch_semaphore_wait(answer->arrived, dispatch_time(DISPATCH_TIME_NOW, (int64_t)LIMIT_SECONDS * NSEC_PER_SEC)) != 0) {
+    if (shows) {
+        [g->queue signalDrawable:cabal_metal_drawable()];
+        cabal_metal_present(g->sent);
+    }
+    f->times[1] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g->sent++;
+}
+
+// Waits for the oldest frame on its way. Any error ends the use of the GPU: what was sent after it is
+// still waited for, but nothing more is.
+static uint64_t finishFrame(CabalGpu *g) {
+    CabalFrame *f = g->frames[g->done % FRAMES];
+    if (dispatch_semaphore_wait(f->answer->arrived, dispatch_time(DISPATCH_TIME_NOW, (int64_t)LIMIT_SECONDS * NSEC_PER_SEC)) != 0) {
         stuck = YES;
         g->lost = [NSString stringWithFormat:@"the GPU didn't finish a frame within %d seconds; it isn't used again in this program", LIMIT_SECONDS];
         // The GPU may still work on it, so nothing of it may be freed: it keeps itself alive.
         (void)CFBridgingRetain(g);
         return failWith(g->lost);
     }
-    if (answer->error) {
-        g->lost = [NSString stringWithFormat:@"the GPU gave up on a frame: %@ (code %ld)", orUnknown(answer->error), (long)answer->error.code];
+    g->done++;
+    f->all = nil;
+    NSIndexSet *free = [g->retired indexesOfObjectsPassingTest:^BOOL(CabalRetired *r, __unused NSUInteger i, __unused BOOL *stop) {
+      return r->until <= g->done;
+    }];
+    for (CabalRetired *r in [g->retired objectsAtIndexes:free]) [g->residents removeAllocation:r->memory];
+    [g->retired removeObjectsAtIndexes:free];
+    if (f->answer->error || g->lost) {
+        if (!g->lost) g->lost = [NSString stringWithFormat:@"the GPU gave up on a frame: %@ (code %ld)", orUnknown(f->answer->error), (long)f->answer->error.code];
         return failWith(g->lost);
     }
-    g->times[0] = (uint64_t)(answer->seconds * 1e9);
-    g->timeCount = 2;
-    NSData *d = [g->stamps resolveCounterRange:NSMakeRange(0, 2 * steps)];
+    f->times[0] = (uint64_t)(f->answer->seconds * 1e9);
+    f->timeCount = 2;
+    NSUInteger marks = 2 * f->steps;
+    NSData *d = [f->stamps resolveCounterRange:NSMakeRange(0, marks)];
     uint64_t perSecond = g->device.queryTimestampFrequency;
-    if (d.length >= 2 * steps * sizeof(MTL4TimestampHeapEntry) && perSecond > 0) {
+    if (d.length >= marks * sizeof(MTL4TimestampHeapEntry) && perSecond > 0) {
         const MTL4TimestampHeapEntry *s = d.bytes;
         uint64_t first = UINT64_MAX;
-        for (uint32_t i = 0; i < 2 * steps; i++) {
+        for (NSUInteger i = 0; i < marks; i++) {
             if (s[i].timestamp != 0) first = MIN(first, s[i].timestamp);
         }
-        for (uint32_t i = 0; i < 2 * steps; i++) {
-            g->times[2 + i] = s[i].timestamp == 0 ? 0 : (uint64_t)((double)(s[i].timestamp - first) * 1e9 / (double)perSecond);
+        for (NSUInteger i = 0; i < marks; i++) {
+            f->times[2 + i] = s[i].timestamp == 0 ? 0 : (uint64_t)((double)(s[i].timestamp - first) * 1e9 / (double)perSecond);
         }
-        g->timeCount = 2 + 2 * steps;
+        f->timeCount = 2 + marks;
     }
+    g->last = f;
     return 0;
 }
 
-uint64_t cabal_metal_gpu_run(const uint32_t *words, size_t words_len, const uint32_t *staging, size_t staging_len) {
+uint64_t cabal_metal_gpu_send(const uint32_t *words, size_t words_len, const uint32_t *staging, size_t staging_len) {
     @autoreleasepool {
         CabalGpu *g = gpu;
         if (!g) return failWith(@"the GPU isn't open; open it first");
         if (g->lost) return failWith([NSString stringWithFormat:@"nothing more is drawn, because %@", g->lost]);
-        g->timeCount = 0;
-        g->arenaUsed = 0;
+        if (g->sent - g->done >= FRAMES) return failWith([NSString stringWithFormat:@"%d frames are on their way, and more don't fit; finish the oldest one first", FRAMES]);
+        CabalFrame *f = g->now = g->frames[g->sent % FRAMES];
+        if (g->last == f) g->last = nil;
+        f->timeCount = 0;
+        f->arenaUsed = 0;
         Words w = { words, words + words_len, NO };
         if (next(&w) != MAGIC) return badWords(@"the first word");
         uint32_t resourceCount = nextBelow(&w, MAX_RESOURCES + 1), pipelineCount = nextBelow(&w, MAX_PIPELINES + 1), uploadCount = next(&w);
@@ -917,46 +1024,59 @@ uint64_t cabal_metal_gpu_run(const uint32_t *words, size_t words_len, const uint
         if (!failed) failed = growArena(g, MAX(arenaBytes, 4));
         if (!failed && (size_t)(w.end - w.at) < (uint64_t)uploadCount * 6) failed = badWords(@"the uploads");
         if (!failed) {
-            if (staging_len > 0) memcpy(g->arena.contents, staging, staging_len * 4);
+            if (staging_len > 0) memcpy(f->arena.contents, staging, staging_len * 4);
             [g->residents commit];
-            [g->stamps invalidateCounterRange:NSMakeRange(0, g->stamps.count)];
-            [g->allocator reset];
-            [g->commands beginCommandBufferWithAllocator:g->allocator];
+            [g->now->stamps invalidateCounterRange:NSMakeRange(0, g->now->stamps.count)];
+            [f->allocator reset];
+            [g->now->commands beginCommandBufferWithAllocator:f->allocator];
             Words uploads = w;
             w.at += (size_t)uploadCount * 6;
             Wait wait = nextWait(&w);
             if (copiesUploads) {
-                id<MTL4ComputeCommandEncoder> e = [g->commands computeCommandEncoder];
+                id<MTL4ComputeCommandEncoder> e = [g->now->commands computeCommandEncoder];
                 e.label = @"uploads";
                 waitFor(e, wait);
-                [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g->stamps atIndex:0];
+                [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g->now->stamps atIndex:0];
                 failed = encodeUploads(g, &uploads, uploadCount, staging_len, e, all);
-                [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g->stamps atIndex:1];
+                [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g->now->stamps atIndex:1];
                 [e endEncoding];
             }
             for (uint32_t p = 0; p < passCount && !failed; p++) failed = encodePass(g, &w, p, all, pipes);
-            [g->commands endCommandBuffer];
+            [g->now->commands endCommandBuffer];
             const uint32_t *ids = w.at;
             for (uint32_t i = 0; i < givenUp && !failed; i++) nextLong(&w);
             if (!failed && (next(&w) != MAGIC || w.bad || w.at != w.end)) failed = badWords(@"the end");
-            if (!failed) failed = submit(g, passCount + 1);
             if (!failed) {
+                BOOL shows = NO;
+                for (CabalResource *r in all) shows = shows || r->isScreen;
+                f->all = all;
+                f->steps = passCount + 1;
+                submit(g, shows);
                 for (uint32_t i = 0; i < givenUp; i++) forget(g, @(ids[2 * i] | (uint64_t)ids[2 * i + 1] << 32));
             }
         }
         // A refused frame leaves nothing behind. After one that ran, its things stay.
-        if (failed && !g->lost) {
+        if (failed) {
             for (NSNumber *key in made) forget(g, key);
-            g->arenaUsed = 0;
+            f->arenaUsed = 0;
         }
         return failed;
     }
 }
 
+uint64_t cabal_metal_gpu_finish(void) {
+    @autoreleasepool {
+        if (!gpu) return failWith(@"the GPU isn't open; open it first");
+        if (stuck) return failWith(gpu->lost);
+        if (gpu->done == gpu->sent) return failWith(@"no frame is on its way; send one first");
+        return finishFrame(gpu);
+    }
+}
+
 static uint64_t readBack(uint64_t from, void *out, uint64_t bytes) {
-    if (!gpu || gpu->lost) return failWith(@"there is no finished frame to read");
-    if (from > gpu->arenaUsed || bytes > gpu->arenaUsed - from) return failWith(@"the last frame has fewer bytes than were asked for");
-    if (bytes > 0) memcpy(out, (const uint8_t *)gpu->arena.contents + from, bytes);
+    if (!gpu || gpu->lost || !gpu->last) return failWith(@"there is no finished frame to read");
+    if (from > gpu->last->arenaUsed || bytes > gpu->last->arenaUsed - from) return failWith(@"the last frame has fewer bytes than were asked for");
+    if (bytes > 0) memcpy(out, (const uint8_t *)gpu->last->arena.contents + from, bytes);
     return 0;
 }
 
@@ -973,9 +1093,9 @@ uint64_t cabal_metal_gpu_read_floats(uint64_t from, float *out, size_t out_len) 
 }
 
 uint64_t cabal_metal_gpu_times(uint64_t *out, size_t out_len) {
-    if (!gpu) return 0;
-    size_t n = MIN(out_len, gpu->timeCount);
-    memcpy(out, gpu->times, n * 8);
+    if (!gpu || !gpu->last) return 0;
+    size_t n = MIN(out_len, gpu->last->timeCount);
+    memcpy(out, gpu->last->times, n * 8);
     return n;
 }
 

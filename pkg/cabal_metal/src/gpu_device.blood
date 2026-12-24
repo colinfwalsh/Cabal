@@ -1,13 +1,22 @@
 namespace cabal_metal
 
-/// The open GPU, which runs frames one at a time and waits for each. There can be one in a program.
+/// Frames that can be on their way at the same time, at most.
+pub const MAX_FRAMES_IN_FLIGHT: u64 = 3
+
+/// The open GPU. There can be one in a program.
+///
+/// `run` draws one frame and waits for it. `send` hands a frame over and goes on, so that the processor can
+/// prepare the next one meanwhile; `finish` waits for the oldest. On the GPU each frame begins when the one
+/// before it has ended.
 ///
 /// Buffers, textures and pipelines with a number of their own (`FrameResource.id`) are made when a frame
 /// names them for the first time and stay until a frame gives them up. After an error of the GPU itself
 /// every further frame is refused: close it, and open it again if the message doesn't forbid that.
 pub struct GpuDevice {
-    /// How many frames it has run.
+    /// How many frames have finished.
     pub frames: u64
+    /// Those on their way, the oldest first. Their times are missing.
+    priv sent: Vec<GpuRun>
 }
 
 /// When a step of a frame worked on the GPU, counted from the frame's first step. Steps overlap: the GPU
@@ -21,11 +30,15 @@ pub struct GpuStep {
 
 /// A frame that has run.
 pub struct GpuRun {
+    /// Its number, counted from 0 since the GPU was opened.
+    pub frame: u64
     pub plan: cabal_render.FramePlan
     /// From the first step's begin to the last one's end.
     pub gpu_ns: u64
     /// The processor's work on it: checking the list, copying what is uploaded, and writing the commands.
     pub processor_ns: u64
+    /// When it was handed over, on the clock of `MetalC.now_ns`.
+    pub sent_ns: u64
     /// The uploads, if any had to be copied, and then every pass.
     pub steps: Vec<GpuStep>
     /// Bytes that were uploaded into things that stay.
@@ -47,7 +60,7 @@ priv fn gpu_done(code: u64) needs { MetalC } fails { GpuError } {
 /// Opens the GPU with shaders in the Metal language.
 pub fn GpuDevice.open(shaders: str) -> GpuDevice needs { MetalC } fails { GpuError } {
     gpu_done(MetalC.gpu_open(std.bytes.of_str(shaders).view_of()))?
-    GpuDevice { frames: 0 }
+    GpuDevice { frames: 0, sent: [] }
 }
 
 pub fn GpuDevice.close(move d: GpuDevice) needs { MetalC } {
@@ -60,10 +73,24 @@ pub fn GpuDevice.name(d: GpuDevice) -> str needs { MetalC } {
     std.text.from_utf8_lossy(text[0..n])
 }
 
+/// How many frames are on their way.
+pub fn GpuDevice.in_flight(d: GpuDevice) -> u64 { d.sent.len() }
+
 /// Checks a frame, runs it and waits until it is finished. A list that can't be right never reaches the
 /// GPU.
 pub fn GpuDevice.run(mut d: GpuDevice, list: cabal_render.FrameList) -> GpuRun needs { MetalC } fails { GpuError } {
+    d.finish_all()?
+    d.send(list)?
+    d.finish()?
+}
+
+/// Checks a frame, hands it over without waiting for it, and gives its number. When MAX_FRAMES_IN_FLIGHT are
+/// on their way, `finish` one first.
+pub fn GpuDevice.send(mut d: GpuDevice, list: cabal_render.FrameList) -> u64 needs { MetalC } fails { GpuError } {
     let start = MetalC.now_ns()
+    if d.sent.len() >= MAX_FRAMES_IN_FLIGHT {
+        fail GpuError { message: "$MAX_FRAMES_IN_FLIGHT frames are on their way, and more don't fit; call GpuDevice.finish first" }
+    }
     let plan = try {
         cabal_render.plan_frame_list(list)?
     } catch {
@@ -72,17 +99,11 @@ pub fn GpuDevice.run(mut d: GpuDevice, list: cabal_render.FrameList) -> GpuRun n
         }
     }
     let words = frame_words(list, plan)
-    gpu_done(MetalC.gpu_run(words, list.staging))?
-    d.frames += 1
-    let times: Vec<u64> = Vec.filled(2 + 2 * (list.passes.len() + 1), 0u64)
-    let n = MetalC.gpu_times(mut times)
+    gpu_done(MetalC.gpu_send(words, list.staging))?
+    let sent_ns = MetalC.now_ns()
     let steps: Vec<GpuStep> = []
-    if n == times.len() {
-        if list.copies_uploads() { steps.push(GpuStep { name: "uploads", begin_ns: times[2], end_ns: times[3] }) }
-        for p in 0..list.passes.len() {
-            steps.push(GpuStep { name: list.passes[p].name.clone(), begin_ns: times[4 + 2 * p], end_ns: times[5 + 2 * p] })
-        }
-    }
+    steps.push(GpuStep { name: if list.copies_uploads() { "uploads" } else { "" }, begin_ns: 0, end_ns: 0 })
+    for p in list.passes { steps.push(GpuStep { name: p.name.clone(), begin_ns: 0, end_ns: 0 }) }
     let answers: Vec<u64> = Vec.with_capacity(list.resources.len())
     for r in list.resources {
         answers.push(match r.shape {
@@ -90,7 +111,34 @@ pub fn GpuDevice.run(mut d: GpuDevice, list: cabal_render.FrameList) -> GpuRun n
             .Texture(_) => 0,
         })
     }
-    GpuRun { plan, gpu_ns: times[0], processor_ns: times[1] - start, steps, kept_upload_bytes: list.kept_upload_bytes(), answers }
+    let frame = d.frames + d.sent.len()
+    d.sent.push(GpuRun { frame, plan, gpu_ns: 0, processor_ns: sent_ns - start, sent_ns, steps, kept_upload_bytes: list.kept_upload_bytes(), answers })
+    frame
+}
+
+/// Waits for the oldest frame on its way.
+pub fn GpuDevice.finish(mut d: GpuDevice) -> GpuRun needs { MetalC } fails { GpuError } {
+    let run = try { d.sent.remove(0)? } catch {
+        _ => fail GpuError { message: "no frame is on its way; call GpuDevice.send first" }
+    }
+    gpu_done(MetalC.gpu_finish())?
+    d.frames += 1
+    let times: Vec<u64> = Vec.filled(2 + 2 * run.steps.len(), 0u64)
+    let n = MetalC.gpu_times(mut times)
+    run.gpu_ns = times[0]
+    let named = std.mem.replace(mut run.steps, [])
+    if n == times.len() {
+        for i in 0..named.len() {
+            if named[i].name.len() == 0 { continue }
+            run.steps.push(GpuStep { name: named[i].name.clone(), begin_ns: times[2 + 2 * i], end_ns: times[3 + 2 * i] })
+        }
+    }
+    run
+}
+
+/// Waits for every frame on its way.
+pub fn GpuDevice.finish_all(mut d: GpuDevice) needs { MetalC } fails { GpuError } {
+    while d.sent.len() > 0 { d.finish()? }
 }
 
 /// Where an answer lies and how long it is.
@@ -101,7 +149,7 @@ priv fn GpuRun.place(run: GpuRun, resource: u64) -> (u64, u64) fails { GpuError 
     (run.plan.buffer_from[resource], run.answers[resource])
 }
 
-/// What the last frame wrote into a buffer made with `FrameList.answer`. `run` must be that frame.
+/// What the frame that finished last wrote into a buffer made with `FrameList.answer`. `run` must be that frame.
 pub fn GpuDevice.words(d: GpuDevice, run: GpuRun, resource: u64) -> Vec<u32> needs { MetalC } fails { GpuError } {
     let (from, bytes) = run.place(resource)?
     let out: Vec<u32> = Vec.filled(bytes / 4, 0u32)
