@@ -1,0 +1,288 @@
+/// Recordings: decoding them, and reading them at any speed.
+namespace cabal_sound
+
+/// The shortest recording. A shorter one is a click, and looped it would be a tone.
+pub const MIN_CLIP_FRAMES: u64 = 64
+pub const MIN_CLIP_RATE: u32 = 4_000
+pub const MAX_CLIP_RATE: u32 = 192_000
+
+/// Silence on both sides of the samples, so that reading between them needs no special case at the ends.
+priv const CLIP_MARGIN: u64 = 8
+/// Steps between two samples for which the weights are worked out.
+priv const TAP_PHASES: u64 = 512
+/// One set of weights for every third of an octave above the speed of the recording. The higher ones keep
+/// less of the treble, which would come back as wrong tones otherwise.
+priv const TAP_SETS: u64 = 7
+/// One whole sample in the numbers that say where a voice reads.
+priv const WHOLE: u64 = 0x1_0000_0000
+
+/// A decoded recording. It doesn't change any more, and any number of voices can read it.
+pub struct SoundClip {
+    /// Samples per second.
+    pub rate: u32
+    /// How many samples one side has.
+    pub frames: u64
+    pub stereo: bool
+    /// How loud it is on average, from 0 to 1.
+    pub level: f32
+    /// Over how many samples its end and its beginning are blended when it loops. 0 when they fit.
+    pub seam: u64
+    priv left: Vec<f32>
+    /// Empty unless it's stereo.
+    priv right: Vec<f32>
+}
+
+/// Its length at normal speed.
+pub fn SoundClip.seconds(c: SoundClip) -> f64 {
+    c.frames.to_f64() / c.rate.to_f64()
+}
+
+/// A recording from numbers between −1 and 1. With two channels left and right take turns.
+pub fn clip_of_samples(rate: u32, channels: u32, samples: [f32]) -> SoundClip fails { SoundError } {
+    if channels != 1 && channels != 2 {
+        fail SoundError.BadClip { detail: "a clip has 1 or 2 channels, not $channels; mix it down to stereo first" }
+    }
+    if rate < MIN_CLIP_RATE || rate > MAX_CLIP_RATE {
+        fail SoundError.BadClip { detail: "a clip has $MIN_CLIP_RATE to $MAX_CLIP_RATE samples per second, not $rate; convert it to 48000" }
+    }
+    let frames = samples.len() / channels.to_u64()
+    if frames < MIN_CLIP_FRAMES {
+        fail SoundError.BadClip { detail: "a clip needs at least $MIN_CLIP_FRAMES samples, and this one has $frames" }
+    }
+    if frames > MAX_CLIP_SECONDS * rate.to_u64() {
+        fail SoundError.BadClip { detail: "a clip lasts up to $MAX_CLIP_SECONDS seconds, and this one ${frames / rate.to_u64()}; cut it into parts" }
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..(frames * channels.to_u64()) {
+        let s = samples[i]
+        // A sample of 32 bits can be any number. Far above 1 it would drown everything else.
+        if !(s.abs() <= 16.0f32) {
+            fail SoundError.BadClip { detail: "sample $i of the clip is $s; samples lie between -1 and 1, so write the file again as 16 or 24 bits" }
+        }
+        sum = sum + s.to_f64() * s.to_f64()
+    }
+    let left = one_side(samples, channels.to_u64(), 0, frames)
+    let right: Vec<f32> = if channels == 2 { one_side(samples, 2, 1, frames) } else { [] }
+    let seam = most(seam_of(left, frames), if channels == 2 { seam_of(right, frames) } else { 0 })
+    SoundClip {
+        rate, frames, stereo: channels == 2
+        level: std.f64.sqrt(sum / (frames * channels.to_u64()).to_f64()).to_f32()
+        seam: least(seam, least(rate.to_u64() / 100, frames / 4))
+        left, right
+    }
+}
+
+/// A recording from the bytes of a WAV or FLAC file.
+pub fn clip_of_file(bytes: [u8]) -> SoundClip fails { SoundError } {
+    if bytes.len() > MAX_CLIP_BYTES {
+        fail SoundError.BadClip { detail: "a sound file has up to $MAX_CLIP_BYTES bytes, and this one ${bytes.len()}; cut it into parts" }
+    }
+    if starts_with(bytes, [0x52u8, 0x49, 0x46, 0x46]) {
+        let mono = try { audio.decode_wav_mono(bytes)? } catch { e => fail unreadable("WAV", e.detail) }
+        if mono.source_channels != 2u16 {
+            return clip_of_samples(mono.sample_rate, 1, mono.samples)?
+        }
+        let both = try { audio.decode_wav(bytes)? } catch { e => fail unreadable("WAV", e.detail) }
+        return clip_of_samples(both.sample_rate, 2, both.samples)?
+    }
+    if starts_with(bytes, [0x66u8, 0x4C, 0x61, 0x43]) {
+        return clip_of_flac(bytes)?
+    }
+    fail SoundError.BadClip { detail: "the file is neither WAV nor FLAC; convert it to one of them" }
+}
+
+priv fn unreadable(kind: str, why: str) -> SoundError {
+    SoundError.BadClip { detail: "the $kind file can't be read ($why); write it again with 16 or 24 bits, mono or stereo" }
+}
+
+priv fn clip_of_flac(bytes: [u8]) -> SoundClip fails { SoundError } {
+    let sound = try {
+        let info = flac.probe(bytes)?
+        let room = MAX_CLIP_SECONDS * least(info.format.sample_rate.to_u64(), MAX_CLIP_RATE.to_u64())
+        flac.decode(bytes, room * info.format.frame_bytes()?)?
+    } catch {
+        flac.Error.OutputTooLarge => fail SoundError.BadClip { detail: "a clip lasts up to $MAX_CLIP_SECONDS seconds, and the FLAC file lasts longer; cut it into parts" },
+        e => fail unreadable("FLAC", "$e"),
+    }
+    let wide = sound.format.bits_per_sample.to_u64() / 8
+    let scale: f32 = if wide == 2 { 1.0f32 / 32768.0f32 } else { 1.0f32 / 8388608.0f32 }
+    let samples: Vec<f32> = Vec.with_capacity(sound.pcm_le.len() / wide)
+    for i in 0u64..(sound.pcm_le.len() / wide) {
+        let raw: u32 = 0
+        for b in 0u64..wide {
+            raw = raw | (sound.pcm_le[i * wide + b].to_u32() << (8 * b).to_u32())
+        }
+        // Shifted to the top, so that the sign comes out right for both sizes.
+        let spare = (32 - 8 * wide).to_u32()
+        let signed = (raw << spare).cast_signed() >> spare.to_i32()
+        samples.push(signed.to_f32() * scale)
+    }
+    clip_of_samples(sound.format.sample_rate, sound.format.channels.to_u32(), samples)?
+}
+
+priv fn starts_with(bytes: [u8], mark: [u8]) -> bool {
+    bytes.len() >= mark.len() && bytes[0..mark.len()] == mark
+}
+
+/// One side of the samples, with silence before and after.
+priv fn one_side(samples: [f32], channels: u64, side: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames + 2 * CLIP_MARGIN, 0.0f32)
+    for i in 0u64..frames {
+        out[i + CLIP_MARGIN] = samples[i * channels + side]
+    }
+    out
+}
+
+/// 0 when the beginning continues the end as smoothly as the recording goes on elsewhere near them, so
+/// that a loop made to fit keeps its length. Otherwise more than any clip blends.
+priv fn seam_of(side: Vec<f32>, frames: u64) -> u64 {
+    let first = CLIP_MARGIN
+    let last = CLIP_MARGIN + frames - 1
+    // How far a sample lies from the line through the two before it.
+    let usual: f32 = 0.0
+    for i in 2u64..32 {
+        usual = usual.max((side[first + i] - 2.0f32 * side[first + i - 1] + side[first + i - 2]).abs())
+        usual = usual.max((side[last - i] - 2.0f32 * side[last - i + 1] + side[last - i + 2]).abs())
+    }
+    let across = (side[first] - 2.0f32 * side[last] + side[last - 1]).abs()
+    let after = (side[first + 1] - 2.0f32 * side[first] + side[last]).abs()
+    if across.max(after) <= 1.5f32 * usual + 0.0005f32 { 0 } else { frames }
+}
+
+/// The weights of 16 samples around a place between two of them.
+@derive(Copy)
+priv struct Taps {
+    a: simd<f32, 4>
+    b: simd<f32, 4>
+    c: simd<f32, 4>
+    d: simd<f32, 4>
+}
+
+/// The weights for every place and speed: a sinc under a Blackman window.
+priv fn all_taps() -> Vec<Taps> {
+    let out: Vec<Taps> = Vec.with_capacity(TAP_SETS * TAP_PHASES)
+    for set in 0u64..TAP_SETS {
+        let cut = two_to(-set.to_f64() / 3.0)
+        for phase in 0u64..TAP_PHASES {
+            let w: [f64; 16] = [0.0; 16]
+            let sum: f64 = 0.0
+            for j in 0u64..16 {
+                let d = j.to_f64() - 7.0 - phase.to_f64() / TAP_PHASES.to_f64()
+                let x = d * cut
+                let sinc = if x == 0.0 { 1.0 } else { sine_of(x * 0.5) / (x * TAU * 0.5) }
+                let window = 0.42 + 0.5 * cosine_of(d / 16.0) + 0.08 * cosine_of(d / 8.0)
+                w[j] = sinc * window
+                sum = sum + w[j]
+            }
+            let f: [f32; 16] = [0.0f32; 16]
+            for j in 0u64..16 {
+                f[j] = (w[j] / sum).to_f32()
+            }
+            out.push(Taps {
+                a: std.simd.f32x4.from_array([f[0], f[1], f[2], f[3]])
+                b: std.simd.f32x4.from_array([f[4], f[5], f[6], f[7]])
+                c: std.simd.f32x4.from_array([f[8], f[9], f[10], f[11]])
+                d: std.simd.f32x4.from_array([f[12], f[13], f[14], f[15]])
+            })
+        }
+    }
+    out
+}
+
+/// The set of weights for a voice that reads `step` samples per sample.
+priv fn tap_set(step: u64) -> u64 {
+    if step <= WHOLE {
+        return 0
+    }
+    let thirds = std.f64.floor(3.0 * log2_of(step.to_f64() / WHOLE.to_f64()) + 0.999).to_u64()
+    least(thirds, TAP_SETS - 1)
+}
+
+@inline
+priv fn sum_of(v: simd<f32, 4>) -> f32 {
+    let l = v.to_array()
+    (l[0] + l[1]) + (l[2] + l[3])
+}
+
+/// The value at a place, from the samples around it.
+@inline
+priv fn read_at(side: [f32], taps: [Taps], base: u64, place: u64) -> f32 {
+    let t = taps[base + ((place & 0xFFFF_FFFFu64) >> 23)]
+    // The place counts from the first sample, and seven of the sixteen lie before it.
+    let i = (place >> 32) + CLIP_MARGIN - 7
+    let near = std.simd.f32x4.load_slice(side, i) * t.a + std.simd.f32x4.load_slice(side, i + 4) * t.b
+    let far = std.simd.f32x4.load_slice(side, i + 8) * t.c + std.simd.f32x4.load_slice(side, i + 12) * t.d
+    sum_of(near + far)
+}
+
+/// The same near the ends of a loop, where the sixteen samples lie at both.
+priv fn read_loop(side: [f32], taps: [Taps], base: u64, place: u64, frames: u64, seam: u64) -> f32 {
+    let i = place >> 32
+    if seam == 0 {
+        let round: [f32; 16] = [0.0f32; 16]
+        for j in 0u64..16 {
+            round[j] = side[CLIP_MARGIN + (i + frames + j - 7) % frames]
+        }
+        return read_at_start(round, taps, base, place)
+    }
+    let here = read_at(side, taps, base, place)
+    let until = frames - seam
+    if i < until {
+        return here
+    }
+    // The end goes over into the beginning, and the loop then continues after what was blended in.
+    let share = (place - (until << 32)).to_f64() / (seam << 32).to_f64()
+    let w = share.to_f32()
+    here * (1.0f32 - w) + read_at(side, taps, base, place - (until << 32)) * w
+}
+
+priv fn read_at_start(round: [f32], taps: [Taps], base: u64, place: u64) -> f32 {
+    let t = taps[base + ((place & 0xFFFF_FFFFu64) >> 23)]
+    let near = std.simd.f32x4.load_slice(round, 0) * t.a + std.simd.f32x4.load_slice(round, 4) * t.b
+    let far = std.simd.f32x4.load_slice(round, 8) * t.c + std.simd.f32x4.load_slice(round, 12) * t.d
+    sum_of(near + far)
+}
+
+/// Reads one side into all of `out` from `place` on, `step` further for every sample, and returns the
+/// place after it. What lies behind the end of a recording that doesn't loop is silent.
+priv fn read_side(clip: SoundClip, side: [f32], taps: [Taps], set: u64, looping: bool, place: u64, step: u64, mut out: [f32]) -> u64 {
+    let base = set * TAP_PHASES
+    let end = clip.frames << 32
+    let n = out.len()
+    let at = place
+    let done: u64 = 0
+    // Up to here all sixteen samples lie inside. Without a loop the margin does for the rest.
+    let calm_end = if looping { (clip.frames - clip.seam - 8) << 32 } else { end }
+    let calm_start = if looping { 7 * WHOLE } else { 0u64 }
+    while done < n {
+        if at >= end {
+            if !looping {
+                for k in done..n {
+                    out[k] = 0.0f32
+                }
+                return at + (n - done) * step
+            }
+            at = at - ((clip.frames - clip.seam) << 32)
+        }
+        if at >= calm_start && at < calm_end {
+            let run = least((calm_end - at + step - 1) / step, n - done)
+            if step == WHOLE && (at & 0xFFFF_FFFFu64) == 0 {
+                let from = (at >> 32) + CLIP_MARGIN
+                for k in 0u64..run {
+                    out[done + k] = side[from + k]
+                }
+            } else {
+                for k in 0u64..run {
+                    out[done + k] = read_at(side, taps, base, at + k * step)
+                }
+            }
+            at = at + run * step
+            done = done + run
+        } else {
+            out[done] = read_loop(side, taps, base, at, clip.frames, clip.seam)
+            at = at + step
+            done = done + 1
+        }
+    }
+    at
+}

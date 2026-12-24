@@ -14,7 +14,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | drawing games in a window with the GPU (there is an [experimental GPU renderer](specs/gpu-renderer.md) for screenshots on Macs, without the bounced light and the mirrors), textures, transparency, anti-aliasing |
 | Models | `.glb` geometry and material factors | skins, animation, textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
-| Sound | analysis and synthesis of files | playing anything |
+| Sound | analysis and synthesis of files; a mixer for recordings and computed hits as a library, `cabal_sound` | playing anything in a game |
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |

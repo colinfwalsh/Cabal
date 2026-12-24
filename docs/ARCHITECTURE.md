@@ -21,6 +21,7 @@ Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  aud
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
 - **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer, but not to physics yet, so nothing touches the voxels of an entity.
+- **`cabal_sound` is a library too:** a mixer that makes samples from recordings and from hits. It knows no other package of the engine, and no part of the engine uses it yet.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -248,6 +249,19 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - `upsert_voxel_body` refuses a volume that doesn't exist, and for a moving body also one that is empty or too large to weigh. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
 `apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, times 256 blows with `blows` and the whole collapse of the mill with landing with `fall`, which `landing` draws, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. Pieces fall and land there by a small stand-in for physics. `game FILE INPUT` plays a game file and times every tick, the states stored for a rewind, and the way back.
+
+## Sound
+
+`cabal_sound` turns what a game tells it into stereo at 48 kHz, 800 samples per tick. No game uses it yet: `audio_source` is stored, but nothing plays it.
+
+- `SoundMixer` is told what plays, where, and what hit what, and `render` makes the samples. Nothing comes back into the game. The samples have the same bits on every computer, because the mixer only uses `+ - * /`, square roots and whole numbers; the sines and powers in `maths.blood` are made of them.
+- **Recordings** are WAV or FLAC. 64 voices are heard: those with the highest priority, and among them the loudest. The others go on silently and fade in where they would be.
+- **Hits** are computed (`hits.blood`, `bank.blood`): a body rings at up to 32 frequencies that follow from its material and size, plus noise. A row of `common_sounds` says how a material does that, in the order of the materials of `cabal_voxel`. Of the hits in a tick the 256 strongest count, spread over the tick. `break_apart` adds a crack and the pieces that fall after it, and `slide` a scraping noise.
+- A caller takes off the speed that gravity adds in a tick before it reports a hit. Otherwise everything that lies still drums.
+- **A limiter** keeps the peak below −1 dB, also between the samples, and delays everything by 128 samples.
+- Rendering doesn't allocate. Clips and materials do, when they are added.
+
+`apps/cabal_sound_bench` times it, and with `scenes DIR` writes WAV files of single hits and breaks. `cabal_voxel_bench sound` writes that of the collapsing mill.
 
 ## Limits
 
