@@ -91,7 +91,11 @@ It prints which keys, mouse buttons and gamepad controls the game has. A game sa
 
 - **`--http PORT`** lets agents call the same game while you play, with the token and the rules of `serve --http`. They see what you do, and you see at once what they change.
 - **`--record FILE.json`** writes what happened, and `cabal replay FILE.json` plays it to the same state hash. It holds 100,000 commands, about 14 minutes of steering with the mouse; then it is saved and the game goes on.
-- **`--no-gpu`** plays without a window and draws nothing. It works on every computer.
+- **`--volume 30`** makes it quieter, `--volume 0` mutes it. A game that stands still is silent.
+- **`--no-gpu`** plays without a window; the game still sounds. A computer that has nothing to draw with or no sound card plays without them and says so.
+- **`--press west@30:90`** holds an input of the game or a key from one tick to another, for tries without hands.
+
+The last line that it prints is a report as JSON: the ticks, how late they were, the sound, and the state hash at the end.
 
 ## What's in the repository
 
