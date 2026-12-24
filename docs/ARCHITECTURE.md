@@ -153,7 +153,7 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 | --- | --- |
 | Volume | a box of chunks with voxels of 5, 10 or 20 cm. A world has up to 4,096 |
 | Chunk, brick | 32³ and 8³ voxels, one byte of material each. A brick or chunk of one material takes no storage of its own |
-| Material | up to 255, with density, hardness, strengths and fragment size. `common_materials` has nine of them, from brick to bedrock, with sources |
+| Material | up to 255, with density, hardness, strengths and fragment size. `common_materials` has nine of them, from brick to bedrock, with sources, and `voxel.set_material` starts from it when a new material has one of its names |
 | Edits | `fill`, `carve`, `paint`, `set_fixed` with a box, sphere, cylinder or capsule; `stamp`; `explode` |
 | Breaking | `shatter`: an explosion that throws lumps; `split_loose`: loose parts become volumes; `load_step`: what is overloaded cracks and falls |
 | Questions | material at a point, filled voxels in a box, rays, counts, a slice as text, loose parts with mass, centre and inertia, the most loaded joints of a structure |

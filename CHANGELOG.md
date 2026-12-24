@@ -39,6 +39,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - `sim.events` refuses a cursor from the future.
 - `net.receive_input` reports refused packets as errors.
 - World hashes start with their version, `w2:`, and are computed six to seven times faster. Every world has another hash than before; the worlds themselves are the same. A recording made before this is refused, with a message that says what to do.
+- `voxel.set_material` knows nine building materials by name, such as 'timber' and 'reinforced concrete'. A new material with one of these names takes everything the call leaves out from a table with sources, so the name is enough. The same call used to be refused, or to give a material that carries any load. Materials that a game already has, and those in saved games, keep their values.
 - Recordings also compare the physics state after every `sim.step` and `sim.expect` that ran a tick (format version 2).
 - **A new physics solver. Bodies move differently than before, so the results of every game with physics have changed, and recordings made before this don't play back.** It takes 4 small steps per tick instead of sweeping many times over one, and finds collisions once per tick. Large scenes run 4 to 14 times as fast, and sleeping bodies cost nothing: see [the numbers](docs/STATUS.md#time-per-tick). It follows the design of [Box3D](THIRD_PARTY_NOTICES.md).
 - `ccd` now means: this body also can't pass through *moving* bodies. Static ones hold every fast body, with or without `ccd`.
