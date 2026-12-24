@@ -129,4 +129,4 @@ scripts/check.sh types tests     # the quick part
 
 ## License
 
-[MIT](LICENSE). The Blood language reference in `.agents/skills/blood` comes from the Blood project and has [its own MIT notice](.agents/skills/blood/LICENSE). Three benchmark scenes are translated from Box3D, whose MIT notice stands in [their file](pkg/cabal_physics_scenes/src/box3d_scenes.blood). The FLIP picture comparison follows NVIDIA's reference code, whose BSD 3-clause notice stands in [its file](pkg/cabal_render/src/flip.blood).
+[MIT](LICENSE). The physics solver, three benchmark scenes and the FLIP picture comparison are translated in part from other projects, and the Blood language reference in `.agents/skills/blood` comes from the Blood project. Their notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

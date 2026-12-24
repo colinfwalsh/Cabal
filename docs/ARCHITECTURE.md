@@ -49,7 +49,7 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 1. Leases that have run out are given up.
 2. Clips, springs and animators write their properties.
 3. Rules for start, tick, every and input run, then behavior trees, then the crowd.
-4. Physics steps, in 4 substeps by default. The results are written back to the entities.
+4. Physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities.
 5. Rules for touches run.
 6. Particles move.
 7. Rules for topics run, and with them whatever was raised during the tick.
@@ -62,7 +62,7 @@ The same calls give the same bits on every supported machine. This rests on a fe
 
 - No clock, no thread and no unseeded random number reaches the simulation.
 - Everything is visited in a fixed order: entity order, or insertion order.
-- Arithmetic is IEEE 754 double precision. Blood doesn't fuse or reorder it, and its `sin`, `pow` and the like are its own code and not the system's.
+- Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
 `scripts/check_determinism.py` plays one session through every subsystem and compares 286 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
