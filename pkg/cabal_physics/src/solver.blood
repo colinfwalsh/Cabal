@@ -58,6 +58,8 @@ priv const NEARLY_STILL: f64 = 0.5
 const IS_BOUND: u32 = 64
 /// The body is made of voxels, can move and is nearly at rest.
 const IS_CALMING: u32 = 128
+/// In the place of a group: neither body of the joint can be pushed.
+priv const TAKES_NO_PART: u8 = 255
 
 /// What forces and damping do to a body in one part of the step.
 @derive(Copy)
@@ -68,28 +70,21 @@ struct Drive {
     keep_w: f32 = 1.0
 }
 
-/// Memory of the solver, used again in each step. The bodies are those that take part, in the order of
-/// `Scratch.active`, and one more that stands for everything that stays where it is.
+/// Memory of the solver, used again in each step.
 struct Solver {
+    /// Those that take part, in the order of `Scratch.active`, and one more that stands for everything that stays
+    /// where it is.
     bodies: Vec<HotBody> = []
-    drives: Vec<Drive> = []
-    /// Inverse inertia in world space at the start of the step.
-    inertia: Vec<Sym3> = []
-    joints: Vec<JointWork> = []
-    extras: Vec<JointExtra> = []
-    blocks: Vec<ContactBlock> = []
-    points: Vec<BlockPoint> = []
-    joint_groups: GroupBounds = GroupBounds.EMPTY
-    contact_groups: GroupBounds = GroupBounds.EMPTY
-    block_groups: GroupBounds = GroupBounds.EMPTY
+    setup: Setup = Setup {}
+    /// The first `used` of them hold the joints and contacts of the step.
+    chunks: Vec<Chunk> = []
+    used: u64 = 0
+    groups: [GroupChunks; 25] = [GroupChunks {}; 25]
+    stages: Vec<Stage> = []
     /// For each body, the highest speed at which a contact pushes it away beyond holding its load.
     stirred: Vec<f32> = []
-    /// The most rounds that a block needs.
-    rounds: u32 = 0
-    /// Working lists for sorting by group.
-    groups: Vec<u8> = []
-    order: Vec<u32> = []
-    links: Vec<JointLink> = []
+    /// Working list for sorting by group.
+    buckets: Vec<u8> = []
 }
 
 /// How many rounds take the speed out again that pushing bodies apart adds.
@@ -106,48 +101,31 @@ fn rounds_for(excess: f32) -> u32 {
 /// Solves all contacts and joints of the step and moves the bodies.
 priv fn solve_step(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, parts: u32) {
     let h = dt / parts.to_f64()
-    let warm = if pw.last_dt > 0.0 { clamp_f64(h / pw.last_dt, 0.0, 2.0).to_f32() } else { 0.0f32 }
     let z = std.mem.replace(mut s.solver, Solver {})
-    gather_bodies(pw, s, mut z, h)
-    gather_joints(mut pw, s, mut z, h, warm)
-    sort_contacts(pw, s, mut z)
-    build_blocks(pw, s, mut z, h, warm)
+    z.setup.h = h
+    z.setup.warm = if pw.last_dt > 0.0 { clamp_f64(h / pw.last_dt, 0.0, 2.0).to_f32() } else { 0.0f32 }
+    // What gravity adds in one part of the step must not bounce, or nothing would come to rest.
+    z.setup.slow = (pw.config.gravity.length() * h * 1.5).to_f32()
+    let hertz = CONTACT_SWINGS / h
+    z.setup.contact_soft = [
+        soften(hertz, CONTACT_DAMPING, h),
+        // The ground does not give way, so a contact with it can be harder.
+        soften(2.0 * hertz, 0.5 * CONTACT_DAMPING, h),
+    ]
+    z.setup.joint_soft = soften(JOINT_SWINGS / h, JOINT_DAMPING, h)
 
-    let inv_h = (1.0 / h).to_f32()
-    let short = h.to_f32()
-    let soft = soften(JOINT_SWINGS / h, JOINT_DAMPING, h)
-    place_joints(mut z.joints, 0, z.joints.len(), z.bodies)
-    for _part in 0..parts {
-        apply_forces(mut z.bodies, z.drives, 0, z.drives.len())
-        for g in 0..GROUPS {
-            warm_start_joints(z.joints, z.joint_groups.first(g), z.joint_groups.end(g), z.extras, mut z.bodies)
-            warm_start_blocks(mut z.blocks, z.block_groups.first(g), z.block_groups.end(g), z.points, mut z.bodies)
-        }
-        for round in 0..JOINT_ROUNDS {
-            let last = round + 1 == JOINT_ROUNDS
-            for g in 0..GROUPS {
-                let (first, end) = (z.joint_groups.first(g), z.joint_groups.end(g))
-                push_joints(mut z.joints, first, end, mut z.extras, mut z.bodies, soft, inv_h)
-                if round + CONTACT_ROUNDS >= JOINT_ROUNDS {
-                    let (first, end) = (z.block_groups.first(g), z.block_groups.end(g))
-                    push_blocks(mut z.blocks, first, end, mut z.points, mut z.bodies, inv_h, last)
-                }
-            }
-        }
-        move_bodies(mut z.bodies, 0, z.drives.len(), short)
-        place_joints(mut z.joints, 0, z.joints.len(), z.bodies)
-        for round in 0..z.rounds {
-            for g in 0..GROUPS {
-                let (first, end) = (z.joint_groups.first(g), z.joint_groups.end(g))
-                relax_joints(mut z.joints, first, end, mut z.extras, mut z.bodies, inv_h, round)
-                let (first, end) = (z.block_groups.first(g), z.block_groups.end(g))
-                relax_blocks(mut z.blocks, first, end, mut z.points, mut z.bodies, inv_h, round)
-            }
-        }
+    gather_bodies(pw, s, mut z)
+    sort_joints(mut pw, s, mut z)
+    sort_contacts(pw, s, mut z)
+    // What stands for everything that stays where it is must not move itself.
+    z.bodies[s.active.len()].flags = 0
+    plan_chunks(mut z)
+    for i in 0..z.used {
+        build_chunk(pw, s, z.bodies, z.setup, mut z.chunks[i])
     }
-    for g in 0..GROUPS {
-        bounce_blocks(mut z.blocks, z.block_groups.first(g), z.block_groups.end(g), mut z.points, mut z.bodies)
-    }
+    count_rounds(mut z)
+    plan_stages(mut z, parts)
+    run_stages(mut z)
 
     store_contacts(mut pw, mut s, z)
     store_joints(mut pw, z)
@@ -157,10 +135,11 @@ priv fn solve_step(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, parts: u32) {
 }
 
 /// Copies the bodies that take part.
-priv fn gather_bodies(pw: PhysicsWorld, s: Scratch, mut z: Solver, h: f64) {
+priv fn gather_bodies(pw: PhysicsWorld, s: Scratch, mut z: Solver) {
+    let h = z.setup.h
     z.bodies.clear()
-    z.drives.clear()
-    z.inertia.clear()
+    z.setup.drives.clear()
+    z.setup.inertia.clear()
     for i in 0..s.active.len() {
         let slot = s.active[i].to_u64()
         let hot = HotBody { flags: s.proxies[slot].flags }
@@ -192,18 +171,18 @@ priv fn gather_bodies(pw: PhysicsWorld, s: Scratch, mut z: Solver, h: f64) {
             hot.w = pw.bodies[slot].angular_velocity.single()
         }
         z.bodies.push(hot)
-        z.drives.push(drive)
-        z.inertia.push(inertia)
+        z.setup.drives.push(drive)
+        z.setup.inertia.push(inertia)
     }
     z.bodies.push(HotBody {})
-    z.inertia.push(Sym3 {})
+    z.setup.inertia.push(Sym3 {})
 }
 
 /// Gravity, forces and damping, for the bodies that anything holds or pushes.
-fn apply_forces(mut bodies: Vec<HotBody>, drives: Vec<Drive>, from: u64, to: u64) {
+fn apply_forces(mut bodies: [HotBody], drives: [Drive]) {
     let fastest = MAX_LINEAR_SPEED.to_f32()
     let wildest = MAX_ANGULAR_SPEED.to_f32()
-    for i in from..to {
+    for i in 0..drives.len() {
         if (bodies[i].flags & (IS_BOUND | IS_MOVABLE)) == (IS_BOUND | IS_MOVABLE) {
             let d = drives[i]
             bodies[i].v = within(bodies[i].v.add(d.dv).scale(d.keep_v), fastest)
@@ -219,8 +198,8 @@ priv fn within(v: V3, limit: f32) -> V3 {
 }
 
 /// Moves the bodies on for `h` seconds at their velocities.
-fn move_bodies(mut bodies: Vec<HotBody>, from: u64, to: u64, h: f32) {
-    for i in from..to {
+fn move_bodies(mut bodies: [HotBody], h: f32) {
+    for i in 0..bodies.len() {
         if (bodies[i].flags & IS_BOUND) != 0 {
             bodies[i].dp = bodies[i].dp.add(bodies[i].v.scale(h))
             bodies[i].dq = bodies[i].dq.advance(bodies[i].w, h)
@@ -228,48 +207,56 @@ fn move_bodies(mut bodies: Vec<HotBody>, from: u64, to: u64, h: f32) {
     }
 }
 
-/// Copies the joints whose bodies take part, sorted by group.
-priv fn gather_joints(mut pw: PhysicsWorld, s: Scratch, mut z: Solver, h: f64, warm: f32) {
-    z.joints.clear()
-    z.extras.clear()
-    z.groups.clear()
-    z.links.clear()
+/// Sorts the joints whose bodies take part by group.
+priv fn sort_joints(mut pw: PhysicsWorld, s: Scratch, mut z: Solver) {
     let still = s.active.len().to_u32()
     let next = [0u32; 26]
+    z.buckets.clear()
     for i in 0..s.links.len() {
         let a = place_of(s, s.links[i].ia, still).to_u64()
         let b = place_of(s, s.links[i].ib, still).to_u64()
         if !(z.bodies[a].inv_m > 0.0 || z.bodies[b].inv_m > 0.0) {
+            z.buckets.push(TAKES_NO_PART)
             continue
         }
         z.bodies[a].flags |= IS_BOUND
         z.bodies[b].flags |= IS_BOUND
         let group = take_group(mut z.bodies, a, b)
         next[group.to_u64() + 1] += 1
-        z.groups.push(group.to_u8())
-        z.links.push(s.links[i])
+        z.buckets.push(group.to_u8())
+        remember_reference(mut pw, s.links[i])
     }
     for g in 0..GROUPS {
         next[g + 1] += next[g]
     }
-    z.joint_groups.at = next
-    z.order.clear()
-    for _i in 0..z.links.len() {
-        z.order.push(0)
+    z.setup.joint_groups.at = next
+    z.setup.joint_order.clear()
+    for _i in 0..next[GROUPS] {
+        z.setup.joint_order.push(0)
     }
-    for i in 0..z.links.len() {
-        let g = z.groups[i].to_u64()
-        z.order[next[g].to_u64()] = i.to_u32()
-        next[g] += 1
+    for i in 0..z.buckets.len() {
+        if z.buckets[i] != TAKES_NO_PART {
+            let g = z.buckets[i].to_u64()
+            z.setup.joint_order[next[g].to_u64()] = i.to_u32()
+            next[g] += 1
+        }
     }
-    for i in 0..z.order.len() {
-        let link = z.links[z.order[i].to_u64()]
-        add_joint(mut pw, mut z, link, place_of(s, link.ia, still), place_of(s, link.ib, still), h, warm)
+}
+
+/// A joint keeps the rotation between its bodies that it finds in its first step.
+priv fn remember_reference(mut pw: PhysicsWorld, link: JointLink) {
+    if pw.joints[link.index].desc.reference is .None {
+        let qa = pw.bodies[link.ia].rotation
+        let qb = if link.ib < pw.bodies.len() { pw.bodies[link.ib].rotation } else { Quatf.IDENTITY }
+        pw.joints[link.index].desc.reference = .Some(qa.conjugate().mul(qb).normalized())
     }
 }
 
 /// Everything about a joint that stays the same during the step, and its impulses of the step before.
-priv fn add_joint(mut pw: PhysicsWorld, mut z: Solver, link: JointLink, a: u32, b: u32, h: f64, warm: f32) {
+priv fn add_joint(pw: PhysicsWorld, s: Scratch, bodies: [HotBody], setup: Setup, mut c: Chunk, link: JointLink) {
+    let still = s.active.len().to_u32()
+    let (a, b) = (place_of(s, link.ia, still), place_of(s, link.ib, still))
+    let warm = setup.warm
     let state = pw.joints[link.index]
     let d = state.desc
     let kind = effective_kind(d)
@@ -280,17 +267,14 @@ priv fn add_joint(mut pw: PhysicsWorld, mut z: Solver, link: JointLink, a: u32, 
     } else {
         (Vec3f.ZERO, Quatf.IDENTITY)
     }
-    if d.reference is .None {
-        pw.joints[link.index].desc.reference = .Some(qa.conjugate().mul(qb).normalized())
-    }
     let ra = qa.rotate(d.anchor_a)
     let rb = qb.rotate(d.anchor_b)
     let gap = xb.add(rb).sub(xa.add(ra))
     let extra = NONE
     let pull = state.linear_impulse
     if !(kind is .Ball) {
-        extra = z.extras.len().to_u32()
-        let reference = if pw.joints[link.index].desc.reference is .Some(q) { q } else { Quatf.IDENTITY }
+        extra = c.extras.len().to_u32()
+        let reference = if d.reference is .Some(q) { q } else { Quatf.IDENTITY }
         let frame_a = qa.mul(reference)
         let axis = qa.rotate(d.axis)
         let local = reference.inv_rotate(d.axis)
@@ -310,7 +294,7 @@ priv fn add_joint(mut pw: PhysicsWorld, mut z: Solver, link: JointLink, a: u32, 
         }
         let has_motor = d.motor_enabled && !(kind is .Distance || kind is .Fixed)
         let has_limits = d.limits_enabled && !(kind is .Fixed)
-        z.extras.push(JointExtra {
+        c.extras.push(JointExtra {
             kind,
             has_limits,
             has_motor,
@@ -325,24 +309,29 @@ priv fn add_joint(mut pw: PhysicsWorld, mut z: Solver, link: JointLink, a: u32, 
             lower: if has_limits { state.lower_impulse.to_f32() * warm } else { 0.0 },
             upper: if has_limits { state.upper_impulse.to_f32() * warm } else { 0.0 },
             speed: d.motor_speed.to_f32(),
-            strength: (d.motor_max_force * h).to_f32(),
+            strength: (d.motor_max_force * setup.h).to_f32(),
             low: d.lower_limit.to_f32(),
             high: d.upper_limit.to_f32(),
             length: d.rest_length.to_f32(),
         })
     }
-    z.joints.push(JointWork {
+    let work = JointWork {
         a,
         b,
         index: link.index.to_u32(),
         extra,
-        inertia_a: z.inertia[a.to_u64()],
-        inertia_b: z.inertia[b.to_u64()],
+        inertia_a: setup.inertia[a.to_u64()],
+        inertia_b: setup.inertia[b.to_u64()],
         ra: ra.single(),
         rb: rb.single(),
         gap: gap.single(),
         pull: pull.single().scale(warm),
-    })
+        rounds: RELAX_ROUNDS,
+    }
+    place_joint(mut work, bodies[a.to_u64()], bodies[b.to_u64()])
+    c.places.push(a)
+    c.places.push(b)
+    c.joints.push(work)
 }
 
 /// Zero instead of a number that cannot be calculated with.
@@ -360,8 +349,10 @@ priv fn store_contacts(mut pw: PhysicsWorld, mut s: Scratch, z: Solver) {
     for _i in 0..pw.contacts.len() {
         s.results.push(ContactResult {})
     }
-    for i in 0..z.blocks.len() {
-        store_block(mut pw, mut s.results, z.blocks[i], z.points, z.bodies)
+    for i in 0..z.used {
+        for c in z.chunks[i].blocks {
+            store_block(mut pw, mut s.results, c, z.chunks[i].points, z.bodies)
+        }
     }
 }
 
@@ -369,8 +360,8 @@ priv fn store_block(
     mut pw: PhysicsWorld,
     mut results: Vec<ContactResult>,
     c: ContactBlock,
-    points: Vec<BlockPoint>,
-    bodies: Vec<HotBody>,
+    points: [BlockPoint],
+    bodies: [HotBody],
 ) {
     let way_a = way_of(bodies, c.a, c.normal)
     let way_b = way_of(bodies, c.b, c.normal)
@@ -417,19 +408,21 @@ priv fn store_block(
 
 /// Keeps the impulses of the joints for the next step.
 priv fn store_joints(mut pw: PhysicsWorld, z: Solver) {
-    for i in 0..z.joints.len() {
-        let at = z.joints[i].index.to_u64()
-        pw.joints[at].linear_impulse = sound_vec(z.joints[i].pull).double()
-        pw.joints[at].angular_impulse = Vec3f.ZERO
-        pw.joints[at].motor_impulse = 0.0
-        pw.joints[at].lower_impulse = 0.0
-        pw.joints[at].upper_impulse = 0.0
-        if z.joints[i].extra != NONE {
-            let k = z.joints[i].extra.to_u64()
-            pw.joints[at].angular_impulse = sound_vec(z.extras[k].twist).double()
-            pw.joints[at].motor_impulse = sound(z.extras[k].motor).to_f64()
-            pw.joints[at].lower_impulse = sound(z.extras[k].lower).to_f64()
-            pw.joints[at].upper_impulse = sound(z.extras[k].upper).to_f64()
+    for i in 0..z.used {
+        for j in z.chunks[i].joints {
+            let at = j.index.to_u64()
+            pw.joints[at].linear_impulse = sound_vec(j.pull).double()
+            pw.joints[at].angular_impulse = Vec3f.ZERO
+            pw.joints[at].motor_impulse = 0.0
+            pw.joints[at].lower_impulse = 0.0
+            pw.joints[at].upper_impulse = 0.0
+            if j.extra != NONE {
+                let x = z.chunks[i].extras[j.extra.to_u64()]
+                pw.joints[at].angular_impulse = sound_vec(x.twist).double()
+                pw.joints[at].motor_impulse = sound(x.motor).to_f64()
+                pw.joints[at].lower_impulse = sound(x.lower).to_f64()
+                pw.joints[at].upper_impulse = sound(x.upper).to_f64()
+            }
         }
     }
 }
