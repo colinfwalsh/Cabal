@@ -1,6 +1,6 @@
 namespace cabal_runtime
 
-// Every change to voxels passes through `change_voxels`, which does all of it or nothing.
+// Every change to voxels passes through `make_change`, which does all of it or nothing.
 
 /// Volumes that one explosion may reach.
 pub const MAX_VOXEL_BLAST_VOLUMES: u64 = 256
@@ -18,6 +18,8 @@ enum VoxelChange {
     Build { spec: cabal_voxel.VolumeSpec, recipe: cabal_voxel.Recipe },
     Edit { volume: u32, plan: cabal_voxel.RecipePlan },
     Blasts { hits: Vec<BlastHit> },
+    /// Lets a volume carry its weight for one tick.
+    Load { volume: u32 },
 }
 
 struct VoxelOutcome {
@@ -25,6 +27,16 @@ struct VoxelOutcome {
     volume: u32 = 0
     /// One for an edit, one for each hit of an explosion.
     reports: Vec<cabal_voxel.EditReport> = []
+    /// Of `Load`.
+    load: Option<cabal_voxel.LoadStep> = .None
+}
+
+/// Pieces that need an entity.
+priv fn VoxelOutcome.pieces(o: VoxelOutcome) -> u64 {
+    match o.load {
+        .Some(step) => step.split.pieces.len(),
+        .None => 0,
+    }
 }
 
 priv fn apply_change(mut engine: Engine, change: VoxelChange) -> VoxelOutcome fails { cabal_voxel.VoxelError } {
@@ -48,6 +60,31 @@ priv fn apply_change(mut engine: Engine, change: VoxelChange) -> VoxelOutcome fa
             }
             VoxelOutcome { reports }
         },
+        .Load { volume } => {
+            let step = cabal_voxel.load_step(mut engine.voxels, volume, cabal_voxel.SplitOptions {})?
+            VoxelOutcome { volume, load: .Some(step) }
+        },
+    }
+}
+
+/// `apply_change`, refused if there are too few entities left for the pieces.
+priv fn apply_with_room(mut engine: Engine, change: VoxelChange) -> VoxelOutcome fails { cabal_voxel.VoxelError } {
+    let outcome = apply_change(mut engine, change)?
+    let free = MAX_ENTITIES.saturating_sub(cabal_core.entity_count(engine.world))
+    if outcome.pieces() > free {
+        fail cabal_voxel.VoxelError.TooManyPieces { pieces: outcome.pieces(), free }
+    }
+    outcome
+}
+
+/// Has the load calculated of what a change touched. A volume that carries its weight says so itself.
+priv fn wake_changed(mut engine: Engine, change: VoxelChange, outcome: VoxelOutcome) {
+    match change {
+        .Build { .. } | .Edit { .. } => wake_volume(mut engine, outcome.volume),
+        .Blasts { hits } => for hit in hits {
+            wake_volume(mut engine, hit.volume)
+        },
+        .Load { .. } => {},
     }
 }
 
@@ -56,9 +93,9 @@ priv fn apply_change(mut engine: Engine, change: VoxelChange) -> VoxelOutcome fa
 /// The voxel store may be full only because stored states hold old voxels. Then the change borrows as much
 /// room as those states could give back, and pays it back by dropping the oldest of them. So a change that
 /// is refused in the end costs no stored state.
-fn change_voxels(mut engine: Engine, change: VoxelChange, keep: bool) -> VoxelOutcome fails { jsonrpc.RpcError } {
-    let before = try { cabal_voxel.mark(mut engine.voxels)? } catch { e => fail voxel_refusal(e) }
-    let done = try apply_change(mut engine, change)
+fn make_change(mut engine: Engine, change: VoxelChange, keep: bool) -> VoxelOutcome fails { cabal_voxel.VoxelError } {
+    let before = cabal_voxel.mark(mut engine.voxels)?
+    let done = try apply_with_room(mut engine, change)
     let borrowed = false
     if done is .Err(cabal_voxel.VoxelError.StoreFull { .. }) {
         let stored = releasable_marks(engine)
@@ -67,7 +104,7 @@ fn change_voxels(mut engine: Engine, change: VoxelChange, keep: bool) -> VoxelOu
             let lent = cabal_voxel.lent_room(engine.voxels)
             if (try cabal_voxel.room_in(engine.voxels, stored)) is .Ok(room) {
                 cabal_voxel.lend_room(mut engine.voxels, lent.add(room))
-                done = try apply_change(mut engine, change)
+                done = try apply_with_room(mut engine, change)
                 cabal_voxel.lend_room(mut engine.voxels, lent)
                 borrowed = true
             }
@@ -77,13 +114,20 @@ fn change_voxels(mut engine: Engine, change: VoxelChange, keep: bool) -> VoxelOu
         go_back_to(mut engine, before)
     }
     release_voxels(mut engine, before)
-    match move done {
-        .Ok(outcome) => {
-            if keep && borrowed {
-                pay_back_room(mut engine)
-            }
-            outcome
-        },
+    let outcome = done?
+    if keep {
+        if borrowed {
+            pay_back_room(mut engine)
+        }
+        wake_changed(mut engine, change, outcome)
+    }
+    outcome
+}
+
+/// `make_change` for a caller of the API, who gets a refusal in words of the engine.
+fn change_voxels(mut engine: Engine, change: VoxelChange, keep: bool) -> VoxelOutcome fails { jsonrpc.RpcError } {
+    match move (try make_change(mut engine, change, keep)) {
+        .Ok(outcome) => outcome,
         .Err(e) => {
             let refusal = voxel_refusal(e)
             if e is .StoreFull { .. } && !engine.rewind.marks.is_empty() {
@@ -154,10 +198,9 @@ fn explode_hits(mut engine: Engine, hits: Vec<BlastHit>, keep: bool) -> Vec<caba
                     most = lost
                 }
             }
-            // `run_topics` handles so many and says that it dropped the rest.
-            if most.voxels > 0 && engine.game.raised.len() <= GAME_MAX_TOPICS_PER_TICK {
+            if most.voxels > 0 {
                 let payload = std.json.encode(VoxelsBroke { material: names[most.material - 1].name.clone(), voxels: outcome.reports[i].removed_voxels() })
-                engine.game.raise("voxels_broke", .Some(hits[i].entity.to_u64()), payload)
+                raise_voxel_topic(mut engine, "voxels_broke", hits[i].entity, payload)
             }
         }
     }

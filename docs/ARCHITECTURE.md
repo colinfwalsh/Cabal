@@ -147,7 +147,7 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 
 ## Voxels
 
-`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. Nothing draws them yet, nothing collides with them, and what an explosion cuts off stays in the air; see [the roadmap](ROADMAP.md).
+`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. Nothing draws them yet, nothing collides with them, and what comes off a building stays in the air; see [the roadmap](ROADMAP.md).
 
 | | |
 | --- | --- |
@@ -172,7 +172,7 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 
 **Explosions.** The strength falls with the distance and with the material in between. That shield is found along lines from the centre to the corners of the bricks and interpolated inside a brick. It can begin up to a brick too early, so a thin wall in the middle of a brick weakens the blast on its own front a little. What withstands is damaged and breaks more easily next time.
 
-**Loose parts.** Voxels hang together through their faces. Parts are found per brick, joined per chunk, and both are kept until the chunk changes. `loose_parts_near` starts at the chunks of an edit and stops at the ground or at fixed voxels, so its cost follows the edit and the way to the ground. `split_loose` makes a volume of each part and says where it lies in the old one. Bricks that belong to one part alone are shared, not copied. Parts below `min_voxels` are removed and only reported as fragments, with material, place and size, for somebody else to draw. The same happens to what comes after the largest `max_pieces`. Nothing makes bodies of the new volumes yet.
+**Loose parts.** Voxels hang together through their faces. Parts are found per brick, joined per chunk, and both are kept until the chunk changes. `loose_parts_near` starts at the chunks of an edit and stops at the ground or at fixed voxels, so its cost follows the edit and the way to the ground. `split_loose` makes a volume of each part and says where it lies in the old one. Bricks that belong to one part alone are shared, not copied. Parts below `min_voxels` are removed and only reported as fragments, with material, place and size, for somebody else to draw. The same happens to what comes after the largest `max_pieces`. In the engine each of the new volumes gets an entity (see Collapse). None has a body yet.
 
 **Fracture.** `shatter` divides the shell around an explosion into cells around points that come from a seed. The material gives their size and stretch: brick breaks into small lumps, timber into long splinters, concrete into large chunks. Neighbouring cells touch without a gap. At most 64 become volumes, the largest first; the others are fragments.
 
@@ -182,6 +182,16 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 - Nothing is carried over from the last tick, because two worlds with the same hash have to break the same way. Wear is state: it is hashed, marked and rewound.
 - What it can't do: there are no sideways forces such as wind, falling volumes don't hit what stands, and cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
 - The ground, soil and bedrock, carries but isn't part of the structure.
+
+**Collapse.** With `voxel.set_collapse` on, every tick lets buildings carry their weight, after physics and before the topics, so that rules hear of it in the same tick (`voxel_collapse.blood`). It is off at first, because pieces don't fall yet.
+
+- A volume is *awake* from a change until a call of `load_step` finds that it stands. Volumes at rest aren't called. Whatever changes the load of a volume calls `wake_volume`: edits, explosions and new volumes do, a changed material wakes all of them.
+- A tick calculates `MAX_VOXEL_LOADS_PER_TICK` volumes. They take turns by rising id, so ten buildings that collapse at once fall more slowly and don't make a tick longer. The setting, the volumes that are awake and the one that had the last turn are state: in the hash, in saved games (`voxel_collapse`), in undo and `sim.rewind`.
+- A piece becomes a root entity in the same tick, at the place where it came off. It is called "Hall piece" after the entity "Hall", as are the pieces of that piece, and has the tag `voxel_piece` and the layer of the building. An entity stays when all its voxels are gone, with an empty volume, because it may carry a name, scripts or children that a game still needs.
+- If there aren't enough entities, volumes or voxels left for *all* pieces of a tick, none comes off: the building stands as it was before the tick, tries again at its next turn, and `sim.events` says so once.
+- One topic of each kind per volume and tick: `voxels_cracked` with the place, material and kind of the most loaded joint and the number of joints; `voxels_loose` with the new entities and the fragments, up to 16 of each, and their totals.
+- `set_piece_body` is the one place where a piece will get a body. It is handed the centre of mass in the world and the inertia.
+- Weight pulls along the volume's own downward axis. Turning the entity or `physics.set_gravity` changes nothing about it.
 
 **Volumes and entities.** A volume belongs to exactly one entity, through the component `voxel_volume`. The entity's position is the low corner of the volume, and its rotation turns the volume about that corner. Moving, turning, removing or despawning it needs a lease on all the room that the volume takes up. Despawning removes the volume. Refused, with the reason: a scale other than 1, also from a parent; setting the component by hand; a volume in a prefab.
 

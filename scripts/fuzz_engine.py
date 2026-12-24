@@ -39,7 +39,7 @@ LARGEST = {"u8": 2**8 - 1, "u16": 2**16 - 1, "u32": 2**32 - 1, "u64": 2**64 - 1,
 OFTEN = {"world.spawn": 6, "sim.step": 10, "world.set_component": 5, "logic.add_rule": 3, "sim.expect": 3,
          "scene.save": 2, "scene.load": 4, "sim.start_recording": 2, "sim.stop_recording": 2, "sim.replay": 3,
          "sim.keep_states": 2, "sim.rewind": 4, "voxel.set_material": 3, "voxel.create": 3, "voxel.edit": 4,
-         "voxel.explode": 4}
+         "voxel.explode": 4, "voxel.set_collapse": 2, "voxel.check": 2}
 
 
 class Dead(Exception):
@@ -198,7 +198,10 @@ class Values:
     def building(self):
         """Calls that put up a building at the origin, so that later ones have something to break."""
         at = {a: self.rng.choice([0, 0.4, 1]) for a in "xyz"}
-        return [("voxel.set_material", {"name": "a", "density_kg_m3": 1800, "hardness": 40}),
+        weak = {f"{kind}_kpa": self.rng.choice([2, 20, 200]) for kind in ("tension", "compression", "shear")}
+        gives_way = [("voxel.set_collapse", {"on": True})] if self.rng.random() < 0.6 else []
+        return gives_way + [
+                ("voxel.set_material", {"name": "a", "density_kg_m3": 1800, "hardness": 40, **weak}),
                 ("voxel.set_material", {"name": "b", "density_kg_m3": 2400, "hardness": 400}),
                 ("voxel.create", {"name": "x", "size": {"x": 3.2, "y": 3.2, "z": 3.2}, "recipe": {"steps": [
                     {"do": "fill", "material": "a", "box": {"min": at, "size": {"x": 2, "y": 2, "z": 0.3}}},
@@ -461,7 +464,7 @@ class PropertyRun:
         self.pool = rng.sample([m for m in api.methods if not m.startswith(skip)], rng.choice([5, 12, 30]))
         self.pool += ["world.spawn"] * 4 + ["world.set_component"] * 4 + ["sim.step"] * 2 + ["logic.add_rule"] * 2
         if rng.random() < 0.4:  # by chance alone, a material, a volume and an edit rarely come together
-            self.pool += ["voxel.set_material", "voxel.create"] + ["voxel.edit"] * 3 + ["voxel.explode"] * 3
+            self.pool += ["voxel.set_material", "voxel.create"] + ["voxel.edit"] * 3 + ["voxel.explode"] * 3 + ["voxel.check"]
             for method, params in self.values.building():
                 self.do(method, params)
 
