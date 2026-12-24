@@ -313,7 +313,7 @@ class APersonAndAgents(unittest.TestCase):
         self.token = "a-token-for-the-smoke-test"
         self.game = subprocess.Popen(
             [BINARY, "play", "mill.game.json", "--no-gpu", "--http", str(self.port), "--record", "played.json",
-             "--press", "left@30", "--volume", "0", "--project", self.folder.name],
+             "--press", "enter@30", "--volume", "0", "--project", self.folder.name],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment(CABAL_TOKEN=self.token))
         while "JSON-RPC" not in (line := self.game.stdout.readline()):
             self.assertNotEqual(line, "", self.game.poll())

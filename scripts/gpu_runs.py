@@ -67,7 +67,7 @@ def runs(stage):
         return [test(f"{n} things that stay", {}, "--release") for n in ("a thousand", "ten thousand", "a hundred thousand")]
     tiny = ["--width", "64", "--height", "64"]
     full = ["--width", "1920", "--height", "1080", "--ticks", "600"]
-    down = ["--press", "left@30"]
+    down = ["--press", "enter@30"]  # The button West has the focus.
     if stage == "hidden":
         return [
             *play("tiny, checked by Metal", "mill", "--hidden", *tiny, "--ticks", "120", environment=RESIZING),
