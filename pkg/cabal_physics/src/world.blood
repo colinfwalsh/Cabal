@@ -7,12 +7,11 @@ priv const SLEEP_SPEED_SQ: f64 = 0.0025
 priv const SLEEP_DELAY: f64 = 0.5
 /// The same limit for a body that nothing holds, which could be drifting on purpose.
 priv const DRIFT_SPEED_SQ: f64 = 1e-16
-priv const MAX_SOLVER_ITERATIONS: u32 = 255
 priv const MAX_SUBSTEPS: u32 = 32
 
 /// Deterministic 3D rigid-body physics world.
-/// Bodies are stored sorted by `entity_id` to ensure bit-identical simulation,
-/// broadphase pair generation, solver order, query tie-breaking, and state hashing.
+/// Bodies are stored sorted by `entity_id`, and so are contacts and islands. The order in which the solver works,
+/// ties in queries and the state hash follow from that, so equal worlds give equal bits.
 /// Everything that influences a later step is part of this value, so a serialized world resumes exactly.
 @derive(std.Json)
 pub struct PhysicsWorld {
@@ -21,28 +20,23 @@ pub struct PhysicsWorld {
     pub bodies: Vec<BodyState>
     /// Joints in ascending `joint_id` order.
     pub joints: Vec<JointState> = []
-    /// Contact points of the last step with their impulses, sorted by pair.
-    pub contact_cache: Vec<CachedPoint> = []
+    /// Contacts of the bodies that are awake, sorted by bodies and parts, with the impulses of the last step.
+    pub contacts: Vec<ContactRecord> = []
+    /// Bodies that fell asleep together, and the contacts between them.
+    pub islands: Vec<SleepingIsland> = []
+    pub sleeping_bodies: Vec<u64> = []
+    pub sleeping_contacts: Vec<ContactRecord> = []
     /// Pairs that touched at the end of the last step, sorted.
     pub touching: Vec<TouchPair> = []
     /// Length of the last step in seconds, or zero before the first one.
     pub last_dt: f64 = 0.0
-}
-
-/// A contact point of the last step, from which the solver starts the next one.
-@derive(Copy, Eq, std.Json)
-pub struct CachedPoint {
-    pub entity_a: u64
-    pub entity_b: u64
-    pub local_a: Vec3f
-    pub local_b: Vec3f
-    pub normal_impulse: f64
-    pub friction_impulse: Vec3f
+    /// Working memory of the step. It can be rebuilt from the rest, so it is left out of files and snapshots.
+    scratch: Scratch = Scratch {}
 }
 
 /// Body slots of a joint. `ib` is the body count when the joint is attached to the world.
 @derive(Copy)
-priv struct JointLink {
+struct JointLink {
     index: u64
     ia: u64
     ib: u64
@@ -51,13 +45,6 @@ priv struct JointLink {
 pub fn PhysicsWorld.new(config: PhysicsConfig) -> PhysicsWorld {
     let clean_cfg = PhysicsConfig {
         gravity: sanitize_vec3(config.gravity, Vec3f { x: 0.0, y: -9.81, z: 0.0 }),
-        solver_iterations: clamp_u32(config.solver_iterations, 1, MAX_SOLVER_ITERATIONS),
-        cell_size: if config.cell_size > 1e-6 && config.cell_size.is_finite() {
-            config.cell_size
-        } else {
-            4.0
-        },
-        position_iterations: clamp_u32(config.position_iterations, 0, MAX_SOLVER_ITERATIONS),
         substeps: clamp_u32(config.substeps, 1, MAX_SUBSTEPS),
         allow_sleep: config.allow_sleep,
     }
@@ -171,14 +158,16 @@ pub fn PhysicsWorld.upsert_body(mut pw: PhysicsWorld, move desc: BodyDesc) {
         if same_description(pw.bodies[idx], state) {
             return
         }
-        if pw.bodies[idx].shape != state.shape {
-            pw.contact_cache.retain { c => c.entity_a != id && c.entity_b != id }
-        }
+        state.reshaped = pw.bodies[idx].reshaped || pw.bodies[idx].shape != state.shape
         pw.bodies[idx] = state
+        pw.scratch.changed.push(id)
         wake_neighbours(mut pw, id)
     } else {
         let i: u64 = pw.bodies.len()
+        state.reshaped = true
         pw.bodies.push(move state)
+        pw.scratch.changed.push(id)
+        pw.scratch.reshaped = true
         while i > idx {
             pw.bodies.swap(i - 1, i)
             i -= 1
@@ -194,8 +183,34 @@ pub fn PhysicsWorld.remove_body(mut pw: PhysicsWorld, entity_id: u64) -> bool {
     }
     wake_neighbours(mut pw, entity_id)
     pw.joints.retain { j => j.desc.body_a != entity_id && j.desc.body_b != .Some(entity_id) }
-    pw.contact_cache.retain { c => c.entity_a != entity_id && c.entity_b != entity_id }
+    pw.scratch.changed.push(entity_id)
+    pw.scratch.reshaped = true
     pw.bodies.try_remove(idx) is .Some(_)
+}
+
+/// The world without its working memory, for a snapshot that costs little. It continues exactly like the original.
+pub fn PhysicsWorld.snapshot(pw: PhysicsWorld) -> PhysicsWorld {
+    PhysicsWorld {
+        config: pw.config,
+        step_count: pw.step_count,
+        bodies: pw.bodies.clone(),
+        joints: pw.joints.clone(),
+        contacts: pw.contacts.clone(),
+        islands: pw.islands.clone(),
+        sleeping_bodies: pw.sleeping_bodies.clone(),
+        sleeping_contacts: pw.sleeping_contacts.clone(),
+        touching: pw.touching.clone(),
+        last_dt: pw.last_dt,
+    }
+}
+
+/// Tells the world which bodies touched when it was saved, so that the next step does not report them as new.
+/// That step also reports the end of every touch with a body that no longer exists.
+pub fn PhysicsWorld.restore_touching(mut pw: PhysicsWorld, move pairs: Vec<TouchPair>) {
+    pairs.sort()
+    pairs.dedup()
+    pw.touching = pairs
+    pw.scratch.ready = false
 }
 
 pub fn PhysicsWorld.get_body(pw: PhysicsWorld, entity_id: u64) -> Option<BodyState> {
@@ -209,6 +224,9 @@ pub fn PhysicsWorld.get_body(pw: PhysicsWorld, entity_id: u64) -> Option<BodySta
 
 priv fn wake_slot(mut pw: PhysicsWorld, idx: u64) {
     if !(pw.bodies[idx].kind is .Static) {
+        if pw.bodies[idx].sleeping {
+            pw.scratch.changed.push(pw.bodies[idx].entity_id)
+        }
         pw.bodies[idx].sleeping = false
         pw.bodies[idx].rest_time = 0.0
     }
@@ -370,6 +388,7 @@ pub fn PhysicsWorld.set_transform(mut pw: PhysicsWorld, entity_id: u64, position
     // Static bodies too, so that the next step looks for sleeping bodies at the new place.
     pw.bodies[idx].sleeping = false
     pw.bodies[idx].rest_time = 0.0
+    pw.scratch.changed.push(entity_id)
     wake_neighbours(mut pw, entity_id)
     true
 }
@@ -424,6 +443,7 @@ pub fn PhysicsWorld.upsert_joint(mut pw: PhysicsWorld, desc: JointDesc) -> bool 
             i -= 1
         }
     }
+    pw.scratch.rejoined = true
     pw.wake_body(clean.body_a)
     if clean.body_b is .Some(b) {
         pw.wake_body(b)
@@ -441,6 +461,7 @@ pub fn PhysicsWorld.remove_joint(mut pw: PhysicsWorld, joint_id: u64) -> bool {
     if d.body_b is .Some(b) {
         pw.wake_body(b)
     }
+    pw.scratch.rejoined = true
     pw.joints.try_remove(idx) is .Some(_)
 }
 
@@ -457,745 +478,10 @@ priv fn compute_energy_and_active(pw: PhysicsWorld) -> (u64, f64) {
             if !pw.bodies[i].sleeping {
                 active += 1
             }
-            let spin = pw.bodies[i].rotation.inv_rotate(pw.bodies[i].angular_velocity)
-            ke += 0.5 * pw.bodies[i].mass * pw.bodies[i].velocity.length_sq()
-            ke += 0.5 * spin_product(pw.bodies[i].inv_inertia, spin, spin)
+            ke += energy_of(pw.bodies[i])
         }
     }
     (active, ke)
-}
-
-priv fn vec_of(n: u64, value: bool) -> Vec<bool> {
-    let out: Vec<bool> = Vec.with_capacity(n)
-    for _i in 0..n {
-        out.push(value)
-    }
-    out
-}
-
-priv fn resolve_joints(pw: PhysicsWorld) -> Vec<JointLink> {
-    let out: Vec<JointLink> = Vec.with_capacity(pw.joints.len())
-    for i in 0..pw.joints.len() {
-        let (found_a, ia) = find_body_slot(pw, pw.joints[i].desc.body_a)
-        let (found_b, ib) = if pw.joints[i].desc.body_b is .Some(b) {
-            find_body_slot(pw, b)
-        } else {
-            (true, pw.bodies.len())
-        }
-        if found_a && found_b && ia != ib {
-            out.push(JointLink { index: i, ia, ib })
-        }
-    }
-    out
-}
-
-/// Decides which bodies take part in this step. A pile or chain of sleeping bodies stays asleep as a whole,
-/// and wakes as a whole when any part of it is disturbed.
-priv fn find_active(
-    pw: PhysicsWorld,
-    links: Vec<JointLink>,
-    pairs: Vec<BodyPair>,
-    sb: Vec<SolverBody>,
-    dt: f64,
-    mut buffers: ClipBuffers,
-    mut patch: Vec<PatchPoint>,
-) -> Vec<bool> {
-    let n = pw.bodies.len()
-    let groups = each_its_own(n)
-    let awake = vec_of(n, false)
-    for t in 0..pw.touching.len() {
-        if !pw.touching[t].is_trigger {
-            let (found_a, ia) = find_body_slot(pw, pw.touching[t].entity_a)
-            let (found_b, ib) = find_body_slot(pw, pw.touching[t].entity_b)
-            if found_a && found_b && is_movable(pw.bodies[ia]) && is_movable(pw.bodies[ib]) {
-                link_roots(mut groups, ia, ib)
-            }
-        }
-    }
-    for i in 0..links.len() {
-        if links[i].ib < n && is_movable(pw.bodies[links[i].ia]) && is_movable(pw.bodies[links[i].ib]) {
-            link_roots(mut groups, links[i].ia, links[i].ib)
-        }
-    }
-    for i in 0..n {
-        if is_movable(pw.bodies[i]) {
-            if !pw.bodies[i].sleeping || !pw.config.allow_sleep {
-                awake[find_root(mut groups, i)] = true
-            }
-        } else {
-            // New and moved obstacles count as active once, so that sleeping bodies notice them.
-            awake[i] = !pw.bodies[i].sleeping || is_driven(pw.bodies[i])
-        }
-    }
-    for i in 0..links.len() {
-        let (ia, ib) = (links[i].ia, links[i].ib)
-        let pulled = is_driven(pw.bodies[ia]) || (ib < n && is_driven(pw.bodies[ib]))
-        if pulled || drives(pw.joints[links[i].index].desc) {
-            if is_movable(pw.bodies[ia]) {
-                awake[find_root(mut groups, ia)] = true
-            }
-            if ib < n && is_movable(pw.bodies[ib]) {
-                awake[find_root(mut groups, ib)] = true
-            }
-        }
-    }
-
-    let changed = true
-    while changed {
-        changed = false
-        for p in 0..pairs.len() {
-            let BodyPair { a: ia, b: ib } = pairs[p]
-            let active_a = awake[find_root(mut groups, ia)]
-            let active_b = awake[find_root(mut groups, ib)]
-            if active_a == active_b || pw.bodies[ia].is_trigger || pw.bodies[ib].is_trigger {
-                continue
-            }
-            let sleeper = if active_a { ib } else { ia }
-            if is_movable(pw.bodies[sleeper]) && disturbs(pw, ia, ib, active_a, sb, dt, mut buffers, mut patch) {
-                awake[find_root(mut groups, sleeper)] = true
-                changed = true
-            }
-        }
-    }
-
-    let out = vec_of(n, false)
-    for i in 0..n {
-        out[i] = awake[find_root(mut groups, i)]
-    }
-    out
-}
-
-/// Whether the active body of a pair touches the sleeping one or is about to.
-priv fn disturbs(
-    pw: PhysicsWorld,
-    ia: u64,
-    ib: u64,
-    a_is_active: bool,
-    sb: Vec<SolverBody>,
-    dt: f64,
-    mut buffers: ClipBuffers,
-    mut patch: Vec<PatchPoint>,
-) -> bool {
-    let .Some(normal) = collide(
-        sb[ia].x,
-        sb[ia].q,
-        pw.bodies[ia].shape,
-        sb[ib].x,
-        sb[ib].q,
-        pw.bodies[ib].shape,
-        SPECULATIVE_MARGIN,
-        mut buffers,
-        mut patch,
-    ) else {
-        return false
-    }
-    for k in 0..patch.len() {
-        let vn = if a_is_active {
-            -velocity_at(sb[ia], patch[k].on_a.sub(sb[ia].x)).dot(normal)
-        } else {
-            velocity_at(sb[ib], patch[k].on_b.sub(sb[ib].x)).dot(normal)
-        }
-        if patch[k].separation < WAKE_DISTANCE || patch[k].separation + vn * dt < 0.0 {
-            return true
-        }
-    }
-    false
-}
-
-/// Sets the flag of the island that the movable bodies of a pair belong to.
-priv fn mark_island(mut islands: Vec<u64>, sb: Vec<SolverBody>, ia: u64, ib: u64, mut flags: Vec<bool>) {
-    if sb[ia].inv_m > 0.0 {
-        flags[find_root(mut islands, ia)] = true
-    }
-    if sb[ib].inv_m > 0.0 {
-        flags[find_root(mut islands, ib)] = true
-    }
-}
-
-priv fn write_back(mut pw: PhysicsWorld, mut sb: Vec<SolverBody>, active: Vec<bool>, clear_forces: bool) {
-    for i in 0..pw.bodies.len() {
-        if is_movable(pw.bodies[i]) {
-            if !active[i] {
-                continue
-            }
-            sb[i].w = limit_length(carry_spin(sb[i]), MAX_ANGULAR_SPEED)
-            sb[i].v = limit_length(sb[i].v, MAX_LINEAR_SPEED)
-            let sound = sb[i].x.is_finite() && sb[i].v.is_finite() && sb[i].w.is_finite() && sb[i].q.is_finite()
-            if !sound {
-                // Values too large to compute with stop the body where it was.
-                sb[i].x = sb[i].x0
-                sb[i].q = sb[i].q0
-                sb[i].v = Vec3f.ZERO
-                sb[i].w = Vec3f.ZERO
-            }
-            pw.bodies[i].velocity = sb[i].v
-            pw.bodies[i].angular_velocity = sb[i].w
-            if clear_forces {
-                pw.bodies[i].force_accum = Vec3f.ZERO
-                pw.bodies[i].torque_accum = Vec3f.ZERO
-            }
-            pw.bodies[i].grounded = false
-            pw.bodies[i].sleeping = false
-        } else {
-            pw.bodies[i].grounded = false
-            pw.bodies[i].sleeping = !is_driven(pw.bodies[i])
-            if pw.bodies[i].sleeping || !sb[i].x.is_finite() {
-                continue
-            }
-        }
-        pw.bodies[i].position = sb[i].x
-        pw.bodies[i].rotation = sb[i].q
-        pw.bodies[i].bounds = compute_rotated_bounds(sb[i].x, sb[i].q, pw.bodies[i].shape)
-    }
-}
-
-/// Counts how long each body has been at rest, and puts islands to sleep in which every body has been long enough.
-priv fn put_to_sleep(
-    mut pw: PhysicsWorld,
-    sb: Vec<SolverBody>,
-    mut islands: Vec<u64>,
-    driven: Vec<bool>,
-    held: Vec<bool>,
-    dt: f64,
-) {
-    let n = pw.bodies.len()
-    let restless = driven.clone()
-    for i in 0..n {
-        if sb[i].inv_m > 0.0 {
-            let root = find_root(mut islands, i)
-            let limit = if held[root] { SLEEP_SPEED_SQ } else { DRIFT_SPEED_SQ }
-            let slow = pw.bodies[i].velocity.length_sq() < limit && pw.bodies[i].angular_velocity.length_sq() < limit
-            pw.bodies[i].rest_time = if slow { min_f64(pw.bodies[i].rest_time + dt, SLEEP_DELAY) } else { 0.0 }
-            if pw.bodies[i].rest_time < SLEEP_DELAY {
-                restless[root] = true
-            }
-        }
-    }
-    for i in 0..n {
-        if sb[i].inv_m > 0.0 && !restless[find_root(mut islands, i)] {
-            pw.bodies[i].sleeping = true
-            pw.bodies[i].velocity = Vec3f.ZERO
-            pw.bodies[i].angular_velocity = Vec3f.ZERO
-        }
-    }
-}
-
-priv fn compare_pair_ids(a1: u64, b1: u64, a2: u64, b2: u64) -> Ordering {
-    if a1 != a2 { a1.cmp(a2) } else { b1.cmp(b2) }
-}
-
-priv fn precedes(c: CachedPoint, id_a: u64, id_b: u64) -> bool {
-    compare_pair_ids(c.entity_a, c.entity_b, id_a, id_b) is .Less
-}
-
-/// Binary search in a sorted list of touching pairs.
-priv fn contains_touch(sorted: Vec<TouchPair>, pair: TouchPair) -> bool {
-    let lo: u64 = 0
-    let hi: u64 = sorted.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if sorted[mid] == pair {
-            return true
-        }
-        if sorted[mid] < pair {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
-    false
-}
-
-/// Entries of `from` that are not in `other`. Both are sorted.
-priv fn touches_missing_from(from: Vec<TouchPair>, other: Vec<TouchPair>) -> Vec<TouchPair> {
-    let out: Vec<TouchPair> = []
-    for i in 0..from.len() {
-        if !contains_touch(other, from[i]) {
-            out.push(from[i])
-        }
-    }
-    out
-}
-
-/// Advances the world by `dt` seconds, in `config.substeps` equal parts.
-///
-/// Each part integrates forces, finds contacts at the current poses, solves joints and contacts for velocity
-/// with impulses carried over from the part before, moves the bodies, and corrects the remaining overlap.
-/// The report covers the whole step: a contact that came and went within it is still listed.
-/// A `dt` that is not finite and positive changes nothing and is reported as zero.
-/// The result depends only on the state of the world and on `dt`, bit for bit.
-pub fn PhysicsWorld.step(mut pw: PhysicsWorld, dt: f64) -> StepReport {
-    let parts = clamp_u32(pw.config.substeps, 1, MAX_SUBSTEPS)
-    let h = dt / parts.to_f64()
-    if !dt.is_finite() || h <= 0.0 {
-        let (active, ke) = compute_energy_and_active(pw)
-        return StepReport {
-            contacts: [],
-            triggers: [],
-            active_dynamic_count: active,
-            total_kinetic_energy: ke,
-            step_index: pw.step_count,
-            dt: 0.0,
-        }
-    }
-    let before = pw.touching.clone()
-    let contacts: Vec<Contact> = []
-    let triggers: Vec<Contact> = []
-    let touched: Vec<TouchPair> = []
-    for part in 0..parts {
-        let (new_contacts, new_triggers) = advance(mut pw, h, part + 1 == parts)
-        contacts = merge_contacts(move contacts, move new_contacts)
-        triggers = merge_contacts(move triggers, move new_triggers)
-        touched.append_copy(pw.touching)
-    }
-    touched.sort()
-    pw.step_count += 1
-    let (active_count, ke) = compute_energy_and_active(pw)
-    let began = touches_missing_from(touched, before)
-    began.dedup()
-    before.append_copy(began)
-    before.sort()
-    let ended = touches_missing_from(before, pw.touching)
-    StepReport {
-        contacts,
-        triggers,
-        active_dynamic_count: active_count,
-        total_kinetic_energy: ke,
-        step_index: pw.step_count,
-        dt,
-        began,
-        ended,
-    }
-}
-
-/// Joins the contacts of two parts of a step, both in ascending order of their bodies.
-/// A pair in both keeps its later contact, with the impulses added up.
-priv fn merge_contacts(move earlier: Vec<Contact>, move later: Vec<Contact>) -> Vec<Contact> {
-    if earlier.is_empty() {
-        return later
-    }
-    let out: Vec<Contact> = Vec.with_capacity(later.len())
-    let i: u64 = 0
-    for c in move later {
-        while i < earlier.len() &&
-            (compare_pair_ids(earlier[i].entity_a, earlier[i].entity_b, c.entity_a, c.entity_b) is .Less) {
-            out.push(earlier[i].clone())
-            i += 1
-        }
-        if i < earlier.len() && earlier[i].entity_a == c.entity_a && earlier[i].entity_b == c.entity_b {
-            c.impulse += earlier[i].impulse
-            c.penetration = max_f64(c.penetration, earlier[i].penetration)
-            i += 1
-        }
-        out.push(move c)
-    }
-    while i < earlier.len() {
-        out.push(earlier[i].clone())
-        i += 1
-    }
-    out
-}
-
-/// One part of a step. Returns its contacts and trigger overlaps, and clears the applied forces when it is the last.
-priv fn advance(mut pw: PhysicsWorld, dt: f64, last: bool) -> (Vec<Contact>, Vec<Contact>) {
-    let n = pw.bodies.len()
-    let gravity = pw.config.gravity
-    let sb: Vec<SolverBody> = Vec.with_capacity(n + 1)
-    let sweeps: Vec<Aabb3f> = Vec.with_capacity(n)
-    for i in 0..n {
-        sb.push(make_solver_body(pw.bodies[i], gravity, dt))
-        sweeps.push(sweep_bounds(pw.bodies[i], sb[i], dt))
-    }
-    // The last entry stands for the world in joints that have only one body.
-    sb.push(SolverBody {})
-
-    let links = resolve_joints(pw)
-    let joined: Vec<BodyPair> = []
-    for i in 0..links.len() {
-        if links[i].ib < n && !pw.joints[links[i].index].desc.collide_connected {
-            joined.push(ordered_pair(links[i].ia, links[i].ib))
-        }
-    }
-    joined.sort()
-    let pairs = broadphase_pairs(pw.bodies, sweeps, pw.config.cell_size)
-    if !joined.is_empty() {
-        pairs.retain { p => !contains_pair(joined, p) }
-    }
-
-    let buffers = ClipBuffers.new()
-    let patch: Vec<PatchPoint> = []
-    let active = find_active(pw, links, pairs, sb, dt, mut buffers, mut patch)
-    for i in 0..n {
-        if !active[i] && is_movable(pw.bodies[i]) {
-            freeze(mut sb[i])
-        }
-    }
-
-    // Contacts, seeded with the impulses that the same points carried in the last step.
-    let warm_ratio = if pw.last_dt > 0.0 { clamp_f64(dt / pw.last_dt, 0.0, 2.0) } else { 0.0 }
-    let bounce_speed = gravity.length() * dt * 1.5
-    let solver_pairs: Vec<SolverPair> = []
-    let points: Vec<SolverPoint> = []
-    let cache: Vec<CachedPoint> = []
-    let touching: Vec<TouchPair> = []
-    let cursor: u64 = 0
-    for p in 0..pairs.len() {
-        let BodyPair { a: ia, b: ib } = pairs[p]
-        if pw.bodies[ia].is_trigger || pw.bodies[ib].is_trigger {
-            continue
-        }
-        let (id_a, id_b) = (pw.bodies[ia].entity_id, pw.bodies[ib].entity_id)
-        let old = pw.contact_cache.len()
-        while cursor < old && precedes(pw.contact_cache[cursor], id_a, id_b) {
-            cursor += 1
-        }
-        let end: u64 = cursor
-        while end < old && pw.contact_cache[end].entity_a == id_a && pw.contact_cache[end].entity_b == id_b {
-            end += 1
-        }
-        if !active[ia] && !active[ib] {
-            for c in cursor..end {
-                cache.push(pw.contact_cache[c])
-            }
-            let pair = TouchPair { entity_a: id_a, entity_b: id_b, is_trigger: false }
-            if contains_touch(pw.touching, pair) {
-                touching.push(pair)
-            }
-        } else if collide(
-            sb[ia].x,
-            sb[ia].q,
-            pw.bodies[ia].shape,
-            sb[ib].x,
-            sb[ib].q,
-            pw.bodies[ib].shape,
-            SPECULATIVE_MARGIN,
-            mut buffers,
-            mut patch,
-        ) is .Some(normal) {
-            add_solver_pair(
-                ia,
-                ib,
-                pw.bodies[ia],
-                pw.bodies[ib],
-                normal,
-                patch,
-                sb,
-                dt,
-                bounce_speed,
-                mut solver_pairs,
-                mut points,
-            )
-            seed_pair(solver_pairs[solver_pairs.len() - 1], mut points, pw.contact_cache, cursor, end, warm_ratio)
-        }
-        cursor = end
-    }
-
-    // Bodies that push on each other this step form an island: they sleep and conserve energy together.
-    let islands = each_its_own(n)
-    let driven = vec_of(n, false)
-    let held = vec_of(n, false)
-    for p in 0..solver_pairs.len() {
-        let (ia, ib) = (solver_pairs[p].ia, solver_pairs[p].ib)
-        if sb[ia].inv_m > 0.0 && sb[ib].inv_m > 0.0 {
-            link_roots(mut islands, ia, ib)
-        }
-    }
-    let joints: Vec<ActiveJoint> = []
-    for i in 0..links.len() {
-        let (ia, ib) = (links[i].ia, links[i].ib)
-        if sb[ia].inv_m > 0.0 && sb[ib].inv_m > 0.0 {
-            link_roots(mut islands, ia, ib)
-        }
-        if sb[ia].inv_m > 0.0 || sb[ib].inv_m > 0.0 {
-            joints.push(prepare_joint(mut pw.joints[links[i].index], links[i].index, ia, ib, mut sb, warm_ratio))
-        }
-    }
-    for p in 0..solver_pairs.len() {
-        let (ia, ib) = (solver_pairs[p].ia, solver_pairs[p].ib)
-        let moved = is_driven(pw.bodies[ia]) || is_driven(pw.bodies[ib])
-        mark_island(mut islands, sb, ia, ib, mut held)
-        if moved {
-            mark_island(mut islands, sb, ia, ib, mut driven)
-        }
-        for k in solver_pairs[p].first..(solver_pairs[p].first + solver_pairs[p].count) {
-            push_apart(mut sb, solver_pairs[p], points[k])
-        }
-    }
-    for i in 0..joints.len() {
-        let (ia, ib) = (joints[i].ia, joints[i].ib)
-        let moved = is_driven(pw.bodies[ia]) || (ib < n && is_driven(pw.bodies[ib]))
-        mark_island(mut islands, sb, ia, ib, mut held)
-        if moved || drives(pw.joints[joints[i].index].desc) {
-            mark_island(mut islands, sb, ia, ib, mut driven)
-        }
-    }
-
-    for iter in 0..pw.config.solver_iterations {
-        for i in 0..joints.len() {
-            solve_joint_velocity(joints[i], mut pw.joints[joints[i].index], mut sb, dt)
-        }
-        solve_contacts(solver_pairs, mut points, mut sb, iter % 2 == 0)
-    }
-    let scales = limit_energy(mut sb, n, mut islands, driven)
-
-    // Move, then take out what overlap and joint drift is left.
-    let limits = limit_fast_motion(pw.bodies, sb, joined, dt)
-    for i in 0..n {
-        if sb[i].inv_m > 0.0 || is_driven(pw.bodies[i]) {
-            let h = dt * limits[i]
-            sb[i].x = sb[i].x.add(sb[i].v.scale(h))
-            sb[i].q = integrate_rotation(sb[i].q, sb[i].w.scale(h))
-        }
-    }
-    for _iter in 0..pw.config.position_iterations {
-        for i in 0..joints.len() {
-            solve_joint_position(joints[i], pw.joints[joints[i].index], mut sb)
-        }
-        let deepest = solve_contact_positions(solver_pairs, points, mut sb)
-        if joints.is_empty() && deepest >= -1.5 * LINEAR_SLOP {
-            break
-        }
-    }
-
-    write_back(mut pw, mut sb, active, last)
-
-    // Report the contacts and remember their impulses for the next step.
-    let contacts: Vec<Contact> = []
-    let up = if gravity.length_sq() > 0.0 { gravity.normalize_or_zero().neg() } else { Vec3f.UNIT_Y }
-    for p in 0..solver_pairs.len() {
-        let (ia, ib) = (solver_pairs[p].ia, solver_pairs[p].ib)
-        let (id_a, id_b) = (pw.bodies[ia].entity_id, pw.bodies[ib].entity_id)
-        let normal = solver_pairs[p].normal
-        let root = find_root(mut islands, if sb[ia].inv_m > 0.0 { ia } else { ib })
-        let share = scales[root]
-        let sum: Vec3f = Vec3f.ZERO
-        let touched: f64 = 0.0
-        let penetration: f64 = 0.0
-        let impulse: f64 = 0.0
-        for k in solver_pairs[p].first..(solver_pairs[p].first + solver_pairs[p].count) {
-            let jn = points[k].jn * share
-            let friction = solver_pairs[p].t1.scale(points[k].jt1).add(solver_pairs[p].t2.scale(points[k].jt2))
-            cache.push(CachedPoint {
-                entity_a: id_a,
-                entity_b: id_b,
-                local_a: points[k].la,
-                local_b: points[k].lb,
-                normal_impulse: jn,
-                friction_impulse: friction.scale(share),
-            })
-            if jn > 0.0 || points[k].separation < 0.0 {
-                // Lever arms start at the centre of A, so this is the point where the step began.
-                sum = sum.add(points[k].ra)
-                touched += 1.0
-                penetration = max_f64(penetration, -points[k].separation)
-                impulse += jn
-            }
-        }
-        if touched > 0.0 {
-            if is_movable(pw.bodies[ia]) && normal.dot(up) < -0.5 {
-                pw.bodies[ia].grounded = true
-            }
-            if is_movable(pw.bodies[ib]) && normal.dot(up) > 0.5 {
-                pw.bodies[ib].grounded = true
-            }
-            touching.push(TouchPair { entity_a: id_a, entity_b: id_b, is_trigger: false })
-            contacts.push(Contact {
-                entity_a: id_a,
-                entity_b: id_b,
-                point: sb[ia].x0.add(sum.scale(1.0 / touched)),
-                normal,
-                penetration,
-                impulse,
-                is_trigger: false,
-            })
-        }
-    }
-    // Pairs that slept through the step were added between the others.
-    cache.sort_by { x, y => compare_pair_ids(x.entity_a, x.entity_b, y.entity_a, y.entity_b) }
-
-    let triggers: Vec<Contact> = []
-    for p in 0..pairs.len() {
-        let BodyPair { a: ia, b: ib } = pairs[p]
-        if !pw.bodies[ia].is_trigger && !pw.bodies[ib].is_trigger {
-            continue
-        }
-        if detect_with(pw.bodies[ia], pw.bodies[ib], mut buffers, mut patch) is .Some(c) {
-            touching.push(TouchPair { entity_a: c.entity_a, entity_b: c.entity_b, is_trigger: true })
-            triggers.push(move c)
-        }
-    }
-    touching.sort()
-
-    if pw.config.allow_sleep {
-        put_to_sleep(mut pw, sb, mut islands, driven, held, dt)
-    }
-
-    pw.touching = touching
-    pw.contact_cache = cache
-    pw.last_dt = dt
-    (contacts, triggers)
-}
-
-priv fn push_f64_le(mut buf: std.bytes.Bytes, x: f64) {
-    buf.push_u64_le(x.to_bits())
-}
-
-priv fn push_vec3_le(mut buf: std.bytes.Bytes, v: Vec3f) {
-    push_f64_le(mut buf, v.x)
-    push_f64_le(mut buf, v.y)
-    push_f64_le(mut buf, v.z)
-}
-
-priv fn push_quat_le(mut buf: std.bytes.Bytes, q: Quatf) {
-    push_f64_le(mut buf, q.x)
-    push_f64_le(mut buf, q.y)
-    push_f64_le(mut buf, q.z)
-    push_f64_le(mut buf, q.w)
-}
-
-priv fn push_flag(mut buf: std.bytes.Bytes, flag: bool) {
-    buf.push_byte(if flag { 1u8 } else { 0u8 })
-}
-
-priv fn push_shape(mut buf: std.bytes.Bytes, shape: Shape) {
-    match shape {
-        .Sphere { radius } => {
-            buf.push_byte(0u8)
-            push_f64_le(mut buf, radius)
-        }
-        .Box { half_extents } => {
-            buf.push_byte(1u8)
-            push_vec3_le(mut buf, half_extents)
-        }
-        .Plane { normal, offset } => {
-            buf.push_byte(2u8)
-            push_vec3_le(mut buf, normal)
-            push_f64_le(mut buf, offset)
-        }
-        .Capsule { radius, half_height } => {
-            buf.push_byte(3u8)
-            push_f64_le(mut buf, radius)
-            push_f64_le(mut buf, half_height)
-        }
-    }
-}
-
-priv fn push_joint(mut buf: std.bytes.Bytes, j: JointState) {
-    let d = j.desc
-    buf.push_u64_le(d.joint_id)
-    buf.push_u64_le(d.body_a)
-    push_flag(mut buf, d.body_b is .Some(_))
-    if d.body_b is .Some(b) {
-        buf.push_u64_le(b)
-    }
-    let kind_tag: u8 = match d.kind {
-        .Fixed => 0,
-        .Ball => 1,
-        .Hinge => 2,
-        .Slider => 3,
-        .Distance => 4,
-    }
-    buf.push_byte(kind_tag)
-    push_vec3_le(mut buf, d.anchor_a)
-    push_vec3_le(mut buf, d.anchor_b)
-    push_vec3_le(mut buf, d.axis)
-    push_flag(mut buf, d.reference is .Some(_))
-    if d.reference is .Some(q) {
-        push_quat_le(mut buf, q)
-    }
-    push_f64_le(mut buf, d.rest_length)
-    push_flag(mut buf, d.limits_enabled)
-    push_f64_le(mut buf, d.lower_limit)
-    push_f64_le(mut buf, d.upper_limit)
-    push_flag(mut buf, d.motor_enabled)
-    push_f64_le(mut buf, d.motor_speed)
-    push_f64_le(mut buf, d.motor_max_force)
-    push_flag(mut buf, d.collide_connected)
-    push_vec3_le(mut buf, j.linear_impulse)
-    push_vec3_le(mut buf, j.angular_impulse)
-    push_f64_le(mut buf, j.motor_impulse)
-    push_f64_le(mut buf, j.lower_impulse)
-    push_f64_le(mut buf, j.upper_impulse)
-}
-
-/// Computes a deterministic 64-character hex BLAKE3 hash of the entire physics world state,
-/// including the solver memory that later steps depend on.
-pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
-    let buf = std.bytes.Bytes.with_capacity(128 + pw.bodies.len() * 384 + pw.contact_cache.len() * 96)
-    buf.push_str("cabal_physics.v2")
-    push_vec3_le(mut buf, pw.config.gravity)
-    buf.push_u32_le(pw.config.solver_iterations)
-    push_f64_le(mut buf, pw.config.cell_size)
-    buf.push_u32_le(pw.config.position_iterations)
-    buf.push_u32_le(pw.config.substeps)
-    push_flag(mut buf, pw.config.allow_sleep)
-    buf.push_u64_le(pw.step_count)
-    push_f64_le(mut buf, pw.last_dt)
-
-    buf.push_u64_le(pw.bodies.len())
-    for i in 0..pw.bodies.len() {
-        buf.push_u64_le(pw.bodies[i].entity_id)
-        let kind_tag: u8 = match pw.bodies[i].kind {
-            .Dynamic => 0,
-            .Static => 1,
-            .Kinematic => 2,
-        }
-        buf.push_byte(kind_tag)
-        push_vec3_le(mut buf, pw.bodies[i].position)
-        push_quat_le(mut buf, pw.bodies[i].rotation)
-        push_vec3_le(mut buf, pw.bodies[i].velocity)
-        push_vec3_le(mut buf, pw.bodies[i].angular_velocity)
-        push_f64_le(mut buf, pw.bodies[i].mass)
-        push_f64_le(mut buf, pw.bodies[i].inv_mass)
-        push_vec3_le(mut buf, pw.bodies[i].inv_inertia)
-        push_f64_le(mut buf, pw.bodies[i].restitution)
-        push_f64_le(mut buf, pw.bodies[i].friction)
-        push_f64_le(mut buf, pw.bodies[i].linear_damping)
-        push_f64_le(mut buf, pw.bodies[i].angular_damping)
-        push_f64_le(mut buf, pw.bodies[i].gravity_scale)
-        push_f64_le(mut buf, pw.bodies[i].rest_time)
-        let flags: u8 =
-            (if pw.bodies[i].use_gravity { 1u8 } else { 0u8 }) |
-            (if pw.bodies[i].is_trigger { 2u8 } else { 0u8 }) |
-            (if pw.bodies[i].grounded { 4u8 } else { 0u8 }) |
-            (if pw.bodies[i].sleeping { 8u8 } else { 0u8 }) |
-            (if pw.bodies[i].fixed_rotation { 16u8 } else { 0u8 }) |
-            (if pw.bodies[i].ccd { 32u8 } else { 0u8 })
-        buf.push_byte(flags)
-        buf.push_u32_le(pw.bodies[i].group)
-        buf.push_u32_le(pw.bodies[i].mask)
-        buf.push_byte(if pw.bodies[i].family is .Some(_) { 1u8 } else { 0u8 })
-        buf.push_u64_le(pw.bodies[i].family ?? 0u64)
-        push_shape(mut buf, pw.bodies[i].shape)
-        push_vec3_le(mut buf, pw.bodies[i].force_accum)
-        push_vec3_le(mut buf, pw.bodies[i].torque_accum)
-    }
-
-    buf.push_u64_le(pw.joints.len())
-    for i in 0..pw.joints.len() {
-        push_joint(mut buf, pw.joints[i])
-    }
-
-    buf.push_u64_le(pw.contact_cache.len())
-    for i in 0..pw.contact_cache.len() {
-        let c = pw.contact_cache[i]
-        buf.push_u64_le(c.entity_a)
-        buf.push_u64_le(c.entity_b)
-        push_vec3_le(mut buf, c.local_a)
-        push_vec3_le(mut buf, c.local_b)
-        push_f64_le(mut buf, c.normal_impulse)
-        push_vec3_le(mut buf, c.friction_impulse)
-    }
-
-    buf.push_u64_le(pw.touching.len())
-    for i in 0..pw.touching.len() {
-        buf.push_u64_le(pw.touching[i].entity_a)
-        buf.push_u64_le(pw.touching[i].entity_b)
-        push_flag(mut buf, pw.touching[i].is_trigger)
-    }
-
-    let digest = std.hash.blake3(buf)
-    std.enc.hex_32(digest)
 }
 
 // Free-function API matching the cabal_physics contract.

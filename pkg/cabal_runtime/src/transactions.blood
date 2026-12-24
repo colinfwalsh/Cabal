@@ -21,7 +21,27 @@ pub struct EngineState {
     pub net_channel: Option<cabal_net.SimNetChannel>
     pub replication_hashes: Map<str, str>
     pub game: GameState
+    /// A mark in `Engine.voxels`. A state never holds a copy of voxels.
+    pub voxels: u64
 }
+
+/// A captured state on its way. It holds a mark in the voxel world, which nobody would miss if it were
+/// forgotten, so the compiler insists: every state ends in `restore_state`, `forget_state` or
+/// `shelve_state`.
+///
+/// What the engine stores for longer is a plain `EngineState`: an open transaction and the states of
+/// `sim.keep_states`. `shelve_state` and `take_state` are the only ways between the two, and
+/// `living_states` counts what is stored.
+pub linear struct HeldState {
+    state: EngineState
+}
+
+/// States that can exist at once, so many marks that `cabal_voxel` must have room for. The stored states
+/// (one for each tick of `MAX_REWIND_TICKS`), as many dropped ones that the transaction may bring back, and
+/// as many again for a batch in it. All that twice, because `sim.replay` sets the running game aside. And
+/// one each for the transaction, the batch, `sim.expect`, `scene.load`, `sim.rewind`, `sim.replay` and an
+/// edit that is tried out.
+pub const MAX_LIVING_STATES: u64 = 2 * (3 * (MAX_REWIND_TICKS + 2) + 7)
 
 /// What `tx.begin` remembers.
 pub struct TransactionSnapshot {
@@ -32,10 +52,11 @@ pub struct TransactionSnapshot {
     pub state: EngineState
 }
 
-pub fn capture_state(engine: Engine) -> EngineState {
-    EngineState {
+/// Copies the state of the engine. Voxels aren't copied but marked, so their number doesn't matter.
+pub fn capture_state(mut engine: Engine) -> HeldState {
+    HeldState { state: EngineState {
         world: cabal_core.take_snapshot(engine.world)
-        physics: engine.physics.clone()
+        physics: engine.physics.snapshot()
         body_links: engine.body_links.clone()
         assets: engine.assets.clone()
         sequencer: engine.sequencer.clone()
@@ -52,12 +73,96 @@ pub fn capture_state(engine: Engine) -> EngineState {
         net_channel: engine.net_channel.clone()
         replication_hashes: engine.replication_hashes.clone()
         game: engine.game.clone()
+        voxels: mark_voxels(mut engine)
+    } }
+}
+
+/// `MAX_LIVING_STATES` sees to it that a mark is always left.
+priv fn mark_voxels(mut engine: Engine) -> u64 {
+    let marked = try cabal_voxel.mark(mut engine.voxels)
+    assert marked.is_ok()
+    if marked is .Ok(mark) { mark } else { 0 }
+}
+
+/// Lists the entities whose voxels aren't what they were at a mark.
+priv fn add_voxel_changes(engine: Engine, mark: u64, mut diff: cabal_core.WorldDiff) {
+    let changed = try cabal_voxel.changed_volumes(engine.voxels, mark)
+    if changed is .Ok(volumes) {
+        for id in cabal_core.list_voxel_volumes(engine.world) {
+            let volume = volume_of(engine, id) ?? 0
+            if !(volumes.any { v => v == volume }) {
+                continue
+            }
+            let known: Option<u64> = for i in 0u64..diff.modified.len() {
+                if diff.modified[i].id == id {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            if known is .Some(i) {
+                diff.modified[i].changed_components.push("voxels")
+            } else {
+                diff.modified_ids.push(id)
+                diff.modified.push(cabal_core.EntityComponentDiff { id, changed_components: ["voxels"] })
+            }
+        }
     }
+}
+
+priv fn release_voxels(mut engine: Engine, mark: u64) {
+    let released = try cabal_voxel.release(mut engine.voxels, mark)
+    assert released.is_ok()
+}
+
+/// Lets go of a state that isn't needed any more.
+pub fn forget_state(mut engine: Engine, move held: HeldState) {
+    let HeldState { state } = held
+    release_voxels(mut engine, state.voxels)
+}
+
+/// For keeping a state in the engine. Whoever takes it out again hands it to `take_state`.
+fn shelve_state(move held: HeldState) -> EngineState {
+    let HeldState { state } = held
+    state
+}
+
+fn take_state(move state: EngineState) -> HeldState {
+    HeldState { state }
+}
+
+/// One more state like a stored one.
+fn copy_state(mut engine: Engine, state: EngineState) -> HeldState {
+    let held = try cabal_voxel.hold_mark(mut engine.voxels, state.voxels)
+    assert held.is_ok()
+    HeldState { state: state.clone() }
+}
+
+/// The states that the engine stores. Between two calls, each of them holds one mark, and nobody else
+/// holds any.
+pub fn living_states(engine: Engine) -> u64 {
+    let count = engine.rewind.states.len()
+    for i in 0..engine.rewind.marks.len() {
+        count += engine.rewind.marks[i].dropped.len()
+    }
+    if engine.active_tx is .Some(_) { count + 1 } else { count }
+}
+
+/// Ends a transaction without a word to anybody, keeping what it did.
+fn drop_transaction(mut engine: Engine) {
+    let .Some(tx) = std.mem.replace(mut engine.active_tx, .None) else {
+        return
+    }
+    forget_state(mut engine, take_state(move tx.state))
 }
 
 /// Puts the engine back exactly, and returns the entities that existed until now and don't any more.
 /// Their IDs may be given to new entities, so callers must forget them.
-pub fn restore_state(mut engine: Engine, move state: EngineState) -> Vec<u64> {
+pub fn restore_state(mut engine: Engine, move held: HeldState) -> Vec<u64> {
+    let HeldState { state } = held
+    let back = try cabal_voxel.rewind(mut engine.voxels, state.voxels)
+    assert back.is_ok()
+    release_voxels(mut engine, state.voxels)
     let before = cabal_core.list_entities(engine.world)
     cabal_core.restore_snapshot(mut engine.world, state.world)
     engine.physics = state.physics
@@ -111,14 +216,14 @@ fn dispatch_tx(mut engine: Engine, method: str, params: Option<str>) -> str fail
             fail jsonrpc.RpcError.new(-32005i32, "transaction_already_active")
         }
         sync_ecs_to_physics(mut engine)
-        let state = capture_state(engine)
+        let state = shelve_state(capture_state(mut engine))
         mark_stored_states(mut engine.rewind)
         engine.active_tx = .Some(TransactionSnapshot { label: p.label.clone(), agent: p.agent ?? "", state })
         return std.json.encode(TxBeginResult {
             ok: true
             label: p.label
             tick: engine.world.tick
-            world_hash: cabal_core.snapshot_hash(engine.world)
+            world_hash: game_hash(engine)
             physics_hash: cabal_physics.state_hash(engine.physics)
         })
     }
@@ -126,7 +231,9 @@ fn dispatch_tx(mut engine: Engine, method: str, params: Option<str>) -> str fail
         let .Some(tx) = engine.active_tx else {
             fail jsonrpc.RpcError.new(-32006i32, "no_active_transaction")
         }
-        return std.json.encode(cabal_core.diff_snapshots(tx.state.world, cabal_core.take_snapshot(engine.world)))
+        let diff = cabal_core.diff_snapshots(tx.state.world, cabal_core.take_snapshot(engine.world))
+        add_voxel_changes(engine, tx.state.voxels, mut diff)
+        return std.json.encode(diff)
     }
     if method != "tx.commit" && method != "tx.rollback" {
         fail jsonrpc.RpcError.method_not_found_name(method)
@@ -136,14 +243,19 @@ fn dispatch_tx(mut engine: Engine, method: str, params: Option<str>) -> str fail
     }
     let label = tx.label.clone()
     let undone = method == "tx.rollback"
-    end_mark(mut engine.rewind, undone)
-    let discarded: Vec<u64> = if undone { restore_state(mut engine, move tx.state) } else { [] }
+    end_mark(mut engine, undone)
+    let discarded: Vec<u64> = []
+    if undone {
+        discarded = restore_state(mut engine, take_state(move tx.state))
+    } else {
+        forget_state(mut engine, take_state(move tx.state))
+    }
     std.json.encode(TxEndResult {
         ok: true
         label
         action: if undone { "rolled_back" } else { "committed" }
         tick: engine.world.tick
-        world_hash: cabal_core.snapshot_hash(engine.world)
+        world_hash: game_hash(engine)
         physics_hash: cabal_physics.state_hash(engine.physics)
         discarded_entities: discarded
     })

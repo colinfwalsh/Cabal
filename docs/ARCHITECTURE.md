@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 138 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 146 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -20,7 +20,7 @@ Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  aud
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
-- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. So far only `cabal_render` uses it.
+- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_runtime` gives entities volumes of voxels, and `cabal_render` can draw them. `render_extract.blood` doesn't hand them over yet, and physics doesn't see them.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -49,7 +49,7 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 1. Leases that have run out are given up.
 2. Clips, springs and animators write their properties.
 3. Rules for start, tick, every and input run, then behavior trees, then the crowd.
-4. Physics steps, in 4 substeps by default. The results are written back to the entities.
+4. Physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities.
 5. Rules for touches run.
 6. Particles move.
 7. Rules for topics run, and with them whatever was raised during the tick.
@@ -62,11 +62,11 @@ The same calls give the same bits on every supported machine. This rests on a fe
 
 - No clock, no thread and no unseeded random number reaches the simulation.
 - Everything is visited in a fixed order: entity order, or insertion order.
-- Arithmetic is IEEE 754 double precision. Blood doesn't fuse or reorder it, and its `sin`, `pow` and the like are its own code and not the system's.
+- Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays one session through every subsystem and compares 219 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays one session through every subsystem and compares 286 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The voxel package isn't part of that session. Its tests compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 67 answers are about buildings of voxels. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
@@ -107,7 +107,7 @@ Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engi
 | --- | --- | --- |
 | Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
 | Rewind (`sim.keep_states`, `sim.rewind`) | the whole engine state at every nth tick of the last 900, up to 256 MB | going back and playing on from there |
-| Scene (`scene.save`) | entities, rules, clips, trees, emitters, navigation, terrain | `*.game.json` files |
+| Scene (`scene.save`) | entities, rules, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
 | Recording (`sim.start_recording`) | a start state and every accepted call, with the hashes of the world and of physics after each `sim.step`, `sim.expect` and `sim.rewind` | bug reports, regression tests |
 
 Agents and leases aren't rolled back with a transaction or a rewind: they describe who is working, not the game. Events are: their numbers are used again, so an agent that follows `sim.events` goes on from the `last_event_seq` in the answer.
@@ -119,6 +119,16 @@ The rules for stored states (`rewind.blood`):
 - `sim.rewind` is refused while a transaction is open, because undoing it would need the future back, and while another agent holds a lease, because it changes everything.
 - Undoing a transaction or a batch also puts the stored states back. Those it would need are held until it ends, which can take another 256 MB each; `sim.list_states` shows them as `undo_bytes`.
 - A recording holds `sim.keep_states` and `sim.rewind` like any other call, so playback goes back too. It uses its own stored states and leaves those of the session alone.
+
+**A captured state holds voxels by a mark.** `capture_state` copies everything else, but of the voxels it only remembers the version, so it takes as long with 100 MB of them as with none. Whoever drops a state has to give the mark back, or the bricks stay for ever. Three things see to that:
+
+- `capture_state` returns a `HeldState`, a linear struct. The compiler refuses a path that neither restores it, stores it nor hands it to `forget_state`.
+- After every call the test helpers compare the marks held with the number of living states.
+- `engine.status` shows both numbers under `voxels`, and the fuzzer compares them.
+
+Equal versions share a mark, so ticks that change no voxel need no new one. `MAX_VOXEL_MARKS` is larger than the number of states that can live at once (`MAX_LIVING_STATES`), so capturing can't fail.
+
+**What stored states hold in voxels counts towards the 256 MB.** A brick that several stored states share counts once, for the newest of them, and the newest state itself counts nothing until a newer one is stored. If an edit finds no room because stored states hold it, the oldest go first. States that an open transaction holds stay, so there the edit is refused.
 
 ## Several agents
 
@@ -137,7 +147,7 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 
 ## Voxels
 
-`cabal_voxel` holds destructible worlds, and `cabal_render` can draw them. No method reaches it yet, and it isn't part of the engine's state, of scenes or of recordings.
+`cabal_voxel` holds destructible worlds, and the `voxel.*` methods let agents build, look at and break them. Voxels are part of the world hash, of undo, of saved games and of recordings. `cabal_render` can draw them, but the engine doesn't hand them over yet. Nothing collides with them, and what an explosion cuts off stays in the air; see [the roadmap](ROADMAP.md).
 
 | | |
 | --- | --- |
@@ -156,20 +166,24 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 - `load_game` replaces the whole world between capturing and restoring. `tx.diff` reads the old state beside the new one.
 - Trying several moves from one moment needs branches.
 
-A copy of an engine state doesn't tell anyone when it goes away. Whoever puts voxels into `capture_state` has to call `release` where states are dropped: on commit, after a batch, and in the rollback ring.
+How captured states hold marks is described under [Undo, save, record](#undo-save-record).
 
-**Hash.** `world_hash` has 128 bits, names its version (`vox1:`) and covers volumes, voxel sizes, materials, voxels, damage, fixed marks and the wear of joints. Every edit brings it up to date. `fresh_hash` computes it from nothing, for tests.
+**Hash.** `world_hash` has 128 bits, names its version (`vox1:`) and covers volumes, voxel sizes, materials, voxels, damage, fixed marks, the wear of joints and calculations of loads under way. Every edit brings it up to date. `fresh_hash` computes it from nothing, for tests.
 
 **Explosions.** The strength falls with the distance and with the material in between. That shield is found along lines from the centre to the corners of the bricks and interpolated inside a brick. It can begin up to a brick too early, so a thin wall in the middle of a brick weakens the blast on its own front a little. What withstands is damaged and breaks more easily next time.
 
 **Loose parts.** Voxels hang together through their faces. Parts are found per brick, joined per chunk, and both are kept until the chunk changes. `loose_parts_near` starts at the chunks of an edit and stops at the ground or at fixed voxels, so its cost follows the edit and the way to the ground. `split_loose` makes a volume of each part and says where it lies in the old one. Bricks that belong to one part alone are shared, not copied. Parts below `min_voxels` are removed and only reported as fragments, with material, place and size, for somebody else to draw. The same happens to what comes after the largest `max_pieces`. Nothing makes bodies of the new volumes yet.
 
-**Fracture.** `shatter` divides the shell around an explosion into cells around points that come from a seed. The material gives their size and stretch: brick breaks into small lumps, timber into long splinters, concrete into large chunks. Neighbouring cells touch without a gap. At most 64 become volumes, the largest first; the others are fragments.
+**Fracture.** `shatter` divides the shell around an explosion into cells around points that come from a seed. The material gives their size and stretch: brick breaks into small lumps, timber into long splinters, concrete into large chunks. Neighbouring cells touch without a gap. Crumbs of one or two voxels that the dust has left of a cell join the lump they touch; otherwise they stay on the wall, or are dust if nothing holds them there. At most 64 become volumes, the largest first; the others are fragments.
 
 **Load.** A brick, or each part of one that hangs together, is a piece. Two pieces that touch have a joint, which carries a force and two moments up to the strength of the weaker material. `load_report` lists the most loaded joints with place, material, kind of load and thousandths of the limit. `load_step`, called once per tick, wears what is above its limit, cracks what is worn through, and splits off what then hangs on nothing. So a collapse takes seconds and starts where the load is highest. A structure at rest costs nothing until it changes.
 
-- The weight first goes to the ground on the shortest ways. Then forces that go round are added until the sum of (load / limit)² over all joints is small, with 12 to 128 steps of conjugate gradients in integers. Slender columns and arms come out within 3 % of the formula, and a beam between two pillars within 11 % of the one for a beam that is held at both ends and yields.
-- Nothing is carried over from the last tick, because two worlds with the same hash have to break the same way. Wear is state: it is hashed, marked and rewound.
+- A calculation is spread over 8 calls, `VOXEL_LOAD_TICKS`. It begins with the volume as it is at the first call and reads nothing later. The eighth call lets the result take effect on what is still there; until then `unfinished` is true. Edits in between count from the next calculation, so nobody can stop a collapse or keep a building up by shooting at it. What an edit without `split_loose` cuts loose can hang in the air for up to 15 calls.
+- State is with what a calculation began, how far it is, and that a volume stands: hashed, marked, rewound and saved. The numbers in between are a cache. Whoever loses them gets them back from the same beginning in one longer call.
+- Each call does a fixed share of the work, so the time per call grows with the structure. The first two calls take longer when nothing is known about the chunks yet, as in a building that was just made or loaded.
+- The weight first goes to the ground on the shortest ways. Then forces that go round are added until the sum of (load / limit)² over all joints is small, with 12 to 128 steps of conjugate gradients. Those are in floats, in a fixed order; what they leave over is then balanced exactly in integers. Slender columns and arms come out within 3 % of the formula, and a beam between two pillars within 11 % of the one for a beam that is held at both ends and yields.
+- Between two materials on top of each other a joint can be weaker when pulled: `bond_percent` of a material, 0 for timber, cast iron and glass in `common_materials`. The lower number of the two counts. With 0 one just stands on the other, so it falls when it loses its foot, instead of hanging from the floor above, and it tips over when the weight on it leaves its base. Sideways it doesn't count, because beams lie in pockets of the wall. The crack that sets a column free follows the grid of bricks, so up to 7 voxels of it may stay under the floor. A volume that falls stays in one piece, also across such joints.
+- Nothing is carried over from the last calculation, because two worlds with the same hash have to break the same way. Wear is state as well.
 - What it can't do: there are no sideways forces such as wind, falling volumes don't hit what stands, and cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
 - The ground, soil and bedrock, carries but isn't part of the structure.
 
@@ -180,8 +194,16 @@ A copy of an engine state doesn't tell anyone when it goes away. Whoever puts vo
 
 A `SoftVolume` places a volume anywhere, at any angle. The looks of the materials belong to the scene, not to `cabal_voxel`.
 
-`apps/cabal_voxel_bench` measures all this in a house and a mill, and draws holes and a collapse as text with `pictures`.
+**Volumes and entities.** A volume belongs to exactly one entity, through the component `voxel_volume`. The entity's position is the low corner of the volume, and its rotation turns the volume about that corner. Moving, turning, removing or despawning it needs a lease on all the room that the volume takes up. Despawning removes the volume. Refused, with the reason: a scale other than 1, also from a parent; setting the component by hand; a volume in a prefab.
+
+**Recipes.** `voxel.create` and `voxel.edit` take a building as data (`recipe.blood`): steps that fill, carve, paint and fix, repetition with an offset, and modules with parameters. A length is a number or a sum such as `"side / 2 - wall"`. The whole recipe is worked out before the first voxel changes, and an error names the step. The description of `voxel.create` contains an example, and [the powder house](../examples/powder_house/README.md) is a larger one. `voxel.create` takes places in the volume, in metres from its low corner; `voxel.edit` can also take them in the world. `voxel.explode` and `voxel.raycast` work in the world and go through every volume in reach. Material between the centre and a voxel shields it, but only inside its own volume.
+
+**Rules** have an action `explode`. Every explosion that breaks something raises the topic `voxels_broke`, with the material that lost most and the number of voxels.
+
+**Files.** A volume that is what its recipe makes, without a worn joint, is saved as the recipe and its hash. Loading builds it again and refuses the file if the hash differs, which means that another version of the engine reads the recipe differently. A calculation of loads under way, or that the volume stands, is in a section of its own and doesn't change that. Every other volume is saved in full: distinct bricks once and the wear of joints, packed with LZ4 and written as base64 (`save.blood`). The data has a version and named sections, so more can join. Over 64 KB of packed voxels `scene.save` leaves them out and says how many bytes that was, unless `voxels` is true; `project.save_game` always writes them.
+
+`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures with `engine` what voxels cost in the running engine.
 
 ## Limits
 
-Every size that a caller controls has a limit, listed under `limits` in `engine.describe`. Those of the voxel package are its `MAX_VOXEL_` constants, and will be listed when methods use them. Going past one returns `limit_exceeded` and doesn't crash. In Blood an integer overflow or a bad index ends the program, so inputs are checked at the door and the fuzzer looks for what slipped through.
+Every size that a caller controls has a limit, listed under `limits` in `engine.describe`. Going past one returns `limit_exceeded` and doesn't crash. In Blood an integer overflow or a bad index ends the program, so inputs are checked at the door and the fuzzer looks for what slipped through.
