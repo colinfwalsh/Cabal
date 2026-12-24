@@ -1,0 +1,309 @@
+namespace cabal_runtime
+
+// Going back in time. While `sim.keep_states` is on, the engine keeps a copy of its whole state every
+// few ticks, and `sim.rewind` goes back to one of them. The copies belong to the session, like leases:
+// they are in no saved game, and replacing the game forgets them.
+//
+// What may be undone doesn't lose stored states either. A transaction and a batch open a `RewindMark`,
+// which holds on to the states dropped since. If the changes are kept, the stored states are the same
+// as if there had been no transaction, which is what lets a recording play a batch call by call.
+
+/// How far back a stored state may lie behind the current tick.
+pub const MAX_REWIND_TICKS: u64 = 900
+/// What the stored states may take together.
+pub const MAX_REWIND_BYTES: u64 = 268_435_456
+pub const REWIND_DEFAULT_EVERY: u64 = 30
+
+pub struct StoredState {
+    /// Rises with every state stored, so that a mark knows which ones came after it.
+    pub serial: u64
+    pub tick: u64
+    pub bytes: u64
+    pub state: EngineState
+}
+
+/// What it takes to put the stored states back as they were.
+pub struct RewindMark {
+    pub first_serial: u64
+    /// States stored before the mark and dropped since.
+    pub dropped: Vec<StoredState>
+}
+
+pub struct RewindStore {
+    /// Ticks between two stored states. 0 is off.
+    pub every: u64 = 0
+    /// By rising tick, one for each tick at most.
+    pub states: Vec<StoredState> = []
+    pub bytes: u64 = 0
+    pub next_serial: u64 = 1
+    /// One for the open transaction and one for the running batch.
+    pub marks: Vec<RewindMark> = []
+    /// Set while the engine tries something that it is going to put back in any case.
+    pub resting: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+struct KeepStatesParams {
+    pub every: u64 = REWIND_DEFAULT_EVERY
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct KeepStatesResult {
+    pub ok: bool = true
+    pub every: u64
+    pub tick: u64
+    pub state_count: u64
+    /// What the state of the current tick takes, for choosing `every`. 0 when nothing is stored.
+    pub state_bytes: u64
+    pub bytes: u64
+    pub max_ticks: u64 = MAX_REWIND_TICKS
+    pub max_bytes: u64 = MAX_REWIND_BYTES
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StoredStateInfo {
+    pub tick: u64
+    pub bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StoredStatesResult {
+    /// 0 when the engine keeps no states.
+    pub every: u64
+    pub tick: u64
+    pub state_count: u64
+    pub bytes: u64
+    /// Taken by states that are kept only because an open transaction may still be rolled back.
+    pub undo_bytes: u64
+    pub max_ticks: u64 = MAX_REWIND_TICKS
+    pub max_bytes: u64 = MAX_REWIND_BYTES
+    pub states: Vec<StoredStateInfo>
+}
+
+@derive(Copy, Eq, std.Json)
+struct RewindParams {
+    pub tick: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RewindResult {
+    pub ok: bool = true
+    pub tick: u64
+    pub from_tick: u64
+    /// Continue `sim.events` from here. Later events are gone, and their numbers will be used again.
+    pub last_event_seq: u64
+    /// Entities that existed until now and don't any more. Their IDs may be given out again.
+    pub discarded_entities: Vec<u64>
+    pub world_hash: str
+    pub physics_hash: str
+}
+
+priv fn drop_state(mut store: RewindStore, at: u64) {
+    let .Ok(gone) = try store.states.remove(at) else {
+        return
+    }
+    store.bytes -= gone.bytes
+    if !store.marks.is_empty() {
+        let last = store.marks.len() - 1
+        if gone.serial < store.marks[last].first_serial {
+            store.marks[last].dropped.push(gone)
+        }
+    }
+}
+
+/// Drops the oldest states until both limits hold.
+priv fn keep_limits(mut store: RewindStore, now: u64) {
+    while !store.states.is_empty() && (store.bytes > MAX_REWIND_BYTES || store.states[0].tick + MAX_REWIND_TICKS < now) {
+        drop_state(mut store, 0)
+    }
+}
+
+/// The state as it is now. Physics catches up first, as at the end of a `sim.step`.
+priv fn state_now(mut engine: Engine) -> StoredState {
+    sync_ecs_to_physics(mut engine)
+    let state = capture_state(engine)
+    StoredState { serial: 0, tick: engine.world.tick, bytes: state_size(state), state }
+}
+
+/// Adds a state in its place by tick. It replaces one of the same tick.
+priv fn put_state(mut store: RewindStore, move one: StoredState) {
+    let now = one.tick
+    let at = store.states.len()
+    while at > 0 && store.states[at - 1].tick >= now {
+        at -= 1
+    }
+    if at < store.states.len() && store.states[at].tick == now {
+        drop_state(mut store, at)
+    }
+    one.serial = store.next_serial
+    store.next_serial += 1
+    store.bytes += one.bytes
+    let _ = try store.states.insert(at, one)
+    keep_limits(mut store, now)
+}
+
+/// Called after every tick. The game went on from here, so stored states of this tick and later ones
+/// belong to a future that is not going to happen.
+fn store_after_tick(mut engine: Engine) {
+    if engine.rewind.every == 0 || engine.rewind.resting {
+        return
+    }
+    let now = engine.world.tick
+    while !engine.rewind.states.is_empty() && engine.rewind.states[engine.rewind.states.len() - 1].tick >= now {
+        drop_state(mut engine.rewind, engine.rewind.states.len() - 1)
+    }
+    keep_limits(mut engine.rewind, now)
+    if now % engine.rewind.every == 0 {
+        let one = state_now(mut engine)
+        put_state(mut engine.rewind, move one)
+    }
+}
+
+/// Another game has taken the place of the one whose states are stored.
+fn store_new_game(mut engine: Engine) {
+    if engine.rewind.every == 0 {
+        return
+    }
+    while !engine.rewind.states.is_empty() {
+        drop_state(mut engine.rewind, engine.rewind.states.len() - 1)
+    }
+    let one = state_now(mut engine)
+    put_state(mut engine.rewind, move one)
+}
+
+fn mark_stored_states(mut store: RewindStore) {
+    store.marks.push(RewindMark { first_serial: store.next_serial, dropped: [] })
+}
+
+/// Ends the newest mark. With `undo` the stored states are again what they were when it began.
+fn end_mark(mut store: RewindStore, undo: bool) {
+    let .Ok(mark) = try store.marks.pop() else {
+        return
+    }
+    let first = mark.first_serial
+    if undo {
+        store.states.retain { s => s.serial < first }
+        store.states.append_move(mark.dropped)
+        store.states.sort_by { a, b => a.tick.cmp(b.tick) }
+        store.bytes = 0
+        for i in 0..store.states.len() {
+            store.bytes += store.states[i].bytes
+        }
+    } else if !store.marks.is_empty() {
+        // The transaction around a batch still needs what is older than itself.
+        let outer = store.marks.len() - 1
+        let limit = store.marks[outer].first_serial
+        mark.dropped.retain { s => s.serial < limit }
+        store.marks[outer].dropped.append_move(mark.dropped)
+    }
+}
+
+priv fn refuse_in_transaction(engine: Engine, method: str) fails { jsonrpc.RpcError } {
+    if engine.active_tx is .Some(_) {
+        fail jsonrpc.RpcError.new(-32005i32, "transaction_already_active: ${method} can't be undone by a transaction; call tx.commit or tx.rollback first")
+    }
+}
+
+priv fn keep_states(mut engine: Engine, every: u64) -> KeepStatesResult fails { jsonrpc.RpcError } {
+    refuse_in_transaction(engine, "sim.keep_states")?
+    let state_bytes: u64 = 0
+    if every == 0 {
+        engine.rewind = RewindStore {}
+    } else {
+        let one = state_now(mut engine)
+        state_bytes = one.bytes
+        if state_bytes > MAX_REWIND_BYTES {
+            fail jsonrpc.RpcError.new(-32008i32, "limit_exceeded: one state of this game takes ${state_bytes} bytes, and stored states may take ${MAX_REWIND_BYTES} together")
+        }
+        engine.rewind.every = every
+        put_state(mut engine.rewind, move one)
+    }
+    KeepStatesResult {
+        every
+        tick: engine.world.tick
+        state_count: engine.rewind.states.len()
+        state_bytes
+        bytes: engine.rewind.bytes
+    }
+}
+
+priv fn stored_states(engine: Engine) -> StoredStatesResult {
+    let states: Vec<StoredStateInfo> = Vec.with_capacity(engine.rewind.states.len())
+    for i in 0..engine.rewind.states.len() {
+        states.push(StoredStateInfo { tick: engine.rewind.states[i].tick, bytes: engine.rewind.states[i].bytes })
+    }
+    let undo_bytes: u64 = 0
+    for m in 0..engine.rewind.marks.len() {
+        for i in 0..engine.rewind.marks[m].dropped.len() {
+            undo_bytes += engine.rewind.marks[m].dropped[i].bytes
+        }
+    }
+    StoredStatesResult {
+        every: engine.rewind.every
+        tick: engine.world.tick
+        state_count: states.len()
+        bytes: engine.rewind.bytes
+        undo_bytes
+        states
+    }
+}
+
+/// Where the state of `tick` is stored, or an error that says what to ask for instead.
+priv fn find_state(engine: Engine, tick: u64) -> u64 fails { jsonrpc.RpcError } {
+    let count = engine.rewind.states.len()
+    if engine.rewind.every == 0 {
+        fail jsonrpc.RpcError.new(-32015i32, "state_not_stored: tick ${tick} can't be reached, because the engine keeps no states. Call sim.keep_states first; from then on it stores one every ${REWIND_DEFAULT_EVERY} ticks, or as often as `every` says")
+    }
+    if count == 0 {
+        let bytes = state_size(capture_state(engine))
+        fail jsonrpc.RpcError.new(-32015i32, "state_not_stored: tick ${tick} can't be reached, because nothing is stored: one state of this game takes ${bytes} bytes, and stored states may take ${MAX_REWIND_BYTES} together")
+    }
+    let next: u64 = 0
+    while next < count && engine.rewind.states[next].tick < tick {
+        next += 1
+    }
+    if next < count && engine.rewind.states[next].tick == tick {
+        return next
+    }
+    let near = if next == 0 {
+        "the oldest is ${engine.rewind.states[0].tick}"
+    } else if next == count {
+        "the newest is ${engine.rewind.states[count - 1].tick}"
+    } else {
+        "the nearest are ${engine.rewind.states[next - 1].tick} and ${engine.rewind.states[next].tick}"
+    }
+    fail jsonrpc.RpcError.new(-32015i32, "state_not_stored: no state of tick ${tick} is stored; ${near}. sim.list_states names all of them")
+}
+
+priv fn rewind(mut engine: Engine, tick: u64, agent: Option<str>) -> RewindResult fails { jsonrpc.RpcError } {
+    refuse_in_transaction(engine, "sim.rewind")?
+    let at = find_state(engine, tick)?
+    authorize_agent_write(mut engine, agent, cabal_loom.ScopeRegion.Global, .None, .None)?
+    let from_tick = engine.world.tick
+    let state = engine.rewind.states[at].state.clone()
+    let discarded_entities = restore_state(mut engine, move state)
+    RewindResult {
+        tick: engine.world.tick
+        from_tick
+        last_event_seq: engine.game.next_seq - 1
+        discarded_entities
+        world_hash: cabal_core.snapshot_hash(engine.world)
+        physics_hash: cabal_physics.state_hash(engine.physics)
+    }
+}
+
+fn dispatch_rewind(mut engine: Engine, method: str, given: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let params: Option<str> = .Some(given.encode())
+    match method {
+        "sim.keep_states" => {
+            let p = decode_req_params<KeepStatesParams>(params)?
+            std.json.encode(keep_states(mut engine, p.every)?)
+        },
+        "sim.list_states" => std.json.encode(stored_states(engine)),
+        "sim.rewind" => {
+            let p = decode_req_params<RewindParams>(params)?
+            std.json.encode(rewind(mut engine, p.tick, given_str(given, "agent"))?)
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}

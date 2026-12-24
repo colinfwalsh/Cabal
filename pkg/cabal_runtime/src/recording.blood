@@ -4,7 +4,8 @@ namespace cabal_runtime
 // the same game again, so a bug report, a playtest or a regression test is one JSON document.
 
 pub const RECORDING_FORMAT: str = "cabal.recording"
-pub const RECORDING_VERSION: u32 = 1
+/// Version 2 added the hashes of the physics state. The version of a world hash is part of the hash.
+pub const RECORDING_VERSION: u32 = 2
 pub const RECORDING_MAX_COMMANDS: u64 = 100_000
 
 @derive(Eq, std.Json)
@@ -12,8 +13,11 @@ pub struct RecordedCall {
     pub tick: u64
     pub method: str
     pub params: std.json.Value
-    /// The world hash after a call that ran ticks. Playback compares it.
+    /// The world hash after a `sim.step`, `sim.expect` or `sim.rewind`. Playback compares it.
     pub world_hash: str = ""
+    /// The hash of the physics state after such a call, if it ran a tick or went back. Between ticks physics waits
+    /// for the next question to catch up with the world, and questions aren't recorded.
+    pub physics_hash: str = ""
 }
 
 @derive(Eq, std.Json)
@@ -74,12 +78,14 @@ priv fn left_no_trace(method: str, given: std.json.Value) -> bool {
 }
 
 /// Adds a call that succeeded. Whether its agent was allowed to make it is settled, so playback
-/// doesn't ask again and the agent is left out.
-fn record_call(mut engine: Engine, method: str, given: std.json.Value) {
+/// doesn't ask again and the agent is left out. `tick_before` is the tick on which it began.
+fn record_call(mut engine: Engine, method: str, given: std.json.Value, tick_before: u64) {
     if engine.recording is .None || !is_recorded(method) || left_no_trace(method, given) {
         return
     }
-    let hash = if method == "sim.step" || method == "sim.expect" { cabal_core.snapshot_hash(engine.world) } else { "" }
+    let ran = method == "sim.step" || method == "sim.expect" || method == "sim.rewind"
+    let world_hash = if ran { cabal_core.snapshot_hash(engine.world) } else { "" }
+    let physics_hash = if ran && (engine.world.tick != tick_before || method == "sim.rewind") { cabal_physics.state_hash(engine.physics) } else { "" }
     let tick = engine.world.tick
     // `is .Some(rec)` would bind a copy, so take the recording out and put it back.
     let .Some(rec) = std.mem.replace(mut engine.recording, .None) else {
@@ -96,12 +102,13 @@ fn record_call(mut engine: Engine, method: str, given: std.json.Value) {
                 }
             }
         }
-        rec.calls.push(RecordedCall { tick, method: method.clone(), params: params.finish(), world_hash: hash })
+        rec.calls.push(RecordedCall { tick, method: method.clone(), params: params.finish(), world_hash, physics_hash })
     }
     engine.recording = .Some(rec)
 }
 
-/// Starts from a freshly loaded copy of the game, because that is what playback starts from too.
+/// Starts from a freshly loaded copy of the game, because that is what playback starts from too. The
+/// states stored for `sim.rewind` start anew with it, and playback keeps them alike.
 fn start_recording(mut engine: Engine) fails { jsonrpc.RpcError } {
     if engine.recording is .Some(_) {
         fail jsonrpc.RpcError.new(-32009i32, "already_recording: call sim.stop_recording first")
@@ -109,6 +116,7 @@ fn start_recording(mut engine: Engine) fails { jsonrpc.RpcError } {
     if engine.active_tx is .Some(_) {
         fail jsonrpc.RpcError.new(-32005i32, "transaction_already_active: finish it before recording")
     }
+    let every: Option<std.json.Value> = try std.json.Value.parse("${engine.rewind.every}")
     let start = save_game(engine, "recording")
     load_game(mut engine, start.clone())?
     engine.recording = .Some(Recording {
@@ -117,6 +125,11 @@ fn start_recording(mut engine: Engine) fails { jsonrpc.RpcError } {
         engine_version: version()
         start
     })
+    if engine.rewind.every > 0 && every is .Some(every) {
+        let params = std.json.object()
+        params.push("every", every)
+        record_call(mut engine, "sim.keep_states", params.finish(), engine.world.tick)
+    }
 }
 
 fn stop_recording(mut engine: Engine) -> Recording fails { jsonrpc.RpcError } {
@@ -146,23 +159,51 @@ priv fn play(mut engine: Engine, move rec: Recording) -> ReplayResult fails { js
             break
         }
         result.calls_run += 1
-        if !rec.calls[i].world_hash.is_empty() {
-            let now = cabal_core.snapshot_hash(engine.world)
-            if now != rec.calls[i].world_hash {
-                result.ok = false
-                result.diverged_at_call = .Some(i)
-                result.detail = "the world is different after ${method} on tick ${engine.world.tick}"
-                break
-            }
+        if difference(engine, rec.calls[i].world_hash, rec.calls[i].physics_hash) is .Some(what) {
+            result.ok = false
+            result.diverged_at_call = .Some(i)
+            result.detail = "${what} after ${method} on tick ${engine.world.tick}"
+            break
         }
     }
     result.end_tick = engine.world.tick
     result.actual_hash = cabal_core.snapshot_hash(engine.world)
-    if result.ok && !rec.end_hash.is_empty() && result.actual_hash != rec.end_hash {
-        result.ok = false
-        result.detail = "the world is different at the end"
+    if result.ok {
+        if difference(engine, rec.end_hash, "") is .Some(what) {
+            result.ok = false
+            result.detail = "${what} at the end"
+        }
     }
     result
+}
+
+/// What is not as recorded, if anything. An empty hash was not recorded and isn't compared.
+priv fn difference(engine: Engine, world_hash: str, physics_hash: str) -> Option<str> {
+    if !world_hash.is_empty() && cabal_core.snapshot_hash(engine.world) != world_hash {
+        return .Some("the world is different")
+    }
+    if !physics_hash.is_empty() && cabal_physics.state_hash(engine.physics) != physics_hash {
+        return .Some("the world is the same but the physics state is different")
+    }
+    .None
+}
+
+/// Hashes of another version never match, however well the game does, so such a recording can't be
+/// checked here.
+priv fn check_hash_version(rec: Recording) fails { jsonrpc.RpcError } {
+    let hashes: Vec<str> = [rec.end_hash.clone()]
+    for i in 0..rec.calls.len() {
+        hashes.push(rec.calls[i].world_hash.clone())
+    }
+    for i in 0..hashes.len() {
+        let found = cabal_core.world_hash_version(hashes[i])
+        if !hashes[i].is_empty() && found != cabal_core.WORLD_HASH_VERSION {
+            let maker = if rec.engine_version.is_empty() { "an unnamed engine version" } else { "engine version ${rec.engine_version}" }
+            fail invalid_scene(
+                "the recording holds world hashes of version ${found}, and this engine (${version()}) compares version ${cabal_core.WORLD_HASH_VERSION}. It was made by ${maker} in recording format ${rec.version}: play it with that engine, or record the session again with this one",
+            )
+        }
+    }
 }
 
 /// Plays a recording. The running game comes back afterwards unless `keep` is set.
@@ -179,15 +220,28 @@ fn replay(mut engine: Engine, document: std.json.Value, keep: bool) -> ReplayRes
     if rec.format != RECORDING_FORMAT || rec.version == 0 || rec.version > RECORDING_VERSION {
         fail invalid_scene("expected ${RECORDING_FORMAT} version 1 to ${RECORDING_VERSION}, found ${rec.format} version ${rec.version}")
     }
-    // Leases guard the shared game. Playback happens apart from it, so it runs without them.
+    check_hash_version(rec)?
+    // Leases guard the shared game. Playback happens apart from it, so it runs without them. No
+    // recorded call needs assets or networking, and without them stored states take no more room than
+    // when recorded, so that none is missing.
     let before = capture_state(engine)
+    let assets = std.mem.replace(mut engine.assets, cabal_assets.AssetRegistry.new())
+    let rollback = std.mem.replace(mut engine.rollback, .None)
+    let net_channel = std.mem.replace(mut engine.net_channel, .None)
+    let stored = std.mem.replace(mut engine.rewind, RewindStore {})
     let loom = std.mem.replace(mut engine.loom, cabal_loom.LoomMesh.new())
     let tx = std.mem.replace(mut engine.active_tx, .None)
     let outcome = try play(mut engine, move rec)
     engine.loom = loom
     engine.active_tx = tx
+    engine.assets = assets
+    engine.rollback = rollback
+    engine.net_channel = net_channel
+    engine.rewind = stored
     if !keep || outcome.is_err() {
         let _ = restore_state(mut engine, move before)
+    } else {
+        store_new_game(mut engine)
     }
     match move outcome {
         .Ok(result) => result,

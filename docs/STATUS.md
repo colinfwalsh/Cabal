@@ -6,8 +6,8 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 135 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
-| Verification | play tests with conditions per tick, recordings, undo of the whole engine, bit-identical results on three platforms | |
+| Agent interface | 138 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
@@ -27,10 +27,10 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 590 unit and property tests | every package |
+| 613 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
-| `fuzz_engine.py` | random and hostile calls; undo, saving and replay restore every hash |
+| `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
 
@@ -42,7 +42,9 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | --- | --- |
 | Physics tick, 1,000 boxes in stacks | 1.4 ms asleep, 5.2 ms at rest but awake, 6.0 ms at worst while landing |
 | Physics tick, 2,000 boxes in one heap | 19 ms falling, 22 ms after 5 s |
-| `sim.step` of one tick, 5,000 entities without physics | 3.1 ms |
+| `sim.step` of one tick, 5,000 entities without physics | 0.5 ms |
+| `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | 1.8 ms |
+| Storing one state of that game | 0.7 ms and 7.7 MB, so 15 seconds at every 30 ticks take 239 MB |
 | Screenshot 320 × 240, 100 objects, shadows | about 11 ms * |
 | Screenshot 1280 × 720, same scene | about 96 ms * |
 | Calls over HTTP, 8 agents | about 13,000 per second |
