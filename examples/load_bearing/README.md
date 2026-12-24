@@ -42,7 +42,7 @@ If the mill falls with the steel in it, or before it is in, the end says that in
 - **How it falls depends on the tick** in which the charge goes off, and on the column. The same tick and column always give the same collapse.
 - **The steel** is what `reinforce.py` of [the mill](../mill/README.md#how-the-reinforcement-works) found, tried against a charge at each of the sixteen columns. 48 random attacks with 1 to 16 charges all left the mill standing. It can't be seen from outside.
 - **163 crates,** five racks and nine lamps on chains stand in the hall. Up to about 600 crates can fall in a heap beside them before a tick with one thread takes more than 4 ms, and 1,000 take 4.1 ms (median) to 4.6 ms (slowest). Release build, 14-core Apple silicon Mac, best of 5 runs, with a load of 8 from other programs.
-- **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 1.4 ms, but 29 % of its ticks take more than 4 ms and the slowest 13.4 ms (same computer, best of 5 runs, with a load of 12). `scripts/check_demo.py` prints the numbers for your computer.
+- **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 1.0 ms, but 18 % of its ticks take more than 4 ms and the slowest 14.1 ms (same computer, best of 5 runs, with a load of 25). `scripts/check_demo.py` prints the numbers for your computer.
 - Dust is made of round blobs, lamps have no glow, and people have no hands: it is the demo in grey.
 
 | File | What it is |
@@ -68,6 +68,6 @@ The entity `Story` holds the state as data: which part of the game it is, the go
 
 ## The tests
 
-Each shot has one to three tests that play the recorded inputs and check what is there at the end. Together they are the whole course of about 8,500 ticks, and `scripts/check_determinism.py` compares their hashes on three platforms. Between them stand four tests that look at one tick only and say that nothing on the screen is covered or cut off at 16:9 and 9:16.
+Each shot has one to three tests that play the recorded inputs and check what is there at the end. Together they are the whole course of about 7,000 ticks, and `scripts/check_determinism.py` compares their hashes on three platforms. Between them stand four tests that look at one tick only and say that nothing on the screen is covered or cut off at 16:9 and 9:16.
 
 After a change that alters a collapse, run `play.py --write`: the person in it looks where things are and walks there, so it usually finds its way through again. Look at the pictures afterwards.

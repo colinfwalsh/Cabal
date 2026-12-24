@@ -70,7 +70,7 @@ struct LoadPiece {
 struct Joint {
     a: u32
     b: u32
-    /// Entry in `Structure.places` of the chunk that owns it.
+    /// Entry in `Structure.places` of the chunk that owns it. `NONE` where something else holds the volume.
     chunk: u32
     wear: u8
     used: bool = false
@@ -128,6 +128,8 @@ struct Structure {
     /// What lies on them.
     burdens: Vec<Burden> = []
     joints: Vec<Joint> = []
+    /// How many of the joints are places where something else holds it. They come last.
+    props: u64 = 0
     /// Joints of node i are `near[begin[i]..begin[i + 1]]`.
     begin: Vec<u32> = []
     near: Vec<u32> = []
@@ -146,6 +148,9 @@ struct Structure {
     /// Results: use of the limit in thousandths, and the kind of load.
     use_: Vec<u32> = []
     kind: Vec<u8> = []
+    /// The same for what holds the volume: how near each of `props` is to tipping over the edge of its area. It can
+    /// only push, and only there. This is no result, but a balance that needs more of it is none.
+    tips: Vec<u32> = []
     too_large: bool = false
     priv spare: Vec<Spare> = []
     priv balance: Balance = Balance {}
@@ -303,7 +308,6 @@ fn VoxelWorld.structure(mut w: VoxelWorld, volume: u64, t: LoadTable) -> Structu
         }
         if chunk >= STORED {
             w.renew_frame(chunk, false, t)
-            w.renew_outer(chunk, next, t)
         }
         let k = g.chunks.len()
         at[place] = AT_LIST + k.to_u32()
@@ -340,6 +344,8 @@ fn VoxelWorld.structure(mut w: VoxelWorld, volume: u64, t: LoadTable) -> Structu
         let wear = w.store.wear_of(chunk)
         let origin = V3 { x: (place % nx).to_i64() * 32 * FINE, y: ((place / nx) % ny).to_i64() * 32 * FINE, z: (place / (nx * ny)).to_i64() * 32 * FINE }
         if frame_of[k] == NONE {
+            // Equal chunks are stored once, but each has its own neighbours.
+            w.renew_outer(chunk, w.next_chunks(volume, place, nx, ny, nz), t)
             let f = w.store.chunks[chunk - STORED].frame
             g.add_joints(k, f.inner, [k; 3], wear, origin)
             g.add_joints(k, f.outer, list_entries(at, next), wear, origin)
@@ -794,7 +800,6 @@ priv fn Structure.end_spread(mut g: Structure) {
         g.spare[k].push = c.one
         g.spare[k].m = c.two
     }
-    g.balance = Balance {}
 }
 
 /// Moments that go round add up to nothing, whatever the rounding did.
@@ -897,14 +902,21 @@ priv fn Structure.spare_joints(g: Structure) -> Vec<Spare> {
     out
 }
 
+/// Thousandths of a limit.
+@inline
+priv fn use_of(stress: i64, limit: i64) -> u32 {
+    let pressed = std.num.max(0i64, std.num.min(stress, 1i64 << 50))
+    std.num.min(pressed * 1000 / std.num.max(1i64, limit), MOST_USE).to_u32()
+}
+
 /// Remembers the use of a joint if it is the highest so far.
 priv fn Structure.note(mut g: Structure, k: u64, stress: i64, limit: i64, kind: LoadKind) {
-    if stress <= 0 {
+    // What holds the volume belongs to something else.
+    if stress <= 0 || g.joints[k].chunk == NONE {
         return
     }
     // Wear takes off up to half the strength.
-    let left = std.num.max(1, limit * (512 - g.joints[k].wear.to_i64()) / 512)
-    let use_ = std.num.min(std.num.min(stress, 1 << 50) * 1000 / left, MOST_USE).to_u32()
+    let use_ = use_of(stress, limit * (512 - g.joints[k].wear.to_i64()) / 512)
     if use_ > g.use_[k] {
         g.use_[k] = use_
         g.kind[k] = match kind { .Tension => 0, .Compression => 1, .Shear => 2, .Bending => 3 }
@@ -1021,6 +1033,10 @@ priv fn Structure.press_levels(mut g: Structure) {
             let held = std.num.max(0, std.num.min(pull_x, pull_z)) * (100 - j.c.loose.to_i64()) / 100
             let pulled = std.num.max(pull_x, pull_z) + held - b.mean
             let holds = j.c.tension + 2 * std.num.max(b.mean, 0) * j.c.loose.to_i64() / 100
+            if j.chunk == NONE {
+                let prop = k + g.props - g.joints.len()
+                g.tips[prop] = std.num.max(g.tips[prop], use_of(pulled, holds))
+            }
             g.note(k, pulled, holds, if pulled > 2 * b.mean.abs() { LoadKind.Bending } else { LoadKind.Tension })
         }
     }
@@ -1108,13 +1124,81 @@ fn Structure.work(mut g: Structure, part: u64) {
     } else if part < 2 + BALANCE_PARTS {
         g.balance.descend(part - 2, BALANCE_PARTS)
     } else {
-        g.end_spread()
-        g.carry_moments()
-        g.use_ = std.Vec.filled(g.joints.len(), 0u32)
-        g.kind = std.Vec.filled(g.joints.len(), 0u8)
-        g.press_levels()
-        g.press_stacks()
+        g.press_all()
+        g.even_out()
+        g.balance = Balance {}
     }
+}
+
+/// Adds what goes round to the loads, and compares every joint with its limits.
+priv fn Structure.press_all(mut g: Structure) {
+    g.end_spread()
+    g.carry_moments()
+    g.use_ = std.Vec.filled(g.joints.len(), 0u32)
+    g.kind = std.Vec.filled(g.joints.len(), 0u8)
+    g.tips = std.Vec.filled(g.props, 0u32)
+    g.press_levels()
+    g.press_stacks()
+}
+
+/// Rounds of `even_out`, and the steps of the search in each.
+priv const MOST_ROUNDS: u64 = 8
+priv const ROUND_STEPS: u64 = 12
+/// All rounds together stay below this many steps times joints. The sums of a round take about as long as 4 steps.
+/// Structures of up to 512 joints get all rounds, those of more than 4096 none.
+priv const ROUND_WORK: u64 = 1 << 16
+
+/// Looks for a balance in which no joint has to carry too much.
+///
+/// The search makes the sum of all loads small. That can put more on one joint than it carries, although the others
+/// could spare it that. So joints above their limit count as weaker, and the search goes on from where it is. If it
+/// gets every joint below its limit, the structure can stand, because one such balance is enough for that. If not,
+/// the first result counts.
+priv fn Structure.even_out(mut g: Structure) {
+    let count = g.ways.len() + g.spare.len()
+    if count == 0 || g.holds_up() {
+        return
+    }
+    let first = g.use_.clone()
+    let kinds = g.kind.clone()
+    for _round in 0u64..std.num.min(MOST_ROUNDS, ROUND_WORK / ((ROUND_STEPS + 4) * count)) {
+        let weaker: Vec<f32> = std.Vec.with_capacity(count)
+        for way in g.ways {
+            let prop = way.joint.to_u64() + g.props
+            weaker.push(weaker_by(if prop < g.joints.len() { g.use_[way.joint] } else { g.tips[prop - g.joints.len()] }))
+        }
+        for s in g.spare { weaker.push(weaker_by(g.use_[s.joint])) }
+        g.balance.search_on(weaker, ROUND_STEPS)
+        g.press_all()
+        if g.holds_up() && g.lies_flat() {
+            return
+        }
+    }
+    g.use_ = move first
+    g.kind = move kinds
+}
+
+/// Is every joint within its limit?
+priv fn Structure.holds_up(g: Structure) -> bool {
+    for load in g.use_ {
+        if load > 1000 { return false }
+    }
+    true
+}
+
+/// Would nothing tip that holds the volume?
+priv fn Structure.lies_flat(g: Structure) -> bool {
+    for load in g.tips {
+        if load > 1000 { return false }
+    }
+    true
+}
+
+/// How much weaker a joint counts in the next round. It aims a little below the limit, because the search comes
+/// near to it from above.
+priv fn weaker_by(load: u32) -> f32 {
+    let over = std.num.max(1.0, std.num.min(load.to_f64() / 950.0, 4.0))
+    (over * over).to_f32()
 }
 
 fn Structure.solve(mut g: Structure) {
@@ -1172,14 +1256,15 @@ pub fn load_report(mut w: VoxelWorld, volume: u32, most: u64) -> LoadReport fail
     load_report_under(mut w, volume, weights_on(w, volume)?, most)?
 }
 
-/// The same as if other weights lay on the volume than those of `set_weights`.
+/// The same as if other weights lay on the volume than those of `set_weights`. It is held where `set_holds` said.
 pub fn load_report_under(mut w: VoxelWorld, volume: u32, weights: Vec<VoxelWeight>, most: u64) -> LoadReport fails { VoxelError } {
     if most > MAX_VOXEL_LISTED_JOINTS {
         fail VoxelError.BadLoad { detail: "the report should name $most joints; ask for up to ${MAX_VOXEL_LISTED_JOINTS}" }
     }
     let node = volume_node(w, volume)?
     check_weights(w.store.volumes[node].spec, weights)?
-    if !w.is_held(node) {
+    let holds = holds_of(w, volume)?
+    if holds.is_empty() && !w.is_held(node) {
         return LoadReport {}
     }
     let t = w.load_table(w.now.table.to_u64(), w.store.volumes[node].spec.voxel_mm)
@@ -1187,9 +1272,10 @@ pub fn load_report_under(mut w: VoxelWorld, volume: u32, weights: Vec<VoxelWeigh
     if g.too_large {
         return LoadReport { too_large: true }
     }
+    w.prop_up(node, holds, t, mut g)
     w.bear(node, weights, mut g)
     g.solve()
-    let report = LoadReport { joint_count: g.joints.len(), pieces: g.nodes.len() - 1 }
+    let report = LoadReport { joint_count: g.joints.len() - g.props, pieces: g.nodes.len() - 1 }
     let weight: i64 = 0
     for n in g.nodes {
         if n.way == std.u64.MAX {
