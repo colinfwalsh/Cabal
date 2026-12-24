@@ -164,7 +164,7 @@ def one(run, number, pretend):
         if not pretend:
             environment["CABAL_GPU"] = "1"
     else:
-        command = [CLI, *run["play"], "--bench", os.path.relpath(bench, ROOT)]
+        command = [CLI, *run["play"], "--volume", "0", "--bench", os.path.relpath(bench, ROOT)]
         if pretend:
             command = [part for part in command if part not in ("--hidden", "--behind")] + ["--no-gpu"]
         if os.path.exists(bench):

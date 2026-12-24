@@ -313,7 +313,7 @@ class APersonAndAgents(unittest.TestCase):
         self.token = "a-token-for-the-smoke-test"
         self.game = subprocess.Popen(
             [BINARY, "play", "mill.game.json", "--no-gpu", "--http", str(self.port), "--record", "played.json",
-             "--press", "left@30", "--project", self.folder.name],
+             "--press", "left@30", "--volume", "0", "--project", self.folder.name],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment(CABAL_TOKEN=self.token))
         while "JSON-RPC" not in (line := self.game.stdout.readline()):
             self.assertNotEqual(line, "", self.game.poll())
@@ -354,7 +354,7 @@ class APersonAndAgents(unittest.TestCase):
 
         self.assertTrue(ann.call("sim.pause", paused=True)["paused"])
         still = ann.call("sim.player")["tick"]
-        time.sleep(0.2)
+        time.sleep(0.5)
         self.assertEqual(ann.call("sim.player")["tick"], still)
         ann.call("sim.step", ticks=5)
         self.assertEqual(ann.call("sim.player")["tick"], still + 5)
@@ -364,7 +364,14 @@ class APersonAndAgents(unittest.TestCase):
 
         self.game.send_signal(signal.SIGTERM)
         out, err = self.game.communicate(timeout=20)
-        self.assertEqual((self.game.returncode, err), (0, ""), out)
+        self.assertEqual(self.game.returncode, 0, out + err)
+        report = json.loads(out.splitlines()[-1])
+        sound = report["sound"]
+        # Every tick went to the sound, also those that the agent stepped, and the paused game was silent.
+        self.assertEqual(sound["ticks"] + sound["lost"], report["end_tick"], sound)
+        self.assertEqual(report["end_tick"], report["ticks"] + 5)
+        self.assertGreater(sound["rested_seconds"], 0.2)
+        self.assertEqual(sound["peak_played"], 0)
         done = cabal("replay", "played.json", "--project", self.folder.name)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
@@ -420,11 +427,14 @@ int main(int n, char **a) {
 
 class PlayingWithoutAWindow(unittest.TestCase):
     @unittest.skipIf(sys.platform == "darwin", "a Mac may have what a window needs")
-    def test_a_computer_without_metal_says_what_works_there(self):
-        done = cabal("play", "orb_run.game.json", "--project", EXAMPLE)
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("--no-gpu", done.stderr)
-        self.assertNotIn("panic", done.stderr)
+    def test_a_computer_without_metal_plays_all_the_same_and_says_so(self):
+        done = cabal("play", "orb_run.game.json", "--ticks", "10", "--volume", "0", "--project", EXAMPLE)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr.count("cabal: no window: "), 1, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["ticks"], 10)
+        measured = cabal("play", "orb_run.game.json", "--bench", "b.json", "--volume", "0", "--project", EXAMPLE)
+        self.assertEqual(measured.returncode, 1)
+        self.assertIn("--no-gpu", measured.stderr)
 
 
 if __name__ == "__main__":
