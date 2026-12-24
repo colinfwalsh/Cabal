@@ -55,6 +55,9 @@ The first version meant for others. If you used an earlier state of the reposito
 - Navigation takes the rotation and offset of colliders into account.
 - **Screenshots show light as it falls.** Shading uses metal and roughness, walls hold back the light of the sky, surfaces and glowing things light each other, and mirrors show what stands around them. Closed rooms without a lamp are black now. All pixel hashes changed. A picture of 1280 × 720 usually takes 1 to 1.7 times as long as before, and up to 2.7 times when it is full of metal or small pieces; one of 320 × 240 takes about 3 times as long. The numbers are in [the status](docs/STATUS.md#pictures-in-detail).
 
+- **`render.plan`** answers with the entities in view, the passes of a frame on a GPU and the bytes they need. `pass_name` and `draw_calls` are gone, and `visible_entities` is in the order of the ids.
+- **The experimental GPU renderer** (`cabal screenshot --gpu-experimental`) runs on a new driver for Metal 4 and needs macOS 26. It keeps meshes, materials and instances on the GPU and sends only what changed, and its highlights are as bright as those of the software renderer.
+
 ### Fixed
 
 - Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
@@ -70,4 +73,5 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Removed
 
+- `render.submit_sim` and `render.submit_multipass_sim`, which sent a made-up frame to a simulated GPU. `render.plan` tells what a real frame does.
 - Claims in the documentation that the code didn't back: feature parity with Unity and Unreal, formal proofs of the lease protocol, packaging for five platforms.
