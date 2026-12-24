@@ -216,6 +216,60 @@ class AgentsOverHttp(unittest.TestCase):
         shot = agent.tool("screenshot", width=160, height=90)
         self.assertIn("image", [part["type"] for part in shot["content"]])
 
+    def test_an_agent_builds_and_breaks_a_house(self):
+        """Voxels from the first call to the replay of a file, with what `engine.describe` says and nothing else."""
+        client = self.agent()
+
+        def engine(method, /, **params):
+            answer = client.tool("call_engine", method=method, params=params)
+            self.assertFalse(answer["isError"], (method, answer))
+            return json.loads(answer["content"][0]["text"])
+
+        def world():
+            return engine("engine.status")["world_hash"]
+
+        text = engine("engine.describe", method="voxel.create")["methods"][0]["description"]
+        recipe, _ = json.JSONDecoder().raw_decode(text[text.index('{"params"'):])
+        engine("voxel.set_material", name="brick", density_kg_m3=1900, hardness=150)
+        engine("sim.keep_states", every=10)
+        engine("sim.start_recording")
+        hut = engine("voxel.create", name="Hut", size={"x": 6.4, "y": 3.2, "z": 6.4}, recipe=recipe)
+        look = {"entity_id": hut["entity_u64"], "axis": "z", "at": 0.1}
+        front = engine("voxel.slice", **look)["rows"]
+        self.assertTrue(any("a..............a" in row for row in front), front)  # a window of 1.4 m
+        built = world()
+
+        blast = {"at": {"x": 3, "y": 1.5, "z": 0}, "radius": 1.5, "power": 1500}
+        planned = engine("voxel.explode", dry_run=True, **blast)
+        self.assertEqual(world(), built)
+        engine("tx.begin")
+        done = engine("voxel.explode", **blast)
+        self.assertGreater(done["broken"], 100)
+        self.assertEqual({**planned, "dry_run": False}, done)
+        engine("tx.rollback")
+        self.assertEqual((world(), engine("voxel.slice", **look)["rows"]), (built, front))
+
+        engine("sim.step", ticks=10)
+        engine("voxel.explode", **blast)
+        broken = engine("sim.step", ticks=10)["world_hash"]
+        hole = engine("voxel.slice", **look)["rows"]
+        self.assertNotEqual(hole, front)
+        engine("sim.rewind", tick=10)
+        self.assertEqual(engine("voxel.slice", **look)["rows"], front)
+        engine("voxel.explode", **blast)
+        self.assertEqual(engine("sim.step", ticks=10)["world_hash"], broken)
+
+        engine("project.save_recording", path="blast.json")
+        engine("project.save_game", path="ruin.json")
+        engine("scene.clear")
+        self.assertNotEqual(world(), broken)
+        engine("project.load_game", path="ruin.json")
+        self.assertEqual((world(), engine("voxel.slice", **look)["rows"]), (broken, hole))
+        self.assertTrue(engine("project.replay", path="blast.json")["ok"])
+        self.assertEqual(world(), broken)
+        replayed = cabal("replay", "--project", self.folder.name, "blast.json")
+        self.assertEqual(replayed.returncode, 0, replayed.stdout + replayed.stderr)
+
     def test_health_answers_while_a_long_call_runs(self):
         self.agent().tool("spawn_entities", entities=[FLOOR, BALL])
         long_call = threading.Thread(target=lambda: self.agent().call("sim.step", ticks=36000))
