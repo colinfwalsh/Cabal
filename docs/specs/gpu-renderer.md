@@ -32,6 +32,8 @@
 
 `GpuScene` (`gpu_scene.blood`) keeps meshes, materials and instances on the GPU. `show` compares a scene with what is there and sends the difference: an unchanged scene sends 0 bytes, a thing that moves sends its row of 128 bytes. Things that turn up twice, such as equal meshes and materials, are there once. Positions are split into two numbers of 32 bits, so that something 4,700 km from the middle of the world is still drawn in its place.
 
+[The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. It has never run on a GPU. `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor.
+
 Which things a view sees is decided on the GPU, for the camera and for each shadow map: one pass finds the visible instances in groups of 64, one counts them, one lists them, and the draws take their counts from that list.
 
 | Limit | |

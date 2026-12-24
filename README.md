@@ -120,6 +120,7 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
 | `pkg/cabal_voxel` | destructible voxel worlds |
 | `pkg/cabal_sound` | a mixer for recordings and for hits computed from physics |
+| `pkg/cabal_ui` | the interface of games: fonts, layout, and drawing it in software |
 | `pkg/cabal_speakers` | plays what the mixer makes on the sound card of a Mac |
 | `pkg/cabal_runtime` | the engine: game rules, transactions, recordings and the JSON-RPC methods |
 | `pkg/cabal_host`, `pkg/cabal_web` | project files, test runner, MCP, HTTP and its guards |

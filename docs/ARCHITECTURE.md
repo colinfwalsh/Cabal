@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 158 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 167 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -13,7 +13,7 @@ runtime   cabal_runtime ─────────────┴────�
              │  methods, checks, transactions, game rules, the tick, recordings
 systems   core  crew  physics  render  sound  media  ai  vfx  net  assets  loom
              │
-data      voxel  (render draws it, physics collides with it)
+data      voxel  (render draws it, physics collides with it)   ui  (render draws it)
              │
 Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  lz4  jsonrpc  http
 ```
@@ -22,6 +22,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
 - **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer, but not to physics yet, so nothing touches the voxels of an entity.
 - **`cabal_sound` is a library too:** a mixer that makes samples from recordings and from hits. It knows no other package of the engine. `cabal_runtime` tells it what sounds, and `cabal_speakers` brings its samples to the sound card; only `cabal_cli` uses that one.
+- **`cabal_ui` is the third:** fonts, layout and a list of shapes, letters and pictures, in whole numbers. It knows no game. `cabal_runtime` fills in the values, and both renderers draw the list.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -166,6 +167,8 @@ What broke lately throws chips and hangs in the air as dust. The engine remember
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
 A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. `cabal play` and `cabal screenshot --gpu-experimental` use it; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
+
+The interface of a game comes last, over the finished picture: `cabal_ui` makes one list, `draw_shapes` draws it in software and `gpu_interface.blood` on the GPU. See [the spec](specs/interface.md).
 
 ## Playing in a window
 
