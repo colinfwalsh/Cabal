@@ -81,6 +81,10 @@ struct Solver {
     used: u64 = 0
     groups: [GroupChunks; 25] = [GroupChunks {}; 25]
     stages: Vec<Stage> = []
+    /// The numbers of the chunks, in the order in which the stages count them.
+    order: Vec<u32> = []
+    /// Of one chunk, on one thread.
+    outcomes: Vec<Outcome> = []
     /// For each body, the highest speed at which a contact pushes it away beyond holding its load.
     stirred: Vec<f32> = []
     /// Working list for sorting by group.
@@ -99,7 +103,7 @@ fn rounds_for(excess: f32) -> u32 {
 }
 
 /// Solves all contacts and joints of the step and moves the bodies.
-priv fn solve_step(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, parts: u32) {
+priv fn solve_step(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, parts: u32) needs { Hands } {
     let h = dt / parts.to_f64()
     let z = std.mem.replace(mut s.solver, Solver {})
     z.setup.h = h
@@ -120,18 +124,63 @@ priv fn solve_step(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, parts: u32) {
     // What stands for everything that stays where it is must not move itself.
     z.bodies[s.active.len()].flags = 0
     plan_chunks(mut z)
-    for i in 0..z.used {
-        build_chunk(pw, s, z.bodies, z.setup, mut z.chunks[i])
+    z.stages.clear()
+    s.results.clear()
+    for _c in 0..pw.contacts.len() {
+        s.results.push(ContactResult {})
     }
-    count_rounds(mut z)
-    plan_stages(mut z, parts)
-    run_stages(mut z)
+    if Hands.can_help(z.setup.contact_order.len() + z.setup.joint_order.len()) {
+        solve_together(pw, s, mut z, parts)
+        for i in 0..z.used {
+            store_outcomes(mut pw.contacts, mut s.results, z.chunks[i].outcomes)
+        }
+    } else {
+        for i in 0..z.used {
+            build_chunk(pw, s, z.bodies, z.setup, mut z.chunks[i])
+        }
+        count_rounds(mut z)
+        plan_stages(mut z, parts)
+        run_stages(mut z)
+        for i in 0..z.used {
+            finish_chunk(pw.contacts, z.chunks[i], mut z.outcomes, Listed {}, z.bodies)
+            store_outcomes(mut pw.contacts, mut s.results, z.outcomes)
+        }
+    }
 
-    store_contacts(mut pw, mut s, z)
     store_joints(mut pw, z)
     store_bodies(mut pw, s, z, h, parts)
     pw.last_dt = h
     s.solver = move z
+}
+
+/// The same as on one thread, but the bodies are in a store that threads can share.
+priv fn solve_together(pw: PhysicsWorld, s: Scratch, mut z: Solver, parts: u32) needs { Hands } {
+    z.order.clear()
+    for i in 0..z.used {
+        z.order.push(i.to_u32())
+    }
+    let job = SolveJob {
+        setup: std.mem.replace(mut z.setup, Setup {}),
+        stages: [Stage { chore: .Build, first: 0, end: z.used }],
+        spans: [Span { first: 0, end: 1, is_shared: true }],
+        order: std.mem.replace(mut z.order, []),
+        bodies: std.mem.replace(mut z.bodies, []),
+        moving: [],
+    }
+    Hands.solve(job, pw, s, mut z.chunks)
+    std.mem.swap(mut z.bodies, mut job.bodies)
+    count_rounds(mut z)
+    plan_stages(mut z, parts)
+    z.stages.push(Stage { chore: .Finish, first: 0, end: z.used })
+    std.mem.swap(mut z.stages, mut job.stages)
+    std.mem.swap(mut z.order, mut job.order)
+    plan_spans(job.stages, mut job.spans)
+    job.moving = share_bodies(z.bodies)
+    Hands.solve(job, pw, s, mut z.chunks)
+    take_bodies_back(job.moving, mut z.bodies)
+    std.mem.swap(mut z.stages, mut job.stages)
+    std.mem.swap(mut z.order, mut job.order)
+    std.mem.swap(mut z.setup, mut job.setup)
 }
 
 /// Copies the bodies that take part.
@@ -329,8 +378,6 @@ priv fn add_joint(pw: PhysicsWorld, s: Scratch, bodies: [HotBody], setup: Setup,
         rounds: RELAX_ROUNDS,
     }
     place_joint(mut work, bodies[a.to_u64()], bodies[b.to_u64()])
-    c.places.push(a)
-    c.places.push(b)
     c.joints.push(work)
 }
 
@@ -344,65 +391,17 @@ priv fn sound_vec(v: V3) -> V3 {
 }
 
 /// Keeps the impulses for the next step, and notes how each contact went.
-priv fn store_contacts(mut pw: PhysicsWorld, mut s: Scratch, z: Solver) {
-    s.results.clear()
-    for _i in 0..pw.contacts.len() {
-        s.results.push(ContactResult {})
-    }
-    for i in 0..z.used {
-        for c in z.chunks[i].blocks {
-            store_block(mut pw, mut s.results, c, z.chunks[i].points, z.bodies)
-        }
-    }
-}
-
-priv fn store_block(
-    mut pw: PhysicsWorld,
-    mut results: Vec<ContactResult>,
-    c: ContactBlock,
-    points: [BlockPoint],
-    bodies: [HotBody],
-) {
-    let way_a = way_of(bodies, c.a, c.normal)
-    let way_b = way_of(bodies, c.b, c.normal)
-    let out = [ContactResult {}; 4]
-    for k in 0..c.count.to_u64() {
-        let p = points[c.first.to_u64() + k]
-        let gap = p.gap.to_array()
-        let end = separation_now(p, way_a, way_b).to_array()
-        let total = p.total.to_array()
-        let impulse = p.impulse.to_array()
-        // From the centre of A to the middle between the surfaces, or from that of B when A is a plane.
-        let core = c.normal.cross(p.turn_a).add(c.normal.scale(p.along_a))
-        let (x, y, z) = (core.x.to_array(), core.y.to_array(), core.z.to_array())
-        for l in 0..4u64 {
-            if c.contact[l] == NONE || !(gap[l] < NO_POINT) {
-                continue
-            }
-            let at = c.contact[l].to_u64()
-            pw.contacts[at].points.at[k].impulse = sound(impulse[l])
-            if total[l] > 0.0 || gap[l] < 0.0 || end[l] < 0.0 {
-                let n = pw.contacts[at].normal
-                let arm = V3 { x: x[l], y: y[l], z: z[l] }.add(n.scale(pw.contacts[at].radius_a + 0.5f32 * gap[l]))
-                out[l].arms = out[l].arms.add(sound_vec(arm).double())
-                out[l].touches += 1.0
-                out[l].impulse += sound(total[l]).to_f64()
-                out[l].at_end = out[l].at_end || impulse[l] > 0.0 || end[l] < 0.0
+priv fn store_outcomes(mut contacts: [ContactRecord], mut results: [ContactResult], outcomes: [Outcome]) {
+    for o in outcomes {
+        let at = o.contact.to_u64()
+        for k in 0..4u64 {
+            if (o.points >> k.to_u32() & 1) != 0 {
+                contacts[at].points.at[k].impulse = o.impulse[k]
             }
         }
-    }
-    let least = c.least.to_array()
-    let friction = c.t1.scale(c.slip1).add(c.t2.scale(c.slip2))
-    let (x, y, z) = (friction.x.to_array(), friction.y.to_array(), friction.z.to_array())
-    let twist = c.twist.to_array()
-    for l in 0..4u64 {
-        if c.contact[l] != NONE {
-            let at = c.contact[l].to_u64()
-            out[l].penetration = max_f64(-sound(least[l]).to_f64(), 0.0)
-            pw.contacts[at].friction = sound_vec(V3 { x: x[l], y: y[l], z: z[l] })
-            pw.contacts[at].twist = sound(twist[l])
-            results[at] = out[l]
-        }
+        contacts[at].friction = o.friction
+        contacts[at].twist = o.twist
+        results[at] = o.result
     }
 }
 

@@ -60,7 +60,8 @@ A game is data: entities with components, plus rules of the form *on this trigge
 
 The same calls give the same bits on every supported machine. This rests on a few rules:
 
-- No clock, no thread and no unseeded random number reaches the simulation.
+- No clock and no unseeded random number reaches the simulation.
+- Threads work only through `cabal_crew`, and no result depends on their number or timing. See [Several cores](#several-cores).
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
@@ -82,9 +83,11 @@ A renderer can be built without a person looking at it, because `cabal_render` h
 
 ### Several cores
 
-`cabal_crew` is the package through which a tick will use several CPU cores. **The simulation doesn't use it yet** and runs on one thread. Two packages use it for pictures: `cabal_reference` shares out the pixels of reference pictures, and `cabal_painter` the steps of the software renderer. It exists so that the number and the timing of threads can never change a result.
+`cabal_crew` is the package through which work uses several CPU cores. `cabal_reference` shares out the pixels of reference pictures, `cabal_painter` the steps of the software renderer, and `cabal_hands` the physics solver. **The engine's own ticks still run on one thread:** only `cabal_bench` calls the physics with several. The package exists so that the number and the timing of threads can never change a result.
 
 The software renderer makes a picture in steps, and each step in blocks that only read what earlier steps left (`soft_steps.blood`). A block returns a piece; when all are there, one thread puts them together in the order of the blocks. So a new step needs no lock, and the size of its blocks depends on the scene and the picture, never on the number of threads. The PNG file is made the same way (`png_parts.blood`): every part is packed for itself, and all of them together are one stream.
+
+The solver works on contacts and joints by color (`coloring.blood`): those of one color push different bodies, so their order doesn't matter. A color is cut into chunks of a fixed size (`chunks.blood`), and a step is a list of stages that go through the chunks of one color. `cabal_physics` starts no thread either. It gives the list to the service `cabal_physics.Hands` (`hands.blood`), and `cabal_hands.CrewHands` shares the chunks out. Colors of one chunk, and contacts for which no color was left, are done by one thread. With several threads the bodies are atomics (`shared_bodies.blood`), so that no order of the threads is undefined behavior.
 
 The engine doesn't know about threads. It asks the service `cabal_render.Painter` for a picture, and whoever starts the program decides who that is: `cabal_runtime.call_method` and `handle_rpc` paint alone, and `call_with_painter` takes the painter of its caller. The command line provides `cabal_painter.CrewPainter` with the number from `--threads`. Play tests and replays paint alone.
 
