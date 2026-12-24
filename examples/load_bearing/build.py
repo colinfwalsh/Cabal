@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""Builds load_bearing.game.json by calling the engine, the way an agent would. The mill comes from examples/mill.
+
+    examples/load_bearing/build.py build/cabal_cli
+"""
+
+import importlib.util
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True  # Not beside the mill either.
+HERE = os.path.dirname(os.path.abspath(__file__))
+MILL_FOLDER = os.path.join(HERE, "..", "mill")
+found = importlib.util.spec_from_file_location("mill_build", os.path.join(MILL_FOLDER, "build.py"))
+mill = importlib.util.module_from_spec(found)
+found.loader.exec_module(mill)
+COLUMNS, at, box, element, joined = mill.COLUMNS, mill.at, mill.box, mill.element, mill.joined
+
+GAME = os.path.join(HERE, "load_bearing.game.json")
+
+# ---------------------------------------------------------------------------------------------- shot 1: it is built
+
+# Half a metre of wall at a time. A wall of the mill runs along x with its outer face at z = 0, and three more are the
+# same one turned.
+COURSE = 0.5
+AROUND = [(at(0, 0, 0), 0), (at(0, 0, "side"), 90), (at("side", 0, "side"), 180), (at("side", 0, 0), 270)]
+
+
+def around(module):
+    return [{"do": "place", "module": module, "at": corner, "turn": turn} for corner, turn in AROUND]
+
+
+def brick(low, size):
+    return {"do": "fill", "material": "brick masonry", "box": box(low, size)}
+
+
+def bottom_up():
+    """The mill of examples/mill as a list of steps that a mason could follow: each storey from its first course to its
+    planks, then the tower. That recipe fills a block and carves it out, which gives the same mill, but no building
+    site. Only the hands of the clocks are left out, because here they move."""
+    old = mill.MILL["modules"]
+    window, tower = old["window"]["steps"], old["tower"]["steps"]
+    first, last, pier = 1.2, 1.2, 4 - 1.6  # The windows of a wall: five, 1.6 m wide, one every 4 m.
+    modules = {name: old[name] for name in ("floor", "column")}
+    modules |= {
+        "clock": {"steps": old["clock"]["steps"][:1]},
+        "course": {"steps": [brick((0, 0, 0), ("side", COURSE, "wall"))]},
+        # Beside the windows.
+        "piers": {"steps": [
+            brick((0, 0, 0), (first, 0.9, "wall")),
+            {"do": "repeat", "count": 4, "offset": at(4, 0, 0), "steps": [brick((first + 1.6, 0, 0), (pier, 0.9, "wall"))]},
+            brick((f"side - {last}", 0, 0), (last, 0.9, "wall"))]},
+        # Above them, with the round tops cut out.
+        "arches": {"steps": [
+            brick((0, 0, 0), ("side", 1.2, "wall")),
+            {"do": "repeat", "count": 5, "offset": at(4, 0, 0), "steps": [
+                {"do": "carve", "cylinder": {**window[1]["cylinder"], "from": at(first + 0.8, 0, -0.1), "to": at(first + 0.8, 0, 0.9)}}]}]},
+        "columns": {"steps": [
+            {"do": "repeat", "count": 4, "offset": at("bay", 0, 0), "steps": [
+                {"do": "repeat", "count": 4, "offset": at(0, 0, "bay"), "steps": [
+                    {"do": "place", "module": "column", "at": at("first", 0, "first")}]}]}]},
+        "storey": {"steps": [
+            {"do": "repeat", "count": 2, "offset": at(0, COURSE, 0), "steps": around("course")},
+            {"do": "repeat", "count": 2, "offset": at(0, 0.9, 0), "steps": [
+                {**step, "at": {**step["at"], "y": 1}} for step in around("piers")]},
+            {"do": "place", "module": "columns"},
+            *({**step, "at": {**step["at"], "y": 2.8}} for step in around("arches")),
+            {"do": "place", "module": "floor", "at": at(0, "storey", 0)}]},
+        "tower": {**old["tower"], "steps": [
+            *tower[:2],
+            {"do": "repeat", "count": 14, "offset": at(0, COURSE, 0), "steps": [
+                brick((0, 0, 0), ("w", COURSE, "w")),
+                {"do": "carve", "box": box(("thick", 0, "thick"), ("w - 2 * thick", COURSE, "w - 2 * thick"))}]},
+            *tower[4:]]},
+    }
+    return {"params": mill.MILL["params"], "modules": modules, "steps": [
+        {"do": "place", "module": "storey"},
+        mill.MILL["steps"][-1],  # The door.
+        {"do": "repeat", "count": 3, "offset": at(0, "storey", 0), "steps": [
+            {"do": "place", "module": "storey", "at": at(0, "storey", 0)}]},
+        mill.MILL["steps"][-2]]}  # The tower.
+
+
+BUILD_TICKS = 1200
+
+# Gravel with a brick wall around it, and 40 m of it in front of the door: the tower stands far behind the edge of the
+# roof, so its clock shows only from there. No gate, because there is nothing outside.
+YARD_SIZE = at(48, 3.2, 76)
+YARD_AT = at(-24, -0.8, -52)
+YARD = {
+    "params": {"wide": 48, "long": 76, "deep": 0.8, "rock": 0.3, "high": 2.4, "thick": 0.4},
+    "steps": [
+        {"do": "fill", "material": "gravel", "box": box((0, 0, 0), ("wide", "deep", "long"))},
+        {"do": "fill", "material": "bedrock", "box": box((0, 0, 0), ("wide", "rock", "long"))},
+        *({"do": "fill", "material": "brick masonry", "box": box(low, size)} for low, size in (
+            ((0, "deep", 0), ("wide", "high", "thick")), ((0, "deep", "long - thick"), ("wide", "high", "thick")),
+            ((0, "deep", 0), ("thick", "high", "long")), (("wide - thick", "deep", 0), ("thick", "high", "long")))),
+    ],
+}
+
+
+def colour(red, green, blue):
+    return {"r": red, "g": green, "b": blue, "a": 1}
+
+
+GREY, IRON, DARK, WOOD, PALE = colour(0.3, 0.3, 0.3), colour(0.09, 0.1, 0.12), colour(0.05, 0.05, 0.05), colour(0.16, 0.12, 0.09), colour(0.55, 0.45, 0.3)
+
+
+def turned(degrees, axis="y"):
+    half = math.radians(degrees) / 2
+    return {"x": 0, "y": 0, "z": 0, "w": round(math.cos(half), 9), axis: round(math.sin(half), 9)}
+
+
+def looking(yaw, pitch):
+    """The rotation of an eye: first up, then round."""
+    around, up = turned(yaw), turned(pitch, "x")
+    return {"x": round(around["w"] * up["x"], 9), "y": round(around["y"] * up["w"], 9), "z": round(-around["y"] * up["x"], 9),
+            "w": round(around["w"] * up["w"], 9)}
+
+
+def shining(x, y, z):
+    """The rotation of a light that shines that way. It shines along its own -y."""
+    size = math.sqrt(x * x + y * y + z * z)
+    x, y, z = x / size, y / size, z / size
+    long = math.sqrt(z * z + x * x + (1 - y) ** 2)
+    return {"x": round(-z / long, 9), "y": 0, "z": round(x / long, 9), "w": round((1 - y) / long, 9)}
+
+
+def half(size):
+    return at(*(side / 2 for side in size))
+
+
+def block(name, position, size, tag=None, solid=None, mass=None, shown=True, parent=None, data=None, **mesh):
+    """A box of `size` metres in a plain colour. `solid` gives it a collider, `mass` makes it fall."""
+    parts = {"transform": {"position": at(*position)}, "mesh_renderer": {"mesh_asset": "box", "bounds_half_extents": half(size), "visible": shown, **mesh}}
+    if solid or mass:
+        parts["collider"] = {"shape": {"Box": {"half_extents": half(size)}}}
+    if mass:
+        parts["rigid_body"] = {"mass": mass, "friction": 0.6}
+    more = {"tag": tag, "parent": parent, "data": data}
+    return {"name": name, "components": parts, **{key: value for key, value in more.items() if value}}
+
+
+# Low in the west: it lights the two sides that one sees first, and shines far into the ground floor.
+SUN = {"name": "Sun", "components": {"transform": {"rotation": shining(0.75, -0.5, 0.45)},
+                                     "light": {"kind": "directional", "intensity": 1.6, "color": colour(1.0, 0.9, 0.76)}}}
+# What one sees beyond the wall of the yard.
+PLAIN = block("Plain", (0, -1, 0), (2000, 0.2, 2000), color=colour(0.2, 0.22, 0.16), cast_shadows=False)
+
+# Keeps people off the site until the mill stands.
+FENCE = [block(f"Fence {side}", (x, 0.5, z), size, tag="fence", solid=True, color=colour(0.8, 0.55, 0.05))
+         for side, x, z, size in (("south", 0, -11.5, (23, 0.9, 0.1)), ("north", 0, 11.5, (23, 0.9, 0.1)),
+                                  ("west", -11.5, 0, (0.1, 0.9, 23)), ("east", 11.5, 0, (0.1, 0.9, 23)))]
+
+SECOND = 1_000_000_000
+
+
+def clip(name, seconds, *tracks, **more):
+    """`tracks` are (entity, property, [(second, value)…])."""
+    return {"name": name, "duration_ns": round(seconds * SECOND), **more, "tracks": [
+        {"target_entity": target, "property": prop,
+         "keyframes": [{"time_ns": round(second * SECOND), "value": value} for second, value in keys]}
+        for target, prop, keys in tracks]}
+
+
+def clocks():
+    """Two hands on each side of the tower: the long one goes round once a minute, the short one once an hour. They
+    turn from the first tick on and appear with the tower, so they show the time of the scene."""
+    middle, out = 4 * 4 + 7 - 2, (4.2 + 0.4) / 2 + 0.06
+    things, clips = [], []
+    for side, (x, z, turn) in {"south": (0, -out, 0), "north": (0, out, 180), "west": (-out, 0, 90), "east": (out, 0, -90)}.items():
+        things.append({"name": f"Clock {side}", "components": {"transform": {"position": at(x, middle, z), "rotation": turned(turn)}}})
+        for hand, seconds, size in (("minute", 3600, (0.2, 0.8, 0.05)), ("second", 60, (0.12, 1.25, 0.05))):
+            axis = f"Axis {side} {hand}"
+            things.append({"name": axis, "parent": f"Clock {side}"})
+            things.append(block(f"Hand {side} {hand}", (0, size[1] / 2 - 0.1, -0.03 if hand == "second" else 0), size, tag="hand",
+                                parent=axis, shown=False, color=DARK, cast_shadows=False))
+            # Seen from outside, along +z, a clock turns the other way than angles do.
+            clips.append((f"clock {side} {hand}", seconds, (axis, "rotation.roll", [(0, 0), (seconds, 360)]), {"looping": True}))
+    return things, clips
+
+
+# ------------------------------------------------------------------------------------------- shots 2 and 3: the inside
+
+# Iron plates in front of the windows of the ground floor. `loose` says how far each of them is on its way down.
+HANGS, FALLS, FALLING, LIES = range(4)
+SHUTTERS = []
+for n in range(5):
+    along = -10 + 1.2 + 0.8 + 4 * n
+    for side, x, z, size in (("south", along, -10.09, (1.9, 2.8, 0.1)), ("north", -along, 10.09, (1.9, 2.8, 0.1)),
+                             ("west", -10.09, along, (0.1, 2.8, 1.9)), ("east", 10.09, -along, (0.1, 2.8, 1.9))):
+        if (side, n) != ("south", 2):  # The door.
+            SHUTTERS.append(block(f"Shutter {side} {n + 1}", (x, 2.35, z), size, tag=f"shutter {side}", solid=True, shown=False, color=IRON,
+                                  data={"loose": HANGS}))
+PUSHES = {"south": at(0, 0, -20), "north": at(0, 0, 20), "west": at(-20, 0, 0), "east": at(20, 0, 0)}
+
+DOOR = block("Door", (2.7, 1.55, -9.3), (2.6, 3.1, 0.12), tag="door", solid=True, color=WOOD)
+DOOR["components"]["rigid_body"] = {"is_kinematic": True}
+
+# Everything that lies about in the mill waits under the yard until the walls hide it. It stands there as it will
+# stand above, so it comes up asleep.
+CELLAR = 60
+CELLAR_FLOOR = {"name": "Cellar", "components": {"transform": {"position": at(0, -CELLAR - 0.5, 0)},
+                                                 "collider": {"shape": {"Box": {"half_extents": at(12, 0.5, 12)}}}}}
+
+RACK_SIZE = at(2.4, 2.2, 0.4)
+RACK = {"params": {"wide": 2.4, "high": 2.2, "deep": 0.4, "post": 0.1}, "steps": [
+    *({"do": "fill", "material": "timber", "box": box((x, 0, z), ("post", "high", "post"))}
+      for x in (0, "wide - post") for z in (0, "deep - post")),
+    {"do": "repeat", "count": 4, "offset": at(0, 0.6, 0), "steps": [
+        {"do": "fill", "material": "timber", "box": box((0, 0.2, 0), ("wide", "post", "deep"))}]}]}
+# In a row: slim and near enough to each other that one takes the next with it.
+RACKS = [(3.9, z) for z in (-3.4, -1.9, -0.4, 1.1, 2.6)]
+CRATE = 0.35
+
+
+def crate(n, x, y, z):
+    shade = 0.8 + 0.2 * (n * 7 % 5) / 4
+    return block(f"Crate {n}", (round(x, 3), round(y - CELLAR + CRATE / 2, 3), round(z, 3)), (CRATE,) * 3, tag="crate", mass=10,
+                 color=colour(*(round(part * shade, 3) for part in (0.55, 0.4, 0.22))))
+
+
+def crates():
+    places = [(x + (column - 2) * 0.46, 0.3 + 0.6 * shelf, z) for x, z in RACKS for shelf in range(4) for column in range(5)]
+    # A heap: six wide, then five, down to one, and three deep.
+    places += [(-4.2 + (column - (5 - row) / 2) * 0.37, row * CRATE, 4 + deep * 0.37)
+               for row in range(6) for deep in range(3) for column in range(6 - row)]
+    return [crate(n + 1, *place) for n, place in enumerate(places)]
+
+
+LINK = 0.22
+LINKS = 5
+LAMPS = [(x, z) for x in (-4.2, 0, 4.2) for z in (-4.2, 0, 4.2)]
+
+
+def lamps():
+    """Lamps on chains: links joined by balls, on a hook that holds still while the ceiling does."""
+    things, joints = [], []
+    for n, (x, z) in enumerate(LAMPS, 1):
+        top = 3.75 - CELLAR
+        hook = f"Hook {n}"
+        things.append({"name": hook, "tag": "hook", "position": at(x, top, z), "components": {
+            "rigid_body": {"is_kinematic": True}, "collider": {"shape": {"Sphere": {"radius": 0.04}}, "mask": 0}}})
+        above, end = hook, 0
+        for k in range(LINKS):
+            link = f"Link {n}.{k + 1}"
+            things.append({"name": link, "tag": "link", "components": {
+                "transform": {"position": at(x, round(top - LINK * (k + 0.5), 3), z)},
+                "collider": {"shape": {"Capsule": {"radius": 0.03, "half_height": 0.07}}},
+                "rigid_body": {"mass": 1.5, "angular_damping": 0.5},
+                "mesh_renderer": {"mesh_asset": "cylinder", "bounds_half_extents": at(0.025, LINK / 2, 0.025), "color": DARK}}})
+            joints.append((above, link, at(0, end, 0), at(0, LINK / 2, 0)))
+            above, end = link, -LINK / 2
+        lamp = block(f"Lamp {n}", (x, round(top - LINK * LINKS - 0.12, 3), z), (0.4, 0.24, 0.4), tag="lamp", mass=4,
+                     color=colour(0.9, 0.82, 0.64), cast_shadows=False)  # A lamp that casts shadows shades itself.
+        lamp["components"]["rigid_body"]["angular_damping"] = 0.5
+        lamp["components"]["light"] = {"kind": "point", "color": colour(1, 0.86, 0.66), "intensity": 0, "range": 8}
+        things.append(lamp)
+        joints.append((above, lamp["name"], at(0, end, 0), at(0, 0.12, 0)))
+    return things, joints
+
+
+# ------------------------------------------------------------------------------------------------- shots 4 to 7: loads
+
+# A1 is at the front left for somebody who looks at the door: the letters go to the right, the numbers to the back.
+PLACES = {f"{letter}{number + 1}": (x, z) for letter, x in zip("ABCD", reversed(COLUMNS)) for number, z in enumerate(COLUMNS)}
+FUSE = 60
+CHARGES = [block(f"Charge {place}", (x, 1.5, z), (0.62, 0.4, 0.62), tag="charge", shown=False, color=colour(0.5, 0.02, 0.02),
+                 data={"lit": False, "fuse": FUSE, "after": 0, "kept": False, "newest": False, "waits": False})
+           for place, (x, z) in PLACES.items()]
+
+
+def gauges():
+    """What shows the loads in colour: a sleeve around each column, and a plate on each part of a wall between two
+    windows."""
+    out = []
+    for storey in range(4):
+        y = 4 * storey
+        out += [block(f"Gauge {storey}{place}", (x, y + 1.7, z), (0.5, 3.36, 0.5), tag="gauge", shown=False, cast_shadows=False)
+                for place, (x, z) in PLACES.items()]
+        for n, (middle, width) in enumerate([(-9.4, 1.2), (-6, 2.4), (-2, 2.4), (2, 2.4), (6, 2.4), (9.4, 1.2)]):
+            if storey == 0 and n in (2, 3):  # Beside the door.
+                south = middle * 1.1, 2.0
+            else:
+                south = middle, width
+            for side, x, z, size in (("south", south[0], -10.03, (south[1], 2.6, 0.06)), ("north", middle, 10.03, (width, 2.6, 0.06)),
+                                     ("west", -10.03, middle, (0.06, 2.6, width)), ("east", 10.03, middle, (0.06, 2.6, width))):
+                out.append(block(f"Gauge {storey}{side}{n}", (round(x, 2), y + 2.3, z), size, tag="gauge", shown=False, cast_shadows=False))
+    return out
+
+
+# From which load on, in percent of what breaks it, a part has this colour.
+LOADS = [(0.5, "#2e9e5b", colour(0.03, 0.34, 0.1)), (5, "#c9c23c", colour(0.58, 0.54, 0.05)),
+         (15, "#e0812b", colour(0.75, 0.22, 0.02)), (50, "#d92f26", colour(0.7, 0.03, 0.02))]
+
+# --------------------------------------------------------------------------------------------------- who plays, and how
+
+START = (-9, 0.92, -45)
+PLAYER = {"name": "Player", "tag": "player", "position": at(*START), "components": {
+    "collider": {"shape": {"Capsule": {"radius": 0.35, "half_height": 0.55}}},
+    "rigid_body": {"mass": 80, "fixed_rotation": True, "friction": 0}}}
+EYE = {"name": "Eye", "parent": "Player", "components": {
+    "transform": {"position": at(0, 0.7, 0), "rotation": looking(191, 12)}, "camera": {"fov_deg": 65, "active": True}}}
+HAMMER = [
+    {"name": "Arm", "parent": "Eye", "components": {"transform": {"position": at(0.42, -0.62, -0.75)}}},
+    block("Handle", (0, 0.2, 0), (0.026, 0.56, 0.026), tag="hammer", parent="Arm", shown=False, color=PALE, cast_shadows=False),
+    block("Head", (0, 0.48, 0), (0.06, 0.07, 0.16), tag="hammer", parent="Arm", shown=False, color=GREY, cast_shadows=False),
+    {"name": "Head lamp", "parent": "Eye", "components": {"transform": {"position": at(0, 0.15, 0)},
+     "light": {"kind": "point", "color": colour(0.75, 0.85, 1), "intensity": 0, "range": 9}}},
+]
+
+MOUSE = 0.07
+CONTROLS = [
+    ("side", "d", 1), ("side", "a", -1), ("side", "pad_left_x", 1), ("ahead", "s", 1), ("ahead", "w", -1), ("ahead", "pad_left_y", -1),
+    ("yaw", "mouse_x", MOUSE), ("yaw", "right", 0.7), ("yaw", "left", -0.7), ("yaw", "pad_right_x", 1),
+    ("pitch", "mouse_y", -MOUSE), ("pitch", "up", 0.5), ("pitch", "down", -0.5), ("pitch", "pad_right_y", 0.7),
+    ("strike", "mouse_left", 1), ("strike", "e", 1), ("strike", "pad_right_trigger", 1),
+    ("loads", "l", 1), ("loads", "pad_left_shoulder", 1),
+    ("board", "tab", 1), ("board", "pad_y", 1),
+    ("back", "r", 1), ("back", "pad_x", 1),
+]
+
+# ------------------------------------------------------------------------------------------------------------ the story
+
+WALK = "W A S D walk, the mouse or the arrow keys look around"
+STRIKE = "Click or E strikes where you look"
+LIGHT = 500  # So many voxels less let light in: about three blows.
+STAGES = {
+    "menu": ("", "", ""),
+    "build": ("1  It is built", "Watch the mill rise.", WALK),
+    "enter": ("2  First light", "Go in through the door.", WALK),
+    "dark": ("2  First light", "Break through the wall on your right until light falls in.", STRIKE + ". Strike beside a hole to widen it"),
+    "racks": ("3  Weight", "Topple the racks: strike one near its top.", STRIKE),
+    "out": ("3  Weight", "Go out into the yard, as far from the mill as you can.", WALK),
+    "loads": ("4  Load-bearing", "Hold L: the colours show what each part carries.", "Green carries little, red is close to breaking"),
+    "fire": ("4  Load-bearing", "Bring the mill down, one charge at a time.", "Tab opens the board of the sixteen charges"),
+    "falling": ("4  Load-bearing", "It gives way.", ""),
+    "fallen": ("5  Back", "Press R: back to before the last charge.", "The game then plays the same input again by itself"),
+    "again": ("5  Back", "Replay: the same moment, the same input.", "The game plays what you did. Your keys rest until it is done"),
+    "same": ("6  Another way", "Press R: the same moment once more, for another column.", ""),
+    "other": ("6  Another way", "Choose another column.", "The last one keeps its charge this time. Tab opens the board"),
+    "more": ("6  Another way", "Bring the mill down from here.", "If it still stands, Tab opens the board again"),
+    "toppling": ("6  Another way", "It gives way, another way.", ""),
+    "ruin": ("7  It holds", "Press R: back to the whole mill, and steel goes into it.", ""),
+    "steel": ("7  It holds", "Steel goes in where the engine advised it.", ""),
+    "ready": ("7  It holds", "Press R: every charge you set off goes off again.", "Hold L to see the loads. The door is open"),
+    "attack": ("7  It holds", "Your charges, one after another.", "The colours show what each part carries now"),
+    "end": ("", "", ""),
+}
+STORY = {"name": "Story", "data": {
+    "state": "menu", "shot": "", "goal": "", "hint": "", "charges": 0, "last": "-", "pause": 0, "rest": 0, "quiet": 0, "dusk": 0,
+    "open": "no", "steel": "no", "sink": 0, "down": False,
+    "first": "-", "second": "-", "third": "-", "verdict": "", "title": "", "text": ""}}
+
+
+def set_data(key, value, target="name:Story"):
+    return {"action": "set_data", "target": target, "key": key, "value": value}
+
+
+def add_data(key, amount, target="name:Story"):
+    return {"action": "add_data", "target": target, "key": key, "amount": amount}
+
+
+def go(state):
+    shot, goal, hint = STAGES[state]
+    return [set_data("state", state), set_data("shot", shot), set_data("goal", goal), set_data("hint", hint), {"action": "raise", "topic": state}]
+
+
+def data(key, op, value, of="name:Story", **more):
+    return {"check": "data", "of": of, "key": key, "op": op, "value": value, **more}
+
+
+def state(name):
+    return data("state", "==", name)
+
+
+def of_self(key, value):
+    return data(key, "==", value, of="self")
+
+
+def show(name, shown):
+    return {"action": "set_component", "target": f"name:{name}", "component": "ui", "value": {"show": shown}}
+
+
+def put(target, component, **value):
+    return {"action": "set_component", "target": target, "component": component, "value": value}
+
+
+def rule(name, on, actions, when=(), **more):
+    """`on` is the name of an event, or a complete trigger."""
+    return {"id": name, "on": {"event": on} if isinstance(on, str) else on, "when": list(when), "actions": actions, **more}
+
+
+def pressed(name):
+    return {"event": "input_pressed", "name": name}
+
+
+def topic(name):
+    return {"event": "topic", "topic": name}
+
+
+def button(name):
+    return {"event": "ui_pressed", "a": f"name:{name}"}
+
+
+BLOWS = {"rack": 620, "voxel_piece": 420, "crate": 60, "lamp": 14, "link": 8}  # Newton seconds.
+GOODS = ["rack", "crate", "hook", "link", "lamp"]
+STANDS, DOWN = joined(">", 20), joined("<", 6)
+GIVES_WAY = joined("<", 20)
+
+
+def rules(voxels, ground_floor):
+    """`voxels` is how many the finished mill has, `ground_floor` how many it has when the shutters can go in."""
+    out = [
+        rule("remember the start", "start", [{"action": "keep_moment", "moment": "start"}]),
+        # Walking and looking. The body never turns, only the eye does.
+        rule("walk", "tick", [{"action": "drive", "speed": 4.5, "x_input": "side", "z_input": "ahead", "facing": "name:Eye"}], each="name:Player"),
+        rule("look around", "tick", [{"action": "turn", "target": "name:Eye", "input": "yaw", "speed": 120},
+                                     {"action": "turn", "target": "name:Eye", "input": "pitch", "axis": "pitch", "speed": 120, "lowest": -80, "highest": 80}]),
+        rule("nobody is lost", "tick", [{"action": "teleport", "at": at(*START)}], each="name:Player",
+             when=[{"check": "position", "axis": "y", "op": "<", "value": -3}]),
+        # Shot 1.
+        rule("begin", button("Start"), [*go("build"), show("Menu", False), show("Goal", True), show("Numbers", True), show("Sight", True),
+                                        {"action": "build", "target": "name:Mill", "key": "mill", "ticks": BUILD_TICKS, "topic": "built"}]),
+        *(rule(f"shutters {side}", "tick", [put("self", "mesh_renderer", visible=True)], each=f"tag:shutter {side}", once=True,
+               when=[state("build"), {"check": "voxels", "of": "name:Mill", "op": ">=", "value": ground_floor}]) for side in PUSHES),
+        *(rule(f"bring in: {tag}", topic("built"), [{"action": "teleport", "to": "self", "at": at(0, CELLAR, 0)}], each=f"tag:{tag}") for tag in GOODS),
+        rule("the clock starts", topic("built"), [put("self", "mesh_renderer", visible=True)], each="tag:hand"),
+        rule("a hammer", topic("built"), [put("self", "mesh_renderer", visible=True)], each="tag:hammer"),
+        rule("the fence goes", topic("built"), [{"action": "despawn"}], each="tag:fence"),
+        rule("it is built", topic("built"), [*go("enter"), {"action": "set_collapse", "on": True}, {"action": "keep_moment", "moment": "built"}]),
+        # Shot 2.
+        rule("inside", "tick", [*go("dark"), {"action": "play_clip", "target": "name:Door", "clip": "door shuts"}, put("name:Head lamp", "light", intensity=0.5)],
+             when=[state("enter"), {"check": "near", "of": "name:Player", "at": at(0, 0.9, 0), "within": 8}]),
+        rule("swing", pressed("strike"), [{"action": "play_clip", "target": "name:Arm", "clip": "swing"}], when=[data("state", "!=", "menu")], cooldown_ticks=20),
+        rule("strike the mill", pressed("strike"), [{"action": "explode", "radius": 0.6, "power": 1200, "aimed": True}],
+             aim={"of": "name:Eye", "within": 3, "to": "name:Mill"}, cooldown_ticks=20, when=[data("state", "!=", "build")]),
+        *(rule(f"strike: {tag}", pressed("strike"), [{"action": "impulse", "target": "other", "impulse": at(0, 0, -strength), "aimed": True}],
+               aim={"of": "name:Eye", "within": 3, "to": f"tag:{tag}"}, cooldown_ticks=20)
+          for tag, strength in BLOWS.items()),
+        *(rule(f"strike: {side} shutter", pressed("strike"), [{"action": "impulse", "target": "other", "impulse": at(0, 0, -200), "aimed": True}],
+               aim={"of": "name:Eye", "within": 3, "to": f"tag:shutter {side}"}, cooldown_ticks=20, when=[data("loose", "==", LIES, of="other")]) for side in PUSHES),
+        *(rule(f"iron: {side}", pressed("strike"), [set_data("hint", "The shutters are iron. Strike the bricks between them")],
+               aim={"of": "name:Eye", "within": 3, "to": f"tag:shutter {side}"}, when=[state("dark")]) for side in PUSHES),
+        rule("light falls in", "tick", [*go("racks"), set_data("dusk", 420), put("name:Head lamp", "light", intensity=0.2)],
+             when=[state("dark"), {"check": "voxels", "of": "name:Mill", "op": "<=", "value": voxels - LIGHT}]),
+        # Shot 3. For seven seconds there is only the light from the hole.
+        rule("dusk", "tick", [add_data("dusk", -1)], when=[data("dusk", ">", 0)]),
+        rule("the end of dusk", "tick", [{"action": "raise", "topic": "lamps"}, put("name:Head lamp", "light", intensity=0)], when=[data("dusk", "==", 1)]),
+        rule("the lamps go on", topic("lamps"), [put("self", "light", intensity=2.2)], each="tag:lamp"),
+        rule("toppled", "tick", [*go("out"), {"action": "raise", "topic": "shutters"}], when=[state("racks"), {"check": "position", "of": "tag:rack top", "axis": "y", "op": "<", "value": 1.3}]),
+        rule("the door opens", topic("out"), [{"action": "play_clip", "target": "name:Door", "clip": "door opens"}]),
+        *(rule(f"the shutters fall: {side}", topic("shutters"),
+               [put("self", "rigid_body", mass=40, friction=0.6), set_data("loose", FALLS, "self")],
+               each=f"tag:shutter {side}") for side in PUSHES),
+        # Two ticks later, because a body can only be pushed once physics has it.
+        *(rule(f"a push for each: {side}", "tick", [{"action": "impulse", "target": "self", "impulse": push, "at": at(0, 1.2, 0)}, set_data("loose", LIES, "self")],
+               each=f"tag:shutter {side}", when=[of_self("loose", FALLING)]) for side, push in PUSHES.items()),
+        *(rule(f"soon a push: {side}", "tick", [set_data("loose", FALLING, "self")], each=f"tag:shutter {side}", when=[of_self("loose", FALLS)]) for side in PUSHES),
+        rule("charges at the columns", topic("out"), [put("self", "mesh_renderer", visible=True)], each="tag:charge"),
+        rule("outside", "tick", go("loads"), when=[state("out"), {"check": "near", "of": "name:Player", "at": at(0, 0.9, 0), "within": 30, "negate": True}]),
+        # Shot 4: the loads.
+        rule("measure at once", pressed("loads"), [{"action": "raise", "topic": "measure"}, show("Loads", True)], when=[data("state", "!=", "menu"), data("state", "!=", "build")]),
+        rule("measure", {"event": "every", "ticks": 30}, [{"action": "raise", "topic": "measure"}],
+             when=[{"check": "input", "name": "loads", "op": ">", "value": 0}, data("state", "!=", "menu"), data("state", "!=", "build")]),
+        rule("sense the loads", topic("measure"), [{"action": "sense_load", "target": "tag:gauge", "to": "name:Mill", "within": 0.9}]),
+        *(rule(f"colour {n}", topic("measure"), [put("self", "mesh_renderer", visible=True, color=shade)], each="tag:gauge",
+               when=[{"check": "board", "of": "self", "key": "load", "op": ">=", "value": low},
+                     *({"check": "board", "of": "self", "key": "load", "op": "<", "value": high[0]} for high in LOADS[n + 1:n + 2])])
+          for n, (low, _, shade) in enumerate(LOADS)),
+        rule("carries nothing", topic("measure"), [put("self", "mesh_renderer", visible=False)], each="tag:gauge",
+             when=[{"check": "board", "of": "self", "key": "load", "op": "<", "value": LOADS[0][0]}]),
+        rule("put the colours away", {"event": "input_released", "name": "loads"}, [put("self", "mesh_renderer", visible=False)], each="tag:gauge"),
+        rule("put the legend away", {"event": "input_released", "name": "loads"}, [show("Loads", False)]),
+        rule("seen the loads", {"event": "input_released", "name": "loads"}, go("fire"), when=[state("loads")]),
+        # The charges. `newest` marks the last one, and `after` counts how long after the first one each of them was set
+        # off, for the attack in shot 7. A pause of more than two seconds counts as two seconds.
+        *(rule(f"open the board: {name}", pressed("board"), [*board(True), set_data("open", "now")], when=[state(name), data("open", "==", "no")])
+          for name in CHOOSING),
+        rule("close the board", pressed("board"), [*board(False), set_data("open", "no")], when=[data("open", "==", "yes")]),
+        rule("the board is open", "tick", [set_data("open", "yes")], when=[data("open", "==", "now")]),
+        rule("another one", {"event": "ui_pressed", "a": "tag:fire"}, go("more"), when=[state("other")]),
+        *(rule(f"set off {place}", button(f"Fire {place}"), [
+            set_data("newest", False, "tag:charge"), set_data("newest", True, f"name:Charge {place}"),
+            set_data("lit", True, f"name:Charge {place}"), set_data("kept", True, f"name:Charge {place}"),
+            put(f"name:Charge {place}", "mesh_renderer", color=BURNING), put(f"name:Fire {place}", "ui", enabled=False, text="–"),
+            add_data("charges", 1), set_data("last", place), set_data("pause", 0), set_data("open", "no"), *board(False),
+            {"action": "keep_moment", "moment": "last charge"}]) for place in PLACES),
+        rule("pause", "tick", [add_data("pause", 1)], when=[data("charges", ">", 0)]),
+        *(rule(f"count: {name}", "tick", [add_data("after", 1, "self")], each="tag:charge",
+               when=[state(name), of_self("kept", False), data("charges", ">", 0), data("pause", "<=", 120)]) for name in CHOOSING),
+        rule("burn", "tick", [add_data("fuse", -1, "self")], each="tag:charge", when=[of_self("lit", True)]),
+        rule("bang", "tick", [{"action": "explode", "radius": 3, "power": 9000}, set_data("lit", False, "self"), set_data("fuse", FUSE, "self"),
+                              put("self", "mesh_renderer", visible=False)],
+             each="tag:charge", when=[data("fuse", "<=", 0, of="self")]),
+        # When the mill is down: nothing in the middle reaches 6 m any more, seven eighths have come off, and the tower
+        # has sunk. Or it stopped halfway for 15 s. A wall that has come off can still stand then.
+        rule("sinking", "tick", [add_data("sink", 1)], when=[GIVES_WAY, data("state", "!=", "build"), data("state", "!=", "menu")]),
+        rule("down", "tick", [set_data("down", True)], when=[
+            data("sink", ">", 0), DOWN, {"check": "voxels", "of": "name:Mill", "op": "<=", "value": voxels // 8},
+            {"check": "touching", "of": "name:Tower top", "to": "tag:voxel_piece", "negate": True}]),
+        rule("halfway", "tick", [set_data("down", True)], when=[data("sink", ">=", 900)]),
+        rule("the hooks let go", "tick", [put("self", "rigid_body", is_kinematic=False)], each="tag:hook", when=[data("sink", "==", 1)]),
+        rule("the door lets go", "tick", [put("self", "rigid_body", is_kinematic=False, mass=80)], each="tag:door", when=[data("sink", "==", 1)]),
+        rule("the hands go", "tick", [put("self", "mesh_renderer", visible=False)], each="tag:hand", when=[data("sink", "==", 1)]),
+        rule("the lamps go out", "tick", [put("self", "light", intensity=0)], each="tag:lamp", when=[data("sink", "==", 1)]),
+        *(rule(f"it gives way: {name}", "tick", [*go(then), *board(False), set_data("open", "no")], when=[state(name), data("sink", ">", 0)])
+          for name, then in (("fire", "falling"), ("other", "toppling"), ("more", "toppling"))),
+        rule("the first collapse", "tick", [{"action": "take_hash", "target": "name:Story", "key": "first"}, *go("fallen"), show("Hashes", True)],
+             when=[state("falling"), data("down", "==", True)]),
+        rule("rest", "tick", [add_data("rest", 1)], when=[state("fallen")]),
+        # Shot 5.
+        rule("back", pressed("back"), [*go("again"), *RISEN, {"action": "go_back", "moment": "last charge", "carry": ["name:Story"], "replay": True}],
+             when=[state("fallen")]),
+        rule("the replay shows", "tick", [show("Replay", True), show("Hashes", True)], when=[state("again")]),
+        rule("the same collapse", "tick", [{"action": "take_hash", "target": "name:Story", "key": "second"}],
+             when=[state("again"), data("down", "==", True), data("second", "==", "-")]),
+        rule("the replay goes on", "tick", [add_data("rest", -1)], when=[state("again"), data("second", "!=", "-")]),
+        rule("the replay is over", "tick", [*go("same"), show("Replay", False)], when=[state("again"), data("rest", "<", -1)]),
+        rule("the hashes are the same", topic("same"), [set_data("verdict", "The same input gives the same collapse.")],
+             when=[{"check": "data", "of": "name:Story", "key": "second", "value_of": "first"}]),
+        rule("the hashes differ", topic("same"), [set_data("verdict", "They differ. That should never happen.")],
+             when=[{"check": "data", "of": "name:Story", "key": "second", "value_of": "first", "negate": True}]),
+        # Shot 6. The moment begins with the last charge lit, so that one is put out first.
+        rule("back once more", pressed("back"), [*go("other"), *RISEN, set_data("open", "again"), set_data("pause", 0), add_data("charges", -1),
+                                                 {"action": "go_back", "moment": "last charge", "carry": ["name:Story"]}], when=[state("same")]),
+        rule("put it out", "tick", [set_data("lit", False, "self"), set_data("fuse", FUSE, "self"), put("self", "mesh_renderer", color=RED)],
+             each="tag:charge", when=[state("other"), of_self("newest", True), of_self("lit", True)]),
+        rule("the board again", "tick", [*board(True), show("Hashes", False), set_data("open", "yes")], when=[data("open", "==", "again")]),
+        rule("another collapse", "tick", [{"action": "take_hash", "target": "name:Story", "key": "third"}],
+             when=[state("toppling"), data("down", "==", True), data("third", "==", "-")]),
+        rule("the third hash", "tick", [*go("ruin"), show("Hashes", True)], when=[state("toppling"), data("third", "!=", "-")]),
+        rule("another hash", topic("ruin"), [set_data("verdict", "Another column, another collapse.")],
+             when=[{"check": "data", "of": "name:Story", "key": "third", "value_of": "first", "negate": True}]),
+        # Shot 7. The charges remember what the person did.
+        rule("back to the whole mill", pressed("back"), [*go("steel"), *RISEN, {"action": "go_back", "moment": "built", "carry": ["name:Story", "tag:charge"]}],
+             when=[state("ruin")]),
+        rule("steel", "tick", [set_data("steel", "going in"), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"},
+                               {"action": "build", "target": "name:Mill", "key": "steel", "ticks": 300, "topic": "steel is in"}],
+             when=[state("steel"), data("steel", "==", "no")]),
+        rule("the same charges", topic("shutters"), [put("self", "mesh_renderer", visible=True)], each="tag:charge", when=[state("steel"), of_self("kept", True)]),
+        rule("steel is in", topic("steel is in"), go("ready")),
+        rule("the attack", pressed("back"), go("attack"), when=[state("ready")]),
+        rule("the loads show", topic("attack"), [{"action": "raise", "topic": "measure"}, show("Loads", True)]),
+        rule("the loads go on", {"event": "every", "ticks": 30}, [{"action": "raise", "topic": "measure"}], when=[state("attack")]),
+        rule("the loads are put away", topic("end"), [show("Loads", False)]),
+        rule("their colours too", topic("end"), [put("self", "mesh_renderer", visible=False)], each="tag:gauge"),
+        rule("they wait", topic("attack"), [set_data("waits", True, "self")], each="tag:charge", when=[of_self("kept", True)]),
+        rule("wait", "tick", [add_data("after", -1, "self")], each="tag:charge", when=[of_self("waits", True)]),
+        rule("their turn", "tick", [set_data("lit", True, "self"), set_data("waits", False, "self"), put("self", "mesh_renderer", color=BURNING)],
+             each="tag:charge", when=[of_self("waits", True), data("after", "<", 0, of="self")]),
+        rule("quiet", "tick", [add_data("quiet", 1)], when=[state("attack"), data("kept", "==", True, of="tag:charge"),
+             data("waits", "==", True, of="tag:charge", negate=True), data("lit", "==", True, of="tag:charge", negate=True)]),
+        # The end, good or bad. Nobody gets stuck.
+        *the_end("it holds", [state("attack"), data("quiet", ">=", 600), STANDS], "It holds",
+                 "All of your charges went off once more, and this time the tower stands."),
+        *the_end("not enough steel", [state("attack"), data("down", "==", True)], "It fell",
+                 "This attack was more than the steel can carry."),
+        *(end for name in ("enter", "dark", "racks", "out", "loads") for end in the_end(
+            f"too early: {name}", [state(name), data("down", "==", True)], "It fell too early", "The mill came down without a charge. That takes some hammering.")),
+        *(rule(f"no charge left: {name}", "tick", [add_data("quiet", 1)], when=[state(name), data("kept", "==", False, of="tag:charge", negate=True)]) for name in CHOOSING),
+        *(end for name in CHOOSING for end in the_end(f"still there: {name}", [state(name), data("quiet", ">=", 1200)], "It still stands",
+                                                      "Sixteen charges, and the mill is still there.")),
+        rule("play again", button("Again"), [{"action": "go_back", "moment": "start"}]),
+    ]
+    return out
+
+
+CHOOSING = ["fire", "other", "more"]
+RED, BURNING = colour(0.5, 0.02, 0.02), colour(1, 0.3, 0.03)
+RISEN = [set_data("sink", 0), set_data("down", False)]
+
+
+def board(is_open):
+    """The dot that shows where the player looks would lie under the board."""
+    return [show("Board", is_open), show("Sight", not is_open)]
+
+
+def the_end(name, when, title, text):
+    return [rule(name, "tick", [*go("end"), set_data("title", title), set_data("text", text), show("End", True), show("Goal", False), *board(False), show("Sight", False)], when=when)]
+
+
+# ------------------------------------------------------------------------------------------------------ the interface
+
+SMALL = {"kind": "text", "size": 26, "color": "muted"}
+
+
+def line(name, label, value):
+    return [element(f"{name} line", "Hashes", kind="panel", arrange="row", gap=16, align="middle"),
+            element(name, f"{name} line", kind="text", size=32, bold=True, width=170, text=value),
+            element(f"{name} label", f"{name} line", text=label, **SMALL)]
+
+
+INTERFACE = [
+    element("Sight", kind="panel", anchor="center", width=6, height=6, radius=3, background="#ffffffb0", show=False),
+    element("Numbers", kind="panel", x=32, y=32, arrange="column", gap=4, background="panel", padding=20, radius=16, show=False),
+    element("Clock", "Numbers", kind="text", size=56, bold=True, text="{time:m:ss.00}"),
+    element("Voxels", "Numbers", text="{Mill.voxels:0,000} voxels joined", **SMALL),
+    element("Pieces", "Numbers", text="Loose pieces: {tag:voxel_piece.count}", **SMALL),
+    element("Goal", kind="panel", anchor="bottom", y=-32, fill="width", margin=24, max_width=1240, arrange="column", gap=6, padding=24,
+            radius=20, background="panel", show=False),
+    element("Shot", "Goal", text="{Story.shot}", **SMALL),
+    element("What to do", "Goal", kind="text", size=40, bold=True, wrap=True, text="{Story.goal}"),
+    element("Hint", "Goal", wrap=True, text="{Story.hint}", **SMALL),
+    element("Hashes", kind="panel", x=32, y=241, arrange="column", gap=4, padding=20, radius=16, background="panel", show=False),
+    *line("First", "first collapse", "{Story.first}"),
+    *line("Second", "the same input again", "{Story.second}"),
+    *line("Third", "another column", "{Story.third}"),
+    element("Verdict", "Hashes", text="{Story.verdict}", **SMALL),
+    element("Replay", kind="text", anchor="top_right", x=-32, y=32, size=36, bold=True, padding=16, radius=12, background="panel", color="warning", text="Replay", show=False),
+    element("Loads", kind="panel", anchor="right", x=-32, y=44, arrange="column", gap=8, padding=20, radius=16, background="panel", show=False),
+    element("Loads title", "Loads", kind="text", size=30, bold=True, text="Load, in % of what breaks it"),
+    *(part for n, (low, code, _) in enumerate(LOADS) for part in (
+        element(f"Load {n}", "Loads", kind="panel", arrange="row", gap=16, align="middle"),
+        element(f"Load {n} colour", f"Load {n}", kind="panel", width=48, height=28, radius=6, background=code),
+        element(f"Load {n} label", f"Load {n}", text=f"{'above' if n else 'up to'} {low if n else LOADS[1][0]}", **SMALL))),
+    element("Board", kind="panel", anchor="center", y=-52, arrange="column", align="middle", gap=10, padding=20, radius=24, background="panel", show=False),
+    element("Board title", "Board", kind="text", size=34, bold=True, text="Which column?"),
+    *(part for number in (4, 3, 2, 1) for part in (
+        element(f"Row {number}", "Board", kind="panel", arrange="row", gap=12),
+        *(element(f"Fire {letter}{number}", f"Row {number}", tag="fire", kind="button", size=34, width=110, text=f"{letter}{number}", focus=True)
+          for letter in "ABCD"))),
+    element("Board hint", "Board", text="The door is at the bottom. Tab closes this.", **SMALL),
+    element("Menu", **mill.CARD),
+    element("Title", "Menu", kind="text", size=56, bold=True, text="Load-bearing"),
+    element("About", "Menu", kind="text", size=30, wrap=True,
+            text="A mill of a million small blocks. Every wall and column carries what stands on it, until you take one away."),
+    element("Start", "Menu", kind="button", size=36, fill="width", text="Start", focus=True),
+    element("End", show=False, **mill.CARD),
+    element("End title", "End", kind="text", size=56, bold=True, text="{Story.title}"),
+    element("End text", "End", kind="text", size=30, wrap=True, text="{Story.text}"),
+    element("Again", "End", kind="button", size=36, fill="width", text="Play again", focus=True),
+]
+
+# ------------------------------------------------------------------------------------------------------------ building
+
+
+class Engine:
+    def __init__(self, binary, *more):
+        self.process = subprocess.Popen([binary, "serve", *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.ids = {}
+
+    def call(self, method, **params):
+        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) + "\n")
+        self.process.stdin.flush()
+        answer = json.loads(self.process.stdout.readline())
+        if "error" in answer:
+            sys.exit(f"{method} {json.dumps(params)[:2000]}\n{answer['error']}")
+        return answer["result"]
+
+    def spawn(self, thing):
+        """`parent` is the name of the entity that holds it."""
+        thing = dict(thing)
+        parent = thing.pop("parent", None)
+        self.ids[thing["name"]] = self.call("world.spawn", **thing, **({"parent_id": self.ids[parent]} if parent else {}))["entity_u64"]
+
+    def volume(self, **volume):
+        made = self.call("voxel.create", **volume)
+        self.ids[volume["name"]] = made["entity_u64"]
+        return made
+
+    def end(self):
+        self.process.stdin.close()
+        self.process.wait()
+
+
+def steel(binary):
+    """The steps that reinforce.py takes against a charge at every column, one every 20 ticks."""
+    engine = Engine(binary)
+    for material in mill.MATERIALS:
+        engine.call("voxel.set_material", **material)
+    for building in mill.BUILDINGS:
+        engine.volume(**building)
+    for n, (x, z) in enumerate(PLACES.values()):
+        engine.spawn({"name": f"Charge {n + 1}", "tag": "charge", "position": at(x, 1.5, z), "data": {"side": "all", "lit": False, "fuse": 20 * n + 10}})
+    for one in [r for r in mill.RULES if r["id"] in ("weight", "burn", "bang")] + [mill.light("all")]:
+        engine.call("logic.add_rule", rule=one)
+    with tempfile.TemporaryDirectory() as folder:
+        game = os.path.join(folder, "all.game.json")
+        with open(game, "w") as file:
+            json.dump(engine.call("scene.save", name="all")["scene"], file)
+        engine.end()
+        said = subprocess.run([sys.executable, os.path.join(MILL_FOLDER, "reinforce.py"), binary, game, "--building", "Mill", "--input", "all",
+                               "--ticks", "400"], check=True, capture_output=True, text=True).stdout
+    if "nothing helps by itself" in said:
+        sys.exit("reinforce.py took a detour, which its output doesn't say enough about")
+    steps = []
+    for low, high in re.findall(r"round \d+: steel from (\[.*?\]) to (\[.*?\]): \(.*\)$", said, re.M):
+        low, high = json.loads(low), json.loads(high)
+        steps.append({"do": "fill", "material": "steel", "box": {"min": at(*low), "max": at(*high)}})
+    if not steps or f"{len(steps)} steps kept" not in said:
+        sys.exit(f"can't read what reinforce.py says:\n{said}")
+    return {"steps": steps}
+
+
+def main(binary):
+    recipe, reinforcement = bottom_up(), steel(binary)
+    engine = Engine(binary)
+    call = engine.call
+    for material in mill.MATERIALS:
+        call("voxel.set_material", **material)
+
+    # What the mill will be, to know its numbers and that it is the mill of examples/mill.
+    whole = mill.BUILDINGS[1]
+    ids = [call("voxel.create", **{**whole, "recipe": plan})["entity_u64"] for plan in (recipe, mill.MILL)]
+    counts = [call("voxel.describe", entity_id=one) for one in ids]
+    print([{k: v for k, v in c.items() if k in ("voxels", "kg", "materials")} for c in counts])
+    engine.end()
+    engine = Engine(binary)
+    call = engine.call
+    for material in mill.MATERIALS:
+        call("voxel.set_material", **material)
+
+    engine.volume(name="Yard", size=YARD_SIZE, position=YARD_AT, grounded=True, recipe=YARD)
+    engine.volume(name="Mill", size=whole["size"], position=whole["position"])
+    for key, value in (("mill", recipe), ("steel", reinforcement)):
+        call("world.set_data", entity_id=engine.ids["Mill"], key=key, value=value)
+    for thing in [SUN, PLAIN, CELLAR_FLOOR, *FENCE, DOOR, *SHUTTERS]:
+        engine.spawn(thing)
+    for n, (x, z) in enumerate(RACKS, 1):
+        engine.volume(name=f"Rack {n}", tag="rack", size=RACK_SIZE, position=at(round(x - 1.2, 3), -CELLAR, round(z - 0.2, 3)), grounded=False, recipe=RACK)
+        call("world.set_component", entity_id=engine.ids[f"Rack {n}"], component="rigid_body", value={"mass": 100, "friction": 0.6})
+        engine.spawn({"name": f"Rack top {n}", "tag": "rack top", "parent": f"Rack {n}", "position": at(1.2, 2.2, 0.2)})
+    lamp_parts, joints = lamps()
+    clock_parts, clips = clocks()
+    for thing in [*crates(), *lamp_parts, *clock_parts, *CHARGES, *gauges(), PLAYER, EYE, *HAMMER, STORY, *INTERFACE, mill.TOWER_TOP]:
+        engine.spawn(thing)
+    for above, below, anchor_a, anchor_b in joints:
+        call("world.set_joint", entity_id=engine.ids[below], body_a=engine.ids[above], body_b=engine.ids[below], kind="ball", anchor_a=anchor_a, anchor_b=anchor_b)
+
+    def named(target, prop, keys):
+        return engine.ids[target], prop, keys
+
+    clips = [clip(name, seconds, named(*track), **more) for name, seconds, track, more in clips]
+    clips += [
+        clip("door shuts", 0.8, named("Door", "position.x", [(0, 2.7), (0.8, 0)]), autoplay=False),
+        clip("door opens", 1.2, named("Door", "position.x", [(0, 0), (1.2, 2.7)]), autoplay=False),
+        clip("swing", 0.33, named("Arm", "rotation.pitch", [(0, 0), (0.1, -63), (0.33, 0)]), autoplay=False),
+    ]
+    for one in clips:
+        call("media.add_clip", clip=one)
+    call("sim.set_controls", controls=[{"input": name, "control": control, "value": value} for name, control, value in CONTROLS])
+    ground_floor = counts[0]["voxels"] // 5
+    for one in rules(counts[0]["voxels"], ground_floor):
+        call("logic.add_rule", rule=one)
+    with open(GAME, "w") as file:
+        json.dump(call("scene.save", name="load bearing")["scene"], file, indent=1)
+        file.write("\n")
+    engine.end()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
