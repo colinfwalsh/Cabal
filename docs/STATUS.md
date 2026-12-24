@@ -54,7 +54,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loose parts after a cut through a whole storey, 750,000 voxels come off | 1.3 ms * |
 | Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms * |
 | Explosion of 3 to 4 m radius in a voxel mill, with lumps, loose parts and up to 64 new volumes | 0.4 to 0.8 ms * |
-| Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 5 to 7 ms while it collapses, 9 ms at worst * |
+| Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.25 ms while it collapses, 0.8 ms at worst, 1.8 ms in the first call after it was built * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
 | `voxel.explode` in that game | 0.2 to 0.9 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |

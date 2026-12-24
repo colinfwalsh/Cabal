@@ -168,7 +168,7 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 
 How captured states hold marks is described under [Undo, save, record](#undo-save-record).
 
-**Hash.** `world_hash` has 128 bits, names its version (`vox1:`) and covers volumes, voxel sizes, materials, voxels, damage, fixed marks and the wear of joints. Every edit brings it up to date. `fresh_hash` computes it from nothing, for tests.
+**Hash.** `world_hash` has 128 bits, names its version (`vox1:`) and covers volumes, voxel sizes, materials, voxels, damage, fixed marks, the wear of joints and calculations of loads under way. Every edit brings it up to date. `fresh_hash` computes it from nothing, for tests.
 
 **Explosions.** The strength falls with the distance and with the material in between. That shield is found along lines from the centre to the corners of the bricks and interpolated inside a brick. It can begin up to a brick too early, so a thin wall in the middle of a brick weakens the blast on its own front a little. What withstands is damaged and breaks more easily next time.
 
@@ -178,8 +178,11 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 
 **Load.** A brick, or each part of one that hangs together, is a piece. Two pieces that touch have a joint, which carries a force and two moments up to the strength of the weaker material. `load_report` lists the most loaded joints with place, material, kind of load and thousandths of the limit. `load_step`, called once per tick, wears what is above its limit, cracks what is worn through, and splits off what then hangs on nothing. So a collapse takes seconds and starts where the load is highest. A structure at rest costs nothing until it changes.
 
-- The weight first goes to the ground on the shortest ways. Then forces that go round are added until the sum of (load / limit)² over all joints is small, with 12 to 128 steps of conjugate gradients in integers. Slender columns and arms come out within 3 % of the formula, and a beam between two pillars within 11 % of the one for a beam that is held at both ends and yields.
-- Nothing is carried over from the last tick, because two worlds with the same hash have to break the same way. Wear is state: it is hashed, marked and rewound.
+- A calculation is spread over 8 calls, `VOXEL_LOAD_TICKS`. It begins with the volume as it is at the first call and reads nothing later. The eighth call lets the result take effect on what is still there; until then `unfinished` is true. Edits in between count from the next calculation, so nobody can stop a collapse or keep a building up by shooting at it. What an edit without `split_loose` cuts loose can hang in the air for up to 15 calls.
+- State is with what a calculation began, how far it is, and that a volume stands: hashed, marked, rewound and saved. The numbers in between are a cache. Whoever loses them gets them back from the same beginning in one longer call.
+- Each call does a fixed share of the work, so the time per call grows with the structure. The first two calls take longer when nothing is known about the chunks yet, as in a building that was just made or loaded.
+- The weight first goes to the ground on the shortest ways. Then forces that go round are added until the sum of (load / limit)² over all joints is small, with 12 to 128 steps of conjugate gradients. Those are in floats, in a fixed order; what they leave over is then balanced exactly in integers. Slender columns and arms come out within 3 % of the formula, and a beam between two pillars within 11 % of the one for a beam that is held at both ends and yields.
+- Nothing is carried over from the last calculation, because two worlds with the same hash have to break the same way. Wear is state as well.
 - What it can't do: there are no sideways forces such as wind, falling volumes don't hit what stands, and cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
 - The ground, soil and bedrock, carries but isn't part of the structure.
 
@@ -189,7 +192,7 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 
 **Rules** have an action `explode`. Every explosion that breaks something raises the topic `voxels_broke`, with the material that lost most and the number of voxels.
 
-**Files.** A volume that is what its recipe makes, without a worn joint, is saved as the recipe and its hash. Loading builds it again and refuses the file if the hash differs, which means that another version of the engine reads the recipe differently. Every other volume is saved in full: distinct bricks once and the wear of joints, packed with LZ4 and written as base64 (`save.blood`). The data has a version and named sections, so more can join. Over 64 KB of packed voxels `scene.save` leaves them out and says how many bytes that was, unless `voxels` is true; `project.save_game` always writes them.
+**Files.** A volume that is what its recipe makes, without a worn joint, is saved as the recipe and its hash. Loading builds it again and refuses the file if the hash differs, which means that another version of the engine reads the recipe differently. A calculation of loads under way, or that the volume stands, is in a section of its own and doesn't change that. Every other volume is saved in full: distinct bricks once and the wear of joints, packed with LZ4 and written as base64 (`save.blood`). The data has a version and named sections, so more can join. Over 64 KB of packed voxels `scene.save` leaves them out and says how many bytes that was, unless `voxels` is true; `project.save_game` always writes them.
 
 `apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures with `engine` what voxels cost in the running engine.
 
