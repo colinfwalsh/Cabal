@@ -14,6 +14,9 @@ priv const PICTURES_AHEAD: u64 = 2
 priv const PATIENCE_NS: u64 = 8_000_000
 priv const DEFAULT_BENCH_TICKS: u64 = 600
 priv const MAX_PRESSES: u64 = 64
+priv const MAX_PACE: u64 = 1000
+/// A recording is saved when no more than this many commands fit: one turn can bring many, from agents.
+priv const SPARE_COMMANDS: u64 = 5_000
 /// How long `--press KEY@FROM` holds the key.
 priv const USUAL_PRESS_TICKS: u64 = 6
 priv const BENCH_FORMAT: str = "cabal.play_bench"
@@ -44,6 +47,11 @@ priv struct PlayPlan {
     presses: Vec<Press>
     /// A tick for every picture, and no waiting for a display.
     fast: bool
+    /// Pictures per second by the clock, for a measurement without a display.
+    pace: Option<u64>
+    record: Option<str>
+    /// After so many commands the recording is saved, and the game goes on without one.
+    recording_holds: u64
 }
 
 priv fn wrong(move message: str) -> UsageError { UsageError.Usage { message: move message } }
@@ -82,6 +90,11 @@ priv fn play_plan(o: Options) -> PlayPlan fails { UsageError } {
     if o.hidden && o.no_gpu { fail wrong("--hidden draws and --no-gpu doesn't; choose one") }
     if o.hidden && o.bench.is_none() { fail wrong("--hidden is for measuring, nobody sees the pictures; add --bench OUT.json") }
     if o.behind && (o.hidden || o.no_gpu) { fail wrong("--behind is for a window, and there is none with --hidden or --no-gpu") }
+    let without_display = o.bench.is_some() && (o.hidden || o.no_gpu)
+    if o.pace is .Some(n) {
+        if !without_display { fail wrong("--pace is for measuring without a display; add --bench OUT.json and --hidden or --no-gpu") }
+        if n == 0 || n > MAX_PACE { fail wrong("--pace must be from 1 to ${MAX_PACE} pictures per second") }
+    }
     let ticks: Option<u64> = if o.bench.is_some() { Option.Some(o.ticks ?? DEFAULT_BENCH_TICKS) } else { o.ticks }
     if ticks == .Some(0) { fail wrong("--ticks must be at least 1") }
     if o.bench.is_some() && (ticks ?? 0) > cabal_play.MAX_BENCH_TICKS {
@@ -97,7 +110,10 @@ priv fn play_plan(o: Options) -> PlayPlan fails { UsageError } {
         height: height.to_u32()
         ticks
         presses
-        fast: o.bench.is_some() && (o.hidden || o.no_gpu)
+        fast: without_display && o.pace.is_none()
+        pace: o.pace
+        record: o.record.clone()
+        recording_holds: cabal_runtime.RECORDING_MAX_COMMANDS - SPARE_COMMANDS
     }
 }
 
@@ -108,6 +124,7 @@ priv struct PlayEnd {
     pictures: u64 = 0
     ticks: u64 = 0
     seconds: f64 = 0.0
+    recorded: Option<Recorded> = .None
     display_rate: u64 = 0
     /// When the first picture was shown, on the clock of the screen.
     first_shown_ns: Option<u64> = .None
@@ -203,6 +220,27 @@ priv struct Turn {
     preparing_ns: u64
     options: cabal_render.SoftRenderOptions
     title: str
+    /// What there is to say about a recording that was full and is saved.
+    recorded: Option<Recorded>
+}
+
+/// A recording that ended before the game.
+priv struct Recorded {
+    text: str
+    saved: bool
+}
+
+/// Saves the recording when it is nearly full, so that it ends where the game is now and plays. One that
+/// overflows has an end that nothing leads to.
+priv fn save_when_full(mut host: cabal_host.Host, plan: PlayPlan) -> Option<Recorded> needs { std.sys.Fs } {
+    let .Some(path) = plan.record else { return .None }
+    let .Some((calls, _)) = cabal_runtime.recorded_calls(host.engine) else { return .None }
+    if calls < plan.recording_holds { return .None }
+    let tick = host.engine.world.tick
+    match (try host.end_recording(path)) {
+        .Ok(_) => Option.Some(Recorded { text: "${path}, up to tick ${tick}: more than ${calls} commands don't fit into a recording", saved: true }),
+        .Err(e) => Option.Some(Recorded { text: "the recording is full and isn't saved: ${e.message}", saved: false }),
+    }
 }
 
 /// Numbers for the title, made anew every second.
@@ -240,7 +278,7 @@ priv fn play_pictures(
     mut screen: cabal_metal.GpuScreen,
     plan: PlayPlan,
     watcher: std.sys.SignalWatcher,
-) -> PlayEnd needs { cabal_metal.MetalC, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+) -> PlayEnd needs { cabal_metal.MetalC, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let end = PlayEnd { times: cabal_play.FrameTimes.new(plan.ticks ?? 0) }
     let name = stem_of(plan.game)
     let start = cabal_metal.MetalC.now_ns()
@@ -262,7 +300,8 @@ priv fn play_pictures(
     let title = name.clone()
     let holds = false
     let told = ""
-    end.display_rate = screen.display_rate()
+    end.display_rate = plan.pace ?? screen.display_rate()
+    let due = start
     loop {
         if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { break }
         if plan.ticks is .Some(n) { if end.ticks >= n { break } }
@@ -274,6 +313,13 @@ priv fn play_pictures(
                     break
                 },
             }
+        }
+        if plan.pace is .Some(n) {
+            let early = due.saturating_sub(cabal_metal.MetalC.now_ns()) / 1000
+            if early > 0 { cabal_metal.MetalC.sleep_us(early.to_u32()) }
+            // A sleep that takes a little longer doesn't slow the beat, and a picture that came a whole step
+            // late isn't followed by two at once.
+            due = std.num.max(due + 1_000_000_000 / n, cabal_metal.MetalC.now_ns())
         }
         let free = screen.next()
         size = free ?? size
@@ -309,6 +355,7 @@ priv fn play_pictures(
                 preparing_ns: cabal_metal.MetalC.now_ns() - b
                 options: cabal_render.SoftRenderOptions { post: server.host.engine.post_fx }
                 title: session.title(server.host.engine, name, last.numbers)
+                recorded: if end.recorded.is_none() { save_when_full(mut server.host, plan) } else { .None }
             }
         })
         let ticks: u64 = 0
@@ -323,6 +370,10 @@ priv fn play_pictures(
             ready = t.began_ns
             options = t.options
             if ticks > 0 { tick_cost = if tick_cost == 0 { simulation / ticks } else { (7 * tick_cost + simulation / ticks) / 8 } }
+            if t.recorded is .Some(r) {
+                std.sys.Stdio.eprintln(if r.saved { "cabal: recorded: ${r.text}. The game goes on" } else { "cabal: ${r.text}" })
+                end.recorded = .Some(r)
+            }
             if t.title != title {
                 title = t.title.clone()
                 screen.title(title)
@@ -333,7 +384,7 @@ priv fn play_pictures(
             ready = cabal_metal.MetalC.now_ns()
         }
         end.ticks += ticks
-        if last.add(now, whole, ticks) { end.display_rate = screen.display_rate() }
+        if last.add(now, whole, ticks) { end.display_rate = plan.pace ?? screen.display_rate() }
         if free.is_none() {
             // Nobody can see the window. The game goes on, because agents may be in it.
             cabal_metal.MetalC.sleep_us(8_000u32)
@@ -428,7 +479,8 @@ priv struct BenchReport {
     game: str
     /// "window", "hidden" or "no-gpu".
     mode: str
-    /// "display": each picture waits for the display. "free": as fast as possible, with a tick for each picture.
+    /// "display": each picture waits for the display. "clock": it waits for the clock, `display_rate` times a
+    /// second. "free": as fast as possible, with a tick for each picture.
     pace: str
     width: u32
     height: u32
@@ -455,7 +507,7 @@ priv struct BenchReport {
 }
 
 priv fn open_screen(plan: PlayPlan, behind: bool) -> cabal_metal.GpuScreen needs { cabal_metal.MetalC } fails { cabal_metal.GpuError } {
-    let options = cabal_metal.ScreenOptions { background: behind, sync: !plan.fast }
+    let options = cabal_metal.ScreenOptions { background: behind, sync: !plan.fast && plan.pace.is_none() }
     match plan.mode {
         .Hidden => cabal_metal.GpuScreen.open_hidden(plan.width, plan.height, options)?,
         _ => cabal_metal.GpuScreen.open_window(plan.width, plan.height, stem_of(plan.game), options)?,
@@ -528,7 +580,9 @@ priv fn play_game(o: Options, plan: PlayPlan, watcher: std.sys.SignalWatcher) ->
 
     let code: u8 = 0
     if end.error is .Some(why) { code = failed(why) }
-    if o.record is .Some(path) {
+    if end.recorded is .Some(r) {
+        code = if r.saved { say_recorded(r.text, code) } else { failed(r.text) }
+    } else if o.record is .Some(path) {
         let saved = e.take_turn(10_000_000_000, { server =>
             match (try server.host.end_recording(path)) {
                 .Ok(_) => "",
@@ -545,7 +599,7 @@ priv fn play_game(o: Options, plan: PlayPlan, watcher: std.sys.SignalWatcher) ->
                 version: 1
                 game: plan.game.clone()
                 mode: match plan.mode { .Window => "window", .Hidden => "hidden", .NoGpu => "no-gpu" }
-                pace: if plan.fast { "free" } else { "display" }
+                pace: if plan.fast { "free" } else if plan.pace.is_some() { "clock" } else { "display" }
                 width: plan.width
                 height: plan.height
                 display_rate: end.display_rate
@@ -584,7 +638,7 @@ priv fn two(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
 
 /// The measurement in a few lines, for a person.
 priv fn bench_text(path: str, plan: PlayPlan, end: PlayEnd) -> str {
-    let how = if plan.fast { "as fast as possible, a tick for each picture" } else { "in step with a display of ${end.display_rate} pictures per second" }
+    let how = if plan.fast { "as fast as possible, a tick for each picture" } else if plan.pace is .Some(n) { "${n} pictures per second by the clock" } else { "in step with a display of ${end.display_rate} pictures per second" }
     let what = match plan.mode { .Window => "a window", .Hidden => "pictures that nobody sees", .NoGpu => "no pictures, only the processor's part of them" }
     let lines: Vec<str> = ["${end.pictures} pictures, ${end.ticks} ticks in ${two(end.seconds)} s: ${what}, ${how}"]
     let all = end.times.all()
@@ -622,10 +676,25 @@ priv fn run_play(o: Options) -> u8 needs {
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
-    let plan = match (try play_plan(o)) {
-        .Ok(p) => p,
-        .Err(UsageError.Usage { message }) => return usage_error("cabal: ${message}"),
+    match (try play_plan(o)) {
+        .Ok(plan) => run_plan(o, plan),
+        .Err(UsageError.Usage { message }) => usage_error("cabal: ${message}"),
     }
+}
+
+fn run_plan(o: Options, plan: PlayPlan) -> u8 needs {
+    cabal_metal.MetalC,
+    cabal_render.Painter,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
     // Before any thread starts, so that every one of them leaves the signals to this one.
     let watcher = match (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])) {
         .Ok(w) => w,
