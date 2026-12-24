@@ -195,7 +195,7 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 - What it can't do: there are no sideways forces such as wind, the weight of bodies that lie on a volume doesn't count, and its cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
 - The ground, soil and bedrock, carries but isn't part of the structure.
 
-**Coming down.** What comes loose from a volume that something holds falls as floors, walls and columns, not as a box with rooms in it (`joints.blood`). It divides where a material with `bond_percent` 0 touches another one, on any side, and at joints that are worn to three quarters. Lumps below `min_voxels` or beyond `max_pieces`, and lumps below 512 voxels that something holds at the side, go with the largest one that they touch. What nothing held before, such as a chair, stays whole.
+**Coming down.** What comes loose from a volume that something holds falls as floors, walls and columns, not as a box with rooms in it (`joints.blood`). It divides where a material with `bond_percent` 0 touches another one, on any side, and at joints that are worn to three quarters. Lumps beyond `max_pieces`, and lumps below 512 voxels that something holds at the side, go with the largest one that they touch. So do lumps below `min_voxels` that are held at the side or have nothing above them. The others become fragments, such as the end of a column under a floor that falls. What nothing held before, such as a chair, stays whole.
 
 **Blows.** `strike` takes what physics measured on one volume in one tick: up to 1,024 blows, each with a voxel, an impulse into the volume along its axes in sixteenths of a newton second, and the speed at which the bodies met in mm/s. The engine doesn't call it yet.
 
