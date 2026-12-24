@@ -161,6 +161,8 @@ Walls hold back the light of the sky, and surfaces light each other. Everything 
 2. **Cells** are pieces of surface about a metre wide where those rays end. They look around too, and a few rounds of adding up give the light after several bounces.
 3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
 
+What broke lately throws chips and hangs in the air as dust. The engine remembers small records of it (`break_records.blood`), and `soft_chips.blood` and `soft_dust.blood` calculate every place from those and the tick: see [the spec](specs/effects-and-weather.md).
+
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
 A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. `cabal play` and `cabal screenshot --gpu-experimental` use it; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.

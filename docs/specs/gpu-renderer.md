@@ -104,6 +104,10 @@ The software renderer traces a ray per pixel and light. The GPU draws the scene 
 
 The shader reads 4 × 4 texels around a point and compares each with the depth that the lit surface itself has at that texel. So a slanted surface doesn't shadow itself, and the shadow stays where it belongs: in the example game its edge is at most one pixel row away from the ray-traced one. Edges are soft over about three texels. Far away, where a texel is large, that shows as a slightly darker row of pixels where a wall meets the ground.
 
+## Dust
+
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. They have never run on a GPU; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Chips aren't drawn.
+
 ## Lockups
 
 The first version traced shadow rays on the GPU too. On 2026-12-23, on an M4 Max with macOS 27.3, that locked up the GPU five times ("firmware-detected lockup" in the system's `gpuEvent` reports). A lockup resets the GPU for every program: the screen can freeze, and other programs can lose work.
@@ -116,6 +120,8 @@ The first version traced shadow rays on the GPU too. On 2026-12-23, on an M4 Max
 So this renderer doesn't use the ray-tracing hardware. Whoever tries it again should do so on a Mac that nobody is using, and stop at the first hang. The [rays through voxels](#rays-through-voxels-a-measurement) are ordinary compute shaders with a fixed limit of steps, and none of them has caused trouble.
 
 ## Checks
+
+Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_bench` compiles all of them with Apple's compiler. That needs no GPU. CI does it for every change, on its Mac.
 
 `CABAL_GPU=1 blood test pkg/cabal_metal --release` runs those that need a GPU on a Mac; without `--release` the processor copies the pictures so slowly that tests run out of time. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-24 on an M4 Max with macOS 27.3:
 

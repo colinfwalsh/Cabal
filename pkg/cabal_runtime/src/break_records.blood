@@ -1,0 +1,667 @@
+namespace cabal_runtime
+
+// What broke, for whoever draws dust and chips. Every place that takes voxels out of a volume in a running game
+// calls one of the `record_` functions here, whether anybody looks or not: an explosion, a blow, a building that
+// gives way, and rubble that is crushed. A hard blow also grinds what it hits when nothing comes off. A record says
+// where, when, how much and of what. Where each chip and each bit of dust is follows from that and the tick, so a
+// rewind and a saved game show the same picture.
+//
+// Nothing reads the records but pictures and `engine.status`. `world_hash` leaves them out.
+
+/// Most records at a time. Above that, breaks near each other are joined, and then the oldest go.
+pub const MAX_BREAK_RECORDS: u64 = 256
+
+/// How many are left after joining, so that it isn't needed again for the next break.
+priv const RECORDS_AFTER_JOINING: u64 = 208
+
+/// Breaks further apart than this are never joined, in metres.
+priv const FARTHEST_JOINED: f64 = 4.0
+
+/// A tick between two breaks counts as much as this many metres.
+priv const METRES_PER_TICK: f64 = 0.1
+
+/// The ground below a record is looked at again every so many ticks, so that chips fall into a hole that opens
+/// below them. Each record has its turn at another tick.
+priv const TICKS_PER_FLOOR: u64 = 64
+
+/// Most places that one break of a volume is divided into.
+priv const MAX_BREAK_PLACES: u64 = 6
+
+/// Things that break off closer together than this make one cloud, in metres.
+priv const BREAK_PLACE_SIZE: f64 = 2.0
+
+/// What a broken face gives in dust and crumbs, as a part of a layer of voxels.
+priv const LAYER_OF_A_FACE: f64 = 0.25
+
+/// Chips lie about for this long, in seconds.
+pub const CHIPS_LAST_SEC: f64 = 20.0
+
+/// Breaks smaller than this leave no trace, in cubic centimetres.
+priv const LEAST_BREAK_CM3: f64 = 100.0
+
+/// Limits for the numbers in a file.
+const MAX_BREAK_RADIUS_MM: u32 = 50_000
+const MAX_BREAK_PUSH_MM: i32 = 200_000
+const MAX_BREAK_SEC: f64 = 60.0
+/// `MAX_BREAK_SEC` of the shortest ticks and more, and small enough that no sum of ticks overflows.
+const MAX_BREAK_TICKS: u32 = 1_000_000
+
+/// No ground below: chips fall until they are gone.
+const NO_FLOOR: i32 = std.i32.MIN
+
+/// Whole numbers, so that a file holds exactly what the engine has.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct BreakRecord {
+    /// When it broke. The first field, so that sorted records are in the order of time.
+    pub tick: u64
+    /// Where, in millimetres.
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    /// Number of the material.
+    pub material: u8
+    /// How far around that place it broke, in millimetres.
+    pub radius: u32
+    /// How much, in cubic centimetres.
+    pub volume: u32
+    /// Where chips and dust go at first, in millimetres a second.
+    pub push_x: i32
+    pub push_y: i32
+    pub push_z: i32
+    /// The height at which chips come to rest, in millimetres. The lowest number there is if nothing is below.
+    pub floor: i32
+    /// Ticks until nothing of it is left.
+    pub lasts: u32
+    pub seed: u32
+}
+
+/// The records, always in their own order.
+struct BreakRecords {
+    list: Vec<BreakRecord> = []
+}
+
+/// A break as the callers below know it: metres in the world.
+priv struct BreakSource {
+    at: cabal_core.Vec3Data
+    radius: f64
+    push: cabal_core.Vec3Data
+    /// Cubic metres by material.
+    broken: Vec<(u8, f64)>
+}
+
+// --- Where something breaks ---
+
+/// Things that break off near each other. Places are in metres in the frame of the volume.
+priv struct BreakPlace {
+    sum: cabal_voxel.Point
+    weight: f64
+    low: cabal_voxel.Point
+    high: cabal_voxel.Point
+    /// Voxels by material.
+    broken: Vec<(u8, f64)>
+}
+
+priv fn BreakPlace.middle(p: BreakPlace) -> cabal_voxel.Point {
+    cabal_voxel.Point { x: p.sum.x / p.weight, y: p.sum.y / p.weight, z: p.sum.z / p.weight }
+}
+
+priv fn add_broken(mut list: Vec<(u8, f64)>, material: u8, voxels: f64) {
+    for i in 0u64..list.len() {
+        if list[i].0 == material {
+            list[i] = (material, list[i].1 + voxels)
+            return
+        }
+    }
+    list.push((material, voxels))
+}
+
+priv fn square_distance(a: cabal_voxel.Point, b: cabal_voxel.Point) -> f64 {
+    let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z)
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Puts voxels to the nearest place, or to a new one if that is too far away and there is room.
+priv fn add_to_places(mut places: Vec<BreakPlace>, at: cabal_voxel.Point, half: f64, material: u8, voxels: f64) {
+    if !(voxels > 0.0) {
+        return
+    }
+    let nearest: Option<u64> = .None
+    let best: f64 = std.f64.MAX
+    for i in 0u64..places.len() {
+        let d = square_distance(places[i].middle(), at)
+        if d < best {
+            best = d
+            nearest = .Some(i)
+        }
+    }
+    let low = cabal_voxel.Point { x: at.x - half, y: at.y - half, z: at.z - half }
+    let high = cabal_voxel.Point { x: at.x + half, y: at.y + half, z: at.z + half }
+    if nearest is .Some(i) && (best <= BREAK_PLACE_SIZE * BREAK_PLACE_SIZE || places.len() >= MAX_BREAK_PLACES) {
+        let p = std.mem.replace(mut places[i], BreakPlace { sum: at, weight: 0.0, low, high, broken: [] })
+        p.sum = cabal_voxel.Point { x: p.sum.x + at.x * voxels, y: p.sum.y + at.y * voxels, z: p.sum.z + at.z * voxels }
+        p.weight += voxels
+        p.low = cabal_voxel.Point { x: std.num.min(p.low.x, low.x), y: std.num.min(p.low.y, low.y), z: std.num.min(p.low.z, low.z) }
+        p.high = cabal_voxel.Point { x: std.num.max(p.high.x, high.x), y: std.num.max(p.high.y, high.y), z: std.num.max(p.high.z, high.z) }
+        add_broken(mut p.broken, material, voxels)
+        places[i] = p
+        return
+    }
+    places.push(BreakPlace {
+        sum: cabal_voxel.Point { x: at.x * voxels, y: at.y * voxels, z: at.z * voxels }
+        weight: voxels
+        low
+        high
+        broken: [(material, voxels)]
+    })
+}
+
+/// What came off a volume: fragments where they were, and pieces with the faces that tore. The volumes of the
+/// pieces must still be there.
+priv fn places_of_split(engine: Engine, split: cabal_voxel.SplitReport, metre: f64) -> Vec<BreakPlace> {
+    let places: Vec<BreakPlace> = []
+    let mm = whole_mm(metre)
+    for f in split.fragments {
+        add_to_places(mut places, middle_of(f.min, f.max, mm), 0.5 * metre * longest_side(f.min, f.max).to_f64(), f.material, f.voxels.to_f64())
+    }
+    for piece in split.pieces {
+        // About as wide as the piece is on average across its longest side.
+        let long = longest_side(piece.min, piece.max)
+        let faces = piece.voxels.to_f64() / long.to_f64()
+        let middle = middle_of(piece.min, piece.max, mm)
+        let at = cabal_voxel.Point {
+            x: middle.x + piece.offset.x.to_f64() * metre
+            y: middle.y + piece.offset.y.to_f64() * metre
+            z: middle.z + piece.offset.z.to_f64() * metre
+        }
+        add_to_places(mut places, at, 0.5 * metre * long.to_f64(), main_material(engine, piece.volume), LAYER_OF_A_FACE * faces)
+    }
+    places
+}
+
+priv fn whole_mm(metre: f64) -> u32 {
+    (metre * 1000.0).round().to_u32()
+}
+
+priv fn longest_side(low: cabal_voxel.Voxel, high: cabal_voxel.Voxel) -> u32 {
+    std.num.max(std.num.max(high.x - low.x, high.y - low.y), high.z - low.z) + 1
+}
+
+/// Dust that no fragment accounts for lies where the rest broke, in proportion.
+priv fn spread_dust(mut places: Vec<BreakPlace>, gone: Vec<cabal_voxel.MaterialCount>, split: cabal_voxel.SplitReport, otherwise: cabal_voxel.Point, half: f64) {
+    let all: f64 = 0.0
+    for i in 0u64..places.len() {
+        all += places[i].weight
+    }
+    for one in gone {
+        let voxels = one.voxels
+        for f in split.fragments {
+            if f.material == one.material {
+                voxels = voxels.saturating_sub(f.voxels)
+            }
+        }
+        if voxels == 0 {
+            continue
+        }
+        if all == 0.0 {
+            add_to_places(mut places, otherwise, half, one.material, voxels.to_f64())
+            continue
+        }
+        for i in 0u64..places.len() {
+            let p = std.mem.replace(mut places[i].broken, [])
+            add_broken(mut p, one.material, voxels.to_f64() * places[i].weight / all)
+            places[i].broken = p
+        }
+    }
+}
+
+/// How a place moves things: away from `from`, a place in the volume, or down if it gives way by itself.
+priv enum BreakPush {
+    AwayFrom { from: cabal_voxel.Point, reach: f64, speed: f64 }
+    Along { push: cabal_core.Vec3Data }
+}
+
+priv fn keep_places(mut engine: Engine, entity: cabal_core.EntityId, metre: f64, places: Vec<BreakPlace>, push: BreakPush) {
+    if places.is_empty() {
+        return
+    }
+    let .Some(place) = volume_place(engine, entity) else { return }
+    let cubic = metre * metre * metre
+    for p in places {
+        let at = p.middle()
+        let broken: Vec<(u8, f64)> = []
+        let all: f64 = 0.0
+        for (material, voxels) in p.broken {
+            broken.push((material, voxels * cubic))
+            all += voxels * cubic
+        }
+        let wide = std.num.max(p.high.x - p.low.x, std.num.max(p.high.y - p.low.y, p.high.z - p.low.z))
+        let radius = std.num.max(std.num.min(0.5 * wide, BREAK_PLACE_SIZE), std.f64.cbrt(all) * 0.62)
+        let speed = match push {
+            .AwayFrom { from, reach, speed } => {
+                let d = square_distance(at, from).sqrt()
+                let by = if d > 0.05 { speed * std.num.max(1.0 - 0.6 * d / reach, 0.25) / d } else { 0.0 }
+                place.turned_to_world(cabal_voxel.Point { x: (at.x - from.x) * by, y: (at.y - from.y) * by, z: (at.z - from.z) * by })
+            },
+            .Along { push } => push,
+        }
+        keep_break(mut engine, BreakSource { at: place.to_world(at), radius, push: speed, broken })
+    }
+}
+
+/// An explosion in one volume.
+fn record_blast(mut engine: Engine, hit: BlastHit, report: BlastReport) {
+    if report.gone.is_empty() && report.split.pieces.is_empty() {
+        return
+    }
+    let metre = volume_mm(engine, hit.volume).to_f64() / 1000.0
+    let places = places_of_split(engine, report.split, metre)
+    spread_dust(mut places, report.gone, report.split, hit.blast.center, 0.6 * hit.blast.radius)
+    keep_places(mut engine, hit.entity, metre, places, .AwayFrom { from: hit.blast.center, reach: hit.blast.radius, speed: FASTEST_CHIPS })
+}
+
+/// What an explosion gives to the chips next to it, in metres a second.
+priv const FASTEST_CHIPS: f64 = 16.0
+
+/// What the blows of a step broke in one volume.
+fn record_blows(mut engine: Engine, hit: VoxelHit, report: BlastReport) {
+    if report.gone.is_empty() && report.split.pieces.is_empty() {
+        return
+    }
+    let metre = volume_mm(engine, hit.volume).to_f64() / 1000.0
+    let first = hit.blows[0]
+    let at = cabal_voxel.Point { x: (first.at.x.to_f64() + 0.5) * metre, y: (first.at.y.to_f64() + 0.5) * metre, z: (first.at.z.to_f64() + 0.5) * metre }
+    let places = places_of_split(engine, report.split, metre)
+    spread_dust(mut places, report.gone, report.split, at, metre)
+    // Out of the surface that was hit, slower than the blow itself.
+    let speed = std.num.min(0.4 * first.speed.to_f64() / 1000.0, 6.0)
+    keep_places(mut engine, hit.entity, metre, places, .AwayFrom { from: at, reach: 4.0, speed })
+}
+
+/// Work in joules that grinds a cubic metre of a surface to dust and crumbs.
+priv const GRINDING_WORK: f64 = 1.0e6
+
+/// Blows at one place that together do less than this leave no trace, in joules.
+priv const LEAST_GRINDING: f64 = 5_000.0
+
+/// Most blows of a step that are looked at, those with the most energy, and most places that they are put to.
+priv const MAX_GRINDING_BLOWS: u64 = 128
+priv const MAX_GRINDING_PLACES: u64 = 8
+
+/// Where a step hit hard. Places are in the world.
+priv struct Grinding {
+    /// The strongest blow there.
+    first: cabal_physics.Blow
+    joules: f64
+    radius: f64
+    /// Joules by material.
+    broken: Vec<(u8, f64)>
+}
+
+/// What the blows of a step grind, whether something breaks or not. Call it before anything breaks: `struck` says
+/// where the bodies were.
+fn record_grinding(mut engine: Engine, blows: Vec<cabal_physics.Blow>, struck: Vec<cabal_physics.StruckBody>) {
+    let places: Vec<Grinding> = []
+    for i in 0u64..std.num.min(blows.len(), MAX_GRINDING_BLOWS) {
+        let blow = blows[i]
+        let joules = 0.5 * blow.impulse * blow.speed
+        let at: u64 = 0
+        while at < places.len() && places[at].first.point.sub(blow.point).length() > BREAK_PLACE_SIZE {
+            at += 1
+        }
+        if at == places.len() {
+            // The blows after it are weaker, but many of them may hit one place.
+            if at == MAX_GRINDING_PLACES {
+                continue
+            }
+            places.push(Grinding { first: blow, joules: 0.0, radius: 0.3, broken: [] })
+        }
+        let p = std.mem.replace(mut places[at], Grinding { first: blow, joules: 0.0, radius: 0.0, broken: [] })
+        p.joules += joules
+        p.radius = std.num.max(p.radius, p.first.point.sub(blow.point).length())
+        let (a, b) = (material_struck(engine, blow, false, struck), material_struck(engine, blow, true, struck))
+        let each = if a != 0 && b != 0 { 0.5 * joules } else { joules }
+        for m in [a, b] {
+            if m != 0 { add_broken(mut p.broken, m, each) }
+        }
+        places[at] = p
+    }
+    for p in places {
+        if p.joules < LEAST_GRINDING || p.broken.is_empty() {
+            continue
+        }
+        let broken: Vec<(u8, f64)> = []
+        for (material, joules) in p.broken {
+            broken.push((material, joules / GRINDING_WORK))
+        }
+        // It is squeezed out at the sides, and what can't go down goes up.
+        let up = std.num.min(0.15 * p.first.speed, 2.0)
+        keep_break(mut engine, BreakSource { at: from_vec3f(p.first.point), radius: p.radius, push: cabal_core.Vec3Data { x: 0.0, y: up, z: 0.0 }, broken })
+    }
+}
+
+/// The material that a blow hits on one of its two sides, or 0 if that is no volume.
+priv fn material_struck(engine: Engine, blow: cabal_physics.Blow, is_b: bool, struck: Vec<cabal_physics.StruckBody>) -> u8 {
+    let raw = if is_b { blow.entity_b } else { blow.entity_a }
+    let .Some(volume) = volume_of(engine, cabal_core.EntityId.from_u64(raw)) else { return 0 }
+    let .Some(before) = struck_body(struck, raw) else { return 0 }
+    let .Ok(spec) = try cabal_voxel.volume_spec(engine.voxels, volume) else { return 0 }
+    let place = place_of_volume(spec, cabal_core.TransformComp {
+        position: from_vec3f(before.position), rotation: from_quatf(before.rotation), ..cabal_core.TransformComp.identity()
+    })
+    material_in(engine, volume, blow_on_volume(blow, is_b, place, spec.voxel_mm).at)
+}
+
+/// A building that gives way under its weight.
+fn record_cracks(mut engine: Engine, owner: cabal_core.EntityId, volume: u32, step: cabal_voxel.LoadStep) {
+    if step.cracks.is_empty() && step.split.fragments.is_empty() {
+        return
+    }
+    let mm = volume_mm(engine, volume)
+    let metre = mm.to_f64() / 1000.0
+    let places: Vec<BreakPlace> = []
+    for f in step.split.fragments {
+        add_to_places(mut places, middle_of(f.min, f.max, mm), 0.5 * metre * longest_side(f.min, f.max).to_f64(), f.material, f.voxels.to_f64())
+    }
+    for j in step.cracks {
+        // About as wide as its faces would be in a square.
+        let half = 0.5 * metre * j.faces.to_f64().sqrt()
+        add_to_places(mut places, middle_of(j.at, j.to, mm), half, j.material, LAYER_OF_A_FACE * j.faces.to_f64())
+    }
+    keep_places(mut engine, owner, metre, places, .Along { push: cabal_core.Vec3Data { x: 0.0, y: -1.0, z: 0.0 } })
+}
+
+/// A piece of which only dust is left.
+fn record_dust(mut engine: Engine, id: cabal_core.EntityId, volume: u32, low: cabal_voxel.Voxel, high: cabal_voxel.Voxel) {
+    let mm = volume_mm(engine, volume)
+    let metre = mm.to_f64() / 1000.0
+    let places: Vec<BreakPlace> = []
+    for one in volume_materials(engine, volume) {
+        add_to_places(mut places, middle_of(low, high, mm), 0.5 * metre * longest_side(low, high).to_f64(), one.material, one.voxels.to_f64())
+    }
+    keep_places(mut engine, id, metre, places, .Along { push: cabal_core.Vec3Data { x: 0.0, y: 0.6, z: 0.0 } })
+}
+
+// --- Keeping them ---
+
+/// A length in whole millimetres, if it is one that a record can have.
+priv fn in_mm(metres: f64) -> Option<i32> {
+    let mm = (metres * 1000.0).round()
+    if mm.abs() < 2.0e9 { .Some(mm.to_i32()) } else { .None }
+}
+
+priv fn push_in_mm(metres: f64) -> i32 {
+    whole_i32(std.num.max(std.num.min(metres * 1000.0, MAX_BREAK_PUSH_MM.to_f64()), -MAX_BREAK_PUSH_MM.to_f64()).round())
+}
+
+/// Numbers that look like chance and are the same on every machine.
+@overflow(wrap)
+priv fn stirred(x: u64) -> u64 {
+    let v = x + 0x9E37_79B9_7F4A_7C15
+    v = (v ^ (v >> 30)) * 0xBF58_476D_1CE4_E5B9
+    v = (v ^ (v >> 27)) * 0x94D0_49BB_1331_11EB
+    v ^ (v >> 31)
+}
+
+/// Keeps one record for each material that there is enough of.
+priv fn keep_break(mut engine: Engine, s: BreakSource) {
+    let (.Some(x), .Some(y), .Some(z)) = (in_mm(s.at.x), in_mm(s.at.y), in_mm(s.at.z)) else {
+        return
+    }
+    let all: f64 = 0.0
+    for (_, cubic) in s.broken {
+        all += cubic
+    }
+    let floor: Option<i32> = .None
+    for (material, cubic) in s.broken {
+        let cm3 = (cubic * 1_000_000.0).round()
+        if cm3 < LEAST_BREAK_CM3 || cubic * 20.0 < all {
+            continue
+        }
+        let .Some(m) = cabal_voxel.material_of(engine.voxels, material) else {
+            continue
+        }
+        let traces = traces_of(m)
+        let seconds = std.num.max(if traces.dust > 0.0 { traces.dust_sec } else { 0.0 }, if traces.chips > 0.0 { CHIPS_LAST_SEC } else { 0.0 })
+        if !(seconds > 0.0) {
+            continue
+        }
+        if floor is .None {
+            floor = .Some(floor_of(engine, still_things(engine), s.at))
+        }
+        let record = BreakRecord {
+            tick: engine.world.tick
+            x
+            y
+            z
+            material
+            radius: std.num.min((s.radius * 1000.0).round(), MAX_BREAK_RADIUS_MM.to_f64()).to_u32()
+            volume: std.num.min(cm3, std.u32.MAX.to_f64()).to_u32()
+            push_x: push_in_mm(s.push.x)
+            push_y: push_in_mm(s.push.y)
+            push_z: push_in_mm(s.push.z)
+            floor: floor ?? NO_FLOOR
+            lasts: std.num.min((std.num.min(seconds, MAX_BREAK_SEC) / engine.fixed_dt).ceil(), MAX_BREAK_TICKS.to_f64()).to_u32()
+            seed: 0
+        }
+        record.seed = seed_of_break(record)
+        engine.game.breaks.add(record)
+    }
+}
+
+priv fn seed_of_break(r: BreakRecord) -> u32 {
+    let h = stirred(r.tick)
+    for v in [r.x.to_i64(), r.y.to_i64(), r.z.to_i64(), r.material.to_i64(), r.volume.to_i64()] {
+        h = stirred(h ^ (v & 0xFFFF_FFFF).to_u64())
+    }
+    (h >> 32).to_u32()
+}
+
+/// Keeps a record in its place, and makes room first if there is none.
+fn BreakRecords.add(mut b: BreakRecords, r: BreakRecord) {
+    if b.list.len() >= MAX_BREAK_RECORDS {
+        b.make_room()
+    }
+    let at = b.list.len()
+    while at > 0 && b.list[at - 1] > r {
+        at -= 1
+    }
+    let _ = try b.list.insert(at, r)
+}
+
+/// How far apart two breaks are, or nothing if they stay apart.
+priv fn gap_between(a: BreakRecord, b: BreakRecord) -> Option<f64> {
+    if a.material != b.material {
+        return .None
+    }
+    let dx = (a.x.to_i64() - b.x.to_i64()).to_f64() / 1000.0
+    let dy = (a.y.to_i64() - b.y.to_i64()).to_f64() / 1000.0
+    let dz = (a.z.to_i64() - b.z.to_i64()).to_f64() / 1000.0
+    let dt = (if a.tick > b.tick { a.tick - b.tick } else { b.tick - a.tick }).to_f64() * METRES_PER_TICK
+    let gap = dx * dx + dy * dy + dz * dz + dt * dt
+    if gap <= FARTHEST_JOINED * FARTHEST_JOINED { .Some(gap) } else { .None }
+}
+
+/// The larger of the two goes on where it is and as it moves, with what the other had. So nothing that is seen
+/// of it jumps.
+priv fn joined(a: BreakRecord, b: BreakRecord) -> BreakRecord {
+    let (large, small) = if a.volume > b.volume || (a.volume == b.volume && a <= b) { (a, b) } else { (b, a) }
+    large.volume = large.volume.saturating_add(small.volume)
+    let ends = std.num.max(large.tick + large.lasts.to_u64(), small.tick + small.lasts.to_u64())
+    large.lasts = std.num.min(ends - large.tick, MAX_BREAK_TICKS.to_u64()).to_u32()
+    large
+}
+
+/// Joins breaks that are close together in place and time, the closest first, and then drops those that end
+/// first. The records are in their own order, so it doesn't matter in which order they came.
+fn BreakRecords.make_room(mut b: BreakRecords) {
+    let reach = (FARTHEST_JOINED / METRES_PER_TICK).to_u64()
+    while b.list.len() > RECORDS_AFTER_JOINING {
+        let n = b.list.len()
+        let pairs: Vec<(f64, u64, u64)> = []
+        for i in 0u64..n {
+            // The nearest that comes after it.
+            let best: Option<(f64, u64)> = .None
+            for j in i + 1..n {
+                if b.list[j].tick - b.list[i].tick > reach {
+                    break
+                }
+                if gap_between(b.list[i], b.list[j]) is .Some(gap) {
+                    if best is .None || (best is .Some(so_far) && gap < so_far.0) {
+                        best = .Some((gap, j))
+                    }
+                }
+            }
+            if best is .Some(found) {
+                pairs.push((found.0, i, found.1))
+            }
+        }
+        if pairs.is_empty() {
+            break
+        }
+        pairs.sort_unstable_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { p.1.cmp(q.1) } }
+        let gone: Vec<bool> = Vec.filled(n, false)
+        let changed: Vec<bool> = Vec.filled(n, false)
+        let left = n
+        for (_, i, j) in pairs {
+            if left <= RECORDS_AFTER_JOINING {
+                break
+            }
+            if gone[i] || gone[j] || changed[i] || changed[j] {
+                continue
+            }
+            b.list[i] = joined(b.list[i], b.list[j])
+            changed[i] = true
+            gone[j] = true
+            left -= 1
+        }
+        let kept: Vec<BreakRecord> = Vec.with_capacity(MAX_BREAK_RECORDS)
+        for i in 0u64..n {
+            if !gone[i] {
+                kept.push(b.list[i])
+            }
+        }
+        b.list = kept
+        b.list.sort()
+    }
+    if b.list.len() > RECORDS_AFTER_JOINING {
+        let ends: Vec<(u64, u64)> = []
+        for i in 0u64..b.list.len() {
+            ends.push((b.list[i].tick + b.list[i].lasts.to_u64(), i))
+        }
+        ends.sort()
+        let last = ends[b.list.len() - RECORDS_AFTER_JOINING - 1]
+        let kept: Vec<BreakRecord> = Vec.with_capacity(MAX_BREAK_RECORDS)
+        for i in 0u64..b.list.len() {
+            if (b.list[i].tick + b.list[i].lasts.to_u64(), i) > last {
+                kept.push(b.list[i])
+            }
+        }
+        b.list = kept
+    }
+}
+
+/// Once a tick: forgets what is over, and looks at the ground below some of the others again.
+fn look_after_breaks(mut engine: Engine) {
+    if engine.game.breaks.list.is_empty() {
+        return
+    }
+    let now = engine.world.tick
+    engine.game.breaks.list.retain { r => r.tick + r.lasts.to_u64() > now }
+    let still: Option<StillThings> = .None
+    let moved = false
+    for i in 0u64..engine.game.breaks.list.len() {
+        let r = engine.game.breaks.list[i]
+        if (r.seed.to_u64() + now) % TICKS_PER_FLOOR != 0 {
+            continue
+        }
+        if still is .None {
+            still = .Some(still_things(engine))
+        }
+        if still is .Some(things) {
+            let floor = floor_of(engine, things, r.place())
+            moved = moved || floor != r.floor
+            r.floor = floor
+            engine.game.breaks.list[i] = r
+        }
+    }
+    if moved {
+        engine.game.breaks.list.sort()
+    }
+}
+
+fn BreakRecord.place(r: BreakRecord) -> cabal_core.Vec3Data {
+    cabal_core.Vec3Data { x: r.x.to_f64() / 1000.0, y: r.y.to_f64() / 1000.0, z: r.z.to_f64() / 1000.0 }
+}
+
+priv fn floor_of(engine: Engine, still: StillThings, at: cabal_core.Vec3Data) -> i32 {
+    match floor_around(engine, still, at) {
+        .Some(height) => in_mm(height) ?? NO_FLOOR,
+        .None => NO_FLOOR,
+    }
+}
+
+// --- What an agent and a file get to know ---
+
+/// Dust and chips of `engine.status`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BreakStatus {
+    /// Breaks that are still to be seen, at most `MAX_BREAK_RECORDS`.
+    pub breaks: u64
+    /// Dust in the air, in kilograms.
+    pub dust_kg: f64
+}
+
+/// The part of what turns to dust that stays in the air.
+priv const AIRBORNE: f64 = 0.02
+
+/// `.None` if nothing broke lately.
+fn break_status(engine: Engine) -> Option<BreakStatus> {
+    if engine.game.breaks.list.is_empty() {
+        return .None
+    }
+    let kg: f64 = 0.0
+    for r in engine.game.breaks.list {
+        if cabal_voxel.material_of(engine.voxels, r.material) is .Some(m) {
+            let traces = traces_of(m)
+            let left = 1.0 - (engine.world.tick - r.tick).to_f64() * engine.fixed_dt / std.num.max(traces.dust_sec, 0.001)
+            if left > 0.0 {
+                kg += r.volume.to_f64() / 1_000_000.0 * m.density_kg_m3.to_f64() * traces.dust * AIRBORNE * left
+            }
+        }
+    }
+    .Some(BreakStatus { breaks: engine.game.breaks.list.len(), dust_kg: tidy_kg(kg) })
+}
+
+/// Takes the records from a file whose voxels are loaded already.
+fn load_breaks(mut engine: Engine, given: Vec<BreakRecord>) fails { jsonrpc.RpcError } {
+    if given.len() > MAX_BREAK_RECORDS {
+        fail limit_exceeded("breaks has ${given.len()} entries", MAX_BREAK_RECORDS)
+    }
+    let count = cabal_voxel.materials(engine.voxels).len()
+    for i in 0u64..given.len() {
+        let r = given[i]
+        let wrong: Option<str> = if r.tick > engine.world.tick {
+            .Some("tick is ${r.tick}; use a tick up to that of the world, ${engine.world.tick}")
+        } else if r.material == 0 || r.material.to_u64() > count {
+            .Some("material is ${r.material}; use the number of one of the $count materials in voxels.materials")
+        } else if r.radius > MAX_BREAK_RADIUS_MM {
+            .Some("radius is ${r.radius}; use at most ${MAX_BREAK_RADIUS_MM} millimetres")
+        } else if r.lasts > MAX_BREAK_TICKS {
+            .Some("lasts is ${r.lasts}; use at most ${MAX_BREAK_TICKS} ticks")
+        } else if !within_push(r.push_x) || !within_push(r.push_y) || !within_push(r.push_z) {
+            .Some("push is (${r.push_x}, ${r.push_y}, ${r.push_z}); use at most ${MAX_BREAK_PUSH_MM} millimetres a second either way")
+        } else {
+            .None
+        }
+        if wrong is .Some(text) {
+            fail invalid_scene("breaks[$i]: $text")
+        }
+    }
+    let list = given.clone()
+    list.sort()
+    engine.game.breaks = BreakRecords { list }
+}
+
+priv fn within_push(v: i32) -> bool {
+    v >= -MAX_BREAK_PUSH_MM && v <= MAX_BREAK_PUSH_MM
+}
