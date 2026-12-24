@@ -71,7 +71,9 @@ priv struct MotionBefore {
 }
 
 struct Ears {
+    /// Makes the samples, unless `live` is on.
     mixer: cabal_sound.SoundMixer
+    live: LiveEars
     meter: cabal_sound.SoundMeter
     /// The number of a clip in the mixer, or `.None` if there are no samples.
     clips: Map<str, Option<u64>>
@@ -101,18 +103,17 @@ struct Ears {
     hash: u64
 }
 
-fn Ears.new(engine: Engine, fixed: Option<cabal_sound.SoundListener>, keep: bool) -> Ears fails { cabal_sound.SoundError } {
-    let mixer = cabal_sound.SoundMixer.new()
+fn Ears.new(engine: Engine, fixed: Option<cabal_sound.SoundListener>, keep: bool) -> Ears {
+    let mixer = cabal_sound.SoundMixer.with_common_sounds()
     mixer.measure(true)
-    for row in cabal_sound.common_sounds() {
-        let _ = mixer.add_material(row)?
-    }
-    let materials: Vec<u64> = [0]
-    for m in cabal_voxel.materials(engine.voxels) {
-        materials.push(sound_of_material(m))
-    }
+    Ears.with_mixer(engine, move mixer, fixed, keep)
+}
+
+fn Ears.with_mixer(engine: Engine, move mixer: cabal_sound.SoundMixer, fixed: Option<cabal_sound.SoundListener>, keep: bool) -> Ears {
     Ears {
-        mixer, materials, fixed, keep
+        mixer, fixed, keep
+        live: LiveEars { queue: cabal_sound.SoundQueue.new() }
+        materials: sounds_of_materials(engine)
         meter: cabal_sound.SoundMeter.new()
         clips: Map.new(), bodies: Map.new(), before: Map.new(), notes: Map.new(), hit_counts: Map.new(), breaks: Map.new()
         lines_of_sources: Map.new(), lines_of_bodies: Map.new(), lines: [], lines_left_out: 0, hits: 0
@@ -120,6 +121,13 @@ fn Ears.new(engine: Engine, fixed: Option<cabal_sound.SoundListener>, keep: bool
         block: Vec.filled(cabal_sound.TICK_FRAMES * 2, 0.0f32), kept: []
         hash: 14695981039346656037
     }
+}
+
+/// The sound of each material of the world's voxels. Number 0 is none of them.
+fn sounds_of_materials(engine: Engine) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for m in cabal_voxel.materials(engine.voxels) { out.push(sound_of_material(m)) }
+    out
 }
 
 /// Which of the common sounds a material of the world has: the one with its name, or else the one of the
@@ -191,13 +199,14 @@ fn Ears.note_contacts(mut ears: Ears, engine: Engine, contacts: Vec<cabal_physic
         let b = ears.body_of(engine, c.entity_b, c.point)
         let at = cabal_sound.SoundVec { x: c.point.x, y: c.point.y, z: c.point.z }
         if closing >= LEAST_CLOSING_SPEED {
-            if ears.mixer.hit(cabal_sound.SoundHit { at, impulse: c.impulse, speed: closing, a, b }) {
+            if ears.tell(cabal_sound.SoundCommand.Hit(cabal_sound.SoundHit { at, impulse: c.impulse, speed: closing, a, b })) {
+                if ears.live.on { continue }
                 ears.hits += 1
                 ears.note_hit(c.entity_a, HitNote { with: c.entity_b, speed: closing, impulse: c.impulse, material: a.material })
                 ears.note_hit(c.entity_b, HitNote { with: c.entity_a, speed: closing, impulse: c.impulse, material: b.material })
             }
         } else {
-            let _ = ears.mixer.slide(cabal_sound.SoundSlide { at, speed: along, force: c.impulse / engine.fixed_dt, a, b })
+            let _ = ears.tell(cabal_sound.SoundCommand.Slide(cabal_sound.SoundSlide { at, speed: along, force: c.impulse / engine.fixed_dt, a, b }))
         }
     }
 }
@@ -308,10 +317,10 @@ priv fn Ears.find_listener(ears: Ears, engine: Engine) -> cabal_sound.SoundListe
 priv fn Ears.clip_number(mut ears: Ears, engine: Engine, name: str) -> Option<u64> {
     if ears.clips.lookup(name) is .Some(known) { return known }
     let number: Option<u64> = if cabal_sound.common_clip(name) is .Some(clip) {
-        (try ears.mixer.add_clip(move clip)).ok()
+        ears.give_clip(move clip)
     } else if engine.game.sound.path_of(name) is .Some(path) {
         match engine.clip_library.clips.get_view(path) {
-            .Some(clip) => (try ears.mixer.add_clip(clip.to_owned())).ok(),
+            .Some(clip) => ears.give_clip(clip.to_owned()),
             .None => .None,
         }
     } else {
@@ -375,50 +384,62 @@ priv fn sounds_now(engine: Engine) -> Vec<SoundNow> {
     found
 }
 
+/// What it may be, if nothing arrives of a sound that has samples.
+priv fn why_too_quiet(s: SoundNow, volumes: SoundVolumes, volume: f64, far: f64) -> str {
+    let reach = std.f64.max(s.sound.max_distance, 0.0)
+    let group = match s.sound.group {
+        "music" => volumes.music,
+        "speech" => volumes.speech,
+        _ => volumes.effects,
+    }
+    if volume <= 0.0 {
+        "its volume is 0"
+    } else if group <= 0.0 {
+        "the group ${s.sound.group} has the volume 0"
+    } else if s.sound.spatial && reach > 0.0 && far >= reach {
+        "it is ${rounded(far)} m away, and max_distance is ${rounded(reach)}"
+    } else {
+        "louder or more important sounds had all ${cabal_sound.MAX_VOICES} voices, or it is too quiet in itself"
+    }
+}
+
 /// Tells the mixer what plays in this tick, makes its samples, and writes down what was heard.
 fn Ears.hear_tick(mut ears: Ears, engine: Engine) {
     let now = engine.world.tick
+    if ears.live.on { ears.begin_live_tick(engine, now) }
     ears.listener = ears.find_listener(engine)
-    ears.mixer.listen_from(ears.listener)
+    let _ = ears.tell(cabal_sound.SoundCommand.Listen(ears.listener))
     let volumes = engine.game.sound.volumes
-    ears.mixer.set_group_volume(.Effects, volumes.effects)
-    ears.mixer.set_group_volume(.Music, volumes.music)
-    ears.mixer.set_group_volume(.Speech, volumes.speech)
+    let _ = ears.tell(cabal_sound.SoundCommand.GroupVolume(.Effects, volumes.effects))
+    let _ = ears.tell(cabal_sound.SoundCommand.GroupVolume(.Music, volumes.music))
+    let _ = ears.tell(cabal_sound.SoundCommand.GroupVolume(.Speech, volumes.speech))
 
     let playing = sounds_now(engine)
     let still: Map<u64, u64> = Map.new()
     for s in playing {
-        let line = ears.line_of_source(s, now)
         let volume = faded_volume(s.sound, now)
         let reach = std.f64.max(s.sound.max_distance, 0.0)
         let far = cabal_core.Vec3Data.new(s.at.x - ears.listener.at.x, s.at.y - ears.listener.at.y, s.at.z - ears.listener.at.z).length()
-        let group = match s.sound.group {
-            "music" => volumes.music,
-            "speech" => volumes.speech,
-            _ => volumes.effects,
-        }
-        let why = if volume <= 0.0 {
-            "its volume is 0"
-        } else if group <= 0.0 {
-            "the group ${s.sound.group} has the volume 0"
-        } else if s.sound.spatial && reach > 0.0 && far >= reach {
-            "it is ${rounded(far)} m away, and max_distance is ${rounded(reach)}"
-        } else {
-            "louder or more important sounds had all ${cabal_sound.MAX_VOICES} voices, or it is too quiet in itself"
-        }
+        let there = false
         if ears.clip_number(engine, s.sound.clip_asset) is .Some(clip) {
-            let _ = ears.mixer.play(cabal_sound.SoundSource {
+            let _ = ears.tell(cabal_sound.SoundCommand.Play(cabal_sound.SoundSource {
                 id: s.key, clip, started: s.started
                 age_frames: now.saturating_sub(s.started) * cabal_sound.TICK_FRAMES
                 group: sound_group(s.sound.group)
                 priority: std.num.min(s.sound.priority, 100).to_u8()
                 volume, pitch: s.sound.pitch, looping: s.sound.looping, spatial: s.sound.spatial
                 at: sound_vec(s.at), max_distance: reach
-            })
-        } else {
-            why = why_silent(engine, s.sound.clip_asset)
+            }))
+            there = true
         }
-        if line < ears.lines.len() { ears.lines[line].why = why }
+        if ears.live.on {
+            still.insert(s.key, 0)
+            continue
+        }
+        let line = ears.line_of_source(s, now)
+        if line < ears.lines.len() {
+            ears.lines[line].why = if there { why_too_quiet(s, volumes, volume, far) } else { why_silent(engine, s.sound.clip_asset) }
+        }
         still.insert(s.key, line)
     }
     let gone: Vec<u64> = []
@@ -426,8 +447,12 @@ fn Ears.hear_tick(mut ears: Ears, engine: Engine) {
         if !still.contains(key) { gone.push(key) }
     }
     gone.sort()
-    for key in gone { ears.mixer.stop(key) }
+    for key in gone { let _ = ears.tell(cabal_sound.SoundCommand.Stop(key)) }
     ears.lines_of_sources = still
+    if ears.live.on {
+        ears.end_live_tick(now)
+        return
+    }
 
     ears.mixer.forget_heard()
     ears.mixer.render(mut ears.block)
