@@ -279,8 +279,8 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - Rubble can take long to come to rest. A wall that rocks on a narrow foot gains a little energy with each swing, and a jammed heap can tremble for more than a minute. When a collapse rests depends on the tick in which it began: 14 to 33 s in 35 of 36 runs of [the mill](../examples/mill/README.md).
 - What a loose piece carries never breaks it, however long it sticks out. Only blows do.
 - Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
-- An explosion has no bang of its own. What it breaks is heard, and a rule adds the bang with `play_sound`, as in [the powder house](../examples/powder_house/README.md).
-- `audio.listen` doesn't hear a `voxel.explode` that a call makes between two ticks. One that a rule makes is heard.
+- `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
+- Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.
 - A recording that is replaced while `cabal play` runs is heard after a restart.
 - The computed sounds have neither been compared with recordings nor judged by ear.
 - Agent names are taken on trust. Everyone with the token has all rights.

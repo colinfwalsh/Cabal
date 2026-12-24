@@ -86,7 +86,6 @@ RULES = [
     {"id": "bang", "on": {"event": "tick"}, "each": "tag:barrel",
      "when": [{"check": "data", "of": "self", "key": "fuse", "op": "<=", "value": 0}],
      "actions": [{"action": "stop_sound", "clip": "fuse", "target": "self"},
-                 {"action": "play_sound", "clip": "drum", "pitch": 0.6, "volume": 10, "max_distance": 200},
                  {"action": "explode", "radius": 2, "power": 1500}, {"action": "despawn"}]},
     # The engine raises `voxels_broke` when an explosion breaks something. The next barrel catches fire.
     {"id": "spread", "on": {"event": "topic", "topic": "voxels_broke"}, "each": "tag:barrel", "when": [{**LIT, "value": False}],
