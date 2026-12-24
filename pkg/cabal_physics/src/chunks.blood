@@ -2,8 +2,8 @@
 //
 // A chunk is a fixed number of joints, or of blocks of contacts, from one color. A stage does one chore with the
 // chunks of a color or with all bodies. Within a stage no chunk changes what another one reads, so its chunks can
-// be done in any order, or side by side, with the same bits. What nothing may be done beside, the last group and
-// colors of a single chunk, is in stages that go through their chunks one by one.
+// be done in any order, or side by side, with the same bits. What found no color is cut into layers that take the
+// place of colors; small layers in a row are done by one thread, chunk after chunk.
 namespace cabal_physics
 
 /// Joints in one chunk, and blocks of contacts in one chunk. Both keep a core busy for about a microsecond.
@@ -11,18 +11,18 @@ priv const CHUNK_JOINTS: u64 = 64
 priv const CHUNK_BLOCKS: u64 = 16
 /// A stage with fewer chunks is done by one thread.
 priv const CHUNKS_WORTH_SHARING: u64 = 2
+/// Layers have few contacts, so their chunks are smaller.
+priv const LAYER_BLOCKS: u64 = 4
+/// A layer with fewer contacts is done by one thread.
+priv const LAYER_WORTH_SHARING: u64 = 33
 
 /// Some joints or some contacts of one group, and all that is known about them while a step is solved.
 pub struct Chunk {
     /// Whether it holds contacts or joints.
     has_contacts: bool = false
-    /// No two of them push the same body.
-    is_colored: bool = true
     /// The range in `Setup.contact_order` or `Setup.joint_order`.
     first: u64 = 0
     end: u64 = 0
-    /// Contacts that are solved together: four, or one in the group of those that found no color.
-    width: u64 = 4
     joints: Vec<JointWork> = []
     extras: Vec<JointExtra> = []
     blocks: Vec<ContactBlock> = []
@@ -117,9 +117,12 @@ struct Span {
     is_shared: bool
 }
 
-/// The chunks of one group: first those with joints, then those with contacts.
+/// The chunks of a color, of a large layer, or of small layers in a row: first those with joints, then those with
+/// contacts.
 @derive(Copy)
 struct GroupChunks {
+    /// They have to be done one after another.
+    in_line: bool = false
     first: u64 = 0
     contacts: u64 = 0
     end: u64 = 0
@@ -131,28 +134,42 @@ struct GroupChunks {
 /// Cuts the sorted joints and contacts into chunks, which are still empty.
 priv fn plan_chunks(mut z: Solver) {
     let used = 0u64
-    for g in 0..GROUPS {
+    z.groups.clear()
+    // First what found no color. Small layers are not worth a gate: one thread goes through them in their order.
+    let line = GroupChunks { in_line: true }
+    open_chunks(mut z.chunks, mut used, false, CHUNK_JOINTS, z.setup.joint_groups.first(0), z.setup.joint_groups.end(0))
+    line.contacts = used
+    let from = 0u64
+    for i in 1..z.layers.len() {
+        let (begin, end) = (z.layers[i - 1].to_u64(), z.layers[i].to_u64())
+        if end - begin < LAYER_WORTH_SHARING {
+            continue
+        }
+        open_chunks(mut z.chunks, mut used, true, 4 * CHUNK_BLOCKS, from, begin)
+        line.end = used
+        z.groups.push(line)
+        open_chunks(mut z.chunks, mut used, true, 4 * LAYER_BLOCKS, begin, end)
+        z.groups.push(GroupChunks { first: line.end, contacts: line.end, end: used })
+        line = GroupChunks { first: used, contacts: used, in_line: true }
+        from = end
+    }
+    open_chunks(mut z.chunks, mut used, true, 4 * CHUNK_BLOCKS, from, z.setup.contact_groups.end(0))
+    line.end = used
+    z.groups.push(line)
+    for g in 1..GROUPS {
         let group = GroupChunks { first: used }
-        let from = z.setup.joint_groups.first(g)
-        let to = z.setup.joint_groups.end(g)
-        while from < to {
-            let end = min_u64(from + CHUNK_JOINTS, to)
-            open_chunk(mut z.chunks, used, false, g != 0, from, end, 1)
-            from = end
-            used += 1
-        }
+        open_chunks(mut z.chunks, mut used, false, CHUNK_JOINTS, z.setup.joint_groups.first(g), z.setup.joint_groups.end(g))
         group.contacts = used
-        let width: u64 = if g == 0 { 1 } else { 4 }
-        from = z.setup.contact_groups.first(g)
-        to = z.setup.contact_groups.end(g)
-        while from < to {
-            let end = min_u64(from + CHUNK_BLOCKS * width, to)
-            open_chunk(mut z.chunks, used, true, g != 0, from, end, width)
-            from = end
-            used += 1
-        }
+        open_chunks(
+            mut z.chunks,
+            mut used,
+            true,
+            4 * CHUNK_BLOCKS,
+            z.setup.contact_groups.first(g),
+            z.setup.contact_groups.end(g),
+        )
         group.end = used
-        z.groups[g] = group
+        z.groups.push(group)
     }
     z.used = used
     // The memory of a big collapse is given back once it has come to rest.
@@ -161,23 +178,26 @@ priv fn plan_chunks(mut z: Solver) {
     }
 }
 
-priv fn open_chunk(
+/// Cuts a range of the sorted joints or contacts into chunks, from the chunk `used` on.
+priv fn open_chunks(
     mut chunks: Vec<Chunk>,
-    at: u64,
+    mut used: u64,
     has_contacts: bool,
-    is_colored: bool,
-    first: u64,
-    end: u64,
-    width: u64,
+    size: u64,
+    from: u64,
+    to: u64,
 ) {
-    if at == chunks.len() {
-        chunks.push(Chunk {})
+    let first = from
+    while first < to {
+        if used == chunks.len() {
+            chunks.push(Chunk {})
+        }
+        chunks[used].has_contacts = has_contacts
+        chunks[used].first = first
+        chunks[used].end = min_u64(first + size, to)
+        first += size
+        used += 1
     }
-    chunks[at].has_contacts = has_contacts
-    chunks[at].is_colored = is_colored
-    chunks[at].first = first
-    chunks[at].end = end
-    chunks[at].width = width
 }
 
 /// Works out everything about the joints or contacts of a chunk that stays the same during the step.
@@ -200,11 +220,11 @@ priv fn build_chunk(pw: PhysicsWorld, s: Scratch, bodies: [HotBody], setup: Setu
     let i = c.first
     while i < c.end {
         let lanes = [NONE, NONE, NONE, NONE]
-        for l in 0..min_u64(c.width, c.end - i) {
+        for l in 0..min_u64(4, c.end - i) {
             lanes[l] = setup.contact_order[i + l]
         }
         add_block(pw, s, bodies, setup, mut c, lanes)
-        i += c.width
+        i += 4
     }
 }
 
@@ -229,7 +249,7 @@ priv fn count_rounds(mut z: Solver) {
             count_rounds_of(mut z.chunks[i], z.bodies, z.stirred)
         }
     }
-    for g in 0..GROUPS {
+    for g in 0..z.groups.len() {
         for i in z.groups[g].first..z.groups[g].end {
             z.groups[g].rounds = std.num.max(z.groups[g].rounds, z.chunks[i].rounds)
             z.groups[g].bounces = z.groups[g].bounces || z.chunks[i].bounces
@@ -266,10 +286,8 @@ priv fn order_chunks(mut z: Solver) {
     for i in 0..z.used {
         z.order.push(i.to_u32())
     }
-    for g in 0..GROUPS {
-        let group = z.groups[g]
-        // The first group has to keep its order.
-        let most = if g == 0 { 0u32 } else { group.rounds }
+    for group in z.groups {
+        let most = if group.in_line { 0u32 } else { group.rounds }
         for less in 0..=most {
             for i in group.first..group.end {
                 if most == 0 || z.chunks[i].rounds == most - less {
@@ -284,8 +302,8 @@ priv fn order_chunks(mut z: Solver) {
 priv fn plan_stages(mut z: Solver, parts: u32) {
     order_chunks(mut z)
     let rounds = RELAX_ROUNDS
-    for g in 0..GROUPS {
-        rounds = std.num.max(rounds, z.groups[g].rounds)
+    for group in z.groups {
+        rounds = std.num.max(rounds, group.rounds)
     }
     for _part in 0..parts {
         z.stages.push(Stage { chore: .Force })
@@ -304,7 +322,7 @@ priv fn plan_stages(mut z: Solver, parts: u32) {
 
 /// One stage for each group that takes part in the chore.
 priv fn add_stages(mut z: Solver, chore: Chore) {
-    for g in 0..GROUPS {
+    for g in 0..z.groups.len() {
         let (first, end) = (z.groups[g].first, z.groups[g].end)
         match chore {
             .Push { contacts: false, backwards: _ } => { end = z.groups[g].contacts }
@@ -322,7 +340,7 @@ priv fn add_stages(mut z: Solver, chore: Chore) {
             _ => {}
         }
         if first < end {
-            z.stages.push(Stage { chore, first, end, in_line: g == 0 })
+            z.stages.push(Stage { chore, first, end, in_line: z.groups[g].in_line })
         }
     }
 }
