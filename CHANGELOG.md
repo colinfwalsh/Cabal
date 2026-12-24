@@ -18,6 +18,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Physics:** capsules, hinge, slider, ball, fixed and distance joints with limits and motors, continuous collision, sleeping, collision groups, sweeps.
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
+- **`cabal_crew`,** a package that spreads work over several CPU cores and gives the same bits with every number of threads. Nothing uses it yet; the simulation still runs on one thread.
 - **The MIT license.**
 - **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
 
