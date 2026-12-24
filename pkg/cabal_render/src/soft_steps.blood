@@ -1,0 +1,220 @@
+/// A picture is made in steps, and each step in blocks that don't need one another. So several threads can
+/// share a step out, though this package itself starts none and locks nothing: it also has to run in
+/// browsers. `cabal_painter` runs the blocks with several threads.
+///
+/// The number and size of the blocks depend on the scene and the size of the picture, never on who runs
+/// them. `SoftDrawing.put_together` takes the pieces in the order of their blocks, so the picture is the same
+/// whatever the order they were made in.
+namespace cabal_render
+
+/// What a picture still needs, for callers that want to time each stage.
+@derive(Copy, Eq, Show)
+pub enum PictureStage {
+    /// To find the triangle or the voxel face in front at every pixel.
+    Draw
+    /// To find the light that the sky and other surfaces send to what is in the picture.
+    Light
+    /// To add up the light at every pixel, with shadows and textures.
+    Shade
+    /// To turn light into colours.
+    Finish
+    /// Nothing more. `SoftDrawing.finish` gives the frame.
+    Done
+}
+
+@derive(Copy, Eq)
+priv enum PictureStep {
+    SetUp
+    Fill
+    Gather
+    Shade
+    Show
+    Done
+}
+
+/// Rows of pixels in a block of `PictureStep.Show`. Bloom makes each block read two more rows at both ends.
+priv const SHOW_ROWS: u64 = 32
+
+/// What one block of a step has found out.
+pub struct PicturePiece {
+    result: PieceResult
+}
+
+priv enum PieceResult {
+    Nothing
+    Ready { pieces: ReadyPieces }
+    Band { band: BandFill }
+    Gathered { piece: LightPiece }
+    /// Linear light of one row of tiles, and how many short rays it took.
+    Light { light: Vec<f64>, checks: u64 }
+    Seen { pixels: SeenPixels }
+    /// Finished rows of pixels.
+    Rows { rgba: Vec<u8> }
+}
+
+/// A piece without content, to fill a list before the blocks run.
+pub fn PicturePiece.none() -> PicturePiece { PicturePiece { result: PieceResult.Nothing } }
+
+/// What `d` still needs.
+pub fn SoftDrawing.stage(d: SoftDrawing) -> PictureStage {
+    match d.step {
+        .SetUp | .Fill => .Draw,
+        .Gather => .Light,
+        .Shade => .Shade,
+        .Show => .Finish,
+        .Done => .Done,
+    }
+}
+
+/// How many blocks the current step has. It can be 0.
+pub fn SoftDrawing.blocks(d: SoftDrawing) -> u64 {
+    match d.step {
+        .SetUp => d.cuts.len(),
+        .Fill => tiles_along(d.frame.projection.height, BAND_ROWS),
+        // Before the first one, the scene is made ready for rays.
+        .Gather => light_blocks(d.gathering, d.frame),
+        .Done => 0,
+        // One more block looks up what each entity shows, which no other block needs.
+        .Shade => 1u64 + if d.shows_light() { tiles_along(d.frame.projection.height, TILE_SIDE) } else { 0u64 },
+        .Show => if d.shows_scale() { 1u64 } else { tiles_along(d.frame.projection.height, SHOW_ROWS) },
+    }
+}
+
+/// Runs one block of the current step. `scene` and `library` are those that `SoftDrawing.place` got.
+pub fn SoftDrawing.run_block(d: SoftDrawing, scene: SoftScene, library: MeshLibrary, block: u64) -> PicturePiece {
+    let result = match d.step {
+        .SetUp => PieceResult.Ready { pieces: set_up_items(d.frame, library, d.cuts[block]) },
+        .Fill => PieceResult.Band { band: fill_band(d.frame, d.ready, library, d.tallies.len(), block) },
+        .Gather => PieceResult.Gathered { piece: light_block(d.gathering, d.frame, library, block) },
+        .Done => PieceResult.Nothing,
+        .Shade => if block == 0u64 {
+            PieceResult.Seen { pixels: resolve_visibility(d.frame, d.tallies) }
+        } else {
+            shade_block(d, scene, library, block - 1u64)
+        },
+        .Show => {
+            let height = d.frame.projection.height
+            let (first, end) = if d.shows_scale() {
+                (0u64, height)
+            } else {
+                (block * SHOW_ROWS, std.num.min((block + 1u64) * SHOW_ROWS, height))
+            }
+            PieceResult.Rows { rgba: show_rows(d, library, first, end) }
+        }
+    }
+    PicturePiece { result }
+}
+
+/// Ends the current step with the pieces of all its blocks, in their order, and goes on to the next step.
+pub fn SoftDrawing.put_together(mut d: SoftDrawing, library: MeshLibrary, move pieces: Vec<PicturePiece>) {
+    match d.step {
+        .SetUp => {
+            for piece in move pieces { d.take_ready(move piece) }
+            d.step = PictureStep.Fill
+        }
+        .Fill => {
+            d.ready = []
+            for piece in move pieces { d.take_band(move piece) }
+            d.step = PictureStep.Gather
+        }
+        .Gather => {
+            if !d.gathers_light() {
+                d.step = PictureStep.Shade
+                return
+            }
+            if d.gathering.step == LightStep.Place { make_ready(mut d.frame.rays, library, d.frame.casters, d.frame.lights) }
+            let found: Vec<LightPiece> = Vec.with_capacity(pieces.len())
+            for piece in move pieces {
+                let .Gathered { piece: light } = move piece.result else { continue }
+                found.push(light)
+            }
+            end_light_step(mut d.gathering, d.frame, library, move found)
+            if d.gathering.step == LightStep.Done {
+                std.mem.swap(mut d.field, mut d.gathering.field)
+                d.gathering = no_light_job()
+                d.step = PictureStep.Shade
+            }
+        }
+        .Shade => {
+            for piece in move pieces { d.take_light(move piece) }
+            d.gamma = gamma_steps()
+            d.step = PictureStep.Show
+        }
+        .Show => {
+            d.rgba = Vec.with_capacity(d.frame.projection.width * d.frame.projection.height * 4u64)
+            for piece in pieces {
+                if piece.result is .Rows { rgba } { d.rgba.append_copy(rgba) }
+            }
+            d.step = PictureStep.Done
+        }
+        .Done => {}
+    }
+}
+
+/// Runs whole steps on the calling thread until the stage `stage` begins.
+pub fn SoftDrawing.run_until(mut d: SoftDrawing, stage: PictureStage, scene: SoftScene, library: MeshLibrary) {
+    while d.stage() != stage && d.step != PictureStep.Done { d.run_step(scene, library) }
+}
+
+/// Runs the current step on the calling thread.
+pub fn SoftDrawing.run_step(mut d: SoftDrawing, scene: SoftScene, library: MeshLibrary) {
+    let pieces: Vec<PicturePiece> = []
+    for block in 0..d.blocks() { pieces.push(d.run_block(scene, library, block)) }
+    d.put_together(library, move pieces)
+}
+
+priv fn SoftDrawing.shows_light(d: SoftDrawing) -> bool {
+    d.options.view == SoftViewMode.Shaded || d.options.view == SoftViewMode.Unlit
+}
+
+/// Whether the picture shows light that walls hold back.
+priv fn SoftDrawing.gathers_light(d: SoftDrawing) -> bool {
+    d.options.view == SoftViewMode.Shaded && d.options.indirect == IndirectLight.Traced && d.options.post.shadows_enabled
+}
+
+/// Whether the colours need a scale for the whole picture.
+priv fn SoftDrawing.shows_scale(d: SoftDrawing) -> bool {
+    d.options.view == SoftViewMode.Depth || d.options.view == SoftViewMode.EntityId
+}
+
+priv fn shade_block(d: SoftDrawing, scene: SoftScene, library: MeshLibrary, ty: u64) -> PieceResult {
+    let (light, checks) = shade_tiles(scene, library, d.frame, d.field, d.options, LightPart.All, ty)
+    if d.options.grid is .Some(g) { overlay_grid(mut light, ty * TILE_SIDE, d.frame, g) }
+    PieceResult.Light { light, checks }
+}
+
+priv fn SoftDrawing.take_light(mut d: SoftDrawing, move piece: PicturePiece) {
+    match move piece.result {
+        .Light { light, checks } => {
+            d.field.work.checks += checks
+            d.light.parts.push(light)
+        }
+        .Seen { pixels } => {
+            d.background = pixels.background
+            d.tallies = pixels.tallies
+            d.depth = pixels.depth
+            d.entity_ids = pixels.entity_ids
+        }
+        _ => {}
+    }
+}
+
+priv fn SoftDrawing.take_ready(mut d: SoftDrawing, move piece: PicturePiece) {
+    let .Ready { pieces } = move piece.result else { return }
+    d.submitted += pieces.submitted
+    for s in pieces.sides {
+        let entity = d.frame.rays.items[s.item.to_u64()].entity
+        d.tallies[entity].saw_front = d.tallies[entity].saw_front || s.front
+        d.tallies[entity].saw_back = d.tallies[entity].saw_back || s.back
+        d.tallies[entity].saw_edge_on = d.tallies[entity].saw_edge_on || s.edge_on
+    }
+    pieces.chunks_before = d.frame.chunks.len()
+    for chunk in pieces.chunks { d.frame.chunks.push(chunk.clone()) }
+    d.ready.push(pieces)
+}
+
+priv fn SoftDrawing.take_band(mut d: SoftDrawing, move piece: PicturePiece) {
+    let .Band { band } = move piece.result else { return }
+    for entity in 0..band.silhouettes.len() { d.tallies[entity].silhouette += band.silhouettes[entity] }
+    d.frame.target.bands.push(std.mem.replace(mut band.band, RasterBand { inv_depth: [], item: [], triangle: [] }))
+}

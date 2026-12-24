@@ -1,0 +1,364 @@
+namespace cabal_render
+
+// Cells of light: pieces of surface about one metre wide, where rays end.
+//
+// The first ray to reach a cell decides its place, and later ones may only share it if they see that place.
+// Rays are sent in blocks, by several threads perhaps, so a ray only notes where it ended: a `CellVisit`.
+// When all rays are back, the visits are taken in the order of the rays, as if one thread had sent them. Cells
+// at different places have nothing to do with one another, so this too goes in blocks: `CELL_GROUPS` groups of
+// places.
+
+/// Greatest number of cells of light. Surfaces that find none miss the light of further bounces.
+pub const MAX_LIGHT_CELLS: u64 = 4_096
+
+/// Cells that may share one place, for the sides of thin walls.
+priv const CELL_VARIANTS: u64 = 4
+priv const NO_CELL: u32 = std.u32.MAX
+priv const CELL_GROUPS: u64 = 16
+
+/// Where rays can start: a point just off a surface.
+@derive(Copy)
+priv struct RayStart {
+    origin: Vec3r
+    face: Vec3r
+    /// The item that the rays can't meet, or `NO_ITEM`.
+    skip: u64
+}
+
+/// A surface point where a ray ended, and the place of its cell.
+@derive(Copy)
+priv struct CellVisit {
+    key: u64
+    /// Width of the cell.
+    side: f64
+    at: RayStart
+}
+
+/// What the rays of one block visited.
+priv struct CellVisits {
+    list: Vec<CellVisit>
+    /// Numbers in `list` group by group, in each group as they came.
+    order: Vec<u32>
+    /// Where each group begins in `order`, and the end.
+    starts: [u32; 17]
+}
+
+/// Hash table from the key of a cell to its number. It is never more than half full.
+priv struct CellTable {
+    /// 0 in a free slot.
+    keys: Vec<u64>
+    numbers: Vec<u32>
+    /// How far to shift a hash for a slot.
+    shift: u64
+    used: u64
+}
+
+/// A cell before it has its final number.
+@derive(Copy)
+priv struct NewCell {
+    /// The visit that made it.
+    visit: CellVisit
+    /// Which visit of the picture that was, as a number that grows with the order of the rays.
+    born: u64
+    users: u32
+    /// Whether a mirror shows it.
+    shown: bool
+}
+
+/// The cells of one group of places.
+priv struct CellGroup {
+    /// In the order of their birth.
+    cells: Vec<NewCell>
+    /// The place in `cells` for each visit of the group, or `NO_CELL`.
+    found: Vec<u32>
+    checks: u64
+}
+
+/// All cells of a picture and who visits them.
+priv struct CellMap {
+    /// The visits that made the cells, by number.
+    cells: Vec<CellVisit>
+    users: Vec<u32>
+    table: CellTable
+    /// Cells that a mirror shows.
+    shown: Vec<u32>
+    groups: Vec<CellGroup>
+    /// The final number of each cell of each group, or `NO_CELL` beyond the limit.
+    numbers: Vec<Vec<u32>>
+    /// For each list of visits and each group, where its part of `CellGroup.found` begins.
+    parts: Vec<u32>
+}
+
+priv fn no_cells() -> CellMap {
+    CellMap { cells: [], users: [], table: new_cell_table(2), shown: [], groups: [], numbers: [], parts: [] }
+}
+
+/// Place of a cell as a number, and its width. Cells are cubes of the world, one for each of the six ways
+/// that a surface can face. They are 1 m wide up to 8 m from the camera and grow with the distance;
+/// nearer than 1 m they shrink.
+priv fn cell_key(camera: Vec3r, origin: Vec3r, face: Vec3r) -> (u64, f64) {
+    let distance = origin.length()
+    let side: f64 = 1.0
+    let level: u64 = 8
+    let far: f64 = 8.0
+    while distance > far && level < 63u64 {
+        far *= 2.0
+        side *= 2.0
+        level += 1u64
+    }
+    let near: f64 = 1.0
+    while distance < near && level > 0u64 && level <= 8u64 {
+        near *= 0.5
+        side *= 0.5
+        level -= 1u64
+    }
+    let a = face.x.abs()
+    let b = face.y.abs()
+    let c = face.z.abs()
+    let facing: u64 = if a >= b && a >= c {
+        if face.x > 0.0 { 0 } else { 1 }
+    } else if b >= c {
+        if face.y > 0.0 { 2 } else { 3 }
+    } else {
+        if face.z > 0.0 { 4 } else { 5 }
+    }
+    let at = point_in_cells(camera, origin, face, side)
+    (wrapped(at.x) | (wrapped(at.y) << 16) | (wrapped(at.z) << 32) | (facing << 48) | (level << 51) | (1u64 << 63), side)
+}
+
+/// A surface point in sides of cells: a little above the surface, so that a floor at a round height lies in
+/// one layer of cells.
+@inline(always)
+priv fn point_in_cells(camera: Vec3r, origin: Vec3r, face: Vec3r, side: f64) -> Vec3r {
+    camera.add(origin).add(face.scale(0.1 * side)).scale(1.0 / side)
+}
+
+/// The last 16 bits of the whole number below `x`, however large `x` is.
+@inline(always)
+priv fn wrapped(x: f64) -> u64 {
+    let whole = std.f64.floor(x)
+    (whole - 65536.0 * std.f64.floor(whole / 65536.0)).to_u64() & 0xFFFFu64
+}
+
+@inline(always)
+priv fn mixed_key(key: u64) -> u64 { key.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) }
+
+/// The group of a place. It uses other bits of the hash than the tables do, or else a group's cells would
+/// crowd in one part of its table.
+@inline(always)
+priv fn group_of_place(key: u64) -> u64 { (mixed_key(key) >> 40) % CELL_GROUPS }
+
+/// A table with room for `slots / 2` cells; `slots` is a power of two.
+priv fn new_cell_table(slots: u64) -> CellTable {
+    let shift: u64 = 64
+    let rest = slots
+    while rest > 1u64 {
+        rest /= 2u64
+        shift -= 1u64
+    }
+    CellTable { keys: Vec.filled(slots, 0u64), numbers: Vec.filled(slots, NO_CELL), shift, used: 0 }
+}
+
+/// The slot where a key is, or where it would go.
+@inline(always)
+@overflow(wrap)
+priv fn slot_of(t: CellTable, key: u64) -> u64 {
+    let slot = mixed_key(key) >> t.shift
+    while t.keys[slot] != 0u64 && t.keys[slot] != key { slot = (slot + 1u64) & (t.keys.len() - 1u64) }
+    slot
+}
+
+/// The cell with a key, or `NO_CELL`.
+@inline(always)
+priv fn existing_cell(t: CellTable, key: u64) -> u32 { t.numbers[slot_of(t, key)] }
+
+/// Adds a cell whose key is not in the table yet.
+priv fn add_cell(mut t: CellTable, key: u64, number: u32) {
+    if 2u64 * (t.used + 1u64) > t.keys.len() {
+        let larger = new_cell_table(2u64 * t.keys.len())
+        for i in 0..t.keys.len() { if t.keys[i] != 0u64 { put_cell(mut larger, t.keys[i], t.numbers[i]) } }
+        std.mem.swap(mut t, mut larger)
+    }
+    put_cell(mut t, key, number)
+}
+
+priv fn put_cell(mut t: CellTable, key: u64, number: u32) {
+    let slot = slot_of(t, key)
+    t.keys[slot] = key
+    t.numbers[slot] = number
+    t.used += 1u64
+}
+
+/// The cell among `cells` that a surface point belongs to, or `NO_CELL`.
+priv fn find_cell(p: RayScene, library: MeshLibrary, t: CellTable, cells: [CellVisit], v: CellVisit, mut scratch: PathScratch) -> u32 {
+    let from = v.at.origin.add(v.at.face.scale(0.02 * v.side))
+    for variant in 0..CELL_VARIANTS {
+        let number = existing_cell(t, v.key | (variant << 57))
+        if number == NO_CELL { break }
+        if shares_cell(p, library, cells[number.to_u64()], from, mut scratch) { return number }
+    }
+    NO_CELL
+}
+
+/// Whether a point just above a surface belongs to a cell at its place. Two points of one cube may lie on two
+/// sides of a wall. Only what is seen from the first point shares its light.
+@inline(always)
+priv fn shares_cell(p: RayScene, library: MeshLibrary, cell: CellVisit, from: Vec3r, mut scratch: PathScratch) -> bool {
+    let way = cell.at.origin.add(cell.at.face.scale(0.02 * cell.side)).sub(from)
+    let distance = way.length()
+    if distance < 1.0e-6 { return true }
+    scratch.checks += 1u64
+    !is_blocked(p, library, from, way.scale(1.0 / distance), distance, NO_ITEM, true, mut scratch)
+}
+
+@inline(always)
+priv fn visit_at(camera: Vec3r, at: RayStart) -> CellVisit {
+    let (key, side) = cell_key(camera, at.origin, at.face)
+    CellVisit { key, side, at }
+}
+
+/// Sorts visits by their groups.
+priv fn sorted_visits(move list: Vec<CellVisit>) -> CellVisits {
+    let starts: [u32; 17] = [0u32; 17]
+    for v in list { starts[group_of_place(v.key) + 1u64] += 1u32 }
+    for g in 0..CELL_GROUPS { starts[g + 1u64] += starts[g] }
+    let next = starts
+    let order: Vec<u32> = Vec.filled(list.len(), 0u32)
+    for i in 0..list.len() {
+        let g = group_of_place(list[i].key)
+        order[next[g].to_u64()] = i.to_u32()
+        next[g] += 1u32
+    }
+    CellVisits { list, order, starts }
+}
+
+/// The cells of one group of places, for the visits of all blocks of rays. Lists from `mirrors` on are those of
+/// mirrors.
+///
+/// Whether a visit may share a cell takes a ray, and those of one place take the same way through the scene.
+/// So the visits are taken place by place, those of one place in their order.
+@overflow(wrap)
+priv fn gather_group(p: RayScene, library: MeshLibrary, lists: Vec<CellVisits>, mirrors: u64, group: u64) -> CellGroup {
+    let table = new_cell_table(128)
+    // For each visit of the group which one of the picture it is, and its place.
+    let count: u64 = 0
+    for l in lists { count += (l.starts[group + 1u64] - l.starts[group]).to_u64() }
+    let visits: Vec<u64> = Vec.with_capacity(count)
+    let places: Vec<u32> = Vec.with_capacity(count)
+    // Where each place begins in `order`, after a 0.
+    let starts: Vec<u32> = [0u32, 0u32]
+    for l in 0..lists.len() {
+        let of_list: view CellVisits = lists[l]
+        for k in of_list.starts[group].to_u64()..of_list.starts[group + 1u64].to_u64() {
+            let i = of_list.order[k].to_u64()
+            let key = of_list.list[i].key
+            let place = existing_cell(table, key)
+            if place == NO_CELL {
+                place = table.used.to_u32()
+                add_cell(mut table, key, place)
+                starts.push(0u32)
+            }
+            visits.push((l << 32) | i)
+            places.push(place)
+            starts[place.to_u64() + 2u64] += 1u32
+        }
+    }
+    for i in 1..starts.len() { starts[i] += starts[i - 1u64] }
+    let order: Vec<u32> = Vec.filled(visits.len(), 0u32)
+    for n in 0..visits.len() {
+        let place = places[n].to_u64() + 1u64
+        order[starts[place].to_u64()] = n.to_u32()
+        starts[place] += 1u32
+    }
+
+    let cells: Vec<NewCell> = []
+    let found: Vec<u32> = Vec.filled(visits.len(), NO_CELL)
+    let scratch = new_path_scratch()
+    let first: u64 = 0
+    let place = NO_CELL
+    for n in order {
+        let visit = visits[n.to_u64()]
+        let l = visit >> 32
+        let v = lists[l].list[visit & 0xffffffffu64]
+        if places[n.to_u64()] != place {
+            place = places[n.to_u64()]
+            first = cells.len()
+        }
+        let from = v.at.origin.add(v.at.face.scale(0.02 * v.side))
+        let number = first
+        while number < cells.len() && !shares_cell(p, library, cells[number].visit, from, mut scratch) { number += 1u64 }
+        if number == first + CELL_VARIANTS { continue }
+        if number == cells.len() { cells.push(NewCell { visit: v, born: visit, users: 0, shown: false }) }
+        cells[number].users += 1u32
+        if l >= mirrors { cells[number].shown = true }
+        found[n.to_u64()] = number.to_u32()
+    }
+
+    // The order in which the rays found them.
+    let by_birth: Vec<u32> = Vec.with_capacity(cells.len())
+    for i in 0..cells.len() { by_birth.push(i.to_u32()) }
+    by_birth.sort_by { a, b => cells[a.to_u64()].born.cmp(cells[b.to_u64()].born) }
+    let numbers: Vec<u32> = Vec.filled(cells.len(), 0u32)
+    let sorted: Vec<NewCell> = Vec.with_capacity(cells.len())
+    for i in by_birth {
+        numbers[i.to_u64()] = sorted.len().to_u32()
+        sorted.push(cells[i.to_u64()])
+    }
+    for number in mut found { if number != NO_CELL { number = numbers[number.to_u64()] } }
+    CellGroup { cells: sorted, found, checks: scratch.checks }
+}
+
+/// Gives the cells of all groups their numbers, in the order in which rays came upon them. Those beyond the
+/// limit get none.
+priv fn join_groups(lists: Vec<CellVisits>, move groups: Vec<CellGroup>) -> CellMap {
+    let map = no_cells()
+    map.table = new_cell_table(2u64 * MAX_LIGHT_CELLS)
+    for g in groups { map.numbers.push(Vec.filled(g.cells.len(), NO_CELL)) }
+    let next: Vec<u64> = Vec.filled(groups.len(), 0u64)
+    while map.cells.len() < MAX_LIGHT_CELLS {
+        let first = std.u64.MAX
+        let from: u64 = 0
+        for g in 0..groups.len() {
+            if next[g] < groups[g].cells.len() && groups[g].cells[next[g]].born < first {
+                first = groups[g].cells[next[g]].born
+                from = g
+            }
+        }
+        if first == std.u64.MAX { break }
+        let i = next[from]
+        next[from] = i + 1u64
+        let number = map.cells.len().to_u32()
+        let cell = groups[from].cells[i]
+        map.numbers[from][i] = number
+        // Cells of one place keep the order they were found in, so the first free variant is the right one.
+        let key = cell.visit.key
+        while existing_cell(map.table, key) != NO_CELL { key += 1u64 << 57 }
+        add_cell(mut map.table, key, number)
+        map.cells.push(cell.visit)
+        map.users.push(cell.users)
+        if cell.shown { map.shown.push(number) }
+    }
+    let at: [u32; 16] = [0u32; 16]
+    for visits in lists {
+        for g in 0..CELL_GROUPS {
+            map.parts.push(at[g])
+            at[g] += visits.starts[g + 1u64] - visits.starts[g]
+        }
+    }
+    map.groups = groups
+    map
+}
+
+/// The number of the cell of each visit in a list.
+priv fn cells_of_list(map: CellMap, visits: CellVisits, list: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(visits.list.len(), NO_CELL)
+    for g in 0..CELL_GROUPS {
+        let first = visits.starts[g].to_u64()
+        let part = map.parts[list * CELL_GROUPS + g].to_u64()
+        for k in first..visits.starts[g + 1u64].to_u64() {
+            let cell = map.groups[g].found[part + k - first]
+            if cell != NO_CELL { out[visits.order[k].to_u64()] = map.numbers[g][cell.to_u64()] }
+        }
+    }
+    out
+}

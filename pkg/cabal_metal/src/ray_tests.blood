@@ -1,0 +1,305 @@
+namespace cabal_metal
+
+// Rays through voxels in a compute shader against `VoxelGeometry.trace`, and how fast they are. Only with
+// CABAL_GPU=1 and with --release. After a change to the kernel, run the first test alone, with
+// MTL_DEBUG_LAYER=1 and MTL_SHADER_VALIDATION=1.
+
+/// The next number from 0 up to 1.
+@overflow(wrap)
+priv fn chance(mut state: u64) -> f64 {
+    state = state + 0x9E3779B97F4A7C15u64
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    ((z ^ (z >> 31)) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// A direction of length 1, all equally likely.
+priv fn any_way(mut dice: u64) -> cabal_voxel.Point {
+    let z = 2.0 * chance(mut dice) - 1.0
+    let turn = 6.283185307179586 * chance(mut dice)
+    let r = std.f64.sqrt(std.f64.max(0.0, 1.0 - z * z))
+    cabal_voxel.Point.new(r * std.f64.cos(turn), r * std.f64.sin(turn), z)
+}
+
+priv fn ray_of(volume: u64, o: cabal_voxel.Point, d: cabal_voxel.Point, t_max: f64) -> cabal_render.GpuRay {
+    cabal_render.GpuRay {
+        volume: volume.to_u32(), t_max: t_max.to_f32()
+        origin: [o.x.to_f32(), o.y.to_f32(), o.z.to_f32()]
+        direction: [d.x.to_f32(), d.y.to_f32(), d.z.to_f32()]
+    }
+}
+
+priv fn point_of(p: [f32; 3]) -> cabal_voxel.Point { cabal_voxel.Point.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()) }
+
+/// The same ray on the processor, begun `shift` away from its origin.
+priv fn trace_there(g: cabal_voxel.VoxelGeometry, r: cabal_render.GpuRay, shift: cabal_voxel.Point) -> Option<cabal_voxel.VoxelHit> {
+    let o = point_of(r.origin)
+    g.trace(r.volume.to_u64(), cabal_voxel.Point.new(o.x + shift.x, o.y + shift.y, o.z + shift.z), point_of(r.direction), r.t_max.to_f64())
+}
+
+priv fn trace_here(g: cabal_voxel.VoxelGeometry, r: cabal_render.GpuRay) -> Option<cabal_voxel.VoxelHit> { trace_there(g, r, cabal_voxel.Point.new(0.0, 0.0, 0.0)) }
+
+/// Where to go on from a hit, a hundredth of a voxel in front of the side, and the way that side faces.
+priv fn in_front(r: cabal_render.GpuRay, hit: cabal_voxel.VoxelHit) -> (cabal_voxel.Point, cabal_voxel.Point) {
+    let o = point_of(r.origin)
+    let d = point_of(r.direction)
+    let p = [o.x + d.x * hit.t, o.y + d.y * hit.t, o.z + d.z * hit.t]
+    let out = [0.0f64; 3]
+    let low = [hit.voxel.x.to_f64(), hit.voxel.y.to_f64(), hit.voxel.z.to_f64()]
+    for k in 0..3u64 { p[k] = std.num.max(low[k] + 0.001, std.num.min(low[k] + 0.999, p[k])) }
+    if hit.side < 6 {
+        let axis = hit.side / 2
+        out[axis] = if hit.side % 2 == 0 { -1.0 } else { 1.0 }
+        p[axis] = if hit.side % 2 == 0 { low[axis] - 0.01 } else { low[axis] + 1.01 }
+    }
+    (cabal_voxel.Point.new(p[0], p[1], p[2]), cabal_voxel.Point.new(out[0], out[1], out[2]))
+}
+
+/// A direction from a surface that faces `out`, as diffuse light leaves it.
+priv fn scattered(out: cabal_voxel.Point, mut dice: u64) -> cabal_voxel.Point {
+    let w = any_way(mut dice)
+    let d = cabal_voxel.Point.new(out.x + w.x, out.y + w.y, out.z + w.z)
+    if d.x * d.x + d.y * d.y + d.z * d.z < 1e-6 { return out }
+    d
+}
+
+/// -2 to 2.
+priv fn whole(s: u64) -> f64 { (s % 5).to_f64() - 2.0 }
+
+/// All kinds of rays through volumes in turn: from outside, from anywhere inside, from surfaces, and from
+/// corners of voxels along axes and diagonals, where many crossings are equal.
+priv fn mixed_rays(g: cabal_voxel.VoxelGeometry, volumes: [u64], count: u64) -> Vec<cabal_render.GpuRay> {
+    let dice: u64 = 20261224
+    let out: Vec<cabal_render.GpuRay> = Vec.with_capacity(count)
+    while out.len() < count {
+        let k = out.len()
+        let volume = volumes[k / 100 % volumes.len()]
+        let v: view cabal_voxel.VolumeGeometry = g.volumes[volume]
+        let low = [v.low[0].to_f64(), v.low[1].to_f64(), v.low[2].to_f64()]
+        let size = [v.high[0].to_f64() - low[0], v.high[1].to_f64() - low[1], v.high[2].to_f64() - low[2]]
+        let far = size[0] + size[1] + size[2]
+        let t_max = if k % 32 < 4 { 60.0 * chance(mut dice) } else { 1_000_000.0 }
+        let a = cabal_voxel.Point.new(
+            low[0] + size[0] * chance(mut dice), low[1] + size[1] * chance(mut dice), low[2] + size[2] * chance(mut dice)
+        )
+        let way = any_way(mut dice)
+        out.push(match k % 4 {
+            0 => {
+                let from = cabal_voxel.Point.new(a.x - way.x * far, a.y - way.y * far, a.z - way.z * far)
+                ray_of(volume, from, way, if t_max < 61.0 { far } else { t_max })
+            }
+            1 => ray_of(volume, a, way, t_max)
+            2 => {
+                let corner = cabal_voxel.Point.new(std.f64.floor(a.x), std.f64.floor(a.y), std.f64.floor(a.z))
+                ray_of(volume, corner, cabal_voxel.Point.new(whole(k / 4), whole(k / 20), whole(k / 100)), t_max)
+            }
+            _ => {
+                let first = ray_of(volume, a, way, 1_000_000.0)
+                if trace_here(g, first) is .Some(hit) {
+                    let (p, side) = in_front(first, hit)
+                    ray_of(volume, p, scattered(side, mut dice), t_max)
+                } else { first }
+            }
+        })
+    }
+    out
+}
+
+/// What became of a comparison.
+priv struct RayMatch {
+    same: u64 = 0
+    /// The same voxel through another side.
+    other_side: u64 = 0
+    /// Another voxel, but the one that the processor finds too when the ray begins this many millionths of a
+    /// voxel beside: up to 1, 10, 100 and 1000.
+    beside: [u64; 4] = [0; 4]
+    gave_up: u64 = 0
+    unexplained: Vec<str> = []
+    hits: u64 = 0
+    steps: u64 = 0
+    most_steps: u64 = 0
+}
+
+priv fn same_end(end: cabal_render.GpuRayEnd, hit: Option<cabal_voxel.VoxelHit>) -> bool {
+    match (end, hit) {
+        (.Hit { voxel, side: _ }, .Some(h)) => voxel == h.voxel
+        (.Nothing, .None) => true
+        _ => false
+    }
+}
+
+/// Compares every end with that of the same ray on the processor.
+priv fn compare_ends(g: cabal_voxel.VoxelGeometry, rays: [cabal_render.GpuRay], words: [u32]) -> RayMatch {
+    let m = RayMatch {}
+    for i in 0..rays.len() {
+        let end = cabal_render.gpu_ray_end(words, i)
+        let steps = cabal_render.gpu_ray_steps(words, i)
+        m.steps += steps
+        m.most_steps = std.num.max(m.most_steps, steps)
+        let hit = trace_here(g, rays[i])
+        if hit.is_some() { m.hits += 1 }
+        if same_end(end, hit) {
+            m.same += 1
+            if end is .Hit { voxel: _, side } { if hit is .Some(h) { if h.side != side { m.other_side += 1 } } }
+            continue
+        }
+        if end == .GaveUp {
+            m.gave_up += 1
+            continue
+        }
+        let why: Option<u64> = .None
+        let away: f64 = 1e-6
+        for size in 0..4u64 {
+            for k in 0..27u64 {
+                let shift = cabal_voxel.Point.new(((k % 3).to_f64() - 1.0) * away, ((k / 3 % 3).to_f64() - 1.0) * away, ((k / 9).to_f64() - 1.0) * away)
+                if why.is_none() && same_end(end, trace_there(g, rays[i], shift)) { why = .Some(size) }
+            }
+            away *= 10.0
+        }
+        if why is .Some(size) { m.beside[size] += 1 } else { 
+            let here = if hit is .Some(h) { "${h.voxel} side ${h.side} after ${h.t}" } else { "nothing" }
+            m.unexplained.push("ray $i ${rays[i]}: the GPU says $end, the processor $here")
+        }
+    }
+    m
+}
+
+priv fn hit_text(m: RayMatch, count: u64) -> str {
+    "$count rays, ${m.hits} hit; the same voxel ${m.same}, of those through another side ${m.other_side}; within 1, 10, 100, 1000 millionths of a voxel ${m.beside[0]}, ${m.beside[1]}, ${m.beside[2]}, ${m.beside[3]}; unexplained ${m.unexplained.len()}; gave up ${m.gave_up}; steps ${m.steps / count} on average, ${m.most_steps} at most"
+}
+
+/// Blocks, balls, holes and craters at places that dice decide.
+priv fn random_world() -> cabal_voxel.VoxelWorld fails { cabal_voxel.VoxelError } {
+    let w = cabal_voxel.VoxelWorld.new()
+    for (name, hardness) in [("brick", 60u32), ("timber", 40u32), ("concrete", 200u32)] {
+        cabal_voxel.add_material(mut w, cabal_voxel.Material { name: name.clone(), density_kg_m3: 2000, hardness })?
+    }
+    let id = cabal_voxel.add_volume(mut w, cabal_voxel.VolumeSpec { voxel_mm: 100, chunks_x: 5, chunks_y: 3, chunks_z: 4, grounded: false })?
+    let dice: u64 = 77
+    for k in 0..220u64 {
+        let c = cabal_voxel.Point.new(16.0 * chance(mut dice), 9.6 * chance(mut dice), 12.8 * chance(mut dice))
+        let r = 0.1 + 1.1 * chance(mut dice) * chance(mut dice)
+        let shape = if k % 2 == 0 { cabal_voxel.Shape.Sphere { center: c, radius: r } } else {
+            cabal_voxel.Shape.Box { min: cabal_voxel.Point.new(c.x - r, c.y - 0.5 * r, c.z - r), max: cabal_voxel.Point.new(c.x + r, c.y + r, c.z + 0.3 * r) }
+        }
+        if k % 5 == 4 { cabal_voxel.carve(mut w, id, shape)? } else { cabal_voxel.fill(mut w, id, shape, (k % 3 + 1).to_u8())? }
+    }
+    for _ in 0..6u64 {
+        let center = cabal_voxel.Point.new(16.0 * chance(mut dice), 9.6 * chance(mut dice), 12.8 * chance(mut dice))
+        cabal_voxel.explode(mut w, id, cabal_voxel.Blast { center, radius: 1.2, power: 400 })?
+    }
+    w
+}
+
+priv fn tracer_aloud() -> GpuTracer needs { MetalC, std.sys.Stdio } fails { GpuError } {
+    match (try GpuTracer.open()) {
+        .Ok(t) => t
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            fail e
+        }
+    }
+}
+
+priv fn trace_aloud(mut t: GpuTracer, times: u64) -> GpuTraced needs { MetalC, std.sys.Stdio } fails { GpuError } {
+    match (try t.trace(times)) {
+        .Ok(done) => done
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            fail e
+        }
+    }
+}
+
+/// The volume that spans the most chunks: the building, once pieces have come off. And all the others.
+priv fn building_of(g: cabal_voxel.VoxelGeometry) -> (u64, Vec<u64>) {
+    let most: u64 = 0
+    for i in 0..g.volumes.len() {
+        if g.volumes[i].places.len() > g.volumes[most].places.len() { most = i }
+    }
+    let others: Vec<u64> = []
+    for i in 0..g.volumes.len() {
+        if i != most && g.volumes[i].high[0] > g.volumes[i].low[0] { others.push(i) }
+    }
+    (most, others)
+}
+
+/// Traces the rays on the GPU and on the processor and says what differs.
+priv fn compared(mut gpu: GpuTracer, name: str, g: cabal_voxel.VoxelGeometry, volumes: [u64], count: u64) -> RayMatch
+    needs { MetalC, std.sys.Stdio }
+    fails { GpuError }
+{
+    let rays = mixed_rays(g, volumes, count)
+    try {
+        gpu.grid.follow(g)?
+        gpu.grid.set_rays(rays)?
+    } catch { cabal_render.GpuGridError { message } => fail GpuError { message } }
+    let done = trace_aloud(mut gpu, 1)?
+    let m = compare_ends(g, rays, done.words)
+    std.sys.Stdio.eprintln("$name: ${hit_text(m, rays.len())}; ${ms(done.run.gpu_ns)} ms, ${done.run.kept_upload_bytes} bytes sent")
+    for u in m.unexplained[0..std.num.min(5u64, m.unexplained.len())] { std.sys.Stdio.eprintln(u) }
+
+    // The comparison must be able to see a difference: against rays a little beside, some ends don't fit.
+    let moved = rays.clone()
+    for i in 0..moved.len() { for k in 0..3u64 { moved[i].origin[k] = moved[i].origin[k] + 0.004 } }
+    let control = compare_ends(g, moved, done.words)
+    std.sys.Stdio.eprintln("  against rays moved by 0.004 voxels: ${hit_text(control, rays.len())}")
+    if control.same == rays.len() { fail GpuError { message: "$name: rays beside the true ones end the same, so the comparison sees nothing" } }
+    m
+}
+
+test "a few rays through voxels end where the processor says, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, MetalC } {
+        if !gpu_wanted() { return }
+        let g = cabal_voxel.VoxelGeometry.new()
+        g.update(random_world()?)?
+        let gpu = tracer_aloud()?
+        defer { GpuTracer.close(move gpu) }
+        let m = compared(mut gpu, "random world", g, [0], 4096)?
+        assert m.same == 4096 && m.other_side == 0
+    }
+}
+
+test "100,000 rays each through a random world, the mill and its ruin end where the processor says, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, MetalC } {
+        if !gpu_wanted() { return }
+        let all: Vec<RayMatch> = []
+        {
+            let gpu = tracer_aloud()?
+            defer { GpuTracer.close(move gpu) }
+            let g = cabal_voxel.VoxelGeometry.new()
+            g.update(random_world()?)?
+            all.push(compared(mut gpu, "random world", g, [0], 100_000)?)
+        }
+
+        // A grid follows one geometry, so the mill gets another.
+        let mill = tracer_aloud()?
+        defer { GpuTracer.close(move mill) }
+        let e = loaded_mill()?
+        let _ = seen(mut e, 64, 64)?
+        let (whole, _) = building_of(e.meshes.voxels)
+        all.push(compared(mut mill, "mill", e.meshes.voxels, [whole], 100_000)?)
+        light_west(mut e)?
+        let _events = cabal_runtime.step_simulation(mut e, 200)
+        let _ = seen(mut e, 64, 64)?
+        let (ruin, pieces) = building_of(e.meshes.voxels)
+        all.push(compared(mut mill, "collapsed mill", e.meshes.voxels, [ruin], 100_000)?)
+        all.push(compared(mut mill, "its ${pieces.len()} loose pieces", e.meshes.voxels, pieces, 100_000)?)
+        for m in all { assert m.unexplained.is_empty() && m.gave_up == 0 }
+    }
+}
+
+/// The GPU calculates in f32 and the processor in f64, so of many rays a few pass an edge on the other side.
+test "two million rays through the mill differ only within a thousandth of a voxel of an edge, when CABAL_GPU is 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, MetalC } {
+        if !gpu_wanted() { return }
+        let e = loaded_mill()?
+        let _ = seen(mut e, 64, 64)?
+        let gpu = tracer_aloud()?
+        defer { GpuTracer.close(move gpu) }
+        let (whole, _) = building_of(e.meshes.voxels)
+        let m = compared(mut gpu, "mill", e.meshes.voxels, [whole], 2_000_000)?
+        assert m.unexplained.is_empty() && m.gave_up == 0
+    }
+}

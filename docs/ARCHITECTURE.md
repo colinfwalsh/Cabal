@@ -15,7 +15,7 @@ systems   core  crew  physics  render  media  ai  vfx  net  assets  loom
              │
 data      voxel  (render draws it, physics collides with it)
              │
-Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  audio  lz4  jsonrpc  http
+Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  lz4  jsonrpc  http
 ```
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
@@ -78,11 +78,15 @@ A renderer can be built without a person looking at it, because `cabal_render` h
 - **`compare_light`** (`light_judge.blood`) compares light: brightness, and the error in tiles of 16 × 16 pixels, where noise averages out.
 - **`flip`** (`flip.blood`) compares finished pictures the way an eye flipping between them would.
 
-`cabal_render` itself starts no thread, because it also builds for browsers. `cabal_reference` runs the path tracer on several cores with the same result. `soft_light_layers` gives the software renderer's light in the same three parts, and `SoftDrawing` its stages one by one for timing. Both renderers send their rays through one `RayScene` (`ray_scene.blood`), which holds triangles, simple shapes and voxels. A new renderer gets a row in the same tables when `cabal_bench` learns to call it.
+`cabal_render` itself starts no thread, because it also builds for browsers. `cabal_reference` runs the path tracer on several cores with the same result, and `cabal_painter` the software renderer. `soft_light_layers` gives the software renderer's light in the same three parts, and `SoftDrawing` its stages one by one for timing. Both renderers send their rays through one `RayScene` (`ray_scene.blood`), which holds triangles, simple shapes and voxels. A new renderer gets a row in the same tables when `cabal_bench` learns to call it.
 
 ### Several cores
 
-`cabal_crew` is the package through which a tick will use several CPU cores. **The simulation doesn't use it yet** and runs on one thread. Its first user is `cabal_reference`, which shares out the pixels of reference pictures. It exists so that the number and the timing of threads can never change a result.
+`cabal_crew` is the package through which a tick will use several CPU cores. **The simulation doesn't use it yet** and runs on one thread. Two packages use it for pictures: `cabal_reference` shares out the pixels of reference pictures, and `cabal_painter` the steps of the software renderer. It exists so that the number and the timing of threads can never change a result.
+
+The software renderer makes a picture in steps, and each step in blocks that only read what earlier steps left (`soft_steps.blood`). A block returns a piece; when all are there, one thread puts them together in the order of the blocks. So a new step needs no lock, and the size of its blocks depends on the scene and the picture, never on the number of threads.
+
+The engine doesn't know about threads. It asks the service `cabal_render.Painter` for a picture, and whoever starts the program decides who that is: `cabal_runtime.call_method` and `handle_rpc` paint alone, and `call_with_painter` takes the painter of its caller. The command line provides `cabal_painter.CrewPainter` with the number from `--threads`. Play tests and replays paint alone.
 
 A crew runs a list of stages. A stage is a number of blocks, a block is a fixed range of items, and the next stage starts when every block of this one is done. A physics solver has one stage per color of contacts and sweep, all in one parallel region, because starting a region costs more than passing from one stage to the next.
 
@@ -141,17 +145,17 @@ The server listens on the loopback address only and wants a token on every reque
 
 ## Rendering
 
-`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading, traced shadows, directional, point and spot lights, light that bounces, mirrors, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 27 ms.
+`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading, traced shadows, directional, point and spot lights, light that bounces, mirrors, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 13 ms, and 4 ms with 8 threads.
 
 Walls hold back the light of the sky, and surfaces light each other. Everything for that is built anew for each picture, so an edit shows at once and no picture depends on the one before:
 
-1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges.
+1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges. In pictures of up to 320 × 240 pixels, half of them do where a quarter or more find the sky.
 2. **Cells** are pieces of surface about a metre wide where those rays end. They look around too, and a few rounds of adding up give the light after several bounces.
 3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
 
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
-The frame graph and the shaders for a GPU renderer exist and are checked against a simulated GPU. `cabal_metal` draws the same scenes with the GPU of a Mac. Only `cabal screenshot --gpu-experimental` uses it so far; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
+A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. Only `cabal screenshot --gpu-experimental` uses it so far; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
 
 ## Voxels
 
