@@ -67,6 +67,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - A rigid body without a collider falls.
 - A named agent's open transaction keeps other writers out.
 - `loom.*` leases apply to every method that writes.
+- **How something breaks is drawn from the tick and the place of the blow in the volume,** no longer from the number of the entity. So one more label or lamp in a game doesn't make a wall break differently. Of the stored answers, 65 changed, all from games in which something breaks.
 - A building that collapses alone gives way twice as fast. A tick always had two parts of a load calculation to give, but one building got only one of them. The mill comes apart 1.3 to 1.7 seconds sooner. The most that a tick calculates is the same as before. Of the stored answers, 38 changed, all from games in which a building gives way.
 - `scene.load` checks the whole file before it replaces the world, and holds it to the same limits as calls.
 - `sim.events` refuses a cursor from the future.
