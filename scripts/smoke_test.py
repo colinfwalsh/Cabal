@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""End-to-end checks of the `cabal` program: the commands, MCP over stdio, and several agents over HTTP.
+
+    scripts/smoke_test.py build/cabal_cli
+"""
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+BINARY = ""
+EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "orb_run")
+MCP_VERSION = "2026-07-28"
+META = {"io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}
+FLOOR = {"name": "Floor", "position": {"x": 0, "y": -0.5, "z": 0},
+         "components": {"collider": {"shape": {"Box": {"half_extents": {"x": 10, "y": 0.5, "z": 10}}}}}}
+BALL = {"name": "Ball", "position": {"x": 0, "y": 3, "z": 0},
+        "components": {"mesh_renderer": {"mesh_asset": "sphere"}, "rigid_body": {},
+                       "collider": {"shape": {"Sphere": {"radius": 0.5}}}}}
+
+
+def environment(**more):
+    return {**{k: v for k, v in os.environ.items() if k != "CABAL_TOKEN"}, **more}
+
+
+def cabal(*args, stdin=""):
+    return subprocess.run([BINARY, *args], input=stdin, capture_output=True, text=True, timeout=60, env=environment())
+
+
+def tool_call(number, name, arguments):
+    return {"jsonrpc": "2.0", "id": number, "method": "tools/call",
+            "params": {"_meta": META, "name": name, "arguments": arguments}}
+
+
+class Commands(unittest.TestCase):
+    def test_describe_lists_the_methods(self):
+        known = json.loads(cabal("describe").stdout)
+        self.assertEqual(known["method_count"], len(known["methods"]))
+        self.assertGreater(known["method_count"], 100)
+
+    def test_a_wrong_command_exits_with_2(self):
+        self.assertEqual(cabal("bogus").returncode, 2)
+
+    def test_a_refused_call_exits_with_1_and_says_why(self):
+        done = cabal("call", "world.spawn", '{"nam":"x"}')
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("nam", done.stdout + done.stderr)
+
+    def test_the_example_passes_its_tests(self):
+        done = cabal("test", "--project", EXAMPLE)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_a_folder_without_tests_fails(self):
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertEqual(cabal("test", "--project", empty).returncode, 1)
+
+    def test_a_screenshot_is_a_png(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(EXAMPLE, "orb_run.game.json")) as game, \
+                    open(os.path.join(folder, "g.game.json"), "w") as copy:
+                copy.write(game.read())
+            done = cabal("screenshot", "g.game.json", "shot.png", "--width", "160", "--height", "90", "--project", folder)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            with open(os.path.join(folder, "shot.png"), "rb") as shot:
+                self.assertTrue(shot.read().startswith(b"\x89PNG"))
+
+    def test_the_tour_runs(self):
+        done = cabal("demo")
+        self.assertEqual(done.returncode, 0, done.stderr[-500:])
+
+
+class McpOverStdio(unittest.TestCase):
+    def test_an_agent_builds_and_checks_a_game(self):
+        with tempfile.TemporaryDirectory() as folder:
+            calls = [
+                tool_call(1, "spawn_entities", {"entities": [FLOOR, BALL]}),
+                tool_call(2, "expect", {"within_ticks": 240, "checks": [{"check": "grounded", "of": "name:Ball"}]}),
+                tool_call(3, "save_game", {"path": "ball.game.json"}),
+                tool_call(4, "save_game", {"path": "../outside.game.json"}),
+            ]
+            done = cabal("mcp", "--project", folder, stdin="".join(json.dumps(c) + "\n" for c in calls))
+            answers = {a["id"]: a["result"] for a in map(json.loads, done.stdout.splitlines())}
+            self.assertEqual([answers[n]["isError"] for n in (1, 2, 3, 4)], [False, False, False, True], answers)
+            self.assertTrue(os.path.exists(os.path.join(folder, "ball.game.json")))
+
+
+class Client:
+    def __init__(self, port, token, agent=None):
+        self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        self.headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        if agent:
+            self.headers["Cabal-Agent"] = agent
+
+    def post(self, path, body, **headers):
+        self.connection.request("POST", path, json.dumps(body), {**self.headers, **headers})
+        response = self.connection.getresponse()
+        text = response.read()
+        return response.status, json.loads(text) if text else None
+
+    def call(self, method, **params):
+        _, answer = self.post("/rpc", {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        return answer.get("result", answer.get("error"))
+
+    def tool(self, name, **arguments):
+        headers = {"MCP-Protocol-Version": MCP_VERSION, "Mcp-Method": "tools/call", "Mcp-Name": name}
+        _, answer = self.post("/mcp", tool_call(1, name, arguments), **headers)
+        return answer["result"]
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class AgentsOverHttp(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.port = free_port()
+        self.server = subprocess.Popen([BINARY, "mcp", "--http", str(self.port), "--project", self.folder.name],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment())
+        self.token = self.server.stdout.readline().split()[1]
+        deadline = time.monotonic() + 10
+        while self.health() != 200:
+            self.assertLess(time.monotonic(), deadline, "the server didn't start")
+            time.sleep(0.02)
+
+    def tearDown(self):
+        self.server.kill()
+        self.server.communicate()
+        self.folder.cleanup()
+
+    def health(self):
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            connection.request("GET", "/health")
+            return connection.getresponse().status
+        except OSError:
+            return None
+
+    def agent(self, name=None):
+        return Client(self.port, self.token, name)
+
+    def test_strangers_are_refused(self):
+        self.assertEqual(Client(self.port, "wrong").post("/rpc", {})[0], 401)
+        status, _ = self.agent().post("/rpc", {}, Origin="https://example.com")
+        self.assertEqual(status, 403)
+        status, _ = self.agent().post("/rpc", {}, Host="example.com")
+        self.assertEqual(status, 403)
+
+    def test_a_stranger_is_refused_before_the_body_arrives(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw:
+            raw.sendall(f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 90000000\r\n\r\n".encode())
+            self.assertTrue(raw.recv(200).startswith(b"HTTP/1.1 401"))
+
+    def test_an_oversized_body_is_refused(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw:
+            raw.sendall(f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nAuthorization: Bearer {self.token}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 900000000\r\n\r\n".encode())
+            self.assertTrue(raw.recv(200).startswith(b"HTTP/1.1 413"))
+
+    def test_eight_agents_at_once(self):
+        made = []
+
+        def work(number):
+            agent = self.agent(f"agent{number}")
+            made.extend(agent.call("world.spawn", name=f"{number}-{i}")["entity_u64"] for i in range(200))
+
+        threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(set(made)), 1600)
+        self.assertEqual(self.agent().call("engine.status")["entity_count"], 1600)
+
+    def test_an_open_transaction_keeps_others_from_writing(self):
+        ana, bo = self.agent("ana"), self.agent("bo")
+        ana.call("tx.begin", label="work")
+        refused = bo.call("world.spawn", name="x")
+        self.assertEqual(refused["code"], -32005)
+        self.assertIn("ana", refused["message"])
+        ana.call("tx.rollback")
+        self.assertIn("entity_u64", bo.call("world.spawn", name="x"))
+
+    def test_mcp_tools(self):
+        agent = self.agent("ana")
+        self.assertFalse(agent.tool("spawn_entities", entities=[FLOOR, BALL])["isError"])
+        shot = agent.tool("screenshot", width=160, height=90)
+        self.assertIn("image", [part["type"] for part in shot["content"]])
+
+    def test_health_answers_while_a_long_call_runs(self):
+        self.agent().tool("spawn_entities", entities=[FLOOR, BALL])
+        long_call = threading.Thread(target=lambda: self.agent().call("sim.step", ticks=36000))
+        long_call.start()
+        self.assertEqual(self.health(), 200)
+        long_call.join()
+
+    @unittest.skipIf(os.name == "nt", "no SIGTERM")
+    def test_sigterm_ends_it_quietly(self):
+        self.server.send_signal(signal.SIGTERM)
+        self.assertEqual(self.server.wait(10), 0)
+        self.assertEqual(self.server.stderr.read(), "")
+
+    def test_a_taken_port_is_a_clear_failure(self):
+        done = cabal("serve", "--http", str(self.port))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("bind", done.stderr)
+
+    def test_a_short_token_is_refused(self):
+        done = subprocess.run([BINARY, "serve", "--http", str(free_port())], capture_output=True, text=True,
+                              timeout=10, env=environment(CABAL_TOKEN="short"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("at least 16", done.stderr)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    BINARY = os.path.abspath(sys.argv.pop(1))
+    unittest.main(warnings="ignore")

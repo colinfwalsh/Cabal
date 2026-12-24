@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The checks a change must pass, in the order that finds a problem soonest. CI runs the same script.
+#
+#   scripts/check.sh                  everything
+#   scripts/check.sh types tests      only these steps: fetch, types, lint, tests, build, smoke, same, fuzz
+#
+# `same` checks that this machine computes the same game as every other one, bit for bit.
+#
+#   JOBS=4          test packages at once
+#   FUZZ_SECONDS=40 time for the fuzz step
+#   FUZZ_SEED=1     another seed covers other calls
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+if ! command -v blood >/dev/null; then
+  export PATH="$ROOT/.toolchain/blood:$HOME/.blood/bin:$PATH"
+fi
+command -v blood >/dev/null || { echo "Blood isn't installed: run scripts/install-blood.sh" >&2; exit 1; }
+
+OUT="$ROOT/build"
+LOGS="$OUT/logs"
+mkdir -p "$LOGS"
+STEPS=("$@")
+[ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build smoke same fuzz)
+
+# The Mac apps link against AppKit and Metal.
+APPS=(cabal_cli cabal_demo_web cabal_cowboy_web)
+[ "$(uname -s)" = Darwin ] && APPS+=(cabal_studio cabal_demo_mac cabal_cowboy_mac)
+
+# On a new machine the packages in package.lock aren't there yet.
+fetch() { blood pkg fetch; }
+
+types() { blood check; }
+
+lint() {
+  blood lint >"$LOGS/lint.log" 2>&1 || { cat "$LOGS/lint.log"; return 1; }
+  if grep -E "(warning|error) lint" "$LOGS/lint.log"; then return 1; fi
+}
+
+test_package() {
+  local name
+  name="$(basename "$1")"
+  if blood test "$1" >"$LOGS/test-$name.log" 2>&1; then
+    echo "ok      $name: $(tail -1 "$LOGS/test-$name.log")"
+  else
+    echo "FAILED  $name"
+    tail -60 "$LOGS/test-$name.log"
+    return 1
+  fi
+}
+
+tests() {
+  export LOGS
+  export -f test_package
+  # shellcheck disable=SC2016
+  printf '%s\n' pkg/*/ apps/*/ | xargs -n 1 -P "${JOBS:-4}" bash -c 'test_package "$0"'
+}
+
+# One at a time: builds in one workspace cancel each other.
+build() {
+  local app
+  for app in "${APPS[@]}"; do
+    echo "$app"
+    blood build "$app.main" --release -o "$OUT/$app" >"$LOGS/build-$app.log" 2>&1 || { tail -40 "$LOGS/build-$app.log"; return 1; }
+  done
+}
+
+need_cli() { [ -x "$OUT/cabal_cli" ] || { echo "build/cabal_cli is missing: run scripts/check.sh build" >&2; return 1; }; }
+
+smoke() { need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli"; }
+
+same() { need_cli && python3 scripts/check_determinism.py "$OUT/cabal_cli"; }
+
+fuzz() {
+  need_cli && python3 scripts/fuzz_engine.py "$OUT/cabal_cli" --out "$OUT/fuzz" --workers "${JOBS:-4}" \
+    --seconds "${FUZZ_SECONDS:-40}" --seed "${FUZZ_SEED:-1}"
+}
+
+for step in "${STEPS[@]}"; do
+  case "$step" in
+    fetch | types | lint | tests | build | smoke | same | fuzz) ;;
+    *) echo "unknown step $step" >&2; exit 2 ;;
+  esac
+  echo "== $step"
+  start=$SECONDS
+  # Not `if ! "$step"`: that would switch off errexit inside the step.
+  set +e
+  (set -e; "$step")
+  status=$?
+  set -e
+  [ $status -eq 0 ] || { echo "== $step FAILED"; exit 1; }
+  echo "== $step ok ($((SECONDS - start)) s)"
+done
