@@ -18,7 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns become entities; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them. In `cabal_physics` their pieces fall, land on each other and come to rest | that physics in the engine, pieces that break when they land, which `cabal_voxel` can do (`strike`) but nothing calls yet, fragments that fly, a drawing on the GPU |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, land on each other and come to rest; characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them | pieces that break when they land, which `cabal_voxel` can do (`strike`) but nothing calls yet, fragments that fly, a drawing on the GPU |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -27,7 +27,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 946 unit and property tests | every package |
+| 982 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 374 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -59,18 +59,21 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.2 to 0.3 ms while it collapses, 1.2 ms at worst, 2 ms in the first call after it was built * |
 | 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.8 ms, nothing below 1 m/s * |
 | The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.8 ms at worst * |
-| The mill collapsing in the running engine, per tick, one and ten at once | 0.3 and 0.6 ms, 1.3 and 2.7 ms at worst; it takes 5 and 25 s of play until the last joint holds * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 1.3 and 1.8 ms, 2.6 and 15 ms at worst; it takes 13 and 105 s of play until the last joint holds * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 1.0 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | 0.3 ms, 1.7 ms at worst ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | in the west 2.4 ms, 14 ms at worst, for 15.5 s; in the east 2.0 ms, 5.7 ms at worst, for 19.3 s ** |
+| The same with a state stored for `sim.rewind` at every tick | 0.1 to 0.2 ms more, and 1.7 MB each ** |
+| `sim.rewind` into the middle of it | 0.4 ms ** |
+| The mill standing, per tick | 0.02 ms, 3.8 ms once, when its loads are calculated for the first time ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
 \* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine`, the one above them `falling`, and the two above that `blows` and `fall`, best and median of 5 runs, on a machine busy with other work.
 
-\*\* `cabal_voxel_bench game examples/mill/mill.game.json west`, without states stored for a rewind, on the same busy machine.
+\*\* `cabal_voxel_bench game examples/mill/mill.game.json west`, best of 5 runs on the same busy machine. A third argument says how many ticks lie between two stored states.
 
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The renderer doesn't fit play at all, and isn't meant to.
 
@@ -224,11 +227,15 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 
 ## Known limits
 
-- A loaded game is deterministic, but not a bit-exact continuation of the session that saved it: solver caches aren't saved.
+- A loaded game without voxels is deterministic, but not a bit-exact continuation of the session that saved it: solver caches are saved only in games with voxels.
 - A fast body can pass through another moving body unless it has `ccd`.
 - Long chains stretch when they swing or carry a weight, a ball with restitution 1 loses height, and a rare collision adds a little energy: see [the numbers](#correctness).
 - A body can't rest on others that are far lighter. A plate on four boxes holds with 100 times their mass; with 1,000 times it sinks in by 2 cm, or 12 cm after a fall of 4 m, and with 8,000 times it goes through them to the ground.
 - A very large slab of voxels is slow while it lands. A test in which one of 38 x 38 m hits the ground at an angle at 30 m/s takes 1.3 s for four ticks, with setting it up.
+- Volumes that stand on one another don't feel each other's weight when their loads are calculated, and neither does a building feel what pushes it sideways. Boxes and moving pieces that lie on it do count.
+- A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction.
+- The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
+- A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
 - Agent names are taken on trust. Everyone with the token has all rights.
 - Two agents that save the same file overwrite each other.
 - `vfx` emitters can't be removed one by one.

@@ -250,7 +250,7 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - `pushes_on` lists the forces on a volume with their places, from sleeping bodies too, for the calculation of its loads. Blows are in `StepReport.contacts`.
 - `upsert_voxel_body` refuses a volume that doesn't exist, and for a moving body also one that is empty or too large to weigh. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
-`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, times 256 blows with `blows` and the whole collapse of the mill with landing with `fall`, which `landing` draws, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. Pieces fall and land there by a small stand-in for physics. `game FILE INPUT` plays a game file and times every tick, the states stored for a rewind, and the way back.
+`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, times 256 blows with `blows` and the whole collapse of the mill with landing with `fall`, which `landing` draws, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. Pieces fall and land there by a small stand-in for physics. `game FILE INPUT` plays a game file until all is at rest and times every tick, the states stored for a rewind, and the way back into the middle.
 
 ## Limits
 
