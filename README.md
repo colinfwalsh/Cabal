@@ -126,4 +126,4 @@ scripts/check.sh types tests     # the quick part
 
 ## License
 
-[MIT](LICENSE). The Blood language reference in `.agents/skills/blood` comes from the Blood project and has [its own MIT notice](.agents/skills/blood/LICENSE). Three benchmark scenes are translated from Box3D, whose MIT notice stands in [their file](pkg/cabal_physics_scenes/src/box3d_scenes.blood).
+[MIT](LICENSE). The physics solver and three benchmark scenes are translated in part from Box3D, and the Blood language reference in `.agents/skills/blood` comes from the Blood project. Their MIT notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
