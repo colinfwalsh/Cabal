@@ -82,7 +82,7 @@ def runs(stage):
         ]
     small = ["--behind", "--width", "960", "--height", "540", "--ticks", "600"]
     return [
-        *play("window, orb_run and a key", "orb_run", *small, "--press", "d@60:90"),
+        *play("window, orb_run and a key", "orb_run", *small, "--press", "enter@30", "--press", "d@60:90"),
         *play("window, mill", "mill", *small),
         *play("window, mill comes down", "mill", *small, *down, times=2),
     ]

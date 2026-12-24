@@ -426,6 +426,28 @@ int main(int n, char **a) {
 
 
 class PlayingWithoutAWindow(unittest.TestCase):
+    def test_a_person_starts_the_game_from_its_menu_wins_and_the_recording_goes_the_same_way(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shutil.copy(os.path.join(EXAMPLE, "orb_run.game.json"), folder)
+            # Enter presses the button "Start", which has the focus. Before that, nothing moves.
+            keys = ["w@2:8", "enter@10:11", "w@11:71", "a@71:136", "w@136:200"]
+            done = cabal("play", "orb_run.game.json", "--no-gpu", "--volume", "0", "--ticks", "210", "--record", "r.json",
+                         *[word for key in keys for word in ("--press", key)], "--project", folder)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            played = json.loads(done.stdout)
+            replayed = cabal("replay", "r.json", "--project", folder)
+            self.assertEqual(replayed.returncode, 0, replayed.stdout + replayed.stderr)
+            self.assertEqual(json.loads(replayed.stdout)["actual_hash"], played["end_hash"])
+            with open(os.path.join(folder, "r.json")) as file:
+                recording = json.load(file)
+            self.assertEqual([c["method"] for c in recording["calls"]].count("ui.press"), 1)
+            lines = [json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) for n, (method, params) in enumerate([
+                ("sim.replay", {"recording": recording, "keep": True}), ("ui.tree", {})])]
+            shown = [json.loads(line) for line in cabal("serve", stdin="\n".join(lines) + "\n").stdout.splitlines()]
+            texts = {e["name"]: e.get("text") for e in shown[1]["result"]["elements"]}
+            self.assertEqual(texts["Result"], "You win")
+            self.assertRegex(texts["Final score"], r"^3 of 3 coins in 0:0[23]\.\d\d$")
+
     @unittest.skipIf(sys.platform == "darwin", "a Mac may have what a window needs")
     def test_a_computer_without_metal_plays_all_the_same_and_says_so(self):
         done = cabal("play", "orb_run.game.json", "--ticks", "10", "--volume", "0", "--project", EXAMPLE)
