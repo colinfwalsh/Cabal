@@ -20,7 +20,10 @@ pub struct EditReport {
     pub removed: Vec<MaterialCount> = []
     /// Bricks with a changed voxel.
     pub changed_bricks: u64 = 0
-    /// Chunks with a changed voxel, in rising order. A chunk's number is x + chunks_x (y + chunks_y z).
+    /// Joints between bricks that load had worn and that are sound again. Only filling and stamping do that,
+    /// for every brick that they touch.
+    pub mended_joints: u64 = 0
+    /// Chunks with a changed voxel or joint, in rising order. A chunk's number is x + chunks_x (y + chunks_y z).
     pub chunks: Vec<u32> = []
 }
 
@@ -59,6 +62,7 @@ struct PlannedChunk {
 struct Tally {
     changed_voxels: u64 = 0
     changed_bricks: u64 = 0
+    mended_joints: u64 = 0
     removed: [u64; 256] = [0u64; 256]
     chunks: Vec<u32> = []
 }
@@ -70,10 +74,11 @@ fn Tally.report(move t: Tally) -> EditReport {
             removed.push(MaterialCount { material: m.to_u8(), voxels: t.removed[m] })
         }
     }
-    EditReport { changed_voxels: t.changed_voxels, removed, changed_bricks: t.changed_bricks, chunks: t.chunks.clone() }
+    EditReport { changed_voxels: t.changed_voxels, removed, changed_bricks: t.changed_bricks, mended_joints: t.mended_joints, chunks: t.chunks.clone() }
 }
 
-/// Fills a shape with a material. Damage and fixed marks in it are gone.
+/// Fills a shape with a material. Damage and fixed marks in it are gone, and the joints around the bricks
+/// that it touches are sound.
 pub fn fill(mut w: VoxelWorld, volume: u32, shape: Shape, material: u8) -> EditReport fails { VoxelError } {
     known_material(w, material)?
     edit(mut w, volume, shape, .Fill { material })?
@@ -96,11 +101,29 @@ pub fn set_fixed(mut w: VoxelWorld, volume: u32, shape: Shape, fixed: bool) -> E
     edit(mut w, volume, shape, .SetFixed { fixed })?
 }
 
+/// Room for `mend` after the edit itself: it may change three more chunks for each one of the plan.
+priv fn VoxelWorld.check_mend(w: VoxelWorld, plan: Vec<PlannedChunk>) fails { VoxelError } {
+    let bricks: u64 = 0
+    for c in plan {
+        bricks += c.touched.popcount()
+    }
+    w.check_room(bricks, plan.len() * 4)?
+}
+
+priv fn Tally.sort_chunks(mut t: Tally) {
+    t.chunks.sort_unstable_by { a, b => a.cmp(b) }
+    t.chunks.dedup()
+}
+
 priv fn edit(mut w: VoxelWorld, volume: u32, shape: Shape, act: Act) -> EditReport fails { VoxelError } {
     let slot = volume_slot(w, volume)?
     let solid = solid_of_shape(shape, w.store.volumes[w.now.volumes[slot]].spec.voxel_mm)?
     let on_air = act is .Fill { .. }
     let plan = plan_edit(w, w.now.volumes[slot].to_u64(), solid, on_air, true)?
+    let mends = on_air && w.store.any_wear()
+    if mends {
+        w.check_mend(plan)?
+    }
     let tally = Tally {}
     for c in plan {
         if c.whole {
@@ -108,6 +131,21 @@ priv fn edit(mut w: VoxelWorld, volume: u32, shape: Shape, act: Act) -> EditRepo
         } else {
             edit_chunk(mut w, slot, c, solid, act, mut tally)
         }
+    }
+    if mends {
+        for c in plan {
+            let bricks = if c.whole { std.u64.MAX } else { c.covered }
+            let rest = if c.whole { 0u64 } else { c.touched & ~c.covered }
+            while rest != 0 {
+                let i = rest.trailing_zeros()
+                rest = rest.clear_lowest()
+                if solid.brick_mask(brick_at(c.at, i)) != [0u64; 8] {
+                    bricks = bricks | (1u64 << i)
+                }
+            }
+            tally.mended_joints += w.mend(slot, c.place, bricks, mut tally.chunks)
+        }
+        tally.sort_chunks()
     }
     tally.report()
 }
@@ -321,7 +359,8 @@ pub struct VoxelOffset {
 
 /// Copies everything in volume `source` into `volume`, with its damage and fixed marks. Air in the source
 /// leaves what is there. What doesn't fit into `volume` is cut off. A volume may be stamped into itself:
-/// the copy shows it as it was before.
+/// the copy shows it as it was before. The joints around the bricks that it touches are sound, also where
+/// those of the source are worn.
 pub fn stamp(mut w: VoxelWorld, volume: u32, source: u32, at: VoxelOffset) -> EditReport fails { VoxelError } {
     let slot = volume_slot(w, volume)?
     let from = volume_node(w, source)?
@@ -349,6 +388,10 @@ pub fn stamp(mut w: VoxelWorld, volume: u32, source: u32, at: VoxelOffset) -> Ed
         fail VoxelError.ShapeTooWide { chunks: range.count(), max: MAX_VOXEL_EDIT_CHUNKS }
     }
     let plan = plan_stamp(w, slot, from, offset, range)?
+    let mends = w.store.any_wear()
+    if mends {
+        w.check_mend(plan)?
+    }
 
     // Hold the source, so that writing makes copies if it is the same volume.
     w.store.volumes[from].refs += 1
@@ -360,8 +403,31 @@ pub fn stamp(mut w: VoxelWorld, volume: u32, source: u32, at: VoxelOffset) -> Ed
             stamp_chunk(mut w, slot, from, offset, c, mut tally)
         }
     }
+    if mends {
+        for c in plan {
+            tally.mended_joints += w.mend(slot, c.place, w.stamped_bricks(from, offset, c), mut tally.chunks)
+        }
+        tally.sort_chunks()
+    }
     w.store.drop_volume(from.to_u32())
     tally.report()
+}
+
+/// The bricks of a chunk that get a voxel from the source.
+priv fn VoxelWorld.stamped_bricks(w: VoxelWorld, from: u64, offset: V3, c: PlannedChunk) -> u64 {
+    let out: u64 = 0
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    let rest = if c.whole { std.u64.MAX } else { c.touched }
+    while rest != 0 {
+        let i = rest.trailing_zeros()
+        rest = rest.clear_lowest()
+        read_window(w, from, brick_at(c.at, i).minus(offset), mut rows, mut extra)
+        if rows != [0u64; 64] {
+            out = out | (1u64 << i)
+        }
+    }
+    out
 }
 
 priv fn plan_stamp(w: VoxelWorld, slot: u64, from: u64, offset: V3, range: ChunkRange) -> Vec<PlannedChunk> fails { VoxelError } {
@@ -481,8 +547,12 @@ priv fn stamp_whole_chunk(mut w: VoxelWorld, slot: u64, from: u64, offset: V3, c
     }
     if tally.changed_voxels > changed_before {
         tally.chunks.push(c.place.to_u32())
+        for word in w.store.wear_of(w.store.chunk_at(w.now.volumes[slot].to_u64(), c.place)) {
+            tally.mended_joints += filled_bits(word).popcount()
+        }
         w.store.keep_chunk(new)
         w.put_chunk(slot, c.place, new)
+        w.put_wear(slot, c.place, NO_WEAR)
     }
 }
 

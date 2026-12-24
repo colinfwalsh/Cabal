@@ -1,0 +1,400 @@
+namespace cabal_voxel
+
+// What the loads need to know about the voxels: how heavy each connected piece of a brick is, and through
+// which faces it touches its neighbours. A chunk remembers this until its bricks change.
+//
+// Units: positions and distances in sixteenths of a voxel, forces in sixteenths of a newton, areas in
+// voxel faces, stresses in force per face.
+
+priv const FINE: i64 = 16
+priv const MIXED: u16 = 1000
+/// Weights of the ways to the ground: down 1, sideways 16, up 8, each times 16 to 1024 for how much a
+/// joint can carry. See `Contact.cost`.
+priv const LEAST_COST: u64 = 16
+priv const MOST_COST: u64 = 1024
+
+/// Numbers per material, for one size of voxel.
+struct LoadTable {
+    stamp: u64
+    voxel_mm: i64
+    density: [i64; 256] = [0i64; 256]
+    /// Per voxel face.
+    tension: [i64; 256] = [0i64; 256]
+    compression: [i64; 256] = [0i64; 256]
+    shear: [i64; 256] = [0i64; 256]
+    ground: [bool; 256] = [false; 256]
+}
+
+/// A connected piece of a brick.
+@derive(Copy)
+struct Block {
+    weight: i64
+    /// Centre of mass, from the low corner of the chunk.
+    x: i32
+    y: i32
+    z: i32
+    brick: u8
+    /// Has a voxel that is fixed.
+    fixed: bool
+    /// Has a voxel in the lowest layer of the brick.
+    bottom: bool
+    /// At least half of it is soil or rock.
+    ground: bool
+}
+
+/// The faces through which two pieces of neighbouring bricks touch.
+@derive(Copy)
+struct Contact {
+    /// Direction from the lower piece to the upper one: 0 x, 1 y, 2 z.
+    axis: u8
+    /// The lower brick, and the piece of it.
+    low: u8
+    low_part: u8
+    /// The upper brick, which may lie in the next chunk.
+    high: u8
+    high_part: u8
+    /// How long the way through here is, from `LEAST_COST` to `MOST_COST`: long if it can't carry much.
+    cost: u16
+    area: i32
+    /// Centre of the faces, from the low corner of the lower brick's chunk.
+    x: i32
+    y: i32
+    z: i32
+    /// Second moments of the area about axes through its centre, and the distances to the edge. About
+    /// the axis that is at right angles to the faces, this is the resistance to twisting.
+    ix: i32
+    iz: i32
+    ex: i32
+    ez: i32
+    /// Mean strengths.
+    tension: i64
+    compression: i64
+    shear: i64
+    /// Largest moments about x and z before it tears or shears off, and by how much each unit of
+    /// compression raises them, in 256ths.
+    turn_x: i64
+    turn_z: i64
+    grip_x: i32
+    grip_z: i32
+}
+
+struct Frame {
+    known: bool = false
+    /// `LoadTable.stamp` and size of voxel that it was made for.
+    table: u64 = 0
+    voxel_mm: i64 = 0
+    /// All of it is soil or rock that rests on more of it, down to the lowest bricks.
+    soil: bool = false
+    /// The lists were dropped because nobody needs them while it rests on the ground.
+    bare: bool = false
+    blocks: Vec<Block> = []
+    /// Pieces of brick i are `blocks[first[i]..first[i + 1]]`.
+    first: Vec<u16> = []
+    /// Contacts within the chunk.
+    inner: Vec<Contact> = []
+    /// `ChunkNode.form` of the next chunks along x, y and z, and the contacts with them.
+    beyond: [u64; 3] = [NO_FORM, NO_FORM, NO_FORM]
+    outer: Vec<Contact> = []
+}
+
+priv const NO_FORM: u64 = 0xffffffffffffffff
+
+fn VoxelWorld.load_table(w: VoxelWorld, voxel_mm: u32) -> LoadTable {
+    let table = w.store.tables[w.now.table]
+    let t = LoadTable { stamp: table.stamp, voxel_mm: voxel_mm.to_i64() }
+    // A kilopascal on a face of 50 mm x 50 mm is 2.5 N.
+    let per_face = 40 * (t.voxel_mm / 50) * (t.voxel_mm / 50)
+    for i in 0u64..table.list.len() {
+        let m = table.list[i]
+        t.density[i + 1] = m.density_kg_m3.to_i64()
+        t.ground[i + 1] = m.ground
+        let unknown = m.tension_kpa == 0 && m.compression_kpa == 0 && m.shear_kpa == 0
+        let most = MAX_VOXEL_STRENGTH_KPA.to_i64()
+        t.tension[i + 1] = per_face * (if unknown { most } else { m.tension_kpa.to_i64() })
+        t.compression[i + 1] = per_face * (if unknown { most } else { m.compression_kpa.to_i64() })
+        t.shear[i + 1] = per_face * (if unknown { most } else { m.shear_kpa.to_i64() })
+    }
+    t
+}
+
+fn Store.form_of(s: Store, chunk: u32) -> u64 {
+    if chunk < STORED { chunk.to_u64() } else { s.chunks[chunk - STORED].form }
+}
+
+/// The material of a brick if all its voxels have the same one and none is damaged, else `MIXED`.
+priv fn Store.plain_material(mut s: Store, brick: u32) -> u64 {
+    if brick < STORED {
+        return brick.to_u64()
+    }
+    let i = brick - STORED
+    if s.brick_plain[i] == 0 {
+        let found = MIXED.to_u64()
+        let any: u64 = 0
+        for k in 0u64..64 {
+            if s.rows[i][k] != 0 {
+                any = s.rows[i][k]
+                break
+            }
+        }
+        if any != 0 {
+            let m = (any >> (any.trailing_zeros() & 56)) & 255
+            let word = m.wrapping_mul(EVERY_BYTE)
+            let same = true
+            for z in 0u64..8 {
+                let solid = s.solid[i][z]
+                for y in 0u64..8 {
+                    same = same && s.rows[i][y + 8 * z] == spread_bits((solid >> (8 * y)) & 255) & word
+                }
+            }
+            if s.brick_extra[i] != 0 {
+                let e = s.brick_extra[i] - 1
+                for k in 0u64..64 {
+                    same = same && s.extras[e][k] & (MAX_DAMAGE * EVERY_BYTE) == 0
+                }
+            }
+            if same { found = m }
+        }
+        s.brick_plain[i] = (found + 1).to_u16()
+    }
+    s.brick_plain[i].to_u64() - 1
+}
+
+/// The pieces of the bricks of a chunk.
+priv fn Store.blocks_of(mut s: Store, bricks: [u32; 64], t: LoadTable, mut f: Frame) {
+    let cubic = t.voxel_mm * t.voxel_mm * t.voxel_mm / 1000
+    let list: Vec<(u64, [u64; 8])> = []
+    f.blocks = std.Vec.with_capacity(64)
+    f.first = std.Vec.with_capacity(65)
+    let split = Splitter {}
+    for i in 0u64..64 {
+        f.first.push(f.blocks.len().to_u16())
+        let brick = bricks[i]
+        for part in 0u64..s.count_parts(brick) {
+            let mask = split.mask(s, brick, part)
+            s.by_material(brick, mask, mut list)
+            let mass: i64 = 0
+            let x: i64 = 0
+            let y: i64 = 0
+            let z: i64 = 0
+            let ground: i64 = 0
+            for (material, voxels) in list {
+                let sums = sums_of_mask(voxels)
+                let density = t.density[material]
+                mass += density * sums.mass
+                x += density * sums.x
+                y += density * sums.y
+                z += density * sums.z
+                ground += if t.ground[material] { sums.mass } else { -sums.mass }
+            }
+            // A density is at least 1. A voxel's centre is half a voxel from its corner.
+            f.blocks.push(Block {
+                weight: mass * cubic * 15_696 / 100_000_000
+                x: ((i & 3).to_i64() * 8 * FINE + (FINE * x + mass / 2) / mass + FINE / 2).to_i32()
+                y: (((i >> 2) & 3).to_i64() * 8 * FINE + (FINE * y + mass / 2) / mass + FINE / 2).to_i32()
+                z: ((i >> 4).to_i64() * 8 * FINE + (FINE * z + mass / 2) / mass + FINE / 2).to_i32()
+                brick: i.to_u8()
+                fixed: s.has_fixed(brick, mask)
+                bottom: face_bits(mask, .Down) != 0
+                ground: ground >= 0
+            })
+        }
+    }
+    f.first.push(f.blocks.len().to_u16())
+}
+
+/// Centre, second moment and distance to the edge along one direction of a face, from the number of
+/// voxels in each of its eight rows.
+@inline
+priv fn along(count: [i64; 8], area: i64) -> (i64, i64, i64) {
+    // In half voxels: the centre of row k is at 2 k + 1.
+    let sum: i64 = 0
+    let squares: i64 = 0
+    let from: i64 = 16
+    let to: i64 = 0
+    for k in 0u64..8 {
+        let n = count[k]
+        if n != 0 {
+            let at = 2 * k.to_i64() + 1
+            sum += n * at
+            squares += n * at * at
+            from = std.num.min(from, at - 1)
+            to = at + 1
+        }
+    }
+    let centre = (8 * sum + area / 2) / area
+    // Each face adds its own area / 12.
+    let second = (192 * (area * squares - sum * sum) + 64 * area * area) / (3 * area)
+    (centre, second, std.num.max(8 * to - centre, centre - 8 * from))
+}
+
+/// Voxels on each side of a face that a joint reaches into: to the middle of both bricks.
+priv const JOINT_REACH: u64 = 4
+
+/// Sums of the strength at each face: that of the weakest voxel on the way through it, from the middle of one
+/// brick to the middle of the next or to the first gap. So a floor that ends in a wall holds as well as the
+/// wall does, wherever the bricks begin. Damage takes off up to all of the strength.
+priv fn Store.strengths_at(s: Store, low: u32, high: u32, axis: u64, faces: u64, t: LoadTable) -> (i64, i64, i64) {
+    let a: [u64; 64] = [0u64; 64]
+    let b: [u64; 64] = [0u64; 64]
+    let wear_a: [u64; 64] = [0u64; 64]
+    let wear_b: [u64; 64] = [0u64; 64]
+    s.read_brick(low, mut a, mut wear_a)
+    s.read_brick(high, mut b, mut wear_b)
+    let tension: i64 = 0
+    let compression: i64 = 0
+    let shear: i64 = 0
+    let rest = faces
+    while rest != 0 {
+        let k = rest.trailing_zeros()
+        rest = rest.clear_lowest()
+        let u = k & 7
+        let v = k >> 3
+        let pull = std.i64.MAX
+        let press = std.i64.MAX
+        let cut = std.i64.MAX
+        for side in 0u64..2 {
+            for d in 0u64..JOINT_REACH {
+                let deep = if side == 0 { 7 - d } else { d }
+                let row = if axis == 0 { u + 8 * v } else if axis == 1 { deep + 8 * v } else { v + 8 * deep }
+                let shift = 8 * (if axis == 0 { deep } else { u })
+                let m = ((if side == 0 { a[row] } else { b[row] }) >> shift) & 255
+                if m == 0 {
+                    break
+                }
+                let left = 128 - (((if side == 0 { wear_a[row] } else { wear_b[row] }) >> shift) & MAX_DAMAGE).to_i64()
+                pull = std.num.min(pull, t.tension[m] * left)
+                press = std.num.min(press, t.compression[m] * left)
+                cut = std.num.min(cut, t.shear[m] * left)
+            }
+        }
+        tension += pull / 128
+        compression += press / 128
+        shear += cut / 128
+    }
+    (tension, compression, shear)
+}
+
+/// Adds the contacts of a brick with the next one along an axis.
+priv fn Store.touch(mut s: Store, i: u64, brick: u32, next: u32, axis: u64, t: LoadTable, mut split: Splitter, mut split_next: Splitter, mut out: Vec<Contact>) {
+    let side = if axis == 0 { Side.PlusX } else if axis == 1 { Side.Up } else { Side.PlusZ }
+    let parts = s.count_parts(brick)
+    let parts_next = s.count_parts(next)
+    for p in 0u64..parts {
+        let face = face_bits(split.mask(s, brick, p), side)
+        if face == 0 {
+            continue
+        }
+        for q in 0u64..parts_next {
+            let faces = face & face_bits(split_next.mask(s, next, q), side.opposite())
+            if faces == 0 {
+                continue
+            }
+            let area = faces.popcount().to_i64()
+            let rows: [i64; 8] = [0i64; 8]
+            let columns: [i64; 8] = [0i64; 8]
+            for k in 0u64..8 {
+                columns[k] = (faces & (EVERY_BYTE << k)).popcount().to_i64()
+                rows[k] = ((faces >> (8 * k)) & 255).popcount().to_i64()
+            }
+            let (u, iu, eu) = along(columns, area)
+            let (v, iv, ev) = along(rows, area)
+            let m = s.plain_material(brick)
+            let n = s.plain_material(next)
+            let (tension, compression, shear) = if m < 256 && n < 256 {
+                (std.num.min(t.tension[m], t.tension[n]), std.num.min(t.compression[m], t.compression[n]), std.num.min(t.shear[m], t.shear[n]))
+            } else {
+                let (a, b, c) = s.strengths_at(brick, next, axis, faces, t)
+                (a / area, b / area, c / area)
+            }
+            // 1 for a whole face of 0.8 m x 0.8 m of brick masonry, and longer with the root of what is missing.
+            let strength = (compression * area).to_u64() / 40 * 2500
+            let cost = (4096u64 * 2_176_000_000 / std.num.max(strength, 1)).isqrt()
+            let edge = 8 * FINE
+            let x = (i & 3).to_i64() * 8 * FINE
+            let y = ((i >> 2) & 3).to_i64() * 8 * FINE
+            let z = (i >> 4).to_i64() * 8 * FINE
+            let widest = std.num.max(eu, ev)
+            // Faces along x have y as their first direction, the others x. The second is z, or y along z.
+            let (at_x, at_y, at_z) = if axis == 0 { (edge, u, v) } else if axis == 1 { (u, edge, v) } else { (u, v, edge) }
+            let (ix, ex) = if axis == 0 { (iu + iv, widest) } else { (iv, ev) }
+            let (iz, ez) = if axis == 2 { (iu + iv, widest) } else { (iu, eu) }
+            out.push(Contact {
+                axis: axis.to_u8()
+                low: i.to_u8()
+                low_part: p.to_u8()
+                high: beside(i, side).to_u8()
+                high_part: q.to_u8()
+                cost: std.num.max(LEAST_COST, std.num.min(cost, MOST_COST)).to_u16()
+                area: area.to_i32()
+                x: (x + at_x).to_i32()
+                y: (y + at_y).to_i32()
+                z: (z + at_z).to_i32()
+                ix: ix.to_i32()
+                iz: iz.to_i32()
+                ex: ex.to_i32()
+                ez: ez.to_i32()
+                tension
+                compression
+                shear
+                turn_x: (if axis == 0 { shear } else { tension }) * ix / ex
+                turn_z: (if axis == 2 { shear } else { tension }) * iz / ez
+                grip_x: (256 * ix / (ex * area)).to_i32()
+                grip_z: (256 * iz / (ez * area)).to_i32()
+            })
+        }
+    }
+}
+
+/// Pieces and inner contacts of a chunk.
+fn Store.new_frame(mut s: Store, bricks: [u32; 64], t: LoadTable) -> Frame {
+    let f = Frame { known: true, table: t.stamp, voxel_mm: t.voxel_mm }
+    s.blocks_of(bricks, t, mut f)
+    let split = Splitter {}
+    let split_next = Splitter {}
+    f.inner = std.Vec.with_capacity(144)
+    for i in 0u64..64 {
+        if bricks[i] == 0 {
+            continue
+        }
+        for axis in 0u64..3 {
+            if (i >> (2 * axis)) & 3 != 3 {
+                let next = bricks[i + (1u64 << (2 * axis))]
+                if next != 0 {
+                    s.touch(i, bricks[i], next, axis, t, mut split, mut split_next, mut f.inner)
+                }
+            }
+        }
+    }
+    f.soil = f.is_soil()
+    f
+}
+
+/// Does every piece consist of soil and rest on more of it, except in the lowest bricks?
+priv fn Frame.is_soil(f: Frame) -> bool {
+    let rests: Vec<bool> = std.Vec.filled(f.blocks.len(), false)
+    for c in f.inner {
+        if c.axis == 1 {
+            rests[f.first[c.high].to_u64() + c.high_part.to_u64()] = true
+        }
+    }
+    for k in 0u64..f.blocks.len() {
+        if !f.blocks[k].ground || (!rests[k] && (f.blocks[k].brick >> 2) & 3 != 0) {
+            return false
+        }
+    }
+    true
+}
+
+/// Contacts of a chunk with the next one along an axis.
+fn Store.touch_beyond(mut s: Store, bricks: [u32; 64], next: [u32; 64], axis: u64, t: LoadTable, mut out: Vec<Contact>) {
+    let split = Splitter {}
+    let split_next = Splitter {}
+    for i in 0u64..64 {
+        if (i >> (2 * axis)) & 3 == 3 && bricks[i] != 0 {
+            let other = next[i - (3u64 << (2 * axis))]
+            if other != 0 {
+                s.touch(i, bricks[i], other, axis, t, mut split, mut split_next, mut out)
+            }
+        }
+    }
+}

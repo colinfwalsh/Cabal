@@ -18,7 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | a voxel library: edits, explosions, undo, hash, loose parts, rays. The software renderer can draw it. Agents can't reach it yet | methods, saving, collision, fragments and falling parts as bodies |
+| Destructible worlds | a voxel library: edits, explosions with lumps and splinters, loads and collapse, undo, hash, rays. The software renderer can draw it. Agents can't reach it yet | methods, saving, collision, falling parts as bodies, a collapse that fits a tick |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -27,7 +27,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 644 unit and property tests | every package |
+| 692 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -52,6 +52,8 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loose parts after it | under 0.1 ms * |
 | Loose parts after a cut through a whole storey, 750,000 voxels come off | 1.3 ms * |
 | Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms * |
+| Explosion of 3 to 4 m radius in a voxel mill, with lumps, loose parts and up to 64 new volumes | 0.4 to 0.8 ms * |
+| Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 5 to 7 ms while it collapses, 9 ms at worst * |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 

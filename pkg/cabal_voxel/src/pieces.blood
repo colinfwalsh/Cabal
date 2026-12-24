@@ -1,0 +1,740 @@
+namespace cabal_voxel
+
+// Voxels that nothing holds any more leave their volume. A part that is large enough becomes a volume of
+// its own, the rest is taken away and reported, so that somebody can draw it as fragments.
+//
+// The new volume lies on the grid of the old one's chunks. A chunk or brick that belongs to the part
+// alone therefore changes hands by its number, with its damage, its fixed marks and everything known
+// about it. Only bricks that the part shares with a neighbour are written anew. Nothing is lost between
+// the two: a voxel belongs to one volume or to the other.
+//
+// A part longer than `MAX_VOXEL_PIECE_SIDE` is cut into several, because sums over its mass could leave
+// 64 bits. The cuts go through planes between bricks, where the fewest voxels touch. A part of more than
+// `MAX_VOXEL_LOOSE_BRICKS` bricks is no part of a building but a landscape that nobody has grounded. It
+// stays where it is.
+
+/// Largest `SplitOptions.max_pieces`.
+pub const MAX_VOXEL_PIECES: u64 = 1024
+
+/// What becomes of loose parts.
+@derive(Copy, Eq)
+pub struct SplitOptions {
+    /// A part with fewer voxels becomes a fragment.
+    pub min_voxels: u64 = 8
+    /// New volumes, at most. The largest parts come first, and of equal ones the one whose first voxel
+    /// comes first in the order z, y, x. The others become fragments.
+    pub max_pieces: u64 = 64
+}
+
+/// A volume that was a part of another.
+@derive(Copy, Eq)
+pub struct VoxelPiece {
+    pub volume: u32
+    /// The voxel of the old volume that is voxel (0, 0, 0) of the new one. A multiple of 32 on each axis.
+    pub offset: Voxel
+    /// Lowest and highest voxel that isn't air, both included, in the new volume.
+    pub min: Voxel
+    pub max: Voxel
+    pub voxels: u64
+    /// Positions count from `min`; see `mass_of`. Only a part that stays in its volume may have none,
+    /// if it is longer than `MAX_VOXEL_PIECE_SIDE` or has more than `MAX_VOXEL_LOOSE_BRICKS` bricks.
+    pub sums: Option<MassSums>
+}
+
+/// Voxels of one material that hung together and are gone. A part of several materials gives one entry
+/// for each.
+@derive(Copy, Eq, Show)
+pub struct VoxelFragment {
+    pub material: u8
+    pub voxels: u64
+    /// Lowest and highest voxel, both included, in the volume that they were part of.
+    pub min: Voxel
+    pub max: Voxel
+}
+
+@derive(Eq)
+pub struct SplitReport {
+    /// The new volumes, the largest first.
+    pub pieces: Vec<VoxelPiece> = []
+    /// What was taken away, the largest part first.
+    pub fragments: Vec<VoxelFragment> = []
+    /// A volume that neither stands on the ground nor has a fixed voxel is itself a loose part. The
+    /// largest of its parts stays in it, and this is what it is now. `.None` if nothing was cut off.
+    pub stays: Option<VoxelPiece> = .None
+    /// Chunks of the old volume that have fewer voxels now, in rising order.
+    pub chunks: Vec<u32> = []
+    /// Loose parts that are still there because the lists are full. Call again to go on with them.
+    pub more: u64 = 0
+    /// Loose parts of more than `MAX_VOXEL_LOOSE_BRICKS` bricks. They stay, and calling again doesn't
+    /// change that. Ground the volume or fix some of its voxels.
+    pub too_large: u64 = 0
+}
+
+/// Voxels of one brick that leave their volume.
+@derive(Copy)
+struct Share {
+    /// Place of the chunk times 64 plus the brick's number in it.
+    key: u64
+    mask: [u64; 8]
+}
+
+/// Voxels that leave their volume, lump by lump. The shares of each lump have rising keys.
+struct Lumps {
+    lumps: Vec<Outline> = []
+    shares: Vec<Share> = []
+}
+
+/// Takes everything loose out of a volume. In a volume that is a loose part itself, the largest part
+/// stays. `w` keeps its voxels, but they are spread over more volumes.
+pub fn split_loose(mut w: VoxelWorld, volume: u32, options: SplitOptions) -> SplitReport fails { VoxelError } {
+    check_options(options)?
+    let node = volume_node(w, volume)?
+    let s = new_search(w, node)
+    s.follow_all(mut w)
+    split_found(mut w, volume, mut s, options)?
+}
+
+/// The same for loose parts with a voxel in one of these chunks or in a chunk beside one; see
+/// `loose_parts_near`.
+pub fn split_loose_near(mut w: VoxelWorld, volume: u32, chunks: Vec<u32>, options: SplitOptions) -> SplitReport fails { VoxelError } {
+    check_options(options)?
+    let node = volume_node(w, volume)?
+    check_chunks(w, volume, node, chunks)?
+    let s = new_search(w, node)
+    s.follow_near(mut w, chunks)
+    split_found(mut w, volume, mut s, options)?
+}
+
+fn check_options(o: SplitOptions) fails { VoxelError } {
+    if o.min_voxels == 0 {
+        fail VoxelError.BadSplit { detail: "min_voxels is 0; use 1 or more, 1 keeps every part" }
+    }
+    if o.max_pieces > MAX_VOXEL_PIECES {
+        fail VoxelError.BadSplit { detail: "max_pieces is ${o.max_pieces}; use up to ${MAX_VOXEL_PIECES}" }
+    }
+}
+
+priv fn split_found(mut w: VoxelWorld, volume: u32, mut s: Search, options: SplitOptions) -> SplitReport fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    let node = s.volume
+    let report = SplitReport {}
+    let found = s.outlines(w)
+    if found.len() == 0 {
+        return report
+    }
+    largest_first(mut found)
+    let begin: u64 = 0
+    if !w.is_held(node) {
+        if found.len() == 1 {
+            return report
+        }
+        report.stays = .Some(s.staying(w, volume, found[0]))
+        begin = 1
+    }
+    let lumps = Lumps {}
+    lumps.add_loose(w, mut s, found, begin, mut report)
+    let out = lumps.all_shares()
+    separate(mut w, slot, node, mut lumps, out, options, mut report)?
+    report
+}
+
+/// Adds the loose parts of a search from `found[begin]` on, as far as the lists have room.
+fn Lumps.add_loose(mut l: Lumps, w: VoxelWorld, mut s: Search, found: Vec<Outline>, begin: u64, mut report: SplitReport) {
+    for k in begin..found.len() {
+        if found[k].bricks > MAX_VOXEL_LOOSE_BRICKS {
+            report.too_large += 1
+        } else if l.shares.len() + found[k].bricks > MAX_VOXEL_LOOSE_BRICKS || l.lumps.len() >= MAX_VOXEL_LOOSE_PARTS {
+            report.more += 1
+        } else {
+            let from = l.shares.len()
+            let o = found[k]
+            s.shares_of(w, o, mut l.shares)
+            if o.fits() {
+                o.from = from
+                o.to = l.shares.len()
+                l.lumps.push(o)
+            } else {
+                l.cut_long(w, s.volume, from, o)
+            }
+        }
+    }
+}
+
+/// What all lumps have of each brick, by rising key.
+fn Lumps.all_shares(l: Lumps) -> Vec<Share> {
+    let out = l.shares.clone()
+    merge_shares(mut out, 0)
+    out
+}
+
+/// The largest first, equal ones in the order of their first voxels.
+fn largest_first(mut list: Vec<Outline>) {
+    list.sort_unstable_by { a, b => if a.voxels == b.voxels { a.first.cmp(b.first) } else { b.voxels.cmp(a.voxels) } }
+}
+
+/// Something holds a part of the volume: the ground, or a fixed voxel anywhere.
+fn VoxelWorld.is_held(mut w: VoxelWorld, node: u64) -> bool {
+    if w.store.volumes[node].spec.grounded {
+        return true
+    }
+    for page in 0u64..w.store.volumes[node].pages.len() {
+        if w.store.volumes[node].pages[page] == 0 {
+            continue
+        }
+        for i in 0u64..PAGE_CHUNKS {
+            if w.store.has_fixed_voxel(w.store.chunk_at(node, page * PAGE_CHUNKS + i)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// What the part that stays in its volume is.
+fn Search.staying(mut s: Search, w: VoxelWorld, volume: u32, o: Outline) -> VoxelPiece {
+    let sums: Option<MassSums> = .None
+    if o.fits() {
+        let shares: Vec<Share> = []
+        s.shares_of(w, o, mut shares)
+        sums = .Some(w.sums_of(s.volume, shares, 0, shares.len(), o.min, w.densities()))
+    }
+    VoxelPiece { volume, offset: Voxel { x: 0, y: 0, z: 0 }, min: voxel_at_corner(o.min), max: voxel_at_corner(o.max), voxels: o.voxels, sums }
+}
+
+@inline
+fn voxel_at_corner(v: V3) -> Voxel {
+    Voxel { x: v.x.to_u32(), y: v.y.to_u32(), z: v.z.to_u32() }
+}
+
+/// Lowest voxel of a brick given by its key.
+@inline
+fn VolumeNode.corner_of(v: VolumeNode, key: u64) -> V3 {
+    let place = key >> 6
+    let nx = v.spec.chunks_x.to_u64()
+    let ny = v.spec.chunks_y.to_u64()
+    let corner = V3 { x: (place % nx).to_i64() * 32, y: ((place / nx) % ny).to_i64() * 32, z: (place / (nx * ny)).to_i64() * 32 }
+    brick_at(corner, key & 63)
+}
+
+/// Lists the bricks of a loose part by rising key, each of them once.
+priv fn Search.shares_of(mut s: Search, w: VoxelWorld, o: Outline, mut out: Vec<Share>) {
+    let begin = out.len()
+    let nodes: Vec<(u64, u64)> = []
+    for n in o.from..o.to {
+        nodes.push((s.nodes[n].place.to_u64(), s.nodes[n].part.to_u64()))
+    }
+    nodes.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let last: u64 = std.u64.MAX
+    let ordered = true
+    for (place, part) in nodes {
+        // Two parts of one chunk may hang together somewhere else.
+        ordered = ordered && place != last
+        last = place
+        let chunk = w.store.chunk_at(s.volume, place)
+        let (from, to) = members_of(w, chunk, part)
+        for m in from..to {
+            let (i, p) = member(w, chunk, m)
+            let mask = s.splitter.mask(w.store, w.store.brick_of(chunk, i), p)
+            let key = place * 64 + i
+            let end = out.len()
+            if end > begin && out[end - 1].key == key {
+                out[end - 1].mask = both(out[end - 1].mask, mask)
+            } else {
+                out.push(Share { key, mask })
+            }
+        }
+    }
+    if !ordered {
+        merge_shares(mut out, begin)
+    }
+}
+
+@inline
+fn both(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let out = a
+    for z in 0u64..8 {
+        out[z] = out[z] | b[z]
+    }
+    out
+}
+
+/// Puts the shares from `begin` on in the order of their keys, with one share for each key.
+fn merge_shares(mut shares: Vec<Share>, begin: u64) {
+    let order: Vec<(u64, u32)> = std.Vec.with_capacity(shares.len() - begin)
+    for i in begin..shares.len() {
+        order.push((shares[i].key, i.to_u32()))
+    }
+    order.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<Share> = std.Vec.with_capacity(order.len())
+    for (key, i) in order {
+        let end = out.len()
+        if end > 0 && out[end - 1].key == key {
+            out[end - 1].mask = both(out[end - 1].mask, shares[i].mask)
+        } else {
+            out.push(shares[i])
+        }
+    }
+    shares.truncate(begin)
+    shares.append_copy(out)
+}
+
+// What hangs together among some voxels
+
+/// The key of the brick beside another, or `.None` at the edge of the volume.
+fn VolumeNode.key_beside(v: VolumeNode, key: u64, side: Side) -> Option<u64> {
+    let i = key & 63
+    let place = key >> 6
+    let j = beside(i, side)
+    if !on_side(i, side) {
+        return .Some(place * 64 + j)
+    }
+    let nx = v.spec.chunks_x.to_u64()
+    let ny = v.spec.chunks_y.to_u64()
+    let nz = v.spec.chunks_z.to_u64()
+    let x = place % nx
+    let y = (place / nx) % ny
+    let z = place / (nx * ny)
+    match side {
+        .MinusX => if x == 0 { .None } else { .Some((place - 1) * 64 + j) },
+        .PlusX => if x + 1 == nx { .None } else { .Some((place + 1) * 64 + j) },
+        .Down => if y == 0 { .None } else { .Some((place - nx) * 64 + j) },
+        .Up => if y + 1 == ny { .None } else { .Some((place + nx) * 64 + j) },
+        .MinusZ => if z == 0 { .None } else { .Some((place - nx * ny) * 64 + j) },
+        .PlusZ => if z + 1 == nz { .None } else { .Some((place + nx * ny) * 64 + j) },
+    }
+}
+
+/// Finds the first share with a key among `shares[from..to]`, whose keys rise.
+fn find_share(shares: Vec<Share>, from: u64, to: u64, key: u64) -> Option<u64> {
+    let lo = from
+    let hi = to
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if shares[mid].key < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < to && shares[lo].key == key { .Some(lo) } else { .None }
+}
+
+/// Is the joint between a brick and the next one at `side` a crack? Only for the sides towards x+, y+, z+.
+fn VoxelWorld.is_crack_after(w: VoxelWorld, node: u64, key: u64, side: Side) -> bool {
+    let chunk = w.store.chunk_at(node, key >> 6)
+    w.store.is_crack_beside(chunk, key & 63, side, 0, 0)
+}
+
+/// Adds the connected parts of `from`, whose keys rise, as one lump each. A key may come several times
+/// with different cells: only voxels of the same cell hang together.
+fn Lumps.add_connected(mut l: Lumps, w: VoxelWorld, node: u64, from: Vec<Share>, cells: Vec<u64>) {
+    // The parts of share k are masks[first[k]] up to masks[first[k + 1]].
+    let first: Vec<u32> = std.Vec.with_capacity(from.len() + 1)
+    let masks: Vec<[u64; 8]> = std.Vec.with_capacity(from.len())
+    for share in from {
+        first.push(masks.len().to_u32())
+        masks.append_copy(split_brick(share.mask))
+    }
+    first.push(masks.len().to_u32())
+    let up: Vec<u32> = std.Vec.with_capacity(masks.len())
+    for p in 0u64..masks.len() {
+        up.push(p.to_u32())
+    }
+    let forward: [Side; 3] = [.PlusX, .Up, .PlusZ]
+    for k in 0u64..from.len() {
+        for side in forward {
+            if w.store.volumes[node].key_beside(from[k].key, side) is .Some(key) {
+                // Upwards the key of a neighbour is larger, but not the one of the first brick of a row.
+                if find_share(from, 0, from.len(), key) is .Some(found) {
+                    let other = found
+                    while other < from.len() && from[other].key == key && cells[other] != cells[k] {
+                        other += 1
+                    }
+                    if other == from.len() || from[other].key != key || w.is_crack_after(node, from[k].key, side) {
+                        continue
+                    }
+                    for p in first[k].to_u64()..first[k + 1].to_u64() {
+                        let face = face_bits(masks[p], side)
+                        for q in first[other].to_u64()..first[other + 1].to_u64() {
+                            if face & face_bits(masks[q], side.opposite()) != 0 {
+                                unite(mut up, p, q)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Numbers the lumps in the order of their first parts, and counts their parts.
+    let label: Vec<u32> = std.Vec.with_capacity(masks.len())
+    let sizes: Vec<u32> = []
+    for p in 0u64..masks.len() {
+        let root = root_of(mut up, p)
+        if root == p {
+            label.push(sizes.len().to_u32())
+            sizes.push(0)
+        } else {
+            label.push(label[root])
+        }
+        sizes[label[p]] += 1
+    }
+    let next: Vec<u32> = std.Vec.with_capacity(sizes.len())
+    let sum: u32 = 0
+    for size in sizes {
+        next.push(sum)
+        sum += size
+    }
+    let begin = next.clone()
+    let order: Vec<(u32, u32)> = std.Vec.filled(masks.len(), (0u32, 0u32))
+    for k in 0u64..from.len() {
+        for p in first[k]..first[k + 1] {
+            order[next[label[p]]] = (k.to_u32(), p)
+            next[label[p]] += 1
+        }
+    }
+    for n in 0u64..sizes.len() {
+        let o = Outline { from: l.shares.len(), to: 0 }
+        for t in begin[n]..begin[n] + sizes[n] {
+            let (k, p) = order[t]
+            let key = from[k].key
+            let end = l.shares.len()
+            if end > o.from && l.shares[end - 1].key == key {
+                l.shares[end - 1].mask = both(l.shares[end - 1].mask, masks[p])
+            } else {
+                l.shares.push(Share { key, mask: masks[p] })
+            }
+        }
+        o.to = l.shares.len()
+        for t in o.from..o.to {
+            o.add_mask(l.shares[t].mask, w.store.volumes[node].corner_of(l.shares[t].key))
+        }
+        l.lumps.push(o)
+    }
+}
+
+/// Cuts a part that is too long, whose shares are those from `from` on, into lumps that aren't.
+priv fn Lumps.cut_long(mut l: Lumps, w: VoxelWorld, node: u64, from: u64, o: Outline) {
+    // Voxels that touch across the plane below brick `lo + i` of each axis.
+    let lo: [i64; 3] = [o.min.x >> 3, o.min.y >> 3, o.min.z >> 3]
+    let hi: [i64; 3] = [o.max.x >> 3, o.max.y >> 3, o.max.z >> 3]
+    let up: [Side; 3] = [.PlusX, .Up, .PlusZ]
+    let box_of: Vec<Vec<u32>> = []
+    for axis in 0u64..3 {
+        let touching: Vec<u64> = std.Vec.filled((hi[axis] - lo[axis] + 2).to_u64(), 0u64)
+        for k in from..l.shares.len() {
+            let share = l.shares[k]
+            if w.store.volumes[node].key_beside(share.key, up[axis]) is .Some(key) {
+                if w.is_crack_after(node, share.key, up[axis]) {
+                    continue
+                }
+                let at = w.store.volumes[node].corner_of(share.key)
+                let along = [at.x, at.y, at.z][axis] >> 3
+                let other = w.store.solid_of(w.store.brick_of(w.store.chunk_at(node, key >> 6), key & 63))
+                let faces = face_bits(share.mask, up[axis]) & face_bits(other, up[axis].opposite())
+                touching[(along - lo[axis] + 1).to_u64()] += faces.popcount()
+            }
+        }
+        box_of.push(cut_planes(touching))
+    }
+    let part: Vec<Share> = []
+    for k in from..l.shares.len() {
+        part.push(l.shares[k])
+    }
+    l.shares.truncate(from)
+    // Which box each brick lies in. Sorting keeps the keys of a box in order.
+    let order: Vec<(u64, u32)> = std.Vec.with_capacity(part.len())
+    for k in 0u64..part.len() {
+        let at = w.store.volumes[node].corner_of(part[k].key)
+        let x = box_of[0][((at.x >> 3) - lo[0]).to_u64()].to_u64()
+        let y = box_of[1][((at.y >> 3) - lo[1]).to_u64()].to_u64()
+        let z = box_of[2][((at.z >> 3) - lo[2]).to_u64()].to_u64()
+        order.push(((z << 40) | (y << 20) | x, k.to_u32()))
+    }
+    order.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let inside: Vec<Share> = []
+    for n in 0u64..order.len() {
+        inside.push(part[order[n].1])
+        if n + 1 == order.len() || order[n + 1].0 != order[n].0 {
+            l.add_connected(w, node, inside, std.Vec.filled(inside.len(), 0u64))
+            inside.clear()
+        }
+    }
+}
+
+/// Divides bricks in a row into boxes of at most `MAX_VOXEL_PIECE_SIDE` voxels, and says for each brick
+/// which box it is in. `touching[i]` is what a cut before brick i would sever; the last entry is the end.
+fn cut_planes(touching: Vec<u64>) -> Vec<u32> {
+    let bricks = touching.len() - 1
+    let longest = MAX_VOXEL_PIECE_SIDE / BRICK_VOXELS
+    let out: Vec<u32> = std.Vec.with_capacity(bricks)
+    let begin: u64 = 0
+    let number: u32 = 0
+    while begin < bricks {
+        let end = bricks
+        if bricks - begin > longest {
+            // The weakest plane in the farther half, and of equal ones the last.
+            end = begin + longest
+            let weakest = touching[end]
+            let at = end
+            while at > begin + longest / 2 {
+                if touching[at] < weakest {
+                    weakest = touching[at]
+                    end = at
+                }
+                at -= 1
+            }
+        }
+        for _i in begin..end {
+            out.push(number)
+        }
+        number += 1
+        begin = end
+    }
+    out
+}
+
+// Taking voxels out
+
+/// Makes volumes and fragments of lumps, and takes `out` out of the volume at `slot`. `from` is the entry
+/// of the volume that the lumps are read from. Adds to `report`. Refuses before it writes anything.
+fn separate(mut w: VoxelWorld, slot: u64, from: u64, mut l: Lumps, out: Vec<Share>, options: SplitOptions, mut report: SplitReport) fails { VoxelError } {
+    largest_first(mut l.lumps)
+    let count: u64 = 0
+    while count < l.lumps.len() && count < options.max_pieces && l.lumps[count].voxels >= options.min_voxels {
+        count += 1
+    }
+    w.check_volumes(l.lumps, count)?
+    w.check_split(slot, from, l, count, out)?
+    let density = w.densities()
+    for k in 0u64..count {
+        report.pieces.push(w.add_piece(from, l.shares, l.lumps[k], density))
+    }
+    for k in count..l.lumps.len() {
+        w.fragments_of(from, l.shares, l.lumps[k], mut report.fragments)
+    }
+    w.take_out(slot, out, mut report.chunks)
+}
+
+/// Is there room for the first `count` lumps as volumes?
+priv fn VoxelWorld.check_volumes(w: VoxelWorld, lumps: Vec<Outline>, count: u64) fails { VoxelError } {
+    let free = std.num.min(MAX_VOXEL_VOLUMES - w.now.volumes.len(), (std.u32.MAX - w.now.next_volume).to_u64())
+    if count > free {
+        fail VoxelError.TooManyPieces { pieces: count, free }
+    }
+    let total: u64 = 0
+    for node in w.now.volumes {
+        total += w.store.volumes[node].places()
+    }
+    for k in 0u64..count {
+        let s = spec_of_lump(lumps[k], 100)
+        total += s.chunks_x.to_u64() * s.chunks_y.to_u64() * s.chunks_z.to_u64()
+    }
+    if total > MAX_VOXEL_WORLD_CHUNKS {
+        fail VoxelError.WorldTooLarge { chunks: total, max: MAX_VOXEL_WORLD_CHUNKS }
+    }
+}
+
+/// Is there room for the bricks and chunks that have to be written anew?
+priv fn VoxelWorld.check_split(w: VoxelWorld, slot: u64, from: u64, l: Lumps, count: u64, out: Vec<Share>) fails { VoxelError } {
+    let bricks: u64 = 0
+    let chunks: u64 = 0
+    for k in 0u64..count {
+        let last = std.u64.MAX
+        for t in l.lumps[k].from..l.lumps[k].to {
+            let share = l.shares[t]
+            bricks += if w.takes_all(from, share) { 0 } else { 1 }
+            chunks += if share.key >> 6 == last { 0 } else { 1 }
+            last = share.key >> 6
+        }
+    }
+    let (more_bricks, more_chunks) = w.taking_out(slot, out)
+    w.check_room(bricks + more_bricks, chunks + more_chunks)?
+}
+
+/// Is there room for the bricks and chunks that are left when these voxels are gone?
+fn VoxelWorld.check_take_out(w: VoxelWorld, slot: u64, out: Vec<Share>) fails { VoxelError } {
+    let (bricks, chunks) = w.taking_out(slot, out)
+    w.check_room(bricks, chunks)?
+}
+
+/// Bricks and chunks to write anew, at most.
+priv fn VoxelWorld.taking_out(w: VoxelWorld, slot: u64, out: Vec<Share>) -> (u64, u64) {
+    let node = w.now.volumes[slot].to_u64()
+    let bricks: u64 = 0
+    let chunks: u64 = 0
+    let last = std.u64.MAX
+    for share in out {
+        bricks += if w.takes_all(node, share) { 0 } else { 1 }
+        chunks += if share.key >> 6 == last { 0 } else { 1 }
+        last = share.key >> 6
+    }
+    (bricks, chunks)
+}
+
+/// The number of a brick given by its key.
+@inline
+fn VoxelWorld.brick_of_key(w: VoxelWorld, node: u64, key: u64) -> u32 {
+    w.store.brick_of(w.store.chunk_at(node, key >> 6), key & 63)
+}
+
+/// Does the share have all voxels of its brick?
+priv fn VoxelWorld.takes_all(w: VoxelWorld, node: u64, share: Share) -> bool {
+    w.store.solid_of(w.brick_of_key(node, share.key)) == share.mask
+}
+
+priv fn spec_of_lump(o: Outline, voxel_mm: u32) -> VolumeSpec {
+    VolumeSpec {
+        voxel_mm
+        chunks_x: ((o.max.x >> 5) - (o.min.x >> 5) + 1).to_u32()
+        chunks_y: ((o.max.y >> 5) - (o.min.y >> 5) + 1).to_u32()
+        chunks_z: ((o.max.z >> 5) - (o.min.z >> 5) + 1).to_u32()
+    }
+}
+
+/// Makes a volume of a lump. The lump stays where it is, too.
+priv fn VoxelWorld.add_piece(mut w: VoxelWorld, from: u64, shares: Vec<Share>, o: Outline, density: [i64; 256]) -> VoxelPiece {
+    let spec = spec_of_lump(o, w.store.volumes[from].spec.voxel_mm)
+    let nx = w.store.volumes[from].spec.chunks_x.to_u64()
+    let ny = w.store.volumes[from].spec.chunks_y.to_u64()
+    let lo = V3 { x: o.min.x >> 5, y: o.min.y >> 5, z: o.min.z >> 5 }
+    let slot = w.now.volumes.len()
+    let id = w.put_volume(spec)
+    let t = o.from
+    while t < o.to {
+        let place = shares[t].key >> 6
+        let end = t
+        while end < o.to && shares[end].key >> 6 == place {
+            end += 1
+        }
+        let x = place % nx - lo.x.to_u64()
+        let y = (place / nx) % ny - lo.y.to_u64()
+        let z = place / (nx * ny) - lo.z.to_u64()
+        w.copy_chunk(from, shares, t, end, slot, x + spec.chunks_x.to_u64() * (y + spec.chunks_y.to_u64() * z))
+        t = end
+    }
+    let offset = V3 { x: lo.x * 32, y: lo.y * 32, z: lo.z * 32 }
+    VoxelPiece {
+        volume: id
+        offset: voxel_at_corner(offset)
+        min: voxel_at_corner(o.min.minus(offset))
+        max: voxel_at_corner(o.max.minus(offset))
+        voxels: o.voxels
+        sums: .Some(w.sums_of(from, shares, o.from, o.to, o.min, density))
+    }
+}
+
+/// Copies `shares[begin..end]`, all of one chunk, to a place of the volume at `slot` that is still empty.
+priv fn VoxelWorld.copy_chunk(mut w: VoxelWorld, from: u64, shares: Vec<Share>, begin: u64, end: u64, slot: u64, place: u64) {
+    let chunk = w.store.chunk_at(from, shares[begin].key >> 6)
+    let bricks: [u32; 64] = [0u32; 64]
+    let changed: u64 = 0
+    let whole: u64 = 0
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    for t in begin..end {
+        let i = shares[t].key & 63
+        let brick = w.store.brick_of(chunk, i)
+        changed = changed | (1u64 << i)
+        if w.store.solid_of(brick) == shares[t].mask {
+            whole = whole | (1u64 << i)
+            bricks[i] = brick
+        }
+    }
+    let filled: u64 = 0
+    for i in 0u64..64 {
+        if w.store.brick_of(chunk, i) != 0 {
+            filled = filled | (1u64 << i)
+        }
+    }
+    if whole == filled {
+        w.store.keep_chunk(chunk)
+        w.put_chunk(slot, place, chunk)
+        return
+    }
+    for t in begin..end {
+        let i = shares[t].key & 63
+        if whole & (1u64 << i) != 0 {
+            w.store.keep_brick(bricks[i])
+            continue
+        }
+        w.store.read_brick(w.store.brick_of(chunk, i), mut rows, mut extra)
+        for k in 0u64..64 {
+            let stays = spread_bits(row_bits(shares[t].mask, k))
+            rows[k] = rows[k] & stays
+            extra[k] = extra[k] & stays
+        }
+        bricks[i] = w.add_brick(rows, extra, true)
+    }
+    let wear = w.store.wear_of(chunk)
+    clean_wear(mut wear, bricks)
+    w.put_contents(slot, place, bricks, changed, wear)
+}
+
+/// Makes air of voxels in the volume at `slot`. The keys of the shares rise.
+fn VoxelWorld.take_out(mut w: VoxelWorld, slot: u64, shares: Vec<Share>, mut chunks: Vec<u32>) {
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    let t: u64 = 0
+    while t < shares.len() {
+        let place = shares[t].key >> 6
+        let bricks = w.bricks_at(slot, place)
+        let changed: u64 = 0
+        while t < shares.len() && shares[t].key >> 6 == place {
+            let i = shares[t].key & 63
+            let mask = shares[t].mask
+            changed = changed | (1u64 << i)
+            if w.store.solid_of(bricks[i]) == mask {
+                bricks[i] = 0
+            } else {
+                w.store.read_brick(bricks[i], mut rows, mut extra)
+                for k in 0u64..64 {
+                    let stays = ~spread_bits(row_bits(mask, k))
+                    rows[k] = rows[k] & stays
+                    extra[k] = extra[k] & stays
+                }
+                bricks[i] = w.add_brick(rows, extra, true)
+            }
+            t += 1
+        }
+        w.put_bricks(slot, place, bricks, changed)
+        chunks.push(place.to_u32())
+    }
+}
+
+/// Mass sums of the voxels in `shares[begin..end]`, with positions from `min`.
+fn VoxelWorld.sums_of(w: VoxelWorld, node: u64, shares: Vec<Share>, begin: u64, end: u64, min: V3, density: [i64; 256]) -> MassSums {
+    let sums = MassSums {}
+    let kinds: Vec<(u64, [u64; 8])> = []
+    for t in begin..end {
+        let at = w.store.volumes[node].corner_of(shares[t].key).minus(min)
+        w.store.by_material(w.brick_of_key(node, shares[t].key), shares[t].mask, mut kinds)
+        for (material, mask) in kinds {
+            sums.add(sums_of_mask(mask), density[material], at)
+        }
+    }
+    sums
+}
+
+/// Lists a lump as fragments, by rising material.
+priv fn VoxelWorld.fragments_of(w: VoxelWorld, node: u64, shares: Vec<Share>, o: Outline, mut out: Vec<VoxelFragment>) {
+    let found: Vec<(u64, Outline)> = []
+    let kinds: Vec<(u64, [u64; 8])> = []
+    for t in o.from..o.to {
+        let at = w.store.volumes[node].corner_of(shares[t].key)
+        w.store.by_material(w.brick_of_key(node, shares[t].key), shares[t].mask, mut kinds)
+        for (material, mask) in kinds {
+            let k: u64 = 0
+            while k < found.len() && found[k].0 != material {
+                k += 1
+            }
+            if k == found.len() {
+                found.push((material, Outline { from: 0, to: 0 }))
+            }
+            found[k].1.add_mask(mask, at)
+        }
+    }
+    found.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    for (material, part) in found {
+        out.push(VoxelFragment { material: material.to_u8(), voxels: part.voxels, min: voxel_at_corner(part.min), max: voxel_at_corner(part.max) })
+    }
+}
