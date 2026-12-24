@@ -163,7 +163,7 @@ A frame for a GPU is a list of passes that Blood builds and checks, so tests nee
 | Chunk, brick | 32³ and 8³ voxels, one byte of material each. A brick or chunk of one material takes no storage of its own |
 | Material | up to 255, with density, hardness, strengths and fragment size. `common_materials` has nine of them, from brick to bedrock, with sources, and `voxel.set_material` starts from it when a new material has one of its names |
 | Edits | `fill`, `carve`, `paint`, `set_fixed` with a box, sphere, cylinder or capsule; `stamp`; `explode` |
-| Breaking | `shatter`: an explosion that throws lumps; `split_loose`: loose parts become volumes; `load_step`: what is overloaded cracks and falls |
+| Breaking | `shatter`: an explosion that throws lumps; `split_loose`: loose parts become volumes; `load_step`: what is overloaded cracks and falls; `strike`: what lands or is hit breaks |
 | Questions | material at a point, filled voxels in a box, rays, counts, a slice as text, loose parts with mass, centre and inertia, the most loaded joints of a structure |
 
 **Numbers.** Metres are rounded once to 1/1024 of a voxel. After that there are only integers in a fixed order. An edit is planned in full before the first write, so a refused one changes nothing.
@@ -190,10 +190,20 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 - State is with what a calculation began, how far it is, and that a volume stands: hashed, marked, rewound and saved. The numbers in between are a cache. Whoever loses them gets them back from the same beginning in one longer call.
 - Each call does a fixed share of the work, so the time per call grows with the structure. The first two calls take longer when nothing is known about the chunks yet, as in a building that was just made or loaded.
 - The weight first goes to the ground on the shortest ways. Then forces that go round are added until the sum of (load / limit)² over all joints is small, with 12 to 128 steps of conjugate gradients. Those are in floats, in a fixed order; what they leave over is then balanced exactly in integers. Slender columns and arms come out within 3 % of the formula, and a beam between two pillars within 11 % of the one for a beam that is held at both ends and yields.
-- Between two materials on top of each other a joint can be weaker when pulled: `bond_percent` of a material, 0 for timber, cast iron and glass in `common_materials`. The lower number of the two counts. With 0 one just stands on the other, so it falls when it loses its foot, instead of hanging from the floor above, and it tips over when the weight on it leaves its base. Sideways it doesn't count, because beams lie in pockets of the wall. The crack that sets a column free follows the grid of bricks, so up to 7 voxels of it may stay under the floor. A volume that falls stays in one piece, also across such joints.
+- Between two materials on top of each other a joint can be weaker when pulled: `bond_percent` of a material, 0 for timber, cast iron and glass in `common_materials`. The lower number of the two counts. With 0 one just stands on the other, so it falls when it loses its foot, instead of hanging from the floor above, and it tips over when the weight on it leaves its base. Sideways it doesn't count, because beams lie in pockets of the wall. The crack that sets a column free follows the grid of bricks; what then only hangs under the floor falls, too, to the last voxel.
 - Nothing is carried over from the last calculation, because two worlds with the same hash have to break the same way. Wear is state as well.
-- What it can't do: there are no sideways forces such as wind, falling volumes don't hit what stands, and cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
+- What it can't do: there are no sideways forces such as wind, the weight of bodies that lie on a volume doesn't count, and its cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
 - The ground, soil and bedrock, carries but isn't part of the structure.
+
+**Coming down.** What comes loose from a volume that something holds falls as floors, walls and columns, not as a box with rooms in it (`joints.blood`). It divides where a material with `bond_percent` 0 touches another one, on any side, and at joints that are worn to three quarters. Lumps beyond `max_pieces`, and lumps below 512 voxels that something holds at the side, go with the largest one that they touch. So do lumps below `min_voxels` that are held at the side or have nothing above them. The others become fragments, such as the end of a column under a floor that falls. What nothing held before, such as a chair, stays whole.
+
+**Blows.** `strike` takes what physics measured on one volume in one tick: up to 1,024 blows, each with a voxel, an impulse into the volume along its axes in sixteenths of a newton second, and the speed at which the bodies met in mm/s. The engine doesn't call it yet.
+
+- A blow has the energy impulse × speed / 2. A quarter crushes the place that was hit, to dust, lumps and damage. The rest wears the joints around it in a volume that something holds. A volume that nothing holds cracks where its own inertia bends it most, up to 16 parts per call: a concrete slab that lands flat breaks in the middle, one that lands upright only at its foot, and a wall breaks across the pillar that it hits (`cracks.blood`).
+- `toughness_of` a material follows from its strength and hardness: glass breaks from a brick that falls 1 m, brick into lumps, timber and steel hardly at all. If a material has no strengths given, its hardness alone counts.
+- Blows below 1 m/s (`VOXEL_BLOW_SPEED`) do nothing, however heavy. So nothing wears down by lying there. Breaking ends as well: a crack needs energy, no part gets much smaller than 512 voxels by cracking, and bodies below 64 voxels stay whole.
+- At most 64 places are crushed per call, those hit the hardest. The order of the blows doesn't matter.
+- `struck` names the volumes that were hit, so that the caller can give each piece its speed: those get the motion after the impact, v + ω × (its centre − the old centre), and all others that of the moment before it.
 
 **Drawing.** `VoxelGeometry` is a copy for renderers that follows a world: `update` looks only at the chunks that changed. It holds two forms of the same voxels, and tests compare them pixel by pixel:
 
@@ -237,7 +247,7 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - `pushes_on` lists the forces on a volume with their places, from sleeping bodies too, for the calculation of its loads. Blows are in `StepReport.contacts`.
 - `upsert_voxel_body` refuses a volume that doesn't exist, and for a moving body also one that is empty or too large to weigh. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
-`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. `game FILE INPUT` plays a game file and times every tick, the states stored for a rewind, and the way back.
+`apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, times 256 blows with `blows` and the whole collapse of the mill with landing with `fall`, which `landing` draws, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. Pieces fall and land there by a small stand-in for physics. `game FILE INPUT` plays a game file and times every tick, the states stored for a rewind, and the way back.
 
 ## Limits
 

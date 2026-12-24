@@ -1,0 +1,705 @@
+namespace cabal_voxel
+
+// Where a loose body cracks when it is struck.
+//
+// A body in flight that hits something is a beam that the blows hold and its own inertia bends. For each of
+// the three axes the body is cut in thought between any two layers of bricks. The blows on one side of such
+// a plane and the inertia of what lies there don't balance: the plane has to carry the difference, as a
+// shear force and a bending moment. That takes one pass over the bricks and one over the layers, where the
+// load solver in `balance.blood` needs hundreds of passes. A beam is all that a floor on two heaps of rubble
+// or a wall across a pillar is, and both methods choose the same places there.
+//
+// The body cracks at the plane that is stressed the most, if the blows have the energy for it: a crack uses
+// up its area times the toughness of the material. The two halves share what is left by the blows that each
+// of them took, and crack again. So it ends when the energy is used up, when the halves would get too small,
+// or at a number of pieces. If the energy doesn't suffice, the joints on the plane wear, and the next blow
+// needs less.
+//
+// Impulses are whole numbers and get added up as such. After that it is `f64` with + - * / and square roots
+// only, always in the same order, which IEEE 754 defines to the last bit.
+
+/// Bricks of the largest body that cracks as a whole. In a larger one a blow only breaks what is near it.
+const MAX_CRACK_BRICKS: u64 = 16_384
+/// Most bodies that one becomes in a call.
+const MAX_CRACK_PARTS: u64 = 16
+/// Voxels that a half has at least, and its smallest share of the body: one of so many.
+priv const SMALLEST_HALF: f64 = 512.0
+priv const HALVES: f64 = 16.0
+/// The part of the energy that bends a body at least, however evenly it is supported: one of so many.
+priv const LEAST_SHARE: f64 = 0.125
+/// The least toughness, half of what glass has for its hardness.
+priv const LEAST_TOUGH: f64 = 0.0005
+
+/// What some bricks weigh and where, or one layer of them.
+@derive(Copy)
+struct Bulk {
+    voxels: f64 = 0.0
+    mass: f64 = 0.0
+    /// Mass times position, and times its square, in voxels.
+    first: [f64; 3] = [0.0; 3]
+    second: [f64; 3] = [0.0; 3]
+}
+
+@inline
+fn Bulk.add(mut b: Bulk, o: Bulk) {
+    b.voxels += o.voxels
+    b.mass += o.mass
+    for a in 0u64..3 {
+        b.first[a] += o.first[a]
+        b.second[a] += o.second[a]
+    }
+}
+
+/// What holds two bricks together, or two layers of them. `u` and `v` are the axes along the joint, in the
+/// order x, y, z.
+@derive(Copy)
+struct Bond {
+    /// Voxel faces.
+    area: f64 = 0.0
+    u: f64 = 0.0
+    uu: f64 = 0.0
+    v: f64 = 0.0
+    vv: f64 = 0.0
+    /// The energy that opens it, in joules.
+    tough: f64 = 0.0
+    /// Area times strength.
+    tension: f64 = 0.0
+    shear: f64 = 0.0
+    compression: f64 = 0.0
+}
+
+@inline
+fn Bond.add(mut b: Bond, o: Bond) {
+    b.area += o.area
+    b.u += o.u
+    b.uu += o.uu
+    b.v += o.v
+    b.vv += o.vv
+    b.tough += o.tough
+    b.tension += o.tension
+    b.shear += o.shear
+    b.compression += o.compression
+}
+
+/// A blow on a body, summed up over a brick.
+@derive(Copy)
+struct Hit {
+    key: u64
+    /// Brick and voxel that it hits.
+    brick: [i64; 3]
+    at: [f64; 3]
+    push: [f64; 3]
+    /// Joules.
+    energy: f64
+}
+
+/// What the calculation needs to know about a material, by its number.
+struct Toughness {
+    /// Joules for a voxel face.
+    tough: [f64; 256]
+    tension: [f64; 256]
+    shear: [f64; 256]
+    compression: [f64; 256]
+    /// Kilograms for a voxel.
+    mass: [f64; 256]
+}
+
+/// The energy that opens a crack through a material, in joules for a square metre. It follows from the
+/// hardness, and is less for what breaks under tension long before it breaks under pressure: a wall of bricks
+/// needs little, a beam of steel a lot.
+///
+/// What bears more than 20 times as much pressure as tension is brittle like glass. There a crack that has
+/// begun runs on by itself, so the energy falls off steeply: a dropped brick breaks a pane. But a crack is
+/// never free, not even in stones that only lie on each other.
+///
+/// If nobody has said how strong a material is, its hardness alone counts, with a tenth as in good concrete.
+pub fn toughness_of(m: Material) -> f64 {
+    let hard = 1700.0 * m.hardness.to_f64()
+    if m.has_no_strengths() {
+        return hard * 0.1
+    }
+    let most = std.num.max(std.num.max(m.compression_kpa, m.tension_kpa), 1)
+    let share = m.tension_kpa.to_f64() / most.to_f64()
+    let runs = std.num.min(share * 20.0, 1.0)
+    let runs2 = runs * runs
+    hard * std.num.max(share * (runs2 * runs2 * runs2), LEAST_TOUGH)
+}
+
+/// Nobody has said how strong it is. The load calculation lets it carry anything.
+fn Material.has_no_strengths(m: Material) -> bool {
+    m.tension_kpa == 0 && m.compression_kpa == 0 && m.shear_kpa == 0
+}
+
+/// Strength for comparing planes. Without any, a plane would be stressed infinitely, and one of them would be
+/// as good as the other.
+priv fn for_comparison(kpa: u32, unknown: bool) -> f64 {
+    if unknown { MAX_VOXEL_STRENGTH_KPA.to_f64() } else { std.num.max(kpa, 1).to_f64() }
+}
+
+fn VoxelWorld.toughness(w: VoxelWorld, voxel_mm: u32) -> Toughness {
+    let t = Toughness { tough: [0.0; 256], tension: [0.0; 256], shear: [0.0; 256], compression: [0.0; 256], mass: [0.0; 256] }
+    let metres = voxel_mm.to_f64() / 1000.0
+    let list = w.store.tables[w.now.table].list
+    for i in 0u64..list.len() {
+        t.tough[i + 1] = toughness_of(list[i]) * metres * metres
+        let unknown = list[i].has_no_strengths()
+        t.tension[i + 1] = for_comparison(list[i].tension_kpa, unknown)
+        t.shear[i + 1] = for_comparison(list[i].shear_kpa, unknown)
+        t.compression[i + 1] = for_comparison(list[i].compression_kpa, unknown)
+        t.mass[i + 1] = list[i].density_kg_m3.to_f64() * metres * metres * metres
+    }
+    t
+}
+
+/// All bricks of a volume, with what they weigh and what holds them together.
+struct Body {
+    shares: Vec<Share> = []
+    /// In bricks.
+    at: Vec<[i64; 3]> = []
+    bulk: Vec<Bulk> = []
+    /// Towards x+, y+, z+.
+    bonds: Vec<[Bond; 3]> = []
+    /// The sides at which something holds on to it: bits 0 to 2 for x+, y+, z+ and 3 to 5 for x-, y-, z-.
+    links: Vec<u64> = []
+    voxels: f64 = 0.0
+    /// It has more than `MAX_CRACK_BRICKS` bricks, and nothing else is known about it.
+    too_large: bool = false
+}
+
+/// What is known about a kind of brick: its mass with positions from its corner, and its main material.
+@derive(Copy)
+priv struct Kind {
+    brick: u32 = 0
+    material: u64 = 0
+    bulk: Bulk = Bulk {}
+}
+
+/// Kinds of bricks that are kept.
+priv const KINDS: u64 = 64
+
+/// Reads a volume.
+fn VoxelWorld.body_of(w: VoxelWorld, node: u64, t: Toughness) -> Body {
+    let b = Body {}
+    // The number of each brick, for each chunk that has any.
+    let places: Vec<u64> = []
+    let chunks: Vec<u32> = []
+    let numbers: Vec<[u32; 64]> = []
+    let none = std.u32.MAX
+    for page in 0u64..w.store.volumes[node].pages.len() {
+        if w.store.volumes[node].pages[page] == 0 {
+            continue
+        }
+        for i in 0u64..PAGE_CHUNKS {
+            let place = page * PAGE_CHUNKS + i
+            let chunk = w.store.chunk_at(node, place)
+            if chunk == 0 {
+                continue
+            }
+            let table: [u32; 64] = [none; 64]
+            let corner = w.store.volumes[node].corner_of(place * 64)
+            for k in 0u64..64 {
+                let brick = w.store.brick_of(chunk, k)
+                if brick != 0 {
+                    table[k] = b.shares.len().to_u32()
+                    b.shares.push(Share { key: place * 64 + k, mask: w.store.solid_of(brick) })
+                    let at = brick_at(corner, k)
+                    b.at.push([at.x >> 3, at.y >> 3, at.z >> 3])
+                }
+            }
+            if b.shares.len() > MAX_CRACK_BRICKS {
+                return Body { too_large: true }
+            }
+            places.push(place)
+            chunks.push(chunk)
+            numbers.push(table)
+        }
+    }
+    let kinds: Vec<Kind> = std.Vec.filled(KINDS, Kind {})
+    let main: Vec<u32> = std.Vec.with_capacity(b.shares.len())
+    for n in 0u64..places.len() {
+        for k in 0u64..64 {
+            if numbers[n][k] == none {
+                continue
+            }
+            let brick = w.store.brick_of(chunks[n], k)
+            let slot = brick.to_u64() % KINDS
+            if kinds[slot].brick != brick {
+                kinds[slot] = w.store.kind_of(brick, t)
+            }
+            let i = numbers[n][k].to_u64()
+            b.voxels += kinds[slot].bulk.voxels
+            b.bulk.push(kinds[slot].bulk.moved(b.at[i]))
+            main.push(kinds[slot].material.to_u32())
+        }
+    }
+    let sides: [Side; 3] = [.PlusX, .Up, .PlusZ]
+    b.links = std.Vec.filled(b.shares.len(), 0u64)
+    // Neighbours are mostly alike.
+    let last_low: [u32; 3] = [0u32; 3]
+    let last_high: [u32; 3] = [0u32; 3]
+    let last_bond: [Bond; 3] = [Bond {}; 3]
+    for n in 0u64..places.len() {
+        let wear = w.store.wear_of(chunks[n])
+        let next: [u64; 3] = [n, n, n]
+        for a in 0u64..3 {
+            next[a] = places.len()
+            if w.store.volumes[node].key_beside(places[n] * 64 + 63, sides[a]) is .Some(key) {
+                next[a] = place_in(places, key >> 6)
+            }
+        }
+        for k in 0u64..64 {
+            if numbers[n][k] == none {
+                continue
+            }
+            let i = numbers[n][k].to_u64()
+            let bonds: [Bond; 3] = [Bond {}; 3]
+            for a in 0u64..3 {
+                let m = if on_side(k, sides[a]) { next[a] } else { n }
+                if m == places.len() {
+                    continue
+                }
+                let j = numbers[m][beside(k, sides[a])]
+                let worn = wear_in(wear, k, a)
+                if j == none || worn == CRACKED {
+                    continue
+                }
+                let low = w.store.brick_of(chunks[n], k)
+                let high = w.store.brick_of(chunks[m], beside(k, sides[a]))
+                if low != last_low[a] || high != last_high[a] {
+                    last_low[a] = low
+                    last_high[a] = high
+                    let faces = face_bits(b.shares[i].mask, sides[a]) & face_bits(b.shares[j].mask, sides[a].opposite())
+                    last_bond[a] = t.bond(faces, main[i].to_u64(), main[j].to_u64())
+                }
+                if last_bond[a].area > 0.0 {
+                    let u = if a == 0 { b.at[i][1] } else { b.at[i][0] }
+                    let v = if a == 2 { b.at[i][1] } else { b.at[i][2] }
+                    bonds[a] = last_bond[a].moved(u, v, worn)
+                    b.links[i] = b.links[i] | (1u64 << a)
+                    b.links[j] = b.links[j] | (8u64 << a)
+                }
+            }
+            b.bonds.push(bonds)
+        }
+    }
+    b
+}
+
+priv fn Store.kind_of(s: Store, brick: u32, t: Toughness) -> Kind {
+    let kinds: Vec<(u64, [u64; 8])> = []
+    s.by_material(brick, s.solid_of(brick), mut kinds)
+    let out = Kind { brick }
+    let most: u64 = 0
+    for (material, mask) in kinds {
+        let voxels: u64 = 0
+        // Voxels in each layer of the brick.
+        let layers: [[u64; 8]; 3] = [[0u64; 8]; 3]
+        for z in 0u64..8 {
+            for i in 0u64..8 {
+                layers[0][i] += (mask[z] & (0x0101010101010101u64 << i)).popcount()
+                layers[1][i] += ((mask[z] >> (i * 8)) & 255).popcount()
+            }
+            layers[2][z] = mask[z].popcount()
+            voxels += layers[2][z]
+        }
+        if voxels > most {
+            most = voxels
+            out.material = material
+        }
+        let m = t.mass[material]
+        out.bulk.voxels += voxels.to_f64()
+        out.bulk.mass += voxels.to_f64() * m
+        for a in 0u64..3 {
+            for i in 0u64..8 {
+                let x = i.to_f64() + 0.5
+                out.bulk.first[a] += layers[a][i].to_f64() * m * x
+                out.bulk.second[a] += layers[a][i].to_f64() * m * x * x
+            }
+        }
+    }
+    out
+}
+
+/// Positions from the corner of the volume instead of from the corner of the brick at `at`.
+@inline
+priv fn Bulk.moved(b: Bulk, at: [i64; 3]) -> Bulk {
+    let out = b
+    for a in 0u64..3 {
+        let x = (at[a] * 8).to_f64()
+        out.first[a] = b.first[a] + x * b.mass
+        out.second[a] = b.second[a] + 2.0 * x * b.first[a] + x * x * b.mass
+    }
+    out
+}
+
+/// A joint of two bricks that touch at some faces, with positions from the corner of the bricks.
+priv fn Toughness.bond(t: Toughness, faces: u64, low: u64, high: u64) -> Bond {
+    let b = Bond { area: faces.popcount().to_f64() }
+    for i in 0u64..8 {
+        let x = i.to_f64() + 0.5
+        let u = (faces & (0x0101010101010101u64 << i)).popcount().to_f64()
+        let v = ((faces >> (i * 8)) & 255).popcount().to_f64()
+        b.u += u * x
+        b.uu += u * x * x
+        b.v += v * x
+        b.vv += v * x * x
+    }
+    b.tough = b.area * std.num.min(t.tough[low], t.tough[high])
+    b.tension = b.area * std.num.min(t.tension[low], t.tension[high])
+    b.shear = b.area * std.num.min(t.shear[low], t.shear[high])
+    b.compression = b.area * std.num.min(t.compression[low], t.compression[high])
+    b
+}
+
+/// The same with positions from the corner of the volume, and with what wear has left of it.
+@inline
+priv fn Bond.moved(b: Bond, u: i64, v: i64, worn: u64) -> Bond {
+    let x = (u * 8).to_f64()
+    let y = (v * 8).to_f64()
+    let left = (255 - worn).to_f64() / 255.0
+    Bond {
+        area: b.area
+        u: b.u + x * b.area
+        uu: b.uu + 2.0 * x * b.u + x * x * b.area
+        v: b.v + y * b.area
+        vv: b.vv + 2.0 * y * b.v + y * y * b.area
+        tough: b.tough * left
+        tension: b.tension * left
+        shear: b.shear * left
+        compression: b.compression * left
+    }
+}
+
+/// A plane between two layers of bricks: how much it is stressed, and whether the energy suffices.
+@derive(Copy)
+struct Plane {
+    axis: u64 = 0
+    /// The layer of bricks below it.
+    layer: i64 = 0
+    stress: f64 = 0.0
+    /// Energy that opens it, together with what the blow loses elsewhere meanwhile.
+    cost: f64 = 0.0
+}
+
+/// A part of a body that may crack further.
+struct CrackPart {
+    bricks: Vec<u32>
+    hits: Vec<Hit>
+    energy: f64
+    /// The most stressed plane among those that the energy suffices for, or if there are none, among all.
+    plane: Plane
+}
+
+/// The three passes: adds up layers, then forces from one end to the other, then compares.
+fn Body.stressed(b: Body, bricks: Vec<u32>, hits: Vec<Hit>, energy: f64, seed: u64) -> Plane {
+    let best = Plane {}
+    let lo: [i64; 3] = [std.i64.MAX; 3]
+    let hi: [i64; 3] = [std.i64.MIN; 3]
+    for i in bricks {
+        for a in 0u64..3 {
+            lo[a] = std.num.min(lo[a], b.at[i][a])
+            hi[a] = std.num.max(hi[a], b.at[i][a])
+        }
+    }
+    let layers: [Vec<Bulk>; 3] = [std.Vec.filled((hi[0] - lo[0] + 1).to_u64(), Bulk {}), std.Vec.filled((hi[1] - lo[1] + 1).to_u64(), Bulk {}), std.Vec.filled((hi[2] - lo[2] + 1).to_u64(), Bulk {})]
+    let planes: [Vec<Bond>; 3] = [std.Vec.filled(layers[0].len(), Bond {}), std.Vec.filled(layers[1].len(), Bond {}), std.Vec.filled(layers[2].len(), Bond {})]
+    let all = Bulk {}
+    for i in bricks {
+        let bulk = b.bulk[i]
+        all.add(bulk)
+        for a in 0u64..3 {
+            let k = (b.at[i][a] - lo[a]).to_u64()
+            layers[a][k].add(bulk)
+            if b.bonds[i][a].area > 0.0 {
+                planes[a][k].add(b.bonds[i][a])
+            }
+        }
+    }
+    let center: [f64; 3] = [0.0; 3]
+    // Sum of mass times distance from the centre squared, along each axis.
+    let spread: [f64; 3] = [0.0; 3]
+    for a in 0u64..3 {
+        center[a] = all.first[a] / all.mass
+        spread[a] = std.num.max(all.second[a] - all.mass * center[a] * center[a], 0.0)
+    }
+    let push: [f64; 3] = [0.0; 3]
+    let pushes: f64 = 0.0
+    for h in hits {
+        for a in 0u64..3 { push[a] += h.push[a] }
+        pushes += (h.push[0] * h.push[0] + h.push[1] * h.push[1] + h.push[2] * h.push[2]).sqrt()
+    }
+    if pushes <= 0.0 {
+        return best
+    }
+    let least = std.num.max(SMALLEST_HALF, all.voxels / HALVES)
+    let found = false
+    for a in 0u64..3 {
+        let count = layers[a].len()
+        if count < 2 {
+            continue
+        }
+        let across: [u64; 2] = if a == 0 { [1, 2] } else if a == 1 { [0, 2] } else { [0, 1] }
+        // Turning that the blows give to the body, for each direction across.
+        let turn: [f64; 2] = [0.0; 2]
+        for d in 0u64..2 {
+            let t = across[d]
+            let torque: f64 = 0.0
+            for h in hits {
+                torque += (h.at[a] - center[a]) * h.push[t] - (h.at[t] - center[t]) * h.push[a]
+            }
+            let inertia = spread[a] + spread[t]
+            turn[d] = if inertia > 0.0 { torque / inertia } else { 0.0 }
+        }
+        // Blows by layer: along the axis, across, and their moments.
+        let blows: Vec<[f64; 5]> = std.Vec.filled(count, [0.0; 5])
+        for h in hits {
+            let k = (h.brick[a] - lo[a]).to_u64()
+            blows[k][0] += h.push[a]
+            for d in 0u64..2 {
+                let t = across[d]
+                blows[k][1 + d] += h.push[t]
+                blows[k][3 + d] += h.at[a] * h.push[t] - (h.at[t] - center[t]) * h.push[a]
+            }
+        }
+        let side = Bulk {}
+        let from: [f64; 5] = [0.0; 5]
+        for k in 0u64..count - 1 {
+            side.add(layers[a][k])
+            for n in 0u64..5 { from[n] += blows[k][n] }
+            let bond = planes[a][k]
+            if side.voxels < least || all.voxels - side.voxels < least || bond.area <= 0.0 {
+                continue
+            }
+            let x = ((lo[a] + k.to_i64() + 1) * 8).to_f64()
+            // Along the axis: positive presses the plane together.
+            let along = from[0] - side.mass * push[a] / all.mass
+            for d in 0u64..2 {
+                along += turn[d] * (side.first[across[d]] - center[across[d]] * side.mass)
+            }
+            let bending: f64 = 0.0
+            let shearing: f64 = 0.0
+            // Compared with squashing the body: how much energy goes into bending and shearing it.
+            let bent: f64 = 0.0
+            let length = (count * 8).to_f64()
+            for d in 0u64..2 {
+                let t = across[d]
+                let away = side.first[t] - center[t] * side.mass
+                let share = push[t] / all.mass
+                let force = from[1 + d] - side.mass * share - turn[d] * (side.first[a] - center[a] * side.mass)
+                let moment = from[3 + d] - x * from[1 + d] - share * (side.first[a] - x * side.mass)
+                moment -= turn[d] * (side.second[a] - (x + center[a]) * side.first[a] + x * center[a] * side.mass)
+                moment += push[a] / all.mass * away
+                moment -= turn[d] * (side.second[t] - 2.0 * center[t] * side.first[t] + center[t] * center[t] * side.mass)
+                let first = if d == 0 { bond.u } else { bond.v }
+                let second = if d == 0 { bond.uu } else { bond.vv }
+                let middle = first / bond.area
+                moment += (middle - center[t]) * along
+                let stiff = std.num.max(second - first * middle, bond.area / 12.0)
+                // Half the thickness, if the plane is a rectangle.
+                let half = (3.0 * stiff / bond.area).sqrt()
+                bending += moment.abs() * half / stiff
+                shearing += force * force
+                let lever = moment.abs() / pushes
+                let slender = length / (2.0 * half)
+                bent += 3.0 * lever * lever * slender / (half * half) + 3.0 * (force / pushes) * (force / pushes) * slender * slender
+            }
+            shearing = 1.5 * shearing.sqrt() / bond.area
+            let pressed = along / bond.area
+            let pulled = std.num.max((bending - pressed) * bond.area / bond.tension, (bending + pressed) * bond.area / bond.compression)
+            // No two bodies break at quite the same place.
+            let dice = (mix(seed, (a << 40) | (lo[a] + k.to_i64()).to_u64()) & 1023).to_f64() / 1024.0
+            let stress = (pulled + shearing * bond.area / bond.shear) * (0.8 + 0.4 * dice)
+            let cost = bond.tough / std.num.max(bent / (1.0 + bent), LEAST_SHARE)
+            let enough = cost <= energy
+            let better = if !found { true } else if enough != (best.cost <= energy) { enough } else { stress > best.stress }
+            if better {
+                found = true
+                best = Plane { axis: a, layer: lo[a] + k.to_i64(), stress, cost }
+            }
+        }
+    }
+    best
+}
+
+/// A crack: a rough surface across an axis. It is given at the corners of the bricks and bent evenly between
+/// them, so that two bricks beside each other agree on it.
+@derive(Copy)
+struct Crack {
+    axis: u64
+    /// The layer of bricks below it.
+    layer: i64
+    /// What the surface looks like.
+    seed: u64
+    /// What is on the two sides: the number of a crack, or of a part plus `PART`.
+    low: u64
+    high: u64
+}
+
+priv const PART: u64 = 1 << 32
+/// How far a corner of the surface is from the plane at most, in 64ths of a voxel.
+priv const ROUGH: i64 = 224
+
+struct Cracks {
+    list: Vec<Crack> = []
+    parts: Vec<CrackPart> = []
+}
+
+/// Divides a body until the energy is used up, or into `most` parts. The parts that were hit the hardest
+/// come first.
+fn Body.crack(b: Body, hits: Vec<Hit>, energy: f64, seed: u64, most: u64) -> Cracks {
+    let out = Cracks {}
+    let all: Vec<u32> = std.Vec.with_capacity(b.shares.len())
+    for i in 0u64..b.shares.len() { all.push(i.to_u32()) }
+    let plane = b.stressed(all, hits, energy, seed)
+    out.parts.push(CrackPart { bricks: all, hits: hits.clone(), energy, plane })
+    // Where the number of each part stands: twice the crack, plus one for its high side.
+    let owner: Vec<Option<u64>> = [.None]
+    while out.parts.len() < most {
+        let next: Option<u64> = .None
+        for p in 0u64..out.parts.len() {
+            let plane = out.parts[p].plane
+            if plane.stress > 0.0 && plane.cost <= out.parts[p].energy {
+                let first = if next is .Some(n) { out.parts[p].energy > out.parts[n].energy } else { true }
+                if first { next = .Some(p) }
+            }
+        }
+        if next is .Some(p) {
+            let part = std.mem.replace(mut out.parts[p], CrackPart { bricks: [], hits: [], energy: 0.0, plane: Plane {} })
+            let axis = part.plane.axis
+            let low = CrackPart { bricks: [], hits: [], energy: 0.0, plane: Plane {} }
+            let high = CrackPart { bricks: [], hits: [], energy: 0.0, plane: Plane {} }
+            for i in part.bricks {
+                if b.at[i][axis] <= part.plane.layer { low.bricks.push(i) } else { high.bricks.push(i) }
+            }
+            let sum: f64 = 0.0
+            for h in part.hits {
+                sum += h.energy
+                if h.brick[axis] <= part.plane.layer {
+                    low.energy += h.energy
+                    low.hits.push(h)
+                } else {
+                    high.energy += h.energy
+                    high.hits.push(h)
+                }
+            }
+            let left = (part.energy - part.plane.cost) / sum
+            low.energy = low.energy * left
+            high.energy = high.energy * left
+            let number = out.list.len()
+            low.plane = b.stressed(low.bricks, low.hits, low.energy, seed)
+            high.plane = b.stressed(high.bricks, high.hits, high.energy, seed)
+            if owner[p] is .Some(place) {
+                if place & 1 == 0 { out.list[place / 2].low = number } else { out.list[place / 2].high = number }
+            }
+            out.list.push(Crack { axis, layer: part.plane.layer, seed: mix(seed, number + 1), low: PART + p, high: PART + out.parts.len() })
+            owner[p] = .Some(number * 2)
+            owner.push(.Some(number * 2 + 1))
+            out.parts[p] = low
+            out.parts.push(high)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Where a crack is at a corner of the bricks, in 64ths of a voxel.
+@inline
+priv fn Crack.corner(c: Crack, u: i64, v: i64) -> i64 {
+    let dice = (mix(c.seed, (u << 32).to_u64() | v.to_u64()) & 1023).to_i64()
+    // The whole crack is moved a little, too.
+    let base = ((c.seed & 255).to_i64() - 128) * 3 / 2
+    (c.layer + 1) * 512 + base + (dice * 2 - 1023) * ROUGH / 1023
+}
+
+/// Lists the parts that the voxels of a brick belong to. `links` says which bricks hold on to it, as in
+/// `Body`: where nothing does, the crack is as even as the brick, or it would shave crumbs off its face.
+fn Cracks.divide(c: Cracks, at: [i64; 3], links: u64, mask: [u64; 8], mut out: Vec<(u64, [u64; 8])>) {
+    let open: Vec<(u64, [u64; 8])> = [(if c.list.len() == 0 { PART } else { 0 }, mask)]
+    while open.try_pop() is .Some(entry) {
+        let (number, voxels) = entry
+        if number >= PART {
+            out.push((number - PART, voxels))
+            continue
+        }
+        let crack = c.list[number]
+        let along = at[crack.axis]
+        // A crack stays within a brick of its plane.
+        if along < crack.layer || (along == crack.layer && links & (1u64 << crack.axis) == 0) {
+            open.push((crack.low, voxels))
+            continue
+        }
+        if along > crack.layer + 1 || (along == crack.layer + 1 && links & (8u64 << crack.axis) == 0) {
+            open.push((crack.high, voxels))
+            continue
+        }
+        let u = if crack.axis == 0 { at[1] } else { at[0] }
+        let v = if crack.axis == 2 { at[1] } else { at[2] }
+        let corners: [i64; 4] = [crack.corner(u, v), crack.corner(u + 1, v), crack.corner(u, v + 1), crack.corner(u + 1, v + 1)]
+        let begin = along * 512
+        let lowest = std.num.min(std.num.min(corners[0], corners[1]), std.num.min(corners[2], corners[3]))
+        let highest = std.num.max(std.num.max(corners[0], corners[1]), std.num.max(corners[2], corners[3]))
+        if highest <= begin {
+            open.push((crack.high, voxels))
+            continue
+        }
+        if lowest >= begin + 512 {
+            open.push((crack.low, voxels))
+            continue
+        }
+        let below: [u64; 8] = [0u64; 8]
+        for j in 0u64..8 {
+            let wv = (2 * j + 1).to_i64()
+            let left = corners[0] * (16 - wv) + corners[2] * wv
+            let right = corners[1] * (16 - wv) + corners[3] * wv
+            for i in 0u64..8 {
+                let wu = (2 * i + 1).to_i64()
+                let height = (left * (16 - wu) + right * wu) / 256 - begin
+                // Voxels whose middle is below the surface.
+                let count = std.num.max(0, std.num.min(8, (height + 32) >> 6)).to_u64()
+                match crack.axis {
+                    0 => { below[j] = below[j] | (((1u64 << count) - 1) << (i * 8)) },
+                    1 => {
+                        for y in 0u64..count { below[j] = below[j] | (1u64 << (y * 8 + i)) }
+                    },
+                    _ => {
+                        for z in 0u64..count { below[z] = below[z] | (1u64 << (j * 8 + i)) }
+                    },
+                }
+            }
+        }
+        let low: [u64; 8] = [0u64; 8]
+        let high: [u64; 8] = [0u64; 8]
+        let (any_low, any_high) = (0u64, 0u64)
+        for z in 0u64..8 {
+            low[z] = voxels[z] & below[z]
+            high[z] = voxels[z] & ~below[z]
+            any_low = any_low | low[z]
+            any_high = any_high | high[z]
+        }
+        if any_high != 0 { open.push((crack.high, high)) }
+        if any_low != 0 { open.push((crack.low, low)) }
+    }
+}
+
+/// Adds what the cracks leave of a body, lump by lump. The volume at `node` may have lost voxels since the
+/// body was read.
+fn Lumps.add_cracked(mut l: Lumps, w: VoxelWorld, node: u64, b: Body, c: Cracks) {
+    let shares: Vec<Share> = std.Vec.with_capacity(b.shares.len())
+    let parts: Vec<u64> = std.Vec.with_capacity(b.shares.len())
+    let found: Vec<(u64, [u64; 8])> = []
+    for i in 0u64..b.shares.len() {
+        let key = b.shares[i].key
+        let brick = w.brick_of_key(node, key)
+        if brick == 0 {
+            continue
+        }
+        found.clear()
+        c.divide(b.at[i], b.links[i], w.store.solid_of(brick), mut found)
+        for (part, mask) in found {
+            shares.push(Share { key, mask })
+            parts.push(part)
+        }
+    }
+    l.add_connected(w, node, shares, parts, CRACKED)
+}
