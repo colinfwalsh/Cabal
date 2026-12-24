@@ -1,0 +1,485 @@
+namespace cabal_physics
+
+// The contacts of volumes against a slow search that looks at every single voxel.
+
+/// A world with one material of 1000 kg/m³ and one volume of `side` chunks along each axis.
+fn voxel_block_world(side: u32) -> cabal_voxel.VoxelWorld fails { cabal_voxel.VoxelError } {
+    let w = cabal_voxel.VoxelWorld.new()
+    cabal_voxel.add_material(mut w, cabal_voxel.Material { name: "stone", density_kg_m3: 1000, hardness: 10 })?
+    cabal_voxel.add_volume(mut w, cabal_voxel.VolumeSpec { chunks_x: side, chunks_y: side, chunks_z: side })?
+    w
+}
+
+/// Fills voxels from `lo` up to but not including `hi`.
+fn fill_voxels(mut w: cabal_voxel.VoxelWorld, volume: u32, lo: [u32; 3], hi: [u32; 3], material: u8) fails { cabal_voxel.VoxelError } {
+    let size = cabal_voxel.volume_spec(w, volume)?.voxel_mm.to_f64() * 0.001
+    let shape = cabal_voxel.Shape.Box {
+        min: cabal_voxel.Point.new(lo[0].to_f64() * size, lo[1].to_f64() * size, lo[2].to_f64() * size)
+        max: cabal_voxel.Point.new(hi[0].to_f64() * size, hi[1].to_f64() * size, hi[2].to_f64() * size)
+    }
+    if material == 0 {
+        let _ = cabal_voxel.carve(mut w, volume, shape)?
+    } else {
+        let _ = cabal_voxel.fill(mut w, volume, shape, material)?
+    }
+}
+
+/// Boxes added and taken away at random within `side` voxels.
+fn random_blocks(mut d: cabal_physics_scenes.Dice, mut w: cabal_voxel.VoxelWorld, volume: u32, side: f64) fails { cabal_voxel.VoxelError } {
+    for round in 0u32..6 {
+        let lo: [u32; 3] = [0; 3]
+        let hi: [u32; 3] = [0; 3]
+        for k in 0u64..3 {
+            let a = d.between(0.0, side).to_u32()
+            let b = d.between(0.0, side).to_u32()
+            lo[k] = std.num.min(a, b)
+            hi[k] = std.num.max(a, b) + 1
+        }
+        fill_voxels(mut w, volume, lo, hi, if round % 3 == 2 { 0 } else { 1 })?
+    }
+}
+
+fn random_turn(mut d: cabal_physics_scenes.Dice) -> Quatf {
+    let q = Quatf { x: d.between(-1.0, 1.0), y: d.between(-1.0, 1.0), z: d.between(-1.0, 1.0), w: d.between(0.1, 1.0) }
+    q.normalized()
+}
+
+/// The centres of all filled voxels.
+fn filled_centers(w: cabal_voxel.VoxelWorld, volume: u32, side: i64) -> Vec<Vec3f> fails { cabal_voxel.VoxelError } {
+    let view = cabal_voxel.view_volume(w, volume)?
+    let size = voxel_size(view)
+    let out: Vec<Vec3f> = []
+    for z in 0..side {
+        for y in 0..side {
+            for x in 0..side {
+                if view.is_filled(w, x, y, z) {
+                    out.push(Vec3f { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 }.scale(size))
+                }
+            }
+        }
+    }
+    out
+}
+
+fn distance_to_voxels(centers: Vec<Vec3f>, half: f64, p: Vec3f) -> f64 {
+    let least = std.f64.INFINITY
+    for c in centers {
+        let gap = p.sub(c).abs().sub(Vec3f.splat(half)).max(Vec3f.ZERO)
+        least = min_f64(least, gap.length())
+    }
+    least
+}
+
+/// Whether a point lies on the open surface: at a filled voxel, and with air within a hair's breadth.
+fn on_open_surface(centers: Vec<Vec3f>, half: f64, p: Vec3f) -> bool {
+    if distance_to_voxels(centers, half, p) > 1.0e-5 {
+        return false
+    }
+    for i in 0u32..8 {
+        let near = p.add(Vec3f {
+            x: if i & 1 == 0 { -1.0e-4 } else { 1.0e-4 }
+            y: if i & 2 == 0 { -1.0e-4 } else { 1.0e-4 }
+            z: if i & 4 == 0 { -1.0e-4 } else { 1.0e-4 }
+        })
+        if distance_to_voxels(centers, half, near) > 1.0e-5 {
+            return true
+        }
+    }
+    false
+}
+
+/// How far two boxes are apart along the best of the 15 directions. Negative if they overlap.
+fn gap_of_boxes(ca: Vec3f, ha: Vec3f, cb: Vec3f, hb: Vec3f, turn: Mat3f) -> f64 {
+    let most = -std.f64.INFINITY
+    let d = cb.sub(ca)
+    for k in 0u32..15 {
+        let axis = if k < 3 {
+            unit_axis(k, 1.0)
+        } else if k < 6 {
+            turn.col(k - 3)
+        } else {
+            unit_axis((k - 6) / 3, 1.0).cross(turn.col((k - 6) % 3))
+        }
+        if axis.length_sq() < 1.0e-6 {
+            continue
+        }
+        let n = axis.normalize_or_zero()
+        let reach = n.abs().dot(ha) + turn.tmul_vec(n).abs().dot(hb)
+        most = max_f64(most, std.f64.abs(d.dot(n)) - reach)
+    }
+    most
+}
+
+fn test_grid(w: cabal_voxel.VoxelWorld, entity_id: u64, volume: u32, x: Vec3f, q: Quatf) -> Grid fails { cabal_voxel.VoxelError } {
+    let view = cabal_voxel.view_volume(w, volume)?
+    let size = voxel_size(view)
+    let hi = Vec3f { x: view.bricks_x.to_f64(), y: view.bricks_y.to_f64(), z: view.bricks_z.to_f64() }.scale(8.0 * size)
+    let center = hi.scale(0.5)
+    let form = VoxelForm { entity_id, known: true, center, axes: Quatf.IDENTITY, lo: Vec3f.ZERO, hi }
+    let b = BodyState { entity_id, shape: Shape.Voxels { volume }, position: x, rotation: q, ..test_body() }
+    grid_of(w, form, b)
+}
+
+fn test_body() -> BodyState {
+    let pw = PhysicsWorld.new(PhysicsConfig {})
+    pw.upsert_body(BodyDesc { entity_id: 1, shape: Shape.Sphere { radius: 1.0 } })
+    pw.bodies[0].clone()
+}
+
+fn grid_mover(g: Grid, index: u32) -> Mover {
+    Mover { x: g.x, q: g.q, shape: g.shape, reach: grid_reach(g), grid: index }
+}
+
+test "a ball touches the nearest voxel, and only that decides" {
+    let d = cabal_physics_scenes.Dice.new(11)
+    let room = VoxelRoom {}
+    let met: u64 = 0
+    for _round in 0u64..25 {
+        let w = voxel_block_world(1)?
+        random_blocks(mut d, mut w, 0, 12.0)?
+        let centers = filled_centers(w, 0, 32)?
+        let g = test_grid(w, 1, 0, Vec3f { x: d.between(-5.0, 5.0), y: d.between(-5.0, 5.0), z: 3.0 }, random_turn(mut d))?
+        for _k in 0u64..40 {
+            let c = Vec3f { x: d.between(-0.3, 1.5), y: d.between(-0.3, 1.5), z: d.between(-0.3, 1.5) }
+            let radius = d.between(0.03, 0.4)
+            let ball = Mover { x: g.origin.add(g.turn.rotate(c)), q: random_turn(mut d), shape: Shape.Sphere { radius }, reach: radius }
+            let gap = distance_to_voxels(centers, 0.05, c)
+            let first = d.next() < 0.5
+            if first {
+                meet_voxels(w, [g], grid_mover(g, 0), ball, TEST_TICK, mut room)
+            } else {
+                meet_voxels(w, [g], ball, grid_mover(g, 0), TEST_TICK, mut room)
+            }
+            if gap == 0.0 {
+                // The centre is inside. There has to be a way out.
+                assert !room.records.is_empty()
+                continue
+            }
+            if gap - radius >= SPECULATIVE_MARGIN {
+                assert room.records.is_empty()
+                continue
+            }
+            met += 1
+            let least = std.f64.INFINITY
+            for i in 0..room.records.len() {
+                let r = room.records[i]
+                let normal = r.normal.double()
+                for k in 0..r.count.to_u64() {
+                    let p = r.points.at[k]
+                    let own = if first { p.core_a } else { p.core_b }
+                    let at = g.center.add(g.turn.inv_rotate(own.double()))
+                    assert on_open_surface(centers, 0.05, at)
+                    // From the point on the surface along the normal there is the centre of the ball.
+                    let out = g.turn.inv_rotate(if first { normal } else { normal.neg() })
+                    let reached = at.add(out.scale(p.separation.to_f64() + radius))
+                    assert reached.distance(c) < 1.0e-5
+                    least = min_f64(least, p.separation.to_f64())
+                }
+            }
+            if std.f64.abs(least - (gap - radius)) >= 1.0e-5 {
+                // What went wrong, for whoever reads the failure.
+                assert "least ${least} gap ${gap} radius ${radius} contacts ${room.records.len()} at ${c.x} ${c.y} ${c.z}" == ""
+            }
+        }
+    }
+    assert met > 200
+}
+
+const TEST_TICK: f64 = 1.0 / 60.0
+
+test "a box touches where a search over all voxels says so" {
+    let d = cabal_physics_scenes.Dice.new(5)
+    let room = VoxelRoom {}
+    let (met, deep): (u64, u64) = (0, 0)
+    for _round in 0u64..25 {
+        let w = voxel_block_world(1)?
+        random_blocks(mut d, mut w, 0, 12.0)?
+        let centers = filled_centers(w, 0, 32)?
+        let g = test_grid(w, 1, 0, Vec3f { x: 2.0, y: d.between(-5.0, 5.0), z: 3.0 }, random_turn(mut d))?
+        for k in 0u64..30 {
+            let c = Vec3f { x: d.between(-0.4, 1.6), y: d.between(-0.4, 1.6), z: d.between(-0.4, 1.6) }
+            let half = Vec3f { x: d.between(0.03, 0.3), y: d.between(0.03, 0.3), z: d.between(0.03, 0.3) }
+            let turn = if k % 5 == 0 { Quatf.IDENTITY } else { random_turn(mut d) }
+            let m = turn.to_mat()
+            let least = std.f64.INFINITY
+            for v in centers {
+                least = min_f64(least, gap_of_boxes(v, Vec3f.splat(0.05), c, half, m))
+            }
+            let box = Mover {
+                x: g.origin.add(g.turn.rotate(c)), q: g.turn.mul(turn), shape: Shape.Box { half_extents: half }, reach: half.length()
+            }
+            meet_voxels(w, [g], grid_mover(g, 0), box, TEST_TICK, mut room)
+            if least >= SPECULATIVE_MARGIN + 1.0e-6 {
+                assert room.records.is_empty()
+                continue
+            }
+            let deepest = std.f64.INFINITY
+            for i in 0..room.records.len() {
+                let r = room.records[i]
+                assert r.count > 0
+                for n in 0..r.count.to_u64() {
+                    let p = r.points.at[n]
+                    let at = g.center.add(g.turn.inv_rotate(p.core_a.double()))
+                    // Points may stand over the edge by a hair, see `OVERHANG`.
+                    assert distance_to_voxels(centers, 0.05, at) < 2.0 * OVERHANG
+                    // The other end lies on the surface of the box.
+                    let on_box = m.tmul_vec(g.turn.inv_rotate(p.core_b.double())).abs().sub(half)
+                    // Touches with nearly the same normal share one of them, which moves this end a little.
+                    let shared = 0.3 * std.f64.abs(p.separation.to_f64()) + 2.0 * OVERHANG
+                    assert max_f64(on_box.x, max_f64(on_box.y, on_box.z)) < shared
+                    let across = g.x.add(p.core_a.double()).add(r.normal.double().scale(p.separation.to_f64()))
+                    assert across.distance(box.x.add(p.core_b.double())) < 1.0e-5
+                    deepest = min_f64(deepest, p.separation.to_f64())
+                }
+            }
+            if least < -BURIED {
+                deep += 1
+                assert deepest < 0.0
+            }
+            if !room.records.is_empty() {
+                met += 1
+            }
+        }
+    }
+    assert met > 150 && deep > 100
+}
+
+/// How far a segment is from a box, found by halving, because the distance has only one low point on the way.
+fn distance_of_segment(p0: Vec3f, p1: Vec3f, center: Vec3f, half: f64) -> f64 {
+    let (lo, hi): (f64, f64) = (0.0, 1.0)
+    for _i in 0..60 {
+        let (a, b) = (lo + (hi - lo) * 0.4, lo + (hi - lo) * 0.6)
+        if gap_to_cube(p0.add(p1.sub(p0).scale(a)), center, half) <= gap_to_cube(p0.add(p1.sub(p0).scale(b)), center, half) {
+            hi = b
+        } else {
+            lo = a
+        }
+    }
+    gap_to_cube(p0.add(p1.sub(p0).scale(0.5 * (lo + hi))), center, half)
+}
+
+fn gap_to_cube(p: Vec3f, center: Vec3f, half: f64) -> f64 {
+    p.sub(center).abs().sub(Vec3f.splat(half)).max(Vec3f.ZERO).length()
+}
+
+test "a capsule touches where a search over all voxels says so" {
+    let d = cabal_physics_scenes.Dice.new(17)
+    let room = VoxelRoom {}
+    let (met, close): (u64, u64) = (0, 0)
+    for _round in 0u64..12 {
+        let w = voxel_block_world(1)?
+        random_blocks(mut d, mut w, 0, 12.0)?
+        let centers = filled_centers(w, 0, 32)?
+        let g = test_grid(w, 1, 0, Vec3f { x: 2.0, y: d.between(-5.0, 5.0), z: 3.0 }, random_turn(mut d))?
+        for k in 0u64..30 {
+            let c = Vec3f { x: d.between(-0.5, 1.7), y: d.between(-0.5, 1.7), z: d.between(-0.5, 1.7) }
+            let (radius, half_height) = (d.between(0.05, 0.3), d.between(0.05, 0.5))
+            let turn = if k % 5 == 0 { Quatf.IDENTITY } else { random_turn(mut d) }
+            let way = turn.rotate(Vec3f { x: 0.0, y: half_height, z: 0.0 })
+            let gap = std.f64.INFINITY
+            for v in centers {
+                gap = min_f64(gap, distance_of_segment(c.sub(way), c.add(way), v, 0.05))
+            }
+            let capsule = Mover {
+                x: g.origin.add(g.turn.rotate(c)), q: g.turn.mul(turn), shape: Shape.Capsule { radius, half_height }, reach: radius + half_height
+            }
+            meet_voxels(w, [g], grid_mover(g, 0), capsule, TEST_TICK, mut room)
+            if gap - radius >= SPECULATIVE_MARGIN + 1.0e-6 {
+                assert room.records.is_empty()
+                continue
+            }
+            met += 1
+            let least = std.f64.INFINITY
+            for i in 0..room.records.len() {
+                let r = room.records[i]
+                for n in 0..r.count.to_u64() {
+                    let p = r.points.at[n]
+                    let at = g.center.add(g.turn.inv_rotate(p.core_a.double()))
+                    assert distance_to_voxels(centers, 0.05, at) < 2.0 * OVERHANG
+                    least = min_f64(least, p.separation.to_f64())
+                }
+            }
+            if gap > 1.0e-6 {
+                close += 1
+                if std.f64.abs(least - (gap - radius)) >= 1.1e-3 {
+                    assert "least ${least} gap ${gap} radius ${radius} half ${half_height} contacts ${room.records.len()} k ${k}" == ""
+                }
+            } else {
+                assert least < 0.0
+            }
+        }
+    }
+    assert met > 100 && close > 40
+}
+
+test "two volumes touch where a search over all pairs of voxels says so" {
+    let d = cabal_physics_scenes.Dice.new(29)
+    let room = VoxelRoom {}
+    let (met, deep): (u64, u64) = (0, 0)
+    for _round in 0u64..20 {
+        let w = voxel_block_world(1)?
+        cabal_voxel.add_volume(mut w, cabal_voxel.VolumeSpec { chunks_x: 1, chunks_y: 1, chunks_z: 1 })?
+        random_blocks(mut d, mut w, 0, 10.0)?
+        random_blocks(mut d, mut w, 1, 5.0)?
+        let first = filled_centers(w, 0, 32)?
+        let second = filled_centers(w, 1, 32)?
+        let base = random_turn(mut d)
+        let g = test_grid(w, 1, 0, Vec3f { x: 2.0, y: d.between(-5.0, 5.0), z: 3.0 }, base)?
+        for k in 0u64..10 {
+            // Where voxel 0 of the second volume is, and how it is turned, both as seen from the first.
+            let c = Vec3f { x: d.between(-0.5, 1.2), y: d.between(-0.5, 1.2), z: d.between(-0.5, 1.2) }
+            let turn = if k % 5 == 0 { Quatf.IDENTITY } else { random_turn(mut d) }
+            let h = test_grid(w, 2, 1, g.origin.add(g.turn.rotate(c)), base.mul(turn))?
+            let seen = turn.to_mat()
+            let least = std.f64.INFINITY
+            for v in second {
+                let at = c.add(turn.rotate(v))
+                for u in first {
+                    if u.distance(at) < 0.25 {
+                        least = min_f64(least, gap_of_boxes(u, Vec3f.splat(0.05), at, Vec3f.splat(0.05), seen))
+                    }
+                }
+            }
+            meet_voxels(w, [g, h], grid_mover(g, 0), grid_mover(h, 1), TEST_TICK, mut room)
+            if least >= SPECULATIVE_MARGIN + 1.0e-6 {
+                assert room.records.is_empty()
+                continue
+            }
+            let deepest = std.f64.INFINITY
+            for i in 0..room.records.len() {
+                let r = room.records[i]
+                for n in 0..r.count.to_u64() {
+                    let p = r.points.at[n]
+                    let on_first = g.center.add(g.turn.inv_rotate(p.core_a.double()))
+                    let on_second = h.center.add(h.turn.inv_rotate(p.core_b.double()))
+                    let shared = 0.3 * std.f64.abs(p.separation.to_f64()) + 2.0 * OVERHANG
+                    let (off_first, off_second) = (distance_to_voxels(first, 0.05, on_first), distance_to_voxels(second, 0.05, on_second))
+                    if off_first >= shared || off_second >= shared {
+                        assert "off ${off_first} ${off_second} separation ${p.separation} k ${k}" == ""
+                    }
+                    deepest = min_f64(deepest, p.separation.to_f64())
+                }
+            }
+            if least < -BURIED {
+                deep += 1
+                assert deepest < 0.0
+            }
+            if !room.records.is_empty() {
+                met += 1
+            }
+        }
+    }
+    assert met > 60 && deep > 40
+}
+
+/// Where a ray enters the first of the voxels, looked up one by one.
+fn ray_to_voxels(centers: Vec<Vec3f>, half: f64, o: Vec3f, d: Vec3f) -> f64 {
+    let least = std.f64.INFINITY
+    for c in centers {
+        let (enter, leave) = span_in_box(o, d, c.sub(Vec3f.splat(half)), c.add(Vec3f.splat(half)), 0.0, 100.0)
+        if enter <= leave {
+            least = min_f64(least, enter)
+        }
+    }
+    least
+}
+
+/// How far a ball goes until it is as near as its radius, by steps that are never longer than the free way.
+fn ball_to_voxels(centers: Vec<Vec3f>, half: f64, o: Vec3f, d: Vec3f, radius: f64) -> f64 {
+    let t: f64 = 0.0
+    for _i in 0..400 {
+        let free = distance_to_voxels(centers, half, o.add(d.scale(t))) - radius
+        if free < 1.0e-7 {
+            return t
+        }
+        t += free
+        if t > 6.0 {
+            break
+        }
+    }
+    std.f64.INFINITY
+}
+
+test "rays, sweeps and overlaps find voxels where a search over all of them does" {
+    let d = cabal_physics_scenes.Dice.new(41)
+    let (hits, swept, inside): (u64, u64, u64) = (0, 0, 0)
+    for round in 0u64..12 {
+        let w = voxel_block_world(1)?
+        random_blocks(mut d, mut w, 0, 12.0)?
+        let centers = filled_centers(w, 0, 32)?
+        let (corner, q) = (Vec3f { x: d.between(-5.0, 5.0), y: d.between(-5.0, 5.0), z: 3.0 }, random_turn(mut d))
+        let pw = PhysicsWorld.new(PhysicsConfig {})
+        pw.upsert_voxel_body(w, BodyDesc { entity_id: 7, kind: .Static, shape: Shape.Voxels { volume: 0 }, position: corner, rotation: q })?
+        for _k in 0u64..20 {
+            let o = Vec3f { x: d.between(-1.0, 2.2), y: d.between(-1.0, 2.2), z: d.between(-1.0, 2.2) }
+            let to = Vec3f { x: d.between(0.0, 1.2), y: d.between(0.0, 1.2), z: d.between(0.0, 1.2) }
+            let way = to.sub(o).normalize_or_zero()
+            let (from, dir) = (corner.add(q.rotate(o)), q.rotate(way))
+            let expected = ray_to_voxels(centers, 0.05, o, way)
+            let hit = pw.raycast_with(w, from, dir, 6.0, QueryFilter {})
+            assert hit is .Some(_) == (expected <= 6.0)
+            if hit is .Some(h) {
+                hits += 1
+                assert h.entity_id == 7
+                assert std.f64.abs(h.distance - expected) < 1.0e-6
+                assert h.point.distance(from.add(dir.scale(expected))) < 1.0e-6
+                assert h.normal.dot(dir) < 0.0
+            }
+            // Without the volumes there is nothing.
+            assert pw.raycast(from, dir, 6.0) is .None
+            assert pw.raycast_all_with(w, from, dir, 6.0, QueryFilter {}).len() == (if hit is .Some(_) { 1u64 } else { 0u64 })
+
+            let radius = d.between(0.02, 0.4)
+            let far = ball_to_voxels(centers, 0.05, o, way, radius)
+            let ball = pw.spherecast_with(w, from, dir, radius, 6.0, QueryFilter {})
+            assert ball is .Some(_) == (far <= 6.0)
+            if ball is .Some(h) {
+                swept += 1
+                if std.f64.abs(h.distance - far) >= 1.0e-4 {
+                    assert "round ${round}: ${h.distance}, expected ${far}, radius ${radius}" == ""
+                }
+            }
+
+            let gap = distance_to_voxels(centers, 0.05, o)
+            let found = pw.overlap_shape_with(w, from, Quatf.IDENTITY, Shape.Sphere { radius }, QueryFilter {})
+            if std.f64.abs(gap - radius) > 1.0e-6 {
+                assert found == (if gap < radius { [7u64] } else { [] })
+            }
+            let half = Vec3f { x: d.between(0.03, 0.3), y: d.between(0.03, 0.3), z: d.between(0.03, 0.3) }
+            let turn = random_turn(mut d)
+            let least = std.f64.INFINITY
+            for v in centers {
+                least = min_f64(least, gap_of_boxes(v, Vec3f.splat(0.05), to, half, turn.to_mat()))
+            }
+            let box = pw.overlap_shape_with(w, corner.add(q.rotate(to)), q.mul(turn), Shape.Box { half_extents: half }, QueryFilter {})
+            if std.f64.abs(least) > 1.0e-6 {
+                inside += if least < 0.0 { 1 } else { 0 }
+                assert box == (if least < 0.0 { [7u64] } else { [] })
+            }
+        }
+    }
+    assert hits > 100 && swept > 120 && inside > 40
+}
+
+test "queries find voxels and other bodies together, and keep to the filter" {
+    let w = voxel_block_world(1)?
+    fill_voxels(mut w, 0, [0, 0, 0], [32, 4, 32], 1)?
+    let pw = PhysicsWorld.new(PhysicsConfig {})
+    pw.upsert_voxel_body(w, BodyDesc { entity_id: 4, kind: .Static, shape: Shape.Voxels { volume: 0 } })?
+    pw.upsert_body(BodyDesc { entity_id: 9, kind: .Static, shape: Shape.Sphere { radius: 0.5 }, position: Vec3f { x: 1.6, y: 2.0, z: 1.6 } })
+    let (from, down) = (Vec3f { x: 1.6, y: 4.0, z: 1.6 }, Vec3f { x: 0.0, y: -1.0, z: 0.0 })
+    let ids: Vec<u64> = []
+    for h in pw.raycast_all_with(w, from, down, 10.0, QueryFilter {}) {
+        ids.push(h.entity_id)
+    }
+    assert ids == [9u64, 4]
+    let only = pw.raycast_with(w, from, down, 10.0, QueryFilter { ignore: .Some(9) })
+    let .Some(hit) = only else {
+        assert false
+        return
+    }
+    assert hit.entity_id == 4
+    assert std.f64.abs(hit.distance - 3.6) < 1.0e-9
+    assert hit.normal.distance(Vec3f.UNIT_Y) < 1.0e-12
+    assert pw.overlap_shape_with(w, from, Quatf.IDENTITY, Shape.Sphere { radius: 3.7 }, QueryFilter {}) == [4u64, 9]
+}

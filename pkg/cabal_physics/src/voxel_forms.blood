@@ -1,0 +1,479 @@
+namespace cabal_physics
+
+// What physics keeps about a body made of voxels: where its centre of mass is, how its axes of inertia lie and
+// which voxels it had when it was last looked at.
+//
+// For the caller the position of such a body is the low corner of its volume. A step works with the centre of mass
+// and the principal axes of inertia instead, so `enter_voxels` moves the bodies there and `leave_voxels` back.
+// Nothing in between has to know the difference, apart from the code that asks for the shape.
+
+/// What is known about the voxels of a body. It is part of the state of the world.
+@derive(Copy, Eq, std.Json)
+pub struct VoxelForm {
+    pub entity_id: u64
+    /// False until a step or `upsert_voxel_body` has seen the volume, and after it has gone.
+    /// Such a body stays where it is and touches nothing.
+    pub known: bool = false
+    /// Centre of mass, or the middle of the volume if the body stands still, seen from the low corner.
+    pub center: Vec3f = Vec3f.ZERO
+    /// Turns the principal axes of inertia into the axes of the volume.
+    pub axes: Quatf = Quatf.IDENTITY
+    /// Box around the filled voxels, or the whole volume if the body stands still.
+    pub lo: Vec3f = Vec3f.ZERO
+    pub hi: Vec3f = Vec3f.ZERO
+    /// `VolumeView.content` at the last look, which tells whether somebody has changed the voxels since.
+    pub seen_a: u64 = 0
+    pub seen_b: u64 = 0
+}
+
+/// Why a body made of voxels was refused. Nothing has changed then.
+@derive(Eq, Show)
+pub enum VoxelBodyError {
+    UnknownBody { entity_id: u64 }
+    NotVoxels { entity_id: u64 }
+    BadVolume { entity_id: u64, volume: u32, detail: str }
+    Empty { entity_id: u64, volume: u32 }
+}
+
+pub fn VoxelBodyError.message(e: VoxelBodyError) -> str {
+    match e {
+        .UnknownBody { entity_id } => "there is no body $entity_id; add it first with upsert_voxel_body",
+        .NotVoxels { entity_id } => {
+            "body $entity_id has a shape that isn't made of voxels; use Shape.Voxels with the id of a volume, or upsert_body"
+        }
+        .BadVolume { entity_id, volume, detail } => "body $entity_id can't be made of volume $volume: $detail",
+        .Empty { entity_id, volume } => {
+            "body $entity_id can't be made of volume $volume, because no voxel of it is filled; fill it first or remove it"
+        }
+    }
+}
+
+/// What the voxels of a moving body add up to.
+@derive(Copy)
+priv struct VoxelBuild {
+    center: Vec3f
+    axes: Quatf
+    lo: Vec3f
+    hi: Vec3f
+    kg: f64
+    /// About the principal axes through the centre of mass.
+    inertia: Vec3f
+}
+
+/// None if no voxel is filled.
+priv fn build_of(voxels: cabal_voxel.VoxelWorld, volume: u32) -> Option<VoxelBuild> fails { cabal_voxel.VoxelError } {
+    let .Some(m) = cabal_voxel.measure_volume(voxels, volume)? else {
+        return .None
+    }
+    let spec = cabal_voxel.volume_spec(voxels, volume)?
+    let size = spec.voxel_mm.to_f64() / 1000.0
+    let whole = cabal_voxel.mass_of(m.sums, spec.voxel_mm)
+    let lo = Vec3f { x: m.min.x.to_f64() * size, y: m.min.y.to_f64() * size, z: m.min.z.to_f64() * size }
+    let hi = Vec3f {
+        x: (m.max.x.to_f64() + 1.0) * size,
+        y: (m.max.y.to_f64() + 1.0) * size,
+        z: (m.max.z.to_f64() + 1.0) * size,
+    }
+    let turned = Sym3f { xx: whole.ixx, yy: whole.iyy, zz: whole.izz, xy: -whole.pxy, xz: -whole.pxz, yz: -whole.pyz }
+    let (axes, inertia) = principal_axes(turned)
+    .Some(VoxelBuild {
+        center: lo.add(Vec3f { x: whole.center_x, y: whole.center_y, z: whole.center_z }),
+        axes,
+        lo,
+        hi,
+        kg: whole.kg,
+        inertia,
+    })
+}
+
+/// The axes about which a body spins freely, and its moments of inertia about them.
+/// The rotation takes these axes into the frame of `m`. It is exactly the identity if `m` is already diagonal.
+priv fn principal_axes(m: Sym3f) -> (Quatf, Vec3f) {
+    let q = Quatf.IDENTITY
+    let now = m
+    let enough = (m.xx + m.yy + m.zz) * 1e-13
+    // Each round removes the largest product of inertia. Six are enough in practice.
+    for _round in 0u32..24 {
+        let (a, b, c) = (std.f64.abs(now.yz), std.f64.abs(now.xz), std.f64.abs(now.xy))
+        let largest = max_f64(a, max_f64(b, c))
+        if !(largest > enough) {
+            break
+        }
+        let axis: u32 = if a == largest { 0u32 } else if b == largest { 1u32 } else { 2u32 }
+        let (first, second, product) = if axis == 0 {
+            (now.yy, now.zz, now.yz)
+        } else if axis == 1 {
+            (now.zz, now.xx, now.xz)
+        } else {
+            (now.xx, now.yy, now.xy)
+        }
+        let slope = (first - second) / (2.0 * product)
+        let size = 1.0 / (std.f64.abs(slope) + std.f64.sqrt(slope * slope + 1.0))
+        let tangent = if slope < 0.0 { -size } else { size }
+        let cosine = 1.0 / std.f64.sqrt(1.0 + tangent * tangent)
+        let half_cosine = std.f64.sqrt(0.5 * (1.0 + cosine))
+        let half_sine = tangent * cosine / (2.0 * half_cosine)
+        let turn = Vec3f.ZERO.with_at(axis, half_sine)
+        q = q.mul(Quatf { x: turn.x, y: turn.y, z: turn.z, w: half_cosine }).normalized()
+        now = tensor_seen_from(m, q)
+    }
+    (q, Vec3f { x: now.xx, y: now.yy, z: now.zz })
+}
+
+/// A symmetric matrix in the frame that `q` turns into the present one.
+priv fn tensor_seen_from(m: Sym3f, q: Quatf) -> Sym3f {
+    let r = q.to_mat()
+    let (a, b, c) = (m.mul_vec(r.c0), m.mul_vec(r.c1), m.mul_vec(r.c2))
+    Sym3f {
+        xx: r.c0.dot(a),
+        yy: r.c1.dot(b),
+        zz: r.c2.dot(c),
+        xy: r.c0.dot(b),
+        xz: r.c0.dot(c),
+        yz: r.c1.dot(c),
+    }
+}
+
+/// Place of a body in `forms`, or where it would have to be inserted.
+priv fn find_form(forms: Vec<VoxelForm>, entity_id: u64) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi = forms.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if forms[mid].entity_id < entity_id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    (lo < forms.len() && forms[lo].entity_id == entity_id, lo)
+}
+
+/// Forgets what was known about the voxels of a body, or notes that it is made of voxels.
+priv fn reset_form(mut pw: PhysicsWorld, entity_id: u64) {
+    let (found, at) = find_form(pw.forms, entity_id)
+    if found {
+        pw.forms[at] = VoxelForm { entity_id }
+        return
+    }
+    let i = pw.forms.len()
+    pw.forms.push(VoxelForm { entity_id })
+    while i > at {
+        pw.forms.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+priv fn drop_form(mut pw: PhysicsWorld, entity_id: u64) {
+    let (found, at) = find_form(pw.forms, entity_id)
+    if found {
+        let _gone = pw.forms.try_remove(at)
+    }
+}
+
+/// Centre of mass of a body in the world, and the rotation of its principal axes. Outside of a step only.
+priv fn mass_frame(pw: PhysicsWorld, slot: u64) -> (Vec3f, Quatf) {
+    let (x, q) = (pw.bodies[slot].position, pw.bodies[slot].rotation)
+    if pw.bodies[slot].shape is .Voxels { .. } {
+        let (found, at) = find_form(pw.forms, pw.bodies[slot].entity_id)
+        if found {
+            return (x.add(q.rotate(pw.forms[at].center)), q.mul(pw.forms[at].axes))
+        }
+    }
+    (x, q)
+}
+
+/// Bounds of a body at a place of its own. Outside of a step only.
+priv fn body_bounds(pw: PhysicsWorld, entity_id: u64, shape: Shape, x: Vec3f, q: Quatf) -> Aabb3f {
+    if shape is .Voxels { .. } {
+        let (found, at) = find_form(pw.forms, entity_id)
+        if found {
+            return turned_bounds(x, q, pw.forms[at].lo, pw.forms[at].hi)
+        }
+    }
+    compute_rotated_bounds(x, q, shape)
+}
+
+/// Bounds of a box from `lo` to `hi` in a frame that is turned by `q` and has its origin at `x`.
+priv fn turned_bounds(x: Vec3f, q: Quatf, lo: Vec3f, hi: Vec3f) -> Aabb3f {
+    let center = x.add(q.rotate(lo.add(hi).scale(0.5)))
+    let reach = turned_extent(q.to_mat(), hi.sub(lo).scale(0.5))
+    Aabb3f { min: center.sub(reach), max: center.add(reach) }
+}
+
+/// Bounds of a body at a pose within a step, where `x` is the centre of mass.
+priv fn pose_bounds(grids: Vec<Grid>, grid: u32, x: Vec3f, q: Quatf, shape: Shape) -> Aabb3f {
+    if grid == NONE {
+        return compute_rotated_bounds(x, q, shape)
+    }
+    let g = grids[grid.to_u64()]
+    turned_bounds(x, q.mul(g.axes.conjugate()), g.lo.sub(g.center), g.hi.sub(g.center))
+}
+
+/// Index of a body in the grids of a step, or `NONE` if it isn't made of voxels.
+@inline
+priv fn grid_index(grids: Vec<Grid>, b: BodyState) -> u32 {
+    if b.shape is .Voxels { .. } { find_grid(grids, b.entity_id) } else { NONE }
+}
+
+priv fn find_grid(grids: Vec<Grid>, entity_id: u64) -> u32 {
+    let lo: u64 = 0
+    let hi = grids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if grids[mid].entity_id < entity_id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < grids.len() && grids[lo].entity_id == entity_id { lo.to_u32() } else { NONE }
+}
+
+/// Farthest point of a body made of voxels from its centre of mass.
+priv fn grid_reach(g: Grid) -> f64 {
+    g.center.sub(g.lo).abs().max(g.hi.sub(g.center).abs()).length()
+}
+
+/// A body made of voxels as it stands in the world, for a step or a query.
+priv fn grid_of(voxels: cabal_voxel.VoxelWorld, form: VoxelForm, b: BodyState) -> Grid {
+    let g = Grid {
+        entity_id: form.entity_id,
+        shape: b.shape,
+        gone: true,
+        changed: false,
+        view: cabal_voxel.VolumeView.none(),
+        size: 0.1,
+        center: form.center,
+        axes: form.axes,
+        lo: form.lo,
+        hi: form.hi,
+        origin: b.position,
+        turn: b.rotation,
+        x: b.position.add(b.rotation.rotate(form.center)),
+        q: b.rotation.mul(form.axes),
+    }
+    if form.known && b.shape is .Voxels { volume } {
+        let seen = try cabal_voxel.view_volume(voxels, volume)
+        if seen is .Ok(view) {
+            g.gone = false
+            g.view = view
+            g.size = voxel_size(view)
+            g.changed = view.content[0] != form.seen_a || view.content[1] != form.seen_b
+        }
+    }
+    g
+}
+
+/// Compares what is known about a body with its volume and measures again what has changed.
+/// Returns whether the voxels differ from those of the last step.
+priv fn renew_form(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, at: u64, slot: u64) -> bool {
+    let old = pw.forms[at]
+    let .Voxels { volume } = pw.bodies[slot].shape else {
+        return false
+    }
+    let seen = try cabal_voxel.view_volume(voxels, volume)
+    let .Ok(view) = seen else {
+        lose_form(mut pw, at, slot)
+        return old.known
+    }
+    if old.known && view.content[0] == old.seen_a && view.content[1] == old.seen_b {
+        return false
+    }
+    let form = VoxelForm { entity_id: old.entity_id, known: true, seen_a: view.content[0], seen_b: view.content[1] }
+    if pw.bodies[slot].kind is .Dynamic {
+        let measured = try build_of(voxels, volume)
+        let .Ok(.Some(build)) = measured else {
+            lose_form(mut pw, at, slot)
+            return old.known
+        }
+        form.center = build.center
+        form.axes = build.axes
+        form.lo = build.lo
+        form.hi = build.hi
+        let mass = clamp_f64(build.kg, MIN_MASS, MAX_MASS)
+        pw.bodies[slot].mass = mass
+        pw.bodies[slot].inv_mass = 1.0 / mass
+        pw.bodies[slot].inv_inertia = if pw.bodies[slot].fixed_rotation {
+            Vec3f.ZERO
+        } else {
+            Vec3f { x: 1.0 / build.inertia.x, y: 1.0 / build.inertia.y, z: 1.0 / build.inertia.z }
+        }
+        if old.known {
+            // What is left goes on as it moved before, so its new centre of mass has the speed of that place.
+            let moved = pw.bodies[slot].rotation.rotate(form.center.sub(old.center))
+            let v = pw.bodies[slot].velocity.add(pw.bodies[slot].angular_velocity.cross(moved))
+            pw.bodies[slot].velocity = limit_length(v, MAX_LINEAR_SPEED)
+        }
+    } else {
+        let size = voxel_size(view)
+        form.hi = Vec3f {
+            x: view.bricks_x.to_f64() * 8.0 * size,
+            y: view.bricks_y.to_f64() * 8.0 * size,
+            z: view.bricks_z.to_f64() * 8.0 * size,
+        }
+        // A body that is moved by its velocity turns about its position, like every other shape.
+        form.center = if pw.bodies[slot].kind is .Static { form.hi.scale(0.5) } else { Vec3f.ZERO }
+    }
+    pw.forms[at] = form
+    if !old.known || pw.bodies[slot].kind is .Dynamic {
+        arrive(mut pw, slot)
+    }
+    old.known
+}
+
+/// Lets a body stand still and touch nothing, because its volume is gone or empty.
+priv fn lose_form(mut pw: PhysicsWorld, at: u64, slot: u64) {
+    if !pw.forms[at].known {
+        return
+    }
+    pw.forms[at].known = false
+    pw.bodies[slot].inv_mass = 0.0
+    pw.bodies[slot].inv_inertia = Vec3f.ZERO
+    arrive(mut pw, slot)
+    wake_neighbours(mut pw, pw.forms[at].entity_id)
+}
+
+/// Treats a body like one that was just changed by the caller.
+priv fn arrive(mut pw: PhysicsWorld, slot: u64) {
+    let b = pw.bodies[slot].entity_id
+    pw.bodies[slot].reshaped = true
+    pw.bodies[slot].sleeping = false
+    pw.bodies[slot].rest_time = 0.0
+    pw.bodies[slot].bounds =
+        body_bounds(pw, b, pw.bodies[slot].shape, pw.bodies[slot].position, pw.bodies[slot].rotation)
+    pw.scratch.changed.push(b)
+}
+
+/// Looks at the volumes of all bodies made of voxels, and moves these bodies to the frame in which a step works.
+priv fn enter_voxels(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld) {
+    pw.scratch.grids.clear()
+    pw.scratch.kept_joints.clear()
+    if pw.forms.is_empty() {
+        return
+    }
+    let grids = std.mem.replace(mut pw.scratch.grids, [])
+    for at in 0..pw.forms.len() {
+        let (found, slot) = find_body_slot(pw, pw.forms[at].entity_id)
+        if !found {
+            continue
+        }
+        let changed = renew_form(mut pw, voxels, at, slot)
+        let g = grid_of(voxels, pw.forms[at], pw.bodies[slot])
+        g.changed = changed
+        pw.bodies[slot].position = g.x
+        pw.bodies[slot].rotation = g.q
+        grids.push(g)
+    }
+    for i in 0..pw.joints.len() {
+        let old = pw.joints[i].desc
+        let new = joint_in_step(grids, old)
+        if new != old {
+            pw.scratch.kept_joints.push((i, old))
+            pw.joints[i].desc = new
+        }
+    }
+    pw.scratch.grids = grids
+}
+
+/// Undoes what `enter_voxels` did, for bodies that have moved in between.
+priv fn leave_voxels(mut pw: PhysicsWorld, mut s: Scratch) {
+    for i in 0..s.kept_joints.len() {
+        let (at, old) = s.kept_joints[i]
+        if old.reference is .None && pw.joints[at].desc.reference is .Some(turn) {
+            old.reference = .Some(reference_outside(s.grids, old, turn))
+        }
+        pw.joints[at].desc = old
+    }
+    for i in 0..s.grids.len() {
+        let g = s.grids[i]
+        let (found, slot) = find_body_slot(pw, g.entity_id)
+        if !found {
+            continue
+        }
+        if pw.bodies[slot].position == g.x && pw.bodies[slot].rotation == g.q {
+            pw.bodies[slot].position = g.origin
+            pw.bodies[slot].rotation = g.turn
+        } else {
+            let turn = pw.bodies[slot].rotation.mul(g.axes.conjugate()).normalized()
+            pw.bodies[slot].position = pw.bodies[slot].position.sub(turn.rotate(g.center))
+            pw.bodies[slot].rotation = turn
+        }
+    }
+}
+
+priv fn grid_at(grids: Vec<Grid>, entity_id: u64) -> Option<Grid> {
+    let i = find_grid(grids, entity_id)
+    if i == NONE { .None } else { .Some(grids[i.to_u64()]) }
+}
+
+/// A joint seen from the centres of mass and the principal axes of its bodies.
+priv fn joint_in_step(grids: Vec<Grid>, d: JointDesc) -> JointDesc {
+    let out = d
+    if grid_at(grids, d.body_a) is .Some(g) {
+        out.anchor_a = g.axes.inv_rotate(d.anchor_a.sub(g.center))
+        out.axis = g.axes.inv_rotate(d.axis)
+        if out.reference is .Some(turn) {
+            out.reference = .Some(g.axes.conjugate().mul(turn))
+        }
+    }
+    if d.body_b is .Some(b) && grid_at(grids, b) is .Some(g) {
+        out.anchor_b = g.axes.inv_rotate(d.anchor_b.sub(g.center))
+        if out.reference is .Some(turn) {
+            out.reference = .Some(turn.mul(g.axes))
+        }
+    }
+    out
+}
+
+/// A rest pose that was captured during a step, as the caller sees it.
+priv fn reference_outside(grids: Vec<Grid>, d: JointDesc, captured: Quatf) -> Quatf {
+    let turn = captured
+    if grid_at(grids, d.body_a) is .Some(g) {
+        turn = g.axes.mul(turn)
+    }
+    if d.body_b is .Some(b) && grid_at(grids, b) is .Some(g) {
+        turn = turn.mul(g.axes.conjugate())
+    }
+    turn
+}
+
+/// Adds or replaces a body made of voxels. `desc.position` is the low corner of the volume. A dynamic body takes
+/// its mass, its centre of mass and its inertia from the voxels, so `desc.mass` doesn't count.
+///
+/// A description that matches the current state changes nothing. Voxels may be changed at any time without another
+/// call: the next step sees it. A volume that is removed leaves a body that stands still and touches nothing, and
+/// each `StepReport` names it in `lost`.
+pub fn PhysicsWorld.upsert_voxel_body(
+    mut pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    move desc: BodyDesc,
+) fails { VoxelBodyError } {
+    let entity_id = desc.entity_id
+    let .Voxels { volume } = desc.shape else {
+        fail VoxelBodyError.NotVoxels { entity_id }
+    }
+    let seen = try cabal_voxel.view_volume(voxels, volume)
+    if seen is .Err(e) {
+        fail VoxelBodyError.BadVolume { entity_id, volume, detail: e.message() }
+    }
+    if desc.kind is .Dynamic {
+        let (found, at) = find_form(pw.forms, entity_id)
+        let (there, slot) = find_body_slot(pw, entity_id)
+        if !(found && there && pw.forms[at].known && pw.bodies[slot].shape == desc.shape) {
+            let measured = try cabal_voxel.measure_volume(voxels, volume)
+            if measured is .Err(e) {
+                fail VoxelBodyError.BadVolume { entity_id, volume, detail: e.message() }
+            }
+            if measured is .Ok(.None) {
+                fail VoxelBodyError.Empty { entity_id, volume }
+            }
+        }
+    }
+    pw.upsert_body(move desc)
+    let (found, at) = find_form(pw.forms, entity_id)
+    let (there, slot) = find_body_slot(pw, entity_id)
+    if found && there && !pw.forms[at].known {
+        let _before = renew_form(mut pw, voxels, at, slot)
+    }
+}

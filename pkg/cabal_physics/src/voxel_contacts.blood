@@ -1,0 +1,566 @@
+namespace cabal_physics
+
+// How the contacts of volumes live from step to step: keeping them, handing on their impulses, waking what
+// loses its support, stopping what would go through, and what a trigger or a query finds.
+
+/// How far a contact point may have moved over the surface of both bodies and still count as the same.
+priv const SAME_PLACE: f64 = 0.02
+
+/// Depth inside of new voxels from which a sleeping body wakes.
+priv const BURIED: f64 = 0.01
+
+/// Whether the points of all contacts between two bodies still hold, because they have hardly moved against
+/// each other since the last full test. The test is the same as in `still_holds`.
+priv fn volume_holds(list: Vec<ContactRecord>, from: u64, to: u64, a: Mover, b: Mover, dt: f64) -> bool {
+    if from == to || !has_corners(a.shape) || !has_corners(b.shape) {
+        return false
+    }
+    let travel = b.v.sub(a.v).length() * dt + swing(a, dt) + swing(b, dt)
+    if !(travel <= RECYCLE_TRAVEL) {
+        return false
+    }
+    let r = list[from]
+    for i in from + 1..to {
+        // Contacts found at different places on a path don't hold together.
+        if list[i].offset != r.offset || list[i].spin_a != r.spin_a || list[i].spin_b != r.spin_b {
+            return false
+        }
+    }
+    // Seen from the larger body, because its far end moves a lot when it turns a little.
+    let turn_a = a.q.single().mul(r.spin_a.conjugate())
+    let turn_b = b.q.single().mul(r.spin_b.conjugate())
+    let between = b.x.sub(a.x).single()
+    let small_b = b.reach < a.reach
+    let turn = if small_b { turn_a.conjugate().mul(turn_b) } else { turn_b.conjugate().mul(turn_a) }
+    let shift = if small_b {
+        turn_a.conjugate().rotate(between).sub(r.offset)
+    } else {
+        turn_b.conjugate().rotate(between).sub(r.offset)
+    }
+    let turned = 2.0f32 * V3 { x: turn.x, y: turn.y, z: turn.z }.length()
+    shift.length() + turned * min_f64(a.reach, b.reach).to_f32() <= RECYCLE_DISTANCE && turn.w > 0.9f32
+}
+
+priv fn has_corners(shape: Shape) -> bool {
+    shape is .Box { .. } || shape is .Voxels { .. }
+}
+
+/// Finds the contacts of a pair with a volume, of which `from..to` in the list are those of the last step.
+/// Returns how many the pair has now.
+priv fn update_volume_pair(
+    mut pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    mut s: Scratch,
+    pair: u64,
+    from: u64,
+    to: u64,
+    dt: f64,
+) -> u64 {
+    let (ia, ib) = (first_of(pair), second_of(pair))
+    let a = mover_at(pw, s, ia)
+    let b = mover_at(pw, s, ib)
+    let same_shapes = !pw.bodies[ia].reshaped && !pw.bodies[ib].reshaped
+    let edited = (a.grid != NONE && s.grids[a.grid.to_u64()].changed) || (b.grid != NONE && s.grids[b.grid.to_u64()].changed)
+    if same_shapes && !edited && volume_holds(pw.contacts, from, to, a, b, dt) {
+        return to - from
+    }
+    meet_voxels(voxels, s.grids, a, b, dt, mut s.room)
+    let count = s.room.records.len()
+    if count == 0 {
+        return 0
+    }
+    let touched = false
+    for i in from..to {
+        touched = touched || pw.contacts[i].touched
+    }
+    for i in 0..count {
+        s.room.records[i].entity_a = s.ids[ia]
+        s.room.records[i].entity_b = s.ids[ib]
+        s.room.records[i].touched = touched
+    }
+    if same_shapes && from < to {
+        carry_impulses(mut s.room.records, pw.contacts, from, to)
+    }
+    if count == to - from {
+        for i in 0..count {
+            pw.contacts[from + i] = s.room.records[i]
+        }
+        return count
+    }
+    for i in from..to {
+        pw.contacts[i].count = 0
+    }
+    s.added.append_copy(s.room.records)
+    count
+}
+
+/// Hands the impulses of the last step on to the contacts that were just found.
+///
+/// A point of a volume has no lasting name, since its voxels change under a body that slides. So a corner of
+/// the other body goes by its feature, and everything else by the place on either of the two surfaces.
+priv fn carry_impulses(mut fresh: Vec<ContactRecord>, old: Vec<ContactRecord>, from: u64, to: u64) {
+    // One bit for each of the old points and contacts that have been handed on.
+    let used: u64 = 0
+    let given: u64 = 0
+    for by_corner in [true, false] {
+        for i in 0..fresh.len() {
+            for k in 0..fresh[i].count.to_u64() {
+                let p = fresh[i].points.at[k]
+                if p.impulse != 0.0 || (by_corner && (p.feature & SHAPE_CORNER_FEATURE) == 0) {
+                    continue
+                }
+                let nearest = SAME_PLACE.to_f32()
+                let best: u64 = 64
+                for o in from..to {
+                    if fresh[i].normal.dot(old[o].normal) < 0.9f32 {
+                        continue
+                    }
+                    for m in 0..old[o].count.to_u64() {
+                        let bit = (o - from) * 4 + m
+                        if bit >= 64 || (used >> bit) & 1 != 0 {
+                            continue
+                        }
+                        let q = old[o].points.at[m]
+                        if by_corner {
+                            if q.feature == p.feature && best == 64 {
+                                best = bit
+                            }
+                            continue
+                        }
+                        let on_a = fresh[i].spin_a.mul(old[o].spin_a.conjugate()).rotate(q.core_a).sub(p.core_a).length()
+                        let on_b = fresh[i].spin_b.mul(old[o].spin_b.conjugate()).rotate(q.core_b).sub(p.core_b).length()
+                        let apart = if on_a < on_b { on_a } else { on_b }
+                        if apart < nearest {
+                            nearest = apart
+                            best = bit
+                        }
+                    }
+                }
+                if best < 64 {
+                    used |= 1u64 << best.to_u32()
+                    fresh[i].points.at[k].impulse = old[from + best / 4].points.at[best % 4].impulse
+                }
+            }
+        }
+    }
+    for i in 0..fresh.len() {
+        let most = 0.9f32
+        let best = to
+        for o in from..to {
+            let along = fresh[i].normal.dot(old[o].normal)
+            if along > most && o - from < 64 && (given >> (o - from).to_u32()) & 1 == 0 {
+                most = along
+                best = o
+            }
+        }
+        if best < to {
+            given |= 1u64 << (best - from).to_u32()
+            fresh[i].friction = old[best].friction
+            fresh[i].twist = old[best].twist
+        }
+    }
+}
+
+/// Whether a body that moves touches a sleeping one or is about to, if one of them is a volume.
+priv fn volume_disturbs(voxels: cabal_voxel.VoxelWorld, mut s: Scratch, a: Mover, b: Mover, dt: f64) -> bool {
+    meet_voxels(voxels, s.grids, a, b, dt, mut s.room)
+    let now = center_offset(a, b)
+    for i in 0..s.room.records.len() {
+        let r = s.room.records[i]
+        let normal = r.normal.double()
+        let ahead = now.sub(r.offset.double()).dot(normal)
+        for k in 0..r.count.to_u64() {
+            let p = r.points.at[k]
+            let va = a.v.add(a.w.cross(p.core_a.double()))
+            let vb = b.v.add(b.w.cross(p.core_b.double()))
+            let gap = p.separation.to_f64() + ahead
+            if gap < WAKE_DISTANCE || gap + vb.sub(va).dot(normal) * dt < 0.0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Wakes the sleeping bodies whose support was taken out of a standing volume, or which are inside of what was
+/// added to it. Bodies on a part of the volume that did not change sleep on.
+priv fn wake_over_edits(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mut s: Scratch) {
+    s.hits.clear()
+    for i in 0..s.grids.len() {
+        let g = s.grids[i]
+        let .Some(own) = find_key(s.ids, g.entity_id) else {
+            continue
+        }
+        // A body that can move wakes with its whole island when it is edited.
+        if !g.changed || g.gone || (s.proxies[own].flags & IS_MOVABLE) != 0 {
+            continue
+        }
+        for k in 0..pw.sleeping_contacts.len() {
+            let r = pw.sleeping_contacts[k]
+            if r.entity_a != g.entity_id && r.entity_b != g.entity_id {
+                continue
+            }
+            let other = if r.entity_a == g.entity_id { r.entity_b } else { r.entity_a }
+            if lost_support(voxels, g, r) && (find_key(s.ids, other) is .Some(slot)) {
+                s.hits.push(slot.to_u32())
+            }
+        }
+        for slot in 0..s.proxies.len() {
+            if is_idle(s.proxies[slot].flags) && pw.bodies[slot].sleeping && boxes_meet(pw, s, own, slot) &&
+                (s.proxies[own].flags & IS_TRIGGER) == 0 && should_pair_bodies(pw.bodies[own], pw.bodies[slot]) {
+                let a = still(s.grids, pw.bodies[own])
+                let b = still(s.grids, pw.bodies[slot])
+                if volume_overlap(voxels, s.grids, a, b, mut s.room) is .Some(o) && o.depth > BURIED + depth_asleep(pw, s.ids[own], s.ids[slot]) {
+                    s.hits.push(slot.to_u32())
+                }
+            }
+        }
+    }
+    for i in 0..s.hits.len() {
+        rouse(mut pw, mut s, s.hits[i].to_u64())
+    }
+}
+
+/// Whether one of the points of a contact with a standing volume has no voxel behind it any more.
+priv fn lost_support(voxels: cabal_voxel.VoxelWorld, g: Grid, r: ContactRecord) -> bool {
+    let is_a = r.entity_a == g.entity_id
+    let out = if is_a { r.normal.double() } else { r.normal.double().neg() }
+    let n = g.turn.inv_rotate(out)
+    for k in 0..r.count.to_u64() {
+        let core = if is_a { r.points.at[k].core_a } else { r.points.at[k].core_b }
+        let inside = g.turn.inv_rotate(g.x.add(core.double()).sub(g.origin)).sub(n.scale(BURIED))
+        // The point may lie on the border between two voxels.
+        let held = false
+        for i in 0u32..8 {
+            let p = inside.add(Vec3f {
+                x: if i & 1 == 0 { -0.002 } else { 0.002 }
+                y: if i & 2 == 0 { -0.002 } else { 0.002 }
+                z: if i & 4 == 0 { -0.002 } else { 0.002 }
+            })
+            held = held || filled_at(voxels, g.view, p.x, p.y, p.z)
+        }
+        if !held {
+            return true
+        }
+    }
+    false
+}
+
+/// How deep two bodies were in each other when they fell asleep.
+priv fn depth_asleep(pw: PhysicsWorld, id_a: u64, id_b: u64) -> f64 {
+    let depth: f64 = 0.0
+    for i in 0..pw.sleeping_contacts.len() {
+        let r = pw.sleeping_contacts[i]
+        if (r.entity_a == id_a && r.entity_b == id_b) || (r.entity_a == id_b && r.entity_b == id_a) {
+            for k in 0..r.count.to_u64() {
+                depth = max_f64(depth, -r.points.at[k].separation.to_f64())
+            }
+        }
+    }
+    depth
+}
+
+/// How two bodies overlap where they are.
+@derive(Copy)
+priv struct VolumeOverlap {
+    /// Place of the deepest point in the world, unless the other body is a plane.
+    point: Vec3f
+    /// From A to B.
+    normal: Vec3f
+    depth: f64
+}
+
+/// The deepest overlap of two bodies, of which at least one is a volume.
+priv fn volume_overlap(voxels: cabal_voxel.VoxelWorld, grids: Vec<Grid>, a: Mover, b: Mover, mut room: VoxelRoom) -> Option<VolumeOverlap> {
+    let .Some((e, at)) = face_volume(grids, a, b, center_offset(a, b), 0.0) else {
+        return .None
+    }
+    if !e.collect(voxels, at, Vec3f.ZERO, mut room) {
+        return .None
+    }
+    e.touch_at(voxels, at, mut room)
+    let best = room.touches.len()
+    for i in 0..room.touches.len() {
+        if room.touches[i].separation < 0.0 && (best == room.touches.len() || room.touches[i].separation < room.touches[best].separation) {
+            best = i
+        }
+    }
+    if best == room.touches.len() {
+        return .None
+    }
+    let t = room.touches[best]
+    let out = e.out.rotate(t.normal)
+    let x = if e.leads { a.x } else { b.x }
+    .Some(VolumeOverlap {
+        point: x.add(e.out.rotate(t.at.sub(e.center))).add(out.scale(0.5 * t.separation))
+        normal: if e.leads { out } else { out.neg() }
+        depth: -t.separation
+    })
+}
+
+/// What a trigger sees of a pair with a volume.
+priv fn detect_volume(voxels: cabal_voxel.VoxelWorld, grids: Vec<Grid>, a: BodyState, b: BodyState, mut room: VoxelRoom) -> Option<Contact> {
+    let .Some(o) = volume_overlap(voxels, grids, still(grids, a), still(grids, b), mut room) else {
+        return .None
+    }
+    .Some(Contact {
+        entity_a: a.entity_id
+        entity_b: b.entity_id
+        point: o.point
+        normal: o.normal
+        penetration: o.depth
+        impulse: 0.0
+        is_trigger: a.is_trigger || b.is_trigger
+    })
+}
+
+/// Radius of a ball around the centre of mass that is inside of a body made of voxels, or 0.
+priv fn volume_core(voxels: cabal_voxel.VoxelWorld, g: Grid) -> f64 {
+    if !g.gone && filled_at(voxels, g.view, g.center.x, g.center.y, g.center.z) { 0.375 * g.size } else { 0.0 }
+}
+
+/// Whether contacts have bent the path of a body so far that it can meet what the search for contacts did not see.
+priv fn is_bent(m: Mover, b: BodyState, dt: f64) -> bool {
+    let path = b.position.sub(m.x).distance(m.v.scale(dt))
+    let turn = b.rotation.mul(m.q.conjugate())
+    let sign = if turn.w < 0.0 { -2.0 } else { 2.0 }
+    let turned = Vec3f { x: turn.x * sign, y: turn.y * sign, z: turn.z * sign }.distance(m.w.scale(dt))
+    path + turned * m.reach > SPECULATIVE_MARGIN
+}
+
+/// `cut_turn_at` for a pair with a volume: how far a body can go and turn until it is deeper than `allowed`.
+priv fn cut_volume_turn(
+    voxels: cabal_voxel.VoxelWorld,
+    grids: Vec<Grid>,
+    from: Mover,
+    to: BodyState,
+    wall: Mover,
+    allowed: f64,
+    slot: u64,
+    mut room: VoxelRoom,
+    mut cuts: Vec<PathCut>,
+) {
+    let at_end = depth_on_path(voxels, grids, from, to, 1.0, wall, mut room)
+    if at_end <= allowed {
+        return
+    }
+    let at_start = depth_on_path(voxels, grids, from, to, 0.0, wall, mut room)
+    if at_end <= at_start {
+        return
+    }
+    let most = max_f64(allowed, at_start)
+    let (lo, hi): (f64, f64) = (0.0, 1.0)
+    for _i in 0..TURN_CUTS {
+        let share = 0.5 * (lo + hi)
+        if depth_on_path(voxels, grids, from, to, share, wall, mut room) > most {
+            hi = share
+        } else {
+            lo = share
+        }
+    }
+    cuts.push(PathCut { slot, share: lo })
+}
+
+/// How deep a body is in another one after a share of its path.
+priv fn depth_on_path(
+    voxels: cabal_voxel.VoxelWorld,
+    grids: Vec<Grid>,
+    from: Mover,
+    to: BodyState,
+    share: f64,
+    wall: Mover,
+    mut room: VoxelRoom,
+) -> f64 {
+    let there = Mover {
+        x: from.x.add(to.position.sub(from.x).scale(share))
+        q: blend(from.q, to.rotation, share)
+        ..from
+    }
+    if volume_overlap(voxels, grids, there, wall, mut room) is .Some(o) { o.depth } else { 0.0 }
+}
+
+/// Sweeps a ball against a volume that has its centre of mass at `x`, or casts a ray if the radius is 0.
+/// `dir` is a unit vector. As with other shapes, what begins inside is hit at once and pushed back.
+priv fn cast_at_volume(
+    voxels: cabal_voxel.VoxelWorld,
+    g: Grid,
+    x: Vec3f,
+    q: Quatf,
+    origin: Vec3f,
+    dir: Vec3f,
+    radius: f64,
+    max_dist: f64,
+    mut room: VoxelRoom,
+) -> Option<RaycastHit> {
+    if g.gone {
+        return .None
+    }
+    let out = q.mul(g.axes.conjugate())
+    let o = g.center.add(out.inv_rotate(origin.sub(x)))
+    let d = out.inv_rotate(dir)
+    let (enter, leave) = span_in_box(o, d, g.lo, g.hi, radius + 1.0e-6, max_dist)
+    if enter > leave {
+        return .None
+    }
+    let hit = if radius > 0.0 {
+        cast_ball_at_blocks(voxels, g, o, d, radius, enter, leave, max_dist, mut room)
+    } else {
+        cast_ray_at_volume(voxels, g, o, d, enter, min_f64(leave, max_dist))
+    }
+    if hit is .Some(h) {
+        .Some(RaycastHit {
+            entity_id: g.entity_id
+            distance: h.distance
+            point: x.add(out.rotate(h.point.sub(g.center)))
+            normal: out.rotate(h.normal)
+        })
+    } else {
+        .None
+    }
+}
+
+/// The part of a ray that lies in a box grown by `grow`. The first number is the larger one if there is none.
+priv fn span_in_box(o: Vec3f, d: Vec3f, lo: Vec3f, hi: Vec3f, grow: f64, max_dist: f64) -> (f64, f64) {
+    let enter: f64 = 0.0
+    let leave = max_dist
+    for axis in 0u32..3 {
+        let low = lo.at(axis) - grow - o.at(axis)
+        let high = hi.at(axis) + grow - o.at(axis)
+        let speed = d.at(axis)
+        if std.f64.abs(speed) <= 1.0e-12 {
+            if low > 0.0 || high < 0.0 {
+                return (1.0, 0.0)
+            }
+            continue
+        }
+        let (t0, t1) = (low / speed, high / speed)
+        enter = max_f64(enter, min_f64(t0, t1))
+        leave = min_f64(leave, max_f64(t0, t1))
+    }
+    (enter, leave)
+}
+
+priv fn cast_ray_at_volume(voxels: cabal_voxel.VoxelWorld, g: Grid, o: Vec3f, d: Vec3f, enter: f64, max_dist: f64) -> Option<RaycastHit> {
+    let .Voxels { volume } = g.shape else {
+        return .None
+    }
+    // From near the volume, because the ray of a volume can't begin very far away.
+    let begin = max_f64(enter - 0.01, 0.0)
+    let from = o.add(d.scale(begin))
+    let answer = try cabal_voxel.cast_ray(
+        voxels, volume, cabal_voxel.Point.new(from.x, from.y, from.z), cabal_voxel.Point.new(d.x, d.y, d.z), max_dist - begin + 0.01
+    )
+    let .Ok(.Some(hit)) = answer else {
+        return .None
+    }
+    let .Some(side) = hit.side else {
+        return .Some(RaycastHit { entity_id: g.entity_id, distance: begin, point: from, normal: d.neg() })
+    }
+    let (axis, up) = match side {
+        .PlusX => (0u32, true),
+        .MinusX => (0u32, false),
+        .Up => (1u32, true),
+        .Down => (1u32, false),
+        .PlusZ => (2u32, true),
+        .MinusZ => (2u32, false),
+    }
+    // The ray of a volume begins on a grid of 1/1024 voxel. From the side that it found, the distance is exact.
+    let index = if axis == 0 { hit.voxel.x } else if axis == 1 { hit.voxel.y } else { hit.voxel.z }
+    let plane = (index.to_f64() + (if up { 1.0 } else { 0.0 })) * g.size
+    let distance = max_f64((plane - o.at(axis)) / d.at(axis), 0.0)
+    if distance > max_dist {
+        return .None
+    }
+    let normal = unit_axis(axis, if up { 1.0 } else { -1.0 })
+    .Some(RaycastHit { entity_id: g.entity_id, distance, point: o.add(d.scale(distance)), normal })
+}
+
+/// Goes along the path in parts, and stops after the first that has a hit.
+priv fn cast_ball_at_blocks(
+    voxels: cabal_voxel.VoxelWorld,
+    g: Grid,
+    o: Vec3f,
+    d: Vec3f,
+    radius: f64,
+    enter: f64,
+    leave: f64,
+    max_dist: f64,
+    mut room: VoxelRoom,
+) -> Option<RaycastHit> {
+    if filled_at(voxels, g.view, o.x, o.y, o.z) {
+        return .Some(RaycastHit { entity_id: g.entity_id, distance: 0.0, point: o, normal: d.neg() })
+    }
+    let part = max_f64(8.0 * g.size, radius)
+    let wide = Vec3f.splat(radius)
+    let best: Option<RaycastHit> = .None
+    let reach = max_dist
+    let t = enter
+    loop {
+        let end = min_f64(t + part, leave)
+        let (p0, p1) = (o.add(d.scale(t)), o.add(d.scale(end)))
+        room.mine.gather(voxels, g.view, bricks_within(g.view, p0.min(p1).sub(wide), p0.max(p1).add(wide)))
+        for i in 0..room.mine.blocks.len() {
+            let b = room.mine.blocks[i]
+            let half = b.hi.sub(b.lo).scale(0.5)
+            if spherecast_vs_box(g.entity_id, o, d, radius, reach, b.lo.add(half), half) is .Some(h) {
+                if best is .None || h.distance < reach {
+                    best = .Some(h)
+                    reach = h.distance
+                }
+            }
+        }
+        if (best is .Some(_) && reach <= end) || end >= leave {
+            return best
+        }
+        t = end
+    }
+}
+
+/// A body made of voxels for a query outside of a step.
+priv fn grid_for_query(pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, b: BodyState) -> Option<Grid> {
+    let (known, at) = find_form(pw.forms, b.entity_id)
+    if !known {
+        return .None
+    }
+    let g = grid_of(voxels, pw.forms[at], b)
+    if g.gone { .None } else { .Some(g) }
+}
+
+/// Casts a ball, or a ray if the radius is 0, at a body of any shape.
+priv fn cast_at_body(
+    pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    b: BodyState,
+    origin: Vec3f,
+    dir: Vec3f,
+    radius: f64,
+    max_dist: f64,
+    mut room: VoxelRoom,
+) -> Option<RaycastHit> {
+    if !is_voxels(b.shape) {
+        return spherecast_vs_body(b, origin, dir, radius, max_dist)
+    }
+    if grid_for_query(pw, voxels, b) is .Some(g) {
+        cast_at_volume(voxels, g, g.x, g.q, origin, dir, radius, max_dist, mut room)
+    } else {
+        .None
+    }
+}
+
+/// Whether a shape at a pose overlaps a body made of voxels.
+priv fn overlaps_volume(
+    pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    b: BodyState,
+    position: Vec3f,
+    q: Quatf,
+    shape: Shape,
+    mut room: VoxelRoom,
+) -> bool {
+    let .Some(g) = grid_for_query(pw, voxels, b) else {
+        return false
+    }
+    let body = Mover { x: g.x, q: g.q, shape: g.shape, reach: grid_reach(g), grid: 0 }
+    let query = Mover { x: position, q, shape, reach: shape_reach(shape) }
+    volume_overlap(voxels, [g], body, query, mut room) is .Some(_)
+}
