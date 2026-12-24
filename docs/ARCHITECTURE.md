@@ -53,8 +53,9 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 4. Physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities.
 5. Rules for touches run.
 6. Particles move.
-7. Rules for topics run, and with them whatever was raised during the tick.
-8. Sounds that are over end, and if somebody listens, the mixer is told what sounds in this tick.
+7. Rubble that bears too much is crushed. While a collapse is on, blows break what they hit, and the loads of buildings are calculated. If too many pieces move after that, the lightest turn to dust.
+8. Rules for topics run, and with them whatever was raised during the tick.
+9. Sounds that are over end, and if somebody listens, the mixer is told what sounds in this tick.
 
 A game is data: entities with components, plus rules of the form *on this trigger, when these checks hold, do these actions*. `engine.describe` lists the triggers, checks and actions. Games that need code can use the packages from Blood, as `cabal_arena` does.
 
@@ -268,7 +269,7 @@ The simulation decides what sounds, and a mixer plays it. Nothing comes back fro
 ### What the game says
 
 - **Sounds that somebody starts** are state: `audio_source` on an entity, `audio.play`, and the rule actions `play_sound` and `stop_sound`. The state holds the clip, the start tick, the place, group, priority and fade (`game_sound.blood`). Undo, rewinding, saved games, recordings and the world hash know them.
-- **Hits, slides and breaks** follow from what happens in a tick and need no state (`sound_ears.blood`, `sound_breaks.blood`). A hit comes from the contacts of physics with their closing speed; a break from what an explosion, a collapse or crushed rubble takes out of a volume. The material is that of the voxels, or the entity's data `sound_material`.
+- **Hits, slides and breaks** follow from what happens in a tick and need no state (`sound_ears.blood`, `sound_breaks.blood`). A hit comes from the contacts of physics with their closing speed; a break from what an explosion, a collapse, a blow or crushed rubble takes out of a volume. A body that comes apart as it lands is heard as a hit only with the share that stays whole and was stopped, because its pieces fly on and hit by themselves. The material is that of the voxels, or the entity's data `sound_material`.
 - **Nobody listens** most of the time. Then no contact is looked at and no sample is made.
 
 ### Who listens
