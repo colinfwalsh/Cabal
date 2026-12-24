@@ -29,6 +29,8 @@ The software renderer traces a ray per pixel and light. The GPU draws the scene 
 - A spot light gets one, a point light six, one for each side of a cube.
 - A picture has at most 12. Lights that come after that shine without shadows, and a warning names them.
 
+The shader reads 4 × 4 texels around a point and compares each with the depth that the lit surface itself has at that texel. So a slanted surface doesn't shadow itself, and the shadow stays where it belongs: in the example game its edge is at most one pixel row away from the ray-traced one. Edges are soft over about three texels. Far away, where a texel is large, that shows as a slightly darker row of pixels where a wall meets the ground.
+
 ## Lockups
 
 The first version traced shadow rays on the GPU too. On 2026-12-23, on an M4 Max with macOS 27.3, that locked up the GPU five times ("firmware-detected lockup" in the system's `gpuEvent` reports). A lockup resets the GPU for every program: the screen can freeze, and other programs can lose work.
@@ -47,6 +49,6 @@ So this renderer traces no rays. Whoever tries it again should do so on a Mac th
 | Check | Result |
 | --- | --- |
 | On ten test scenes the mean difference to the software picture is below 4%, and the entity ids agree on 99% of the pixels | at most 1.3% (textured walls; the others are below 0.3%), and all ids agree |
-| 1,000 objects with 96,000 triangles at 1920 × 1080 take less than 8 ms of GPU time | 4.0 ms with 1.1 million triangles. Reading the picture back and preparing it take another 10 ms, which a window won't need in full |
+| 1,000 objects with 96,000 triangles at 1920 × 1080 take less than 8 ms of GPU time | 1.4 to 4.0 ms with 1.1 million triangles, depending on the GPU's clock and on what other programs draw. Reading the picture back and preparing it take another 10 ms, which a window won't need in full |
 | A machine without a GPU answers with a clear error | written for Linux, not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
