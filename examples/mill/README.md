@@ -1,6 +1,6 @@
 # Mill
 
-A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Timber floors lie on sixteen iron columns in each of its four storeys. Charges are strapped to the columns of the ground floor. Press `west` or `east`, and eight of them go off one after the other: the mill comes down, first on that side. Rewind, and it stands again. A reinforced copy survives the same charges with holes in it.
+A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Timber floors lie on sixteen iron columns in each of its four storeys. Charges are strapped to the columns of the ground floor. Press `west` or `east`, and eight of them go off one after the other: the mill comes down, first on that side. Rewind, and it stands again. A reinforced copy survives `west` with holes in it.
 
 ```sh
 build/cabal_cli test --project examples/mill
@@ -45,4 +45,4 @@ They ask with the checks `height` and `voxels`, which count only what still stan
 
 `reinforce.py` knows nothing about mills. In each round it opens a transaction, takes one step that `voxel.check` advises, lets the charges go off while nothing gives way, asks `voxel.check` again, and rolls everything back. If fewer joints carried too much, it takes the step for good. This mill needed 15 rounds and kept 11 steps: steel in place of iron at the columns that the charges reach, 392 t of it.
 
-The advice looks at one joint at a time. It makes the mill survive this attack, but not stronger everywhere: untouched, the reinforced mill has a reserve of only 31 %. Its weakest place is the timber under the roof, beside a steel pillar that now reaches up through all four storeys.
+The advice looks at one joint at a time. It makes the mill survive the attack it was tried with, and no other: `east` still brings the reinforced mill down. Run the script again on the reinforced file with `--input east`, and it survives either side. Nor is it stronger everywhere: untouched, the reinforced mill has a reserve of only 31 %. Its weakest place is the timber under the roof, beside a steel pillar that now reaches up through all four storeys.
