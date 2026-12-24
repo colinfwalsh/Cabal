@@ -221,13 +221,17 @@ A `SoftVolume` places a volume anywhere, at any angle. The looks of the material
 
 **Files.** A volume that is what its recipe makes, without a worn joint, is saved as the recipe and its hash. Loading builds it again and refuses the file if the hash differs, which means that another version of the engine reads the recipe differently. A calculation of loads under way, or that the volume stands, is in a section of its own and doesn't change that. Every other volume is saved in full: distinct bricks once and the wear of joints, packed with LZ4 and written as base64 (`save.blood`). The data has a version and named sections, so more can join. Over 64 KB of packed voxels `scene.save` leaves them out and says how many bytes that was, unless `voxels` is true; `project.save_game` always writes them.
 
-**Bodies.** In `cabal_physics` a body can have the shape `Voxels`, with the id of a volume. Its position is the low corner of the volume. The engine makes no such bodies yet.
+**Bodies.** In `cabal_physics` a body can have the shape `Voxels`, with the id of a volume. Its position is the low corner of the volume, also when it moves; physics works out the centre of mass and the inertia itself. The engine makes no such bodies yet.
 
 - `step_with(voxels, dt)`, `raycast_with`, `spherecast_with` and `overlap_shape_with` borrow the voxels. `step` and the others without that parameter see none.
 - A level is a static body. The solver does no work for those, so a level needs no path of its own through a step.
 - Contacts come only from faces with no voxel in front of them, also across the borders of bricks and chunks. So nothing catches on an edge inside a floor or a wall. A pair of bodies has at most 16 points, and at most 4 with the same normal.
 - Physics finds out by itself what has changed: every step compares the hash of a volume with the one it saw last. A sleeping body wakes if the voxel under one of its contacts has gone, or if new voxels cover it, and what lies elsewhere sleeps on.
-- `upsert_voxel_body` refuses a volume that doesn't exist. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
+- A moving body gets its new mass and centre in the same way, also while it sleeps. What is left of it goes on as it moved, and wear alone wakes nobody.
+- When a body breaks: `shatter`, `split_loose` or `load_step` changes the voxels, `piece_desc` describes a body for each new piece, with the speed that this part of the old body had, and `upsert_voxel_body` adds it. Then the old body is removed if nothing is left of its volume. All of this comes before the next step.
+- Pieces that touch exactly, as after a break, don't push each other apart.
+- `pushes_on` lists the forces on a volume with their places, from sleeping bodies too, for the calculation of its loads. Blows are in `StepReport.contacts`.
+- `upsert_voxel_body` refuses a volume that doesn't exist, and for a moving body also one that is empty or too large to weigh. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
 `apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`.
 

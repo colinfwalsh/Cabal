@@ -1,12 +1,12 @@
 # Spec: collision shapes and terrain
 
-**Status:** proposed. The trees that the broad phase keeps between ticks are done. **Why:** levels made of single boxes, spheres and capsules limit what agents can build.
+**Status:** proposed. The trees that the broad phase keeps between ticks are done, and so are bodies made of voxels, which stand still or move: see [Bodies](../ARCHITECTURE.md#voxels). **Why:** levels made of single boxes, spheres and capsules limit what agents can build.
 
 ## Decisions
 
 1. **Convex shapes meet in one routine:** GJK for distance and EPA or face clipping for depth. The special cases for boxes and spheres stay, because they are faster.
 2. **Meshes and height fields are static.** Moving objects use compounds of convex shapes.
-3. **Order is part of the result.** Contacts are sorted by entities and parts before solving, and this order decides which color of the solver each one gets. Compounds put the child into the part.
+3. **Order is part of the result.** Contacts are sorted by entities and parts before solving, and this order decides which color of the solver each one gets. Compounds put the child into the part, as voxels do with the brick.
 
 ## Work
 
