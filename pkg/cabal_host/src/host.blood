@@ -85,6 +85,9 @@ priv struct FileParams {
 /// Runs one method and returns its result as JSON.
 pub fn Host.call(mut host: Host, method: str, params: str) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
     if !method.starts_with("project.") {
+        if listens(method) && host.project is .Some(project) {
+            bring_clips(mut host.engine, project)
+        }
         return cabal_runtime.call_method(mut host.engine, method, params)?
     }
     let given = cabal_runtime.check_request(mut host.engine, method, .Some(params.clone()))?
@@ -117,6 +120,8 @@ pub fn Host.call(mut host: Host, method: str, params: str) -> str needs { std.sy
             project.write_json(PROJECT_FILE, "cabal.project", "${std.json.encode(host.info)}\n")?
             stats
         },
+        "project.import_sound" => import_sound(mut host.engine, project, p)?,
+        "project.listen" => save_listening(mut host.engine, project, p.path, given)?,
         "project.screenshot" => save_screenshot(mut host.engine, project, p.path, given)?,
         "project.save_recording" => {
             if p.recording.is_null() {
@@ -195,6 +200,97 @@ pub fn Host.write_png(host: Host, path: str, png: [u8]) needs { std.sys.Fs } fai
         .Some(project) => project.write_png(path, png)?,
         .None => fail jsonrpc.RpcError.new(-32060i32, "no_project: a picture is a file in a project folder"),
     }
+}
+
+/// The methods that need the samples of the game's clips.
+priv fn listens(method: str) -> bool {
+    method == "audio.listen" || method == "sim.expect" || method == "tx.batch"
+}
+
+/// Reads the files of the game's clips that aren't in memory. One that can't be read is a silence, and
+/// `audio.listen` says why.
+fn bring_clips(mut engine: cabal_runtime.Engine, project: Project) needs { std.sys.Fs } {
+    for path in cabal_runtime.missing_clips(engine) {
+        if (try bring_clip(mut engine, project, path)) is .Err(e) {
+            cabal_runtime.clip_failed(mut engine, path, e.message)
+        }
+    }
+}
+
+/// Copies what `from` has already read, which is quicker than reading it again.
+fn copy_clips(mut engine: cabal_runtime.Engine, from: cabal_runtime.Engine) {
+    for path in cabal_runtime.missing_clips(engine) {
+        if cabal_runtime.loaded_clip(from, path) is .Some(clip) {
+            let _ = try cabal_runtime.load_clip(mut engine, path, move clip)
+        }
+    }
+}
+
+priv fn bring_clip(mut engine: cabal_runtime.Engine, project: Project, path: str) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let clip = read_clip(project, path)?
+    cabal_runtime.load_clip(mut engine, path, move clip)?
+}
+
+priv fn read_clip(project: Project, path: str) -> cabal_sound.SoundClip needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let ending = if path.ends_with(".flac") { ".flac" } else { ".wav" }
+    if !path.ends_with(ending) {
+        fail file_error(path, "is no sound that can be read. Use a .wav or .flac file")
+    }
+    let bytes = project.read(path, ending, cabal_sound.MAX_CLIP_BYTES)?
+    try {
+        cabal_sound.clip_of_file(bytes.view_of())?
+    } catch {
+        e => fail file_error(path, e.message()),
+    }
+}
+
+/// The game learns the name, the length and the file, by a call that a recording holds. The samples stay
+/// beside it.
+priv fn import_sound(mut engine: cabal_runtime.Engine, project: Project, p: FileParams) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let name = if p.name.is_empty() { stem(p.path) } else { p.name.clone() }
+    let clip = read_clip(project, p.path)?
+    let call = std.json.object()
+    call.push("name", std.json.Value.Str { value: name.clone() })
+    call.push("seconds", std.json.Value.from_f64(clip.seconds()))
+    call.push("path", std.json.Value.Str { value: p.path.clone() })
+    if p.agent is .Some(agent) {
+        call.push("agent", std.json.Value.Str { value: agent.clone() })
+    }
+    let rate = clip.rate
+    let sides: u64 = if clip.stereo { 2 } else { 1 }
+    let seconds = clip.seconds()
+    let _ = cabal_runtime.call_method(mut engine, "audio.set_clip", call.finish().encode())?
+    cabal_runtime.load_clip(mut engine, p.path, move clip)?
+    let facts = std.json.object()
+    facts.push("name", std.json.Value.Str { value: name })
+    facts.push("path", std.json.Value.Str { value: p.path.clone() })
+    facts.push("seconds", std.json.Value.from_f64(seconds))
+    facts.push("samples_per_second", std.json.Value.from_u64(rate.to_u64()))
+    facts.push("channels", std.json.Value.from_u64(sides))
+    facts.finish().encode()
+}
+
+/// Listens to a copy of the game and writes what it heard as a WAV file: 16 bits, 48,000 Hz, stereo.
+priv fn save_listening(mut engine: cabal_runtime.Engine, project: Project, path: str, given: std.json.Value) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    project.check_wav_place(path)?
+    bring_clips(mut engine, project)
+    let call = std.json.object()
+    call.push("rewind", std.json.Value.Bool { value: true })
+    for key in ["ticks", "listener", "most"] {
+        if given.get_view(key) is .Some(x) { call.push(key, x.to_owned()) }
+    }
+    let (heard, samples) = cabal_runtime.listen_to_game(mut engine, call.finish(), true)?
+    let wav = try {
+        audio.encode_wav_i16(audio.Buffer { sample_rate: cabal_sound.SOUND_RATE, samples: move samples })?
+    } catch {
+        audio.Error { detail, .. } => fail jsonrpc.RpcError.internal_error("the samples could not be written as WAV: ${detail}"),
+    }
+    project.write_wav(path, wav.view_of())?
+    let facts = std.json.object()
+    facts.push("path", std.json.Value.Str { value: path.clone() })
+    facts.push("bytes", std.json.Value.from_u64(wav.len()))
+    push_facts(mut facts, checked_value(heard)?)
+    facts.finish().encode()
 }
 
 /// Takes the parameters of `render.screenshot` and leaves out the picture, which is in the file.
