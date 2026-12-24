@@ -6,7 +6,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 138 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 146 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
@@ -18,7 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | a voxel library: edits, explosions, undo, hash, loose parts, rays. Agents can't reach it yet | methods, saving, drawing, collision, fragments and falling parts as bodies |
+| Destructible worlds | buildings of voxels from recipes; edits, explosions, also from rules, layers as text, rays, loose parts; undo, saving, recordings | drawing, collision, fragments and falling parts as bodies, collapse under load |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -27,9 +27,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 613 unit and property tests | every package |
+| 657 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
+| `check_determinism.py` | 286 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -52,10 +52,14 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loose parts after it | under 0.1 ms ** |
 | Loose parts after a cut through a whole storey, 750,000 voxels come off | 1.3 ms ** |
 | Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms ** |
+| Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times ** |
+| `voxel.explode` in that game | 0.2 to 0.9 ms ** |
+| Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms ** |
+| The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms ** |
 
 \* Measured before metal and roughness shading was added. The current numbers are probably higher and still have to be taken.
 
-\*\* `cabal_voxel_bench`, best and median of 5 runs, on a machine busy with other work.
+\*\* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine`, best and median of 5 runs, on a machine busy with other work.
 
 A frame at 60 Hz lasts 16.7 ms. 1,000 stacked boxes take about a third of that, and a heap of 2,000 more than all of it. The renderer doesn't fit play at all, and isn't meant to.
 
@@ -149,4 +153,6 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - Agent names are taken on trust. Everyone with the token has all rights.
 - Two agents that save the same file overwrite each other.
 - `vfx` emitters can't be removed one by one.
+- Voxels aren't replicated: `net.*` sends the component that names a volume, but not what is in it.
+- An edit inside an open transaction is refused when the voxel store is full of what the transaction and its batches still hold.
 - Blood itself is pre-release (0.0.19), so a compiler update can break the build. The version is pinned.
