@@ -26,7 +26,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 552 unit and property tests | every package |
+| 583 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving and replay restore every hash |
@@ -42,11 +42,11 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Physics tick, 1,000 boxes in stacks | 1.4 ms asleep, 5.2 ms at rest but awake, 6.0 ms at worst while landing |
 | Physics tick, 2,000 boxes in one heap | 19 ms falling, 22 ms after 5 s |
 | `sim.step` of one tick, 5,000 entities without physics | 3.1 ms |
-| Screenshot 320 × 240, 100 objects, shadows | about 11 ms * |
-| Screenshot 1280 × 720, same scene | about 96 ms * |
+| Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 10 ms |
+| Picture 1280 × 720, same scene | 90 ms |
 | Calls over HTTP, 8 agents | about 13,000 per second |
 
-\* Measured before metal and roughness shading was added. The current numbers are probably higher and still have to be taken.
+The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
 A frame at 60 Hz lasts 16.7 ms. 1,000 stacked boxes take about a third of that, and a heap of 2,000 more than all of it. The renderer doesn't fit play at all, and isn't meant to.
 
@@ -117,6 +117,39 @@ One thread, best of 5 runs, on a Mac that other programs were using (load 13 bef
 | 250 stacks of 4, 5 m apart | 3 and 4 bodies | 11 | 60 of 60 |
 | 4 heaps of 250 | 171 and 174 | 365 | 58 of 60 |
 | One heap of 1,000 | 914 and 914 | 929 | 5 of 60 |
+
+## Pictures in detail
+
+A path tracer computes the correct light of a scene, so a renderer can be judged without a person looking. Measured in December 2026 with the scenes in `pkg/cabal_render_scenes`; `--json` prints JSON.
+
+```sh
+blood run --release cabal_bench.main -- pictures  # about 20 seconds with 8 threads; --out FOLDER writes PNG files
+blood run --release cabal_bench.main -- frames    # about 12 seconds
+```
+
+How far the software renderer is from correct light, at 320 × 180 with 256 paths for each pixel of the reference. Brightness is the mean before tone mapping. The error is the mean over tiles of 16 × 16 pixels, as a share of the correct brightness; chance in the reference explains at most 0.4 points of it. FLIP compares the finished pictures: 0 is equal, 1 is black against white.
+
+| Scene | Brightness | Correct | Error | FLIP |
+| --- | --- | --- | --- | --- |
+| Simple shapes in the open | 0.79 | 0.85 | 8% | 0.05 |
+| A crowd of 100 objects | 0.71 | 0.74 | 5% | 0.06 |
+| One million triangles | 0.58 | 0.62 | 6% | 0.09 |
+| 4,096 lamps | 0.30 | 0.34 | 12% | 0.12 |
+| Mirrors | 0.34 | 0.41 | 21% | 0.12 |
+| White and metal balls in even light, which should vanish | 0.77 | 1.00 | 23% | 0.25 |
+| A room, lit only through a hole in its wall | 0.34 | 0.13 | 179% | 0.85 |
+| The same room, closed | 0.28 | 0 | – | 0.96 |
+
+The light that surfaces send straight from the lamps to the camera is right to about 4% in the mean of a picture, except in the broken room, where it is a fifth too low. The rest is missing by design:
+
+- **Walls don't hold back the light of the sky.** Closed rooms are bright, and a hole in a wall changes little.
+- **Light doesn't bounce,** and glowing objects light nothing.
+- **Reflections show the sky,** never other objects.
+- **Highlights are approximate.** The roughest metal sends back less than half of the light it should, and smoother metal up to 1.4 times the light that arrives.
+
+The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.
+
+Most of the time goes into lighting. At 1280 × 720 most scenes take 80 to 110 ms, 150 ms with textured materials, 310 ms with a million triangles, and 460 ms with 4,096 lamps. About 50 ms of each are bloom and tone mapping.
 
 ## What the others offer agents
 

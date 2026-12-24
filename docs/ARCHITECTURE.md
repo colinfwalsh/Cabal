@@ -17,7 +17,7 @@ Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  aud
 ```
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
-- **The physics benchmark stands beside the engine.** `cabal_bench` uses only `cabal_physics` and `cabal_physics_scenes`. The scenes are also test dependencies of `cabal_physics`, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
+- **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -65,9 +65,19 @@ The same calls give the same bits on every supported machine. This rests on a fe
 
 Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
+### Judging pictures
+
+A renderer can be built without a person looking at it, because `cabal_render` holds a judge:
+
+- **The path tracer** (`path_tracer.blood`) takes the same `SoftScene` as the software renderer and computes the light by the laws of optics: every bounce, the sky through every hole, mirrored objects. It returns light before tone mapping, with direct light, bounced light and reflections apart. Random numbers depend only on the pixel, the path and the bounce, so a picture repeats to the last bit. `path_tests.blood` holds it to formulas.
+- **`compare_light`** (`light_judge.blood`) compares light: brightness, and the error in tiles of 16 × 16 pixels, where noise averages out.
+- **`flip`** (`flip.blood`) compares finished pictures the way an eye flipping between them would.
+
+`cabal_render` itself starts no thread, because it also builds for browsers. `cabal_reference` runs the path tracer on several cores with the same result. `soft_light_layers` gives the software renderer's light in the same three parts, and `SoftDrawing` its stages one by one for timing. A new renderer gets a row in the same tables when `cabal_bench` learns to call it.
+
 ### Several cores
 
-`cabal_crew` is the package through which a tick will use several CPU cores. **Nothing uses it yet:** today the whole simulation runs on one thread. It exists so that the number and the timing of threads can never change a result.
+`cabal_crew` is the package through which a tick will use several CPU cores. **The simulation doesn't use it yet** and runs on one thread. Its first user is `cabal_reference`, which shares out the pixels of reference pictures. It exists so that the number and the timing of threads can never change a result.
 
 A crew runs a list of stages. A stage is a number of blocks, a block is a fixed range of items, and the next stage starts when every block of this one is done. A physics solver has one stage per color of contacts and sweep, all in one parallel region, because starting a region costs more than passing from one stage to the next.
 
