@@ -247,6 +247,9 @@ class AgentsOverHttp(unittest.TestCase):
         engine("tx.begin")
         done = engine("voxel.explode", **blast)
         self.assertGreater(done["broken"], 100)
+        self.assertGreater(done["pieces_total"], 0)
+        for piece in done["pieces"]:
+            self.assertEqual(engine("voxel.describe", entity_id=piece.pop("entity_id"))["voxels"], piece["voxels"])
         self.assertEqual({**planned, "dry_run": False}, done)
         engine("tx.rollback")
         self.assertEqual((world(), engine("voxel.slice", **look)["rows"]), (built, front))
