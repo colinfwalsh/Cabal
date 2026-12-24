@@ -5,8 +5,10 @@ namespace cabal_runtime
 // physics bodies and the navmesh grid, is rebuilt on loading.
 
 pub const GAME_FILE_FORMAT: str = "cabal.game"
-/// Raised whenever an older engine could no longer read what this one writes.
-pub const GAME_FILE_VERSION: u32 = 1
+/// Raised whenever an older engine could no longer read what this one writes. Version 2 added voxels.
+pub const GAME_FILE_VERSION: u32 = 2
+/// Voxels that take more than this are left out of an answer unless the caller asks for them.
+pub const MAX_INLINE_VOXEL_BYTES: u64 = 65_536
 
 /// The blackboard of one entity.
 @derive(Eq, std.Json)
@@ -39,6 +41,15 @@ pub struct GameFile {
     pub terrain: Option<cabal_vfx.TerrainConfig> = .None
     /// What was touching, so that loading doesn't begin those touches again.
     pub touching: Vec<cabal_physics.TouchPair> = []
+    /// Topics that an explosion between two ticks raised, for the rules of the next tick.
+    @std.Json(omit_empty)
+    pub raised: Vec<RaisedTopic> = []
+    /// Materials and volumes. Entities name the volumes in their `voxel_volume`.
+    @std.Json(omit_empty)
+    pub voxels: Option<cabal_voxel.VoxelSave> = .None
+    /// How many bytes of voxels an answer left out. A file with a number here is not the whole game.
+    @std.Json(omit_empty)
+    pub voxel_bytes_left_out: Option<u64> = .None
 }
 
 fn invalid_scene(detail: str) -> jsonrpc.RpcError {
@@ -64,9 +75,15 @@ pub fn save_game(engine: Engine, name: str) -> GameFile {
         .Some(t) => .Some(t.config.clone()),
         .None => .None,
     }
+    let voxels: Option<cabal_voxel.VoxelSave> = if cabal_voxel.is_untouched(engine.voxels) {
+        .None
+    } else {
+        .Some(cabal_voxel.save_world(engine.voxels))
+    }
     GameFile {
         format: GAME_FILE_FORMAT.clone()
-        version: GAME_FILE_VERSION
+        // An older engine reads a game without voxels as well as this one.
+        version: if voxels is .Some(_) { GAME_FILE_VERSION } else { 1 }
         name: name.clone()
         world: cabal_core.take_snapshot(engine.world)
         gravity: from_vec3f(engine.physics.config.gravity)
@@ -84,6 +101,25 @@ pub fn save_game(engine: Engine, name: str) -> GameFile {
         emitters
         terrain
         touching: engine.physics.touching.clone()
+        raised: engine.game.raised.clone()
+        voxels
+    }
+}
+
+/// How many bytes the voxels take in a file, near enough.
+fn GameFile.voxel_bytes(file: GameFile) -> u64 {
+    match file.voxels {
+        .Some(save) => save.bytes(),
+        .None => 0,
+    }
+}
+
+/// Takes voxels out that are too large for an answer, and leaves a note that they are missing.
+fn GameFile.leave_large_voxels_out(mut file: GameFile) {
+    let bytes = file.voxel_bytes()
+    if bytes > MAX_INLINE_VOXEL_BYTES {
+        file.voxels = .None
+        file.voxel_bytes_left_out = .Some(bytes)
     }
 }
 
@@ -109,6 +145,7 @@ priv fn empty_game(mut engine: Engine) {
     engine.event_graph = cabal_ai.EventGraph.new()
     engine.vfx = cabal_vfx.VfxSystem.new()
     engine.terrain = .None
+    cabal_voxel.clear(mut engine.voxels)
     engine.replication_hashes = Map.new()
     engine.game = GameState.new()
     // Someone following `sim.events` keeps a cursor, so numbers are never given out twice.
@@ -174,6 +211,14 @@ priv fn fill_from(mut engine: Engine, move file: GameFile) fails { jsonrpc.RpcEr
         cabal_core.CoreError.InvalidScene { path, detail } => fail invalid_scene("${path}: ${detail}"),
         e => fail core_err_to_rpc(e),
     }
+    if file.voxels is .Some(save) {
+        try {
+            cabal_voxel.load_world(mut engine.voxels, save)?
+        } catch {
+            e => fail voxel_refusal(e),
+        }
+    }
+    check_volume_owners(engine)?
     if !file.gravity.is_finite() {
         fail invalid_scene("gravity must be finite")
     }
@@ -189,6 +234,11 @@ priv fn fill_from(mut engine: Engine, move file: GameFile) fails { jsonrpc.RpcEr
         engine.game.last_inputs = inputs.clone()
         engine.game.inputs = inputs
     }
+    // One more than are handled in a tick, because the last one is what tells that some were dropped.
+    if file.raised.len() > GAME_MAX_TOPICS_PER_TICK + 1 {
+        fail limit_exceeded("topics that wait for the next tick, `raised`", GAME_MAX_TOPICS_PER_TICK + 1)
+    }
+    engine.game.raised = file.raised
     for tree in move file.behavior_trees {
         put_tree(mut engine, move tree)?
     }
@@ -273,14 +323,28 @@ pub fn load_game(mut engine: Engine, move file: GameFile) fails { jsonrpc.RpcErr
     if file.version == 0 || file.version > GAME_FILE_VERSION {
         fail invalid_scene("this engine reads game file versions 1 to ${GAME_FILE_VERSION}, not ${file.version}")
     }
-    check_world_values(file.world)?
-    let before = capture_state(engine)
-    empty_game(mut engine)
-    if (try fill_from(mut engine, move file)) is .Err(problem) {
-        let _ = restore_state(mut engine, move before)
-        fail problem
+    if file.voxel_bytes_left_out is .Some(bytes) {
+        fail invalid_scene("its voxels, ${bytes} bytes, were left out when it was saved, so it is not the whole game. Save it with project.save_game, or with `voxels: true` in scene.save")
     }
-    store_new_game(mut engine)
+    check_world_values(file.world)?
+    let before = capture_state(mut engine)
+    empty_game(mut engine)
+    // Both games exist for a moment. What belongs to the old one alone doesn't take room from the new one.
+    let lent = cabal_voxel.lent_room(engine.voxels)
+    let old = releasable_marks(engine)
+    old.push(before.state.voxels)
+    if (try cabal_voxel.room_in(engine.voxels, old)) is .Ok(room) {
+        cabal_voxel.lend_room(mut engine.voxels, lent.add(room))
+    }
+    let filled = try fill_from(mut engine, move file)
+    if filled.is_err() {
+        let _ = restore_state(mut engine, move before)
+    } else {
+        forget_state(mut engine, move before)
+        store_new_game(mut engine)
+    }
+    cabal_voxel.lend_room(mut engine.voxels, lent)
+    filled?
 }
 
 priv fn read_plain_scene(text: str) -> GameFile fails { jsonrpc.RpcError } {
@@ -292,7 +356,7 @@ priv fn read_plain_scene(text: str) -> GameFile fails { jsonrpc.RpcError } {
     if file.version == 0 || file.version > cabal_core.SCENE_VERSION {
         fail invalid_scene("this engine reads scene file versions 1 to ${cabal_core.SCENE_VERSION}, not ${file.version}")
     }
-    GameFile { format: GAME_FILE_FORMAT.clone(), version: GAME_FILE_VERSION, name: file.name, world: file.world }
+    GameFile { format: GAME_FILE_FORMAT.clone(), version: 1, name: file.name, world: file.world }
 }
 
 /// Reads a game file given as an object or as its text. A plain scene file, which holds only the
@@ -333,7 +397,7 @@ priv fn scene_state(engine: Engine, name: str) -> SceneLoadResult {
         name: name.clone()
         entity_count: cabal_core.entity_count(engine.world)
         tick: engine.world.tick
-        world_hash: cabal_core.snapshot_hash(engine.world)
+        world_hash: game_hash(engine)
     }
 }
 
@@ -342,12 +406,16 @@ fn dispatch_scene(mut engine: Engine, method: str, given: std.json.Value) -> str
         "scene.save" => {
             let name = given_str(given, "name") ?? "scene"
             let state = scene_state(engine, name)
+            let scene = save_game(engine, name)
+            if !(given.get_view("voxels") is .Some(all) && all.as_bool() == .Some(true)) {
+                scene.leave_large_voxels_out()
+            }
             std.json.encode(SceneSaveResult {
                 name
                 entity_count: state.entity_count
                 tick: state.tick
                 world_hash: state.world_hash
-                scene: save_game(engine, state.name)
+                scene
             })
         },
         "scene.load" => {

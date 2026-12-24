@@ -65,7 +65,7 @@ build/cabal_cli screenshot orb_run.game.json shot.png --width 640 --height 400 -
 build/cabal_cli describe --category physics            # methods with their parameters
 ```
 
-[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py).
+[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into.
 
 | Command | What it does |
 | --- | --- |
@@ -93,7 +93,7 @@ build/cabal_cli describe --category physics            # methods with their para
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
 | `pkg/cabal_assets` | content-addressed assets and their dependencies |
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
-| `pkg/cabal_voxel` | destructible voxel worlds, as a library that nothing uses yet |
+| `pkg/cabal_voxel` | destructible voxel worlds |
 | `pkg/cabal_runtime` | the engine: game rules, transactions, recordings and the JSON-RPC methods |
 | `pkg/cabal_host`, `pkg/cabal_web` | project files, test runner, MCP, HTTP and its guards |
 | `pkg/cabal_arena`, `pkg/cabal_cowboy` | the logic of the two demo games |

@@ -1,0 +1,186 @@
+namespace cabal_runtime
+
+// Every change to voxels passes through `change_voxels`, which does all of it or nothing.
+
+/// Volumes that one explosion may reach.
+pub const MAX_VOXEL_BLAST_VOLUMES: u64 = 256
+
+/// What an explosion does to one volume.
+@derive(Copy)
+struct BlastHit {
+    entity: cabal_core.EntityId
+    volume: u32
+    blast: cabal_voxel.Blast
+}
+
+/// A change as data, because it may have to be made twice.
+enum VoxelChange {
+    Build { spec: cabal_voxel.VolumeSpec, recipe: cabal_voxel.Recipe },
+    Edit { volume: u32, plan: cabal_voxel.RecipePlan },
+    Blasts { hits: Vec<BlastHit> },
+}
+
+struct VoxelOutcome {
+    /// The new volume of `Build`.
+    volume: u32 = 0
+    /// One for an edit, one for each hit of an explosion.
+    reports: Vec<cabal_voxel.EditReport> = []
+}
+
+priv fn apply_change(mut engine: Engine, change: VoxelChange) -> VoxelOutcome fails { cabal_voxel.VoxelError } {
+    match change {
+        .Build { spec, recipe } => {
+            let volume = if recipe.steps.is_empty() {
+                cabal_voxel.add_volume(mut engine.voxels, spec)?
+            } else {
+                cabal_voxel.build_volume(mut engine.voxels, spec, recipe)?
+            }
+            VoxelOutcome { volume }
+        },
+        .Edit { volume, plan } => {
+            let report = cabal_voxel.run_plan(mut engine.voxels, volume, plan)?
+            VoxelOutcome { volume, reports: [report] }
+        },
+        .Blasts { hits } => {
+            let reports: Vec<cabal_voxel.EditReport> = Vec.with_capacity(hits.len())
+            for hit in hits {
+                reports.push(cabal_voxel.explode(mut engine.voxels, hit.volume, hit.blast)?)
+            }
+            VoxelOutcome { reports }
+        },
+    }
+}
+
+/// Makes a change, or finds out what it would do and leaves everything as it is if `keep` is false.
+///
+/// The voxel store may be full only because stored states hold old voxels. Then the change borrows as much
+/// room as those states could give back, and pays it back by dropping the oldest of them. So a change that
+/// is refused in the end costs no stored state.
+fn change_voxels(mut engine: Engine, change: VoxelChange, keep: bool) -> VoxelOutcome fails { jsonrpc.RpcError } {
+    let before = try { cabal_voxel.mark(mut engine.voxels)? } catch { e => fail voxel_refusal(e) }
+    let done = try apply_change(mut engine, change)
+    let borrowed = false
+    if done is .Err(cabal_voxel.VoxelError.StoreFull { .. }) {
+        let stored = releasable_marks(engine)
+        if !stored.is_empty() {
+            go_back_to(mut engine, before)
+            let lent = cabal_voxel.lent_room(engine.voxels)
+            if (try cabal_voxel.room_in(engine.voxels, stored)) is .Ok(room) {
+                cabal_voxel.lend_room(mut engine.voxels, lent.add(room))
+                done = try apply_change(mut engine, change)
+                cabal_voxel.lend_room(mut engine.voxels, lent)
+                borrowed = true
+            }
+        }
+    }
+    if done.is_err() || !keep {
+        go_back_to(mut engine, before)
+    }
+    release_voxels(mut engine, before)
+    match move done {
+        .Ok(outcome) => {
+            if keep && borrowed {
+                pay_back_room(mut engine)
+            }
+            outcome
+        },
+        .Err(e) => {
+            let refusal = voxel_refusal(e)
+            if e is .StoreFull { .. } && !engine.rewind.marks.is_empty() {
+                let way_out = if engine.active_tx is .Some(_) { "tx.commit or tx.rollback lets go of them" } else { "make fewer calls in one tx.batch" }
+                refusal.message = "${refusal.message}. The voxels from before the open transaction count too, because it may have to bring them back: ${way_out}"
+            }
+            fail refusal
+        },
+    }
+}
+
+priv fn go_back_to(mut engine: Engine, mark: u64) {
+    // The mark is held by the caller, so it exists.
+    let _ = try cabal_voxel.rewind(mut engine.voxels, mark)
+}
+
+/// The volumes that an explosion in the world reaches, by the numbers of their entities.
+fn blast_hits(engine: Engine, at: cabal_core.Vec3Data, radius: f64, power: u32) -> Vec<BlastHit> fails { jsonrpc.RpcError } {
+    if !(radius > 0.0) || !radius.is_finite() {
+        fail jsonrpc.RpcError.invalid_params("radius is ${radius}; use more than 0 metres")
+    }
+    if power == 0 || power.to_u64() > cabal_voxel.MAX_VOXEL_POWER {
+        fail jsonrpc.RpcError.invalid_params("power is ${power}; use 1 to ${cabal_voxel.MAX_VOXEL_POWER}, on the scale of the hardness that voxel.materials lists")
+    }
+    let hits: Vec<BlastHit> = []
+    for id in cabal_core.list_voxel_volumes(engine.world) {
+        let .Some(place) = volume_place(engine, id) else {
+            continue
+        }
+        let center = place.to_volume(at)
+        if !(place.distance_to(center) <= radius) {
+            continue
+        }
+        let volume = volume_of(engine, id) ?? 0
+        let largest = largest_blast(engine, volume)
+        if radius > largest {
+            fail jsonrpc.RpcError.invalid_params("radius is ${radius}; entity ${id.to_u64()} is in reach, and the size of its voxels allows a radius up to ${largest} m")
+        }
+        if hits.len() >= MAX_VOXEL_BLAST_VOLUMES {
+            fail limit_exceeded("entities with voxels in reach of one explosion; use a smaller radius", MAX_VOXEL_BLAST_VOLUMES)
+        }
+        hits.push(BlastHit { entity: id, volume, blast: cabal_voxel.Blast { center, radius, power } })
+    }
+    hits
+}
+
+/// Radius in metres that a blast in this volume may have.
+priv fn largest_blast(engine: Engine, volume: u32) -> f64 {
+    if (try cabal_voxel.volume_spec(engine.voxels, volume)) is .Ok(spec) {
+        return cabal_voxel.MAX_VOXEL_BLAST_RADIUS.to_f64() * spec.voxel_mm.to_f64() / 1000.0
+    }
+    0.0
+}
+
+/// Lets an explosion happen in all volumes that it reaches, and raises `voxels_broke` for each that lost
+/// voxels.
+fn explode_hits(mut engine: Engine, hits: Vec<BlastHit>, keep: bool) -> Vec<cabal_voxel.EditReport> fails { jsonrpc.RpcError } {
+    if hits.is_empty() {
+        return []
+    }
+    let outcome = change_voxels(mut engine, .Blasts { hits: hits.clone() }, keep)?
+    if keep {
+        let names = cabal_voxel.materials(engine.voxels)
+        for i in 0u64..hits.len() {
+            let most = cabal_voxel.MaterialCount { material: 0, voxels: 0 }
+            for lost in outcome.reports[i].removed {
+                if lost.voxels > most.voxels {
+                    most = lost
+                }
+            }
+            // `run_topics` handles so many and says that it dropped the rest.
+            if most.voxels > 0 && engine.game.raised.len() <= GAME_MAX_TOPICS_PER_TICK {
+                let payload = std.json.encode(VoxelsBroke { material: names[most.material - 1].name.clone(), voxels: outcome.reports[i].removed_voxels() })
+                engine.game.raise("voxels_broke", .Some(hits[i].entity.to_u64()), payload)
+            }
+        }
+    }
+    outcome.reports
+}
+
+/// An explosion that a rule or a behavior tree makes. Returns what went wrong, if anything did.
+fn explode_by_rule(mut engine: Engine, at: cabal_core.Vec3Data, radius: f64, power: u32) -> Option<str> {
+    let done = try {
+        let hits = blast_hits(engine, at, radius, power)?
+        let _reports = explode_hits(mut engine, hits, true)?
+        Option<str>.None
+    } catch {
+        e => Option<str>.Some("explode: ${e.message}"),
+    }
+    done
+}
+
+/// Payload of the topic `voxels_broke`.
+@derive(Eq, std.Json)
+struct VoxelsBroke {
+    /// The one that lost most.
+    material: str
+    /// Broken voxels of all materials.
+    voxels: u64
+}

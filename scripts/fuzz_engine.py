@@ -8,8 +8,8 @@ The calls are generated from `engine.describe`, so a new method is covered witho
   crash       any call, with ordinary and extreme values and broken game files: the engine must answer
               every one of them within a few seconds
   properties  what agents rely on: a refused call or a failed batch changes nothing, `tx.rollback` and a
-              rewound `sim.expect` restore every hash, a saved game loads back the same, and a recording
-              replays to the same state
+              rewound `sim.expect` restore every hash, a saved game loads back the same, a recording
+              replays to the same state, and nothing holds voxels longer than it lives
   protocol    malformed, truncated and deeply nested messages
 
 A failure is written to `--out` with the calls that lead to it. `--replay FILE` runs such a file again.
@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
 ANSWER_WITHIN = 10.0
 WORDS = ["Player", "Coin", "a", "b", "", "self", "other", "id:0", "id:1", "id:2", "name:Player", "tag:coin", "x",
@@ -37,7 +38,8 @@ IDS = [0, 1, 2, 3, 4, 5, 99, 2**64 - 1]
 LARGEST = {"u8": 2**8 - 1, "u16": 2**16 - 1, "u32": 2**32 - 1, "u64": 2**64 - 1, "i32": 2**31 - 1, "i64": 2**63 - 1}
 OFTEN = {"world.spawn": 6, "sim.step": 10, "world.set_component": 5, "logic.add_rule": 3, "sim.expect": 3,
          "scene.save": 2, "scene.load": 4, "sim.start_recording": 2, "sim.stop_recording": 2, "sim.replay": 3,
-         "sim.keep_states": 2, "sim.rewind": 4}
+         "sim.keep_states": 2, "sim.rewind": 4, "voxel.set_material": 3, "voxel.create": 3, "voxel.edit": 4,
+         "voxel.explode": 4}
 
 
 class Dead(Exception):
@@ -83,6 +85,9 @@ class Engine:
     def state(self):
         status = self.call("engine.status", {})["result"]
         stored = self.call("sim.list_states", {})["result"]
+        voxels = status.get("voxels") or {}
+        if voxels.get("remembered_states") != voxels.get("remembered_voxels"):
+            raise Violation("voxels-held-by-nothing", voxels)
         return {**{k: v for k, v in status.items() if not k.startswith("active_tx")}, "stored_states": stored}
 
 
@@ -178,10 +183,35 @@ class Values:
     def __init__(self, api, rng, calm=0.0):
         self.api, self.rng, self.calm = api, rng, max(rng.random(), calm)
         self.saved = {}
+        self.buildings = []  # entities with voxels
 
     def params(self, method):
         made = self.value(self.api.methods[method])
-        return made if isinstance(made, dict) else {}
+        if not isinstance(made, dict):
+            return {}
+        if method.startswith("voxel.") and "entity_id" in made and self.buildings and self.rng.random() < 0.95:
+            made["entity_id"] = self.rng.choice(self.buildings[-4:])
+        if method in ("voxel.explode", "voxel.raycast") and self.buildings and self.rng.random() < 0.6:
+            made["at" if method == "voxel.explode" else "origin"] = {a: self.rng.uniform(0, 3.2) for a in "xyz"}
+        return made
+
+    def building(self):
+        """Calls that put up a building at the origin, so that later ones have something to break."""
+        at = {a: self.rng.choice([0, 0.4, 1]) for a in "xyz"}
+        return [("voxel.set_material", {"name": "a", "density_kg_m3": 1800, "hardness": 40}),
+                ("voxel.set_material", {"name": "b", "density_kg_m3": 2400, "hardness": 400}),
+                ("voxel.create", {"name": "x", "size": {"x": 3.2, "y": 3.2, "z": 3.2}, "recipe": {"steps": [
+                    {"do": "fill", "material": "a", "box": {"min": at, "size": {"x": 2, "y": 2, "z": 0.3}}},
+                    {"do": "fill", "material": "b", "sphere": {"center": {"x": 2, "y": 2, "z": 2}, "radius": 0.7}}]}})]
+
+    def learn(self, method, result):
+        """Remembers what later calls can use."""
+        if method == "scene.save":
+            self.saved["scene"] = json.dumps(result["scene"])
+        if method == "sim.stop_recording":
+            self.saved["recording"] = json.dumps(result)
+        if method == "voxel.create":
+            self.buildings.append(result["entity_u64"])
 
     def number(self, kind, limits):
         rng, whole = self.rng, kind[0] != "f"
@@ -225,9 +255,19 @@ class Values:
         fields = [name for name, _, _ in shape[1]]
         made = {}
         for name, optional, field in shape[1]:
-            if optional and rng.random() < (0.97 if depth > 5 else 0.9 if name == "agent" else 0.55):
+            wanted = (field == ("named", "VoxelLength") or name in ("density_kg_m3", "hardness", "modules")
+                      or name == "params" and "modules" in fields)
+            if optional and rng.random() < (0.03 if wanted else 0.97 if depth > 5 else 0.9 if name == "agent" else 0.55):
                 continue
             made[name] = self.field(name, field, fields, depth)
+        for choice in (("box", "sphere", "cylinder", "capsule"), ("max", "size")):  # a recipe takes one of them
+            if set(choice) <= set(fields) and rng.random() < 0.95:
+                one = rng.choice(choice)
+                for name, _, field in shape[1]:
+                    if name == one:
+                        made[name] = self.field(name, field, fields, depth)
+                    elif name in choice:
+                        made.pop(name, None)
         return made
 
     def field(self, name, shape, siblings, depth):
@@ -245,6 +285,35 @@ class Values:
             return rng.choice(["games/a.json", "games/b.json", "../a.json", "/etc/hosts", "", "a/../../b", "games"])
         if name == "glb_base64":
             return self.model()
+        if name == "size" and "voxel_mm" in siblings:  # small volumes, because large ones take time
+            return {axis: rng.choice([3.2, 3.2, 3, 6.4] if rng.random() < 0.97 else [0, -1, 40, 1e9]) for axis in "xyz"}
+        if name == "material" or (name == "name" and "hardness" in siblings):
+            return rng.choice(["a", "b", "b"]) if rng.random() < 0.95 else rng.choice(WORDS)
+        if name in ("density_kg_m3", "hardness") and rng.random() < 0.8:
+            return rng.choice([40, 400, 2400])
+        if name == "steps" and rng.random() < 0.9:
+            return [self.value(shape[1], depth + 1) for _ in range(rng.choice([1, 2, 3]) if depth < 9 else 1)]
+        if name == "radius" and "power" in siblings and rng.random() < 0.9:
+            return rng.choice([0.5, 1, 2, 3])
+        if name == "module":
+            return "a" if rng.random() < 0.95 else "b"
+        if name == "voxel_mm" and rng.random() < 0.95:
+            return rng.choice([50, 100, 100, 200])
+        if name == "turn" and rng.random() < 0.95:
+            return rng.choice([0, 90, 180, 270])
+        if name == "with" and rng.random() < 0.95:
+            return {"w": rng.choice([0.5, 2])}
+        if name in ("params", "modules") and "steps" in siblings and rng.random() < 0.95:
+            if name == "params":
+                return {"w": rng.choice([1, 2.5, 2.5, "a"])}
+            steps = self.value(("list", ("named", "RecipeStep")), depth + 1)
+            if isinstance(steps, list) and rng.random() < 0.9:  # a module that places itself is refused
+                steps = [one for one in steps if "module" not in json.dumps(one)]
+            return {"a": {"params": {"w": 1}, "steps": steps}}
+        if name == "count" and "offset" in siblings:
+            return rng.choice([0, 1, 3, 8, "1 + 2"] if rng.random() < 0.95 else [4096, 4097, 1e9, -1])
+        if shape == ("named", "VoxelLength") and rng.random() < 0.95:
+            return rng.choice([0, 0.1, 0.5, 1, 1.25, 2, 3, 6.4, "1 + 0.5", "w"])
         if name in ("scene", "recording") and shape[0] == "json":
             document = json.loads(self.saved.get(name, "{}"))
             for _ in range(rng.choice([0, 0, 1, 1, 2, 5])):
@@ -266,6 +335,9 @@ class Values:
             holder[key] = rng.choice([0, 1, -1, 2**64 - 1, 2**53 - 1, 2**53, 2**32 - 1, 1e308, -1e308, here + 1, 0.5])
         elif isinstance(here, list):
             holder[key] = rng.choice([[], here + here, here[:1], here[::-1], here * 50 if len(here) < 5 else here])
+        elif isinstance(here, str) and len(here) > 30 and rng.random() < 0.6:  # packed voxels
+            place = rng.randrange(len(here))
+            holder[key] = here[:place] + rng.choice(["A", "/", "z", "", here[:40]]) + here[place + 1:]
         elif isinstance(here, str):
             holder[key] = rng.choice(WORDS)
         elif rng.random() < 0.5:
@@ -353,11 +425,13 @@ def crash_run(api, rng, report, until):
     names = rng.sample(list(api.methods), rng.choice([6, 15, 40, len(api.methods)]))
     pool = [n for n in names + ["world.spawn", "sim.step", "world.set_component"] for _ in range(OFTEN.get(n, 1))]
     with api.start() as engine:
+        first = values.building() if rng.random() < 0.3 else []
         for _ in range(250):
             if time.monotonic() > until:
                 break
             method = rng.choice(pool)
-            calls.append((method, values.params(method)))
+            calls.append(first.pop(0) if first else (method, values.params(method)))
+            method = calls[-1][0]
             try:
                 answer = engine.call(*calls[-1])
             except Dead as why:
@@ -366,10 +440,7 @@ def crash_run(api, rng, report, until):
             report.count("calls")
             if "result" in answer:
                 report.count("accepted")
-                if method == "scene.save":
-                    values.saved["scene"] = json.dumps(answer["result"]["scene"])
-                if method == "sim.stop_recording":
-                    values.saved["recording"] = json.dumps(answer["result"])
+                values.learn(method, answer["result"])
 
 
 class Violation(Exception):
@@ -389,12 +460,22 @@ class PropertyRun:
         skip = ("tx.", "scene.", "engine.", "loom.", "project.", "sim.start_recording", "sim.stop_recording", "sim.replay")
         self.pool = rng.sample([m for m in api.methods if not m.startswith(skip)], rng.choice([5, 12, 30]))
         self.pool += ["world.spawn"] * 4 + ["world.set_component"] * 4 + ["sim.step"] * 2 + ["logic.add_rule"] * 2
+        if rng.random() < 0.4:  # by chance alone, a material, a volume and an edit rarely come together
+            self.pool += ["voxel.set_material", "voxel.create"] + ["voxel.edit"] * 3 + ["voxel.explode"] * 3
+            for method, params in self.values.building():
+                self.do(method, params)
 
     def do(self, method, params=None):
         params = self.values.params(method) if params is None else params
         self.calls.append((method, params))
         self.report.count("calls")
-        return self.engine.call(method, params)
+        answer = self.engine.call(method, params)
+        if method == "voxel.create" and "result" in answer:
+            self.values.learn(method, answer["result"])
+        elif method.startswith("voxel.") and params.get("entity_id") in self.values.buildings and "error" in answer:
+            if "stale_entity" in answer["error"]["message"]:  # a rollback took it back
+                self.values.buildings.remove(params["entity_id"])
+        return answer
 
     def some_calls(self):
         for _ in range(self.rng.choice([1, 4, 12])):
@@ -422,10 +503,10 @@ class PropertyRun:
         self.same(before, "rollback-left-something")
 
     def save_and_load(self):
-        saved = self.needed(self.do("scene.save", {}), "save-refused")["scene"]
+        saved = self.needed(self.do("scene.save", {"voxels": True}), "save-refused")["scene"]
         before = self.engine.state()
         self.needed(self.do("scene.load", {"scene": saved}), "saved-game-refused")
-        again = self.needed(self.do("scene.save", {}), "save-refused")["scene"]
+        again = self.needed(self.do("scene.save", {"voxels": True}), "save-refused")["scene"]
         if saved != again:
             raise Violation("loaded-game-differs", [k for k in saved if saved[k] != again.get(k)])
         if self.engine.state()["world_hash"] != before["world_hash"]:
@@ -459,6 +540,9 @@ class PropertyRun:
         self.needed(self.do("sim.rewind", {"tick": before["tick"]}), "rewind-refused")
         after = self.engine.state()
         after["stored_states"] = before["stored_states"]  # later ones stay until the game goes on
+        if "voxels" in after and "voxels" in before:  # and so do the voxels they hold
+            for held in ("bricks", "remembered_states", "remembered_voxels"):
+                after["voxels"][held] = before["voxels"][held]
         if before != after:
             raise Violation("rewind-left-something", changed(before, after))
         second = self.do("sim.step", {"ticks": 40})
@@ -577,7 +661,11 @@ def main():
             while time.monotonic() < until:
                 turn += 1
                 kind = runs[(worker + turn) % len(runs)]
-                kind(api, random.Random(f"{given.seed}-{worker}-{turn}"), report, until)
+                try:
+                    kind(api, random.Random(f"{given.seed}-{worker}-{turn}"), report, until)
+                except Exception:  # a mistake in this script must not pass for a good run
+                    report.failure("fuzzer", [], traceback.format_exc())
+                    return
 
         threads = [threading.Thread(target=work, args=(w,)) for w in range(given.workers)] if runs else []
         for thread in threads:
