@@ -218,7 +218,7 @@ Most of the time goes into lighting. At 1280 × 720 and with one thread, most sc
 | Size | 1 thread | 2 | 4 | 8 |
 | --- | --- | --- | --- | --- |
 | 320 × 240 | 8.9 ms | 5.6 ms | 4.0 ms | 3.7 ms |
-| 640 × 360 | 22 ms | 15 ms | 8.9 ms | 6.6 ms |
+| 640 × 360 | 22 ms | 12 ms | 8.9 ms | 6.6 ms |
 | 1280 × 720 | 68 ms | 37 ms | 21 ms | 12 ms |
 
 Several threads also help when a few servers run side by side: four of them that took pictures of 640 × 360 without a pause managed 220 a second in all with one thread each, and 400 with 7. With eight servers the gain is small, and with fourteen there is none. So a server takes half of the computer's threads for a picture, at most 8, unless `--threads` says otherwise.
