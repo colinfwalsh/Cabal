@@ -78,7 +78,7 @@ The demo needs milestones 1 and 2 without 2.5 (characters), and 3.2 to 3.5 witho
 | --- | --- | --- |
 | 5.1 | `cabal export` makes a signed macOS app and a Linux build in CI | |
 | 5.2 | **Linux** with Vulkan | [rendering](research/rendering.md), step 12 |
-| 5.3 | **Browsers,** with a simpler renderer | [rendering](research/rendering.md), step 13 |
+| 5.3 | **Browsers,** with a simpler renderer. Blood 0.0.19 can't build locks for WebAssembly, so `cabal_crew` first needs a version for one thread | [rendering](research/rendering.md), step 13 |
 | 5.4 | **Multiplayer,** with destruction in it | [multiplayer](specs/multiplayer.md), [voxels](research/voxels-and-destruction.md), step 11 |
 | 5.5 | **Streaming** of worlds larger than memory | [core](research/core-performance.md), step 9 |
 | 5.6 | **Windows,** as soon as Blood has a toolchain for it | |
