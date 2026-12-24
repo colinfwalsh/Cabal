@@ -10,7 +10,7 @@ python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json 
 
 The mill holds 980,808 voxels of 10 cm and weighs 1,497 t. It carries itself with a reserve of 140 %: the joint with the most load, a timber beam, carries 41.5 % of what it could.
 
-What you see today: a part that has lost its hold comes off as an entity of its own and stays where it was. It doesn't fall yet, because loose parts have no bodies. A screenshot shows the charges, but no voxels; `voxel.slice` shows the mill as text.
+What you see today: a part that has lost its hold comes off as an entity of its own and stays where it was. It doesn't fall yet, because loose parts have no bodies. So in a screenshot the mill looks almost whole after an attack, apart from the ground floor; `voxel.slice` shows as text what is gone inside.
 
 | File | What it is |
 | --- | --- |

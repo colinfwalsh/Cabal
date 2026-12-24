@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Builds powder_house.game.json by calling the engine, the way an agent would, and shows the hole.
 
-    examples/powder_house/build.py build/cabal_cli
+    examples/powder_house/build.py build/cabal_cli              prints a floor plan of the ruin
+    examples/powder_house/build.py build/cabal_cli build/shots  and writes whole.png and ruin.png there
 """
+import base64
 import json
 import os
 import subprocess
@@ -58,6 +60,10 @@ BARRELS = [
     barrel("Barrel inside", at(3, 1.3, 6), 20),
 ]
 
+# A directional light shines along its own -y axis: tilted, it lights the sides that the picture shows.
+SUN = {"name": "Sun", "components": {"transform": {"rotation": {"x": -0.21, "y": 0, "z": -0.26, "w": 0.94}},
+                                     "light": {"kind": "directional", "intensity": 1.5}}}
+
 LIT = {"check": "data", "of": "self", "key": "lit", "value": True}
 
 RULES = [
@@ -74,15 +80,23 @@ RULES = [
 ]
 
 
-def main(binary):
+# From the front, a little above. The barrel outside stands before the wall on this side.
+PICTURE = {"width": 960, "height": 540, "from": {"position": at(14, 7, -8), "target": at(6, 1.8, 4)}}
+
+
+def main(binary, pictures=None):
     calls = [("voxel.set_material", material) for material in MATERIALS]
     calls += [("voxel.create", {"name": "Powder house", "size": at(12.8, 6.4, 9.6), "recipe": HOUSE})]
-    calls += [("world.spawn", entity) for entity in BARRELS]
+    calls += [("world.spawn", entity) for entity in BARRELS + [SUN]]
     calls += [("logic.add_rule", {"rule": rule}) for rule in RULES]
     calls += [("scene.save", {"name": "powder_house"})]
     saved = len(calls) - 1
-    calls += [("sim.set_input", {"name": "light", "value": 1}), ("sim.step", {"ticks": 100}),
-              ("voxel.slice", {"entity_id": None, "axis": "y", "at": 2.2, "every": 2})]
+    if pictures:
+        calls += [("render.screenshot", PICTURE)]
+    calls += [("sim.set_input", {"name": "light", "value": 1}), ("sim.step", {"ticks": 100})]
+    if pictures:
+        calls += [("render.screenshot", PICTURE)]
+    calls += [("voxel.slice", {"entity_id": None, "axis": "y", "at": 2.2, "every": 2})]
     engine = subprocess.Popen([binary, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     answers = []
     for method, params in calls:
@@ -99,9 +113,14 @@ def main(binary):
     with open(os.path.join(HERE, "powder_house.game.json"), "w") as file:
         json.dump(answers[saved]["scene"], file, indent=1)
         file.write("\n")
+    shots = [answer for (method, _), answer in zip(calls, answers) if method == "render.screenshot"]
+    for name, shot in zip(("whole.png", "ruin.png"), shots):
+        os.makedirs(pictures, exist_ok=True)
+        with open(os.path.join(pictures, name), "wb") as file:
+            file.write(base64.b64decode(shot["png_base64"]))
     print("\n".join(answers[-1]["rows"]))
     print(answers[-1]["legend"])
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:3])
