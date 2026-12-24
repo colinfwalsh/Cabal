@@ -48,6 +48,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **A physics benchmark,** `cabal_bench`: speed scenes, correctness scenes with limits, and the effect of a late input. The results are in [the status](docs/STATUS.md#physics-in-detail).
 - **A judge for pictures,** so that a renderer can be built without a person looking: a path tracer that computes the correct light of a scene, NVIDIA's FLIP comparison, and 23 scenes. `cabal_bench pictures` compares the software renderer with the correct light, `cabal_bench frames` times its stages, and `cabal_bench flip` compares two PNG files. The results are in [the status](docs/STATUS.md#pictures-in-detail).
 - **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
+- **CI compiles the Metal shaders** with Apple's compiler, which needs no graphics processor: `scripts/check_shaders.sh`, or `scripts/check.sh shaders`. `cabal_bench shaders` prints their text.
 
 ### Changed
 

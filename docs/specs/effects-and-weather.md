@@ -45,7 +45,7 @@ A coarse grid of rays knows for 24 distances how much light gets through and how
 
 In the mill at 1280 × 720 the boxes around the balls cover 1 to 6 whole pictures from outside and 5 to 33 from the yard. That needs half the size from outside and a third in the thickest dust, and no ball is left out.
 
-**It has never run on a GPU,** and Metal's compiler hasn't seen it. All shaders are compiled together, so a mistake in this text would stop every picture of the GPU, and `cabal play` draws dust as soon as something breaks. The first thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a small picture of dust. What was checked without a GPU:
+**It has never run on a GPU.** Apple's compiler accepts it, in CI. A mistake that only shows on a GPU would be seen in `cabal play`, which draws dust as soon as something breaks. The first thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a small picture of dust. What was checked without a GPU:
 
 - The plan, the lists of balls and the sizes, with the stand-in for a GPU.
 - Each pipeline names a shader that exists, and the slots that its text reads.

@@ -4,8 +4,9 @@ set -euo pipefail
 # The checks a change must pass, in the order that finds a problem soonest. CI runs the same script.
 #
 #   scripts/check.sh                  everything
-#   scripts/check.sh types tests      only these steps: fetch, types, lint, tests, build, smoke, same, fuzz
+#   scripts/check.sh types tests      only these steps: fetch, types, lint, tests, build, shaders, smoke, same, fuzz
 #
+# `shaders` compiles the Metal shaders without a graphics processor, where Apple's compiler is installed.
 # `same` checks that this machine computes the same game as every other one, bit for bit.
 #
 #   JOBS=4          test packages at once
@@ -23,7 +24,7 @@ OUT="$ROOT/build"
 LOGS="$OUT/logs"
 mkdir -p "$LOGS"
 STEPS=("$@")
-[ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build smoke same fuzz)
+[ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build shaders smoke same fuzz)
 
 # The Mac apps link against AppKit and Metal.
 APPS=(cabal_cli cabal_bench cabal_voxel_bench cabal_sound_bench cabal_demo_web cabal_cowboy_web)
@@ -69,6 +70,8 @@ build() {
 
 need_cli() { [ -x "$OUT/cabal_cli" ] || { echo "build/cabal_cli is missing: run scripts/check.sh build" >&2; return 1; }; }
 
+shaders() { scripts/check_shaders.sh "$OUT/cabal_bench"; }
+
 smoke() { need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli"; }
 
 same() { need_cli && python3 scripts/check_determinism.py "$OUT/cabal_cli"; }
@@ -80,7 +83,7 @@ fuzz() {
 
 for step in "${STEPS[@]}"; do
   case "$step" in
-    fetch | types | lint | tests | build | smoke | same | fuzz) ;;
+    fetch | types | lint | tests | build | shaders | smoke | same | fuzz) ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
   echo "== $step"
