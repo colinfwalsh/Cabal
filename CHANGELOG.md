@@ -102,7 +102,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - A ball with restitution 1 rose above the height it was dropped from.
 - Tall stacks of boxes leaned to one side.
 - A body that fell asleep on another one went on pushing it, for `pushes_on`, after it had been woken or removed.
-- Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest.
+- Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest, or trembled where they touched the ground between their corners.
 - `voxel.check` and the collapse called buildings overloaded that stand: the search for the way in which a building carries its loads found it and then lost it again.
 - After a game was loaded, joints between equal parts of a building were missing when its loads were calculated.
 - A piece of voxels that rocked on five or more corners got energy from it, because only four of them were held. It loses energy with every swing now. Games with loose voxels have another `physics_hash`.
