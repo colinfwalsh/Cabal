@@ -17,6 +17,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import statistics
 import subprocess
@@ -248,6 +249,8 @@ def main():
                 sys.exit(f"first run the stage before it on this commit: --start {earlier}")
     if stage in ("hidden", "windows") and not os.path.exists(CLI):
         sys.exit("build/cabal_cli is missing: run scripts/check.sh build")
+    if stage in ("small", "sizes") and shutil.which("blood") is None:
+        sys.exit('blood is not on the PATH: export PATH="$PWD/.toolchain/blood:$PATH"')
     print(subprocess.run(["uptime"], capture_output=True, text=True).stdout.strip())
     results = []
     todo = runs(stage)
