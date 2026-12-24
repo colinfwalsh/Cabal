@@ -1,0 +1,309 @@
+namespace cabal_render
+
+/// Nearest surface along a ray. The ray keeps its world scale in an object's own space, so distances
+/// of different objects compare directly.
+@derive(Copy)
+priv struct PathHit {
+    /// Distance in lengths of the ray's direction; infinite for a miss.
+    t: f64
+    item: u64
+    /// Triangle of a registered mesh; built-in shapes are met exactly and don't use it.
+    triangle: u64
+    /// Weights of the triangle's second and third corner.
+    b1: f64
+    b2: f64
+    /// The ray came from behind the surface.
+    from_behind: bool
+}
+
+/// Stacks and lists reused from ray to ray.
+priv struct PathScratch {
+    items: Vec<u32>
+    triangles: Vec<u32>
+    lamps: Vec<u32>
+}
+
+priv fn new_path_scratch() -> PathScratch {
+    PathScratch {
+        items: Vec.filled(BVH_STACK_SIZE * 2u64, 0u32)
+        triangles: Vec.filled(BVH_STACK_SIZE * 2u64, 0u32)
+        lamps: []
+    }
+}
+
+/// Stands for "no item" where a ray may meet every object.
+priv const NO_ITEM: u64 = std.u64.MAX
+
+/// Parameters at which a ray enters and leaves a solid built-in shape; `near > far` for a miss.
+priv fn shape_span(shape: ShadowShape, shaft: f64, r: LocalRay) -> (f64, f64) {
+    match shape {
+        .Sphere => sphere_span(r, 0.0)
+        .Cylinder => cylinder_span(r, 1.0)
+        .Capsule => {
+            // The shape is convex, so its three parts share one unbroken span.
+            let near = std.f64.INFINITY
+            let far = -std.f64.INFINITY
+            for (a, b) in [cylinder_span(r, shaft), sphere_span(r, shaft), sphere_span(r, -shaft)] {
+                if a > b { continue }
+                near = std.f64.min(near, a)
+                far = std.f64.max(far, b)
+            }
+            (near, far)
+        }
+        .Cone => {
+            let ((n0, f0), (n1, f1)) = cone_spans(r)
+            if n0 <= f0 { (n0, f0) } else { (n1, f1) }
+        }
+        .Box | .PlaneXz | .QuadXy | .Triangles => box_span(r)
+    }
+}
+
+/// Outward normal of a built-in shape at a point on its surface, in its own space and of any length.
+priv fn shape_normal(shape: ShadowShape, shaft: f64, p: Vec3r) -> Vec3r {
+    match shape {
+        .Sphere => p
+        .Capsule => Vec3r { x: p.x, y: p.y - std.f64.clamp(p.y, -shaft, shaft), z: p.z }
+        .Cylinder => {
+            let side = 1.0 - std.f64.sqrt(p.x * p.x + p.z * p.z)
+            if 1.0 - p.y.abs() < side { Vec3r.new(0.0, p.y, 0.0) } else { Vec3r.new(p.x, 0.0, p.z) }
+        }
+        .Cone => {
+            let half_width = 0.5 * (1.0 - p.y)
+            let side = (half_width - std.f64.sqrt(p.x * p.x + p.z * p.z)).abs()
+            if p.y + 1.0 < side { Vec3r.new(0.0, -1.0, 0.0) } else { Vec3r.new(p.x, 0.5 * half_width, p.z) }
+        }
+        .PlaneXz => Vec3r.new(0.0, 1.0, 0.0)
+        .QuadXy => Vec3r.new(0.0, 0.0, 1.0)
+        .Box | .Triangles => {
+            let ax = p.x.abs()
+            let ay = p.y.abs()
+            let az = p.z.abs()
+            if ax >= ay && ax >= az {
+                Vec3r.new(p.x, 0.0, 0.0)
+            } else if ay >= az {
+                Vec3r.new(0.0, p.y, 0.0)
+            } else {
+                Vec3r.new(0.0, 0.0, p.z)
+            }
+        }
+    }
+}
+
+/// Distance to a flat unit square at zero on one axis, or infinity; arguments as in `ray_hits_square`.
+priv fn square_distance(o: f64, d: f64, u0: f64, du: f64, v0: f64, dv: f64) -> f64 {
+    if d == 0.0 { return std.f64.INFINITY }
+    let t = -o / d
+    if (u0 + du * t).abs() <= 1.0 && (v0 + dv * t).abs() <= 1.0 { t } else { std.f64.INFINITY }
+}
+
+/// Replaces `best` when the ray meets this item nearer, beyond `t_min`. With `camera` set, the backs of
+/// one-sided surfaces are looked through, as the software renderer does.
+priv fn meet_item(
+    item: DrawItem,
+    index: u64,
+    mesh: SoftMesh,
+    r: LocalRay,
+    t_min: f64,
+    camera: bool,
+    mut best: PathHit,
+    mut stack: Vec<u32>,
+) {
+    if mesh.shape == ShadowShape.Triangles {
+        meet_triangles(index, mesh, r, t_min, camera, mut best, mut stack)
+        return
+    }
+    let t = std.f64.INFINITY
+    let from_behind = false
+    if mesh.shape == ShadowShape.PlaneXz {
+        t = square_distance(r.o.y, r.d.y, r.o.x, r.d.x, r.o.z, r.d.z)
+    } else if mesh.shape == ShadowShape.QuadXy {
+        t = square_distance(r.o.z, r.d.z, r.o.x, r.d.x, r.o.y, r.d.y)
+    } else {
+        let (near, far) = shape_span(mesh.shape, item.shaft, r)
+        if near > far { return }
+        t = near
+        if near <= t_min {
+            if camera { return }
+            t = far
+            from_behind = true
+        }
+    }
+    if t > t_min && t < best.t { best = PathHit { t, item: index, triangle: 0, b1: 0.0, b2: 0.0, from_behind } }
+}
+
+/// Where a ray enters a node, or infinity for a miss.
+@inline(always)
+priv fn node_distance(n: BvhNode, r: BvhRay) -> f64 {
+    let (near, far) = ray_node_span(n, r)
+    if near <= far * BVH_SPAN_SLACK { near } else { std.f64.INFINITY }
+}
+
+/// Puts the children of an inner node on the stack, the nearer one on top. Returns the new depth.
+@inline(always)
+priv fn push_children(nodes: [BvhNode], first: u32, r: BvhRay, mut stack: Vec<u32>, depth: u64) -> u64 {
+    let a = node_distance(nodes[first.to_u64()], r)
+    let b = node_distance(nodes[first.to_u64() + 1u64], r)
+    let (near, far, near_node, far_node) = if b < a { (b, a, first + 1u32, first) } else { (a, b, first, first + 1u32) }
+    let n = depth
+    if far < std.f64.INFINITY {
+        stack[n] = far_node
+        n += 1u64
+    }
+    if near < std.f64.INFINITY {
+        stack[n] = near_node
+        n += 1u64
+    }
+    n
+}
+
+/// Nearest triangle of a registered mesh.
+priv fn meet_triangles(
+    index: u64,
+    mesh: SoftMesh,
+    r: LocalRay,
+    t_min: f64,
+    camera: bool,
+    mut best: PathHit,
+    mut stack: Vec<u32>,
+) {
+    if mesh.bvh.nodes.len() == 0u64 { return }
+    let br = bvh_ray(r.o, r.d, t_min, best.t)
+    stack[0] = 0u32
+    let depth: u64 = 1
+    while depth > 0u64 {
+        depth -= 1u64
+        let node = mesh.bvh.nodes[stack[depth].to_u64()]
+        if !ray_hits_node(node, br) { continue }
+        if node.count == 0u32 {
+            depth = push_children(mesh.bvh.nodes, node.first, br, mut stack, depth)
+            continue
+        }
+        let first = node.first.to_u64()
+        for k in first..first + node.count.to_u64() {
+            let triangle = mesh.bvh.order[k].to_u64()
+            let tri = triangle * 3u64
+            let p0 = vec3_at(mesh.positions, mesh.indices[tri].to_u64())
+            let e1 = vec3_at(mesh.positions, mesh.indices[tri + 1u64].to_u64()).sub(p0)
+            let e2 = vec3_at(mesh.positions, mesh.indices[tri + 2u64].to_u64()).sub(p0)
+            let pv = r.d.cross(e2)
+            // Positive when the ray meets the front, whether or not the instance is mirrored.
+            let det = e1.dot(pv)
+            if det == 0.0 { continue }
+            let inv = 1.0 / det
+            let tv = r.o.sub(p0)
+            let u = tv.dot(pv) * inv
+            if !(u >= 0.0 && u <= 1.0) { continue }
+            let qv = tv.cross(e1)
+            let v = r.d.dot(qv) * inv
+            if !(v >= 0.0 && u + v <= 1.0) { continue }
+            let t = e2.dot(qv) * inv
+            if !(t > t_min && t < best.t) { continue }
+            let from_behind = det < 0.0
+            if camera && from_behind && !mesh.submeshes[submesh_of(mesh, triangle)].double_sided { continue }
+            best = PathHit { t, item: index, triangle, b1: u, b2: v, from_behind }
+            br.t_max = t
+        }
+    }
+}
+
+priv fn submesh_of(mesh: SoftMesh, triangle: u64) -> u64 {
+    let s: u64 = 0
+    while s + 1u64 < mesh.submeshes.len() && mesh.submeshes[s + 1u64].first_triangle <= triangle { s += 1u64 }
+    s
+}
+
+/// A ray in the space of one item.
+@inline(always)
+priv fn to_item_space(to_local: Affine3, origin: Vec3r, dir: Vec3r, t_max: f64) -> LocalRay {
+    LocalRay { o: affine_point(to_local, origin), d: affine_vector(to_local, dir), t_max }
+}
+
+/// Nearest surface with a distance in `(t_min, t_max)`, leaving out item `skip`.
+priv fn nearest_hit(
+    p: PathScene,
+    library: MeshLibrary,
+    origin: Vec3r,
+    dir: Vec3r,
+    t_min: f64,
+    t_max: f64,
+    skip: u64,
+    camera: bool,
+    mut scratch: PathScratch,
+) -> PathHit {
+    let best = PathHit { t: t_max, item: NO_ITEM, triangle: 0, b1: 0.0, b2: 0.0, from_behind: false }
+    if p.tree.nodes.len() == 0u64 { return PathHit { t: std.f64.INFINITY, ..best } }
+    let br = bvh_ray(origin, dir, t_min, t_max)
+    scratch.items[0] = 0u32
+    let depth: u64 = 1
+    while depth > 0u64 {
+        depth -= 1u64
+        let node = p.tree.nodes[scratch.items[depth].to_u64()]
+        if !ray_hits_node(node, br) { continue }
+        if node.count == 0u32 {
+            depth = push_children(p.tree.nodes, node.first, br, mut scratch.items, depth)
+            continue
+        }
+        let first = node.first.to_u64()
+        for k in first..first + node.count.to_u64() {
+            let i = p.tree.order[k].to_u64()
+            if i == skip { continue }
+            let item: view DrawItem = p.items[i]
+            let r = to_item_space(p.to_local[i], origin, dir, best.t)
+            meet_item(item, i, library.meshes[item.mesh], r, t_min, camera, mut best, mut scratch.triangles)
+        }
+        br.t_max = best.t
+    }
+    if best.item == NO_ITEM { best.t = std.f64.INFINITY }
+    best
+}
+
+/// True when an object that casts shadows lies between `origin` and the point `distance` along `dir`.
+priv fn is_blocked(
+    p: PathScene,
+    library: MeshLibrary,
+    origin: Vec3r,
+    dir: Vec3r,
+    distance: f64,
+    skip: u64,
+    mut scratch: PathScratch,
+) -> bool {
+    if p.tree.nodes.len() == 0u64 { return false }
+    let br = bvh_ray(origin, dir, 0.0, distance)
+    scratch.items[0] = 0u32
+    let depth: u64 = 1
+    while depth > 0u64 {
+        depth -= 1u64
+        let node = p.tree.nodes[scratch.items[depth].to_u64()]
+        if !ray_hits_node(node, br) { continue }
+        let first = node.first.to_u64()
+        if node.count == 0u32 {
+            scratch.items[depth] = node.first + 1u32
+            scratch.items[depth + 1u64] = node.first
+            depth += 2u64
+            continue
+        }
+        for k in first..first + node.count.to_u64() {
+            let i = p.tree.order[k].to_u64()
+            if i == skip || !p.casts_shadow[i] { continue }
+            let item: view DrawItem = p.items[i]
+            let mesh: view SoftMesh = library.meshes[item.mesh]
+            let r = to_item_space(p.to_local[i], origin, dir, distance)
+            if shape_blocks(mesh.shape, item.shaft, mesh, r, mut scratch.triangles) { return true }
+        }
+    }
+    false
+}
+
+/// Box around an item, relative to the camera.
+priv fn item_bounds(item: DrawItem, mesh: SoftMesh) -> Aabb {
+    let out = aabb_empty()
+    for corner in 0..8u64 {
+        let p = Vec3r {
+            x: if corner & 1u64 == 0u64 { mesh.bounds_min.x } else { mesh.bounds_max.x }
+            y: if corner & 2u64 == 0u64 { mesh.bounds_min.y - item.shaft } else { mesh.bounds_max.y + item.shaft }
+            z: if corner & 4u64 == 0u64 { mesh.bounds_min.z } else { mesh.bounds_max.z }
+        }
+        out = aabb_grow(out, affine_point(item.to_world, p))
+    }
+    out
+}
