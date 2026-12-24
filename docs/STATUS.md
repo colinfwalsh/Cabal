@@ -18,6 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
+| Destructible worlds | a voxel library: edits, explosions, undo, hash, loose parts, rays. Agents can't reach it yet | methods, saving, drawing, collision, fragments and falling parts as bodies |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -26,7 +27,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 509 unit and property tests | every package |
+| 553 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving and replay restore every hash |
@@ -45,8 +46,14 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Screenshot 320 × 240, 100 objects, shadows | about 11 ms * |
 | Screenshot 1280 × 720, same scene | about 96 ms * |
 | Calls over HTTP, 8 agents | about 13,000 per second |
+| Explosion of 4 m radius in a voxel house, 28,000 to 143,000 voxels of 10 cm removed, with undo and hash | 0.2 to 0.4 ms ** |
+| Loose parts after it | under 0.1 ms ** |
+| Loose parts after a cut through a whole storey, 750,000 voxels come off | 1.3 ms ** |
+| Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms ** |
 
 \* Measured before metal and roughness shading was added. The current numbers are probably higher and still have to be taken.
+
+\*\* `cabal_voxel_bench`, best and median of 5 runs, on a machine busy with other work.
 
 A frame at 60 Hz lasts 16.7 ms. The physics fits games with up to about 2,000 moving bodies. The renderer doesn't fit play at all, and isn't meant to.
 
