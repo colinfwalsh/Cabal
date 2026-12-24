@@ -564,7 +564,7 @@ static MTL4LibraryFunctionDescriptor *function(CabalGpu *g, NSString *name) {
 // Reads one pipeline and makes it if its number is new.
 static uint64_t readPipeline(CabalGpu *g, Words *w, NSMutableArray<CabalPipeline *> *out) {
     uint64_t key = nextLong(w);
-    uint32_t kind = nextBelow(w, 2), samples = next(w), depth = next(w), clampDepth = next(w);
+    uint32_t kind = nextBelow(w, 2), samples = next(w), depth = next(w), clampDepth = next(w), laysOver = next(w);
     (void)depth;
     uint32_t x = next(w), y = next(w), z = next(w);
     uint32_t colorCount = nextBelow(w, MAX_COLORS + 1), colors[MAX_COLORS];
@@ -611,7 +611,15 @@ static uint64_t readPipeline(CabalGpu *g, Words *w, NSMutableArray<CabalPipeline
         if (fragment.length > 0) d.fragmentFunctionDescriptor = function(g, fragment);
         d.rasterSampleCount = samples;
         d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
-        for (uint32_t i = 0; i < colorCount; i++) d.colorAttachments[i].pixelFormat = FORMATS[colors[i]];
+        for (uint32_t i = 0; i < colorCount; i++) {
+            MTL4RenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
+            c.pixelFormat = FORMATS[colors[i]];
+            if (!laysOver) continue;
+            // The shader has multiplied its color by alpha.
+            c.blendingState = MTL4BlendStateEnabled;
+            c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        }
         p->render = [g->compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&error];
         if (!p->render) return failWith([NSString stringWithFormat:@"Metal refused the pipeline \"%@\": %@", name, orUnknown(error)]);
         if (!declared(p->render.reflection.vertexBindings, STAGE_VERTEX, slots, slotCount, main)) return 1;

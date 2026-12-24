@@ -69,7 +69,8 @@ build() {
 
 need_cli() { [ -x "$OUT/cabal_cli" ] || { echo "build/cabal_cli is missing: run scripts/check.sh build" >&2; return 1; }; }
 
-smoke() { need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli"; }
+# The second one compares the shader of the interface with the software renderer, without a GPU.
+smoke() { need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench"; }
 
 same() { need_cli && python3 scripts/check_determinism.py "$OUT/cabal_cli"; }
 
