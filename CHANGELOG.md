@@ -49,6 +49,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Changed
 
+- Physics sorts contacts into 32 groups that can be solved side by side, not 24. Where a body touches more than 20 others that move, as in the first tick of a collapse, the contacts are solved in another order, and the `physics_hash` is another one. The first tick with 5,000 new pieces takes a fifth less time with 8 threads.
 - A refused call or a failed batch changes nothing.
 - Unknown parameters, wrong types and values out of range are refused. They used to be ignored or replaced by defaults.
 - `Vec3` parameters need `x`, `y` and `z`.
