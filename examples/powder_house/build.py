@@ -4,11 +4,14 @@
     examples/powder_house/build.py build/cabal_cli              prints a floor plan of the ruin
     examples/powder_house/build.py build/cabal_cli build/shots  and writes whole.png and ruin.png there
 """
+import array
 import base64
 import json
 import os
+import random
 import subprocess
 import sys
+import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -60,23 +63,34 @@ BARRELS = [
     barrel("Barrel inside", at(3, 1.3, 6), 20),
 ]
 
+# Who listens, and where: beside the place of the picture below, looking at the barrel outside.
+EYES = {"name": "Eyes", "position": at(14, 3, -4),
+        "components": {"transform": {"rotation": {"x": -0.04, "y": 0.882, "z": 0.077, "w": 0.464}}, "camera": {}}}
+
+# The recording that the game brings along. `play_sound` finds it by its name.
+FUSE = {"name": "fuse", "path": "sounds/fuse.wav", "seconds": 0.5}
+
 # A directional light shines along its own -y axis: tilted, it lights the sides that the picture shows.
 SUN = {"name": "Sun", "components": {"transform": {"rotation": {"x": -0.21, "y": 0, "z": -0.26, "w": 0.94}},
                                      "light": {"kind": "directional", "intensity": 1.5}}}
 
 LIT = {"check": "data", "of": "self", "key": "lit", "value": True}
+HISS = {"action": "play_sound", "clip": "fuse", "looping": True}
 
 RULES = [
-    {"id": "light", "on": {"event": "input_pressed", "name": "light"},
-     "actions": [{"action": "set_data", "target": "name:Barrel outside", "key": "lit", "value": True}]},
+    {"id": "light", "on": {"event": "input_pressed", "name": "light"}, "once": True,
+     "actions": [{"action": "set_data", "target": "name:Barrel outside", "key": "lit", "value": True},
+                 {**HISS, "target": "name:Barrel outside"}]},
     {"id": "burn", "on": {"event": "tick"}, "each": "tag:barrel", "when": [LIT],
      "actions": [{"action": "add_data", "key": "fuse", "amount": -1}]},
     {"id": "bang", "on": {"event": "tick"}, "each": "tag:barrel",
      "when": [{"check": "data", "of": "self", "key": "fuse", "op": "<=", "value": 0}],
-     "actions": [{"action": "explode", "radius": 2, "power": 1500}, {"action": "despawn"}]},
+     "actions": [{"action": "stop_sound", "clip": "fuse", "target": "self"},
+                 {"action": "play_sound", "clip": "drum", "pitch": 0.6, "volume": 10, "max_distance": 200},
+                 {"action": "explode", "radius": 2, "power": 1500}, {"action": "despawn"}]},
     # The engine raises `voxels_broke` when an explosion breaks something. The next barrel catches fire.
-    {"id": "spread", "on": {"event": "topic", "topic": "voxels_broke"}, "each": "tag:barrel",
-     "actions": [{"action": "set_data", "key": "lit", "value": True}]},
+    {"id": "spread", "on": {"event": "topic", "topic": "voxels_broke"}, "each": "tag:barrel", "when": [{**LIT, "value": False}],
+     "actions": [{"action": "set_data", "key": "lit", "value": True}, HISS]},
 ]
 
 
@@ -84,10 +98,27 @@ RULES = [
 PICTURE = {"width": 960, "height": 540, "from": {"position": at(14, 7, -8), "target": at(6, 1.8, 4)}}
 
 
+def write_fuse(path):
+    """Half a second of hissing: noise without its low part. The end leads into the start, so it can go round."""
+    dice = random.Random(1)
+    noise = [dice.uniform(-1, 1) for _ in range(11025)]
+    hiss = array.array("h", (round(8000 * (noise[i] - noise[i - 1])) for i in range(len(noise))))
+    if sys.byteorder == "big":
+        hiss.byteswap()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with wave.open(path, "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(22050)
+        file.writeframes(hiss.tobytes())
+
+
 def main(binary, pictures=None):
+    write_fuse(os.path.join(HERE, FUSE["path"]))
     calls = [("voxel.set_material", material) for material in MATERIALS]
     calls += [("voxel.create", {"name": "Powder house", "size": at(12.8, 6.4, 9.6), "recipe": HOUSE})]
-    calls += [("world.spawn", entity) for entity in BARRELS + [SUN]]
+    calls += [("world.spawn", entity) for entity in BARRELS + [SUN, EYES]]
+    calls += [("audio.set_clip", FUSE)]
     calls += [("logic.add_rule", {"rule": rule}) for rule in RULES]
     calls += [("scene.save", {"name": "powder_house"})]
     saved = len(calls) - 1
