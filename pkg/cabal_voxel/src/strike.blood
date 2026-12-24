@@ -1,0 +1,623 @@
+namespace cabal_voxel
+
+// What a blow does. Something falls and lands, or is hit by something that falls, and the physics engine
+// says where, with which impulse and how fast. `strike` takes all blows on a volume in a tick at once.
+//
+// A blow uses up energy: half its impulse times the speed at which the two bodies met. Nothing else decides.
+// A quarter of it goes into the place that was hit. In a half ball of radius r as much of it arrives at each
+// voxel as passes through 1/(2 pi r^2) of a square metre, and the voxel breaks if that is more than the
+// toughness of its material (`toughness_of`). Next to the blow it turns to dust, farther out it comes off in
+// lumps like those of an explosion, and behind them it is damaged. If more than 64 places are hit in one call,
+// this happens at the 64 that are hit the hardest, and this quarter of the other blows is lost.
+//
+// The other three quarters go into the joints:
+//
+//     a volume that nothing holds   cracks where its own inertia bends it the most (`cracks.blood`)
+//     a volume that something holds gets worn joints around the blow, and `load_step` decides what falls
+//
+// Slow blows do nothing, however heavy they are. So a body at rest may press on the ground for ever. And a
+// body stays whole when it is small, so that rubble comes to rest: each piece has less energy than the body
+// it came from, and no piece gets smaller than `SMALLEST_BODY` by cracking.
+
+/// Blows that are slower do nothing, in millimetres per second. A body falls 5 cm to get that fast.
+pub const VOXEL_BLOW_SPEED: u32 = 1000
+/// Largest `VoxelBlow.speed`, in millimetres per second.
+pub const MAX_VOXEL_BLOW_SPEED: u32 = 1_000_000
+/// Most blows in one call.
+pub const MAX_VOXEL_BLOWS: u64 = 1024
+
+/// A loose volume with fewer voxels stays whole.
+priv const SMALLEST_BODY: u64 = 64
+/// The share of the energy that breaks what is near the blow. The rest goes into joints.
+priv const CRUSHING: f64 = 0.25
+/// How far a blow breaks voxels at most, in voxels, and how many voxels all blows of a call may reach
+/// together. With many blows each of them gets less.
+priv const FARTHEST_CRUSH: f64 = 10.0
+priv const CRUSHED_VOXELS: f64 = 4096.0
+/// Only the strongest blows of a call break voxels, up to this many. The others only go into joints.
+priv const CRUSHES: u64 = 64
+/// Turns to dust where this many times the energy arrives that breaks it: up to a quarter of the way.
+priv const TO_DUST: f64 = 16.0
+/// Is damaged where at least this share of the energy arrives that breaks it: 1.3 times as far.
+priv const TO_DAMAGE: f64 = 0.59
+/// Bricks in the boxes around all blows in which joints are worn, at most.
+priv const WORN_BRICKS: u64 = 8192
+/// Wear below this isn't written down.
+priv const LEAST_WEAR: f64 = 8.0
+/// A blow never cracks a joint of a volume by wearing it. That takes load, or the next blow.
+priv const WORN_OUT: u64 = CRACKED - 1
+/// Toughness of what nothing breaks.
+priv const UNBREAKABLE: f64 = 1.0e30
+/// Half a ball: 2 pi.
+priv const HALF_BALL: f64 = 6.283185307179586
+
+/// One contact in one tick.
+@derive(Copy, Eq)
+pub struct VoxelBlow {
+    /// The voxel that is hit. If it is air, the nearest filled one of the 26 around it is taken.
+    pub at: VoxelOffset
+    /// The impulse that pushes into the volume, along the axes of the volume, in sixteenths of a newton
+    /// second. A body gets the opposite of what it gives.
+    pub push_x: i32
+    pub push_y: i32
+    pub push_z: i32
+    /// How fast the two bodies came together there before the impulse, in millimetres per second.
+    pub speed: u32
+}
+
+@derive(Eq)
+pub struct StrikeReport {
+    /// Voxels that turned to dust, by material.
+    pub dust: Vec<MaterialCount> = []
+    /// What broke off. `stays` is what a volume that nothing holds is now, or `.None` if it is as it was.
+    pub split: SplitReport = SplitReport {}
+    /// The blows left nothing of a volume that nothing holds. It can be removed.
+    pub empty: bool = false
+    /// The volumes that the blows hit, in rising order: this one, if they hit what stays of it, and those of
+    /// the new pieces that were hit. They have the speed that the blows gave them. A new piece that isn't in
+    /// this list still has the speed from before.
+    pub struck: Vec<u32> = []
+    /// Blows with nothing but air where they hit.
+    pub missed: u64 = 0
+}
+
+/// Lets blows act on a volume. Their order doesn't matter. The same world, blows and seed always give the
+/// same pieces.
+pub fn strike(mut w: VoxelWorld, volume: u32, blows: Vec<VoxelBlow>, seed: u64, options: SplitOptions) -> StrikeReport fails { VoxelError } {
+    if options.max_pieces > MAX_VOXEL_BLAST_PIECES {
+        fail VoxelError.BadSplit { detail: "max_pieces is ${options.max_pieces}; use up to ${MAX_VOXEL_BLAST_PIECES} for the blows of one tick" }
+    }
+    check_options(options)?
+    let slot = volume_slot(w, volume)?
+    if blows.len() > MAX_VOXEL_BLOWS {
+        fail VoxelError.BadBlast { detail: "blows has ${blows.len()} entries; use up to ${MAX_VOXEL_BLOWS}, those with the greatest impulse" }
+    }
+    let any = false
+    for i in 0u64..blows.len() {
+        if blows[i].speed > MAX_VOXEL_BLOW_SPEED {
+            fail VoxelError.BadBlast { detail: "blows[$i].speed is ${blows[i].speed}; use up to ${MAX_VOXEL_BLOW_SPEED}, it is in millimetres per second" }
+        }
+        any = any || blows[i].speed >= VOXEL_BLOW_SPEED
+    }
+    let report = StrikeReport {}
+    if !any {
+        return report
+    }
+    let node = w.now.volumes[slot].to_u64()
+    let hits = w.find_hits(node, blows, mut report.missed)
+    if hits.len() == 0 {
+        return report
+    }
+    report.struck.push(volume)
+    let mm = w.store.volumes[node].spec.voxel_mm
+    let held = w.is_held(node)
+    let t = w.toughness(mm)
+    w.harden(held, mut t)
+    let body = Body { too_large: true }
+    if !held {
+        body = w.body_of(node, t)
+        if !body.too_large && body.voxels < SMALLEST_BODY.to_f64() {
+            return report
+        }
+    }
+    let energy: f64 = 0.0
+    for h in hits { energy += h.energy }
+    let cracks = Cracks {}
+    let wear: Vec<JointWear> = []
+    if body.too_large {
+        w.wear_around(node, hits, t, mut wear)
+    } else {
+        cracks = body.crack(hits, energy * (1.0 - CRUSHING), seed, std.num.min(MAX_CRACK_PARTS, options.max_pieces + 1))
+        body.wear_at(cracks, mut wear)
+    }
+    let crush = w.plan_crush(node, hits, t)
+    if crush.list.len() == 0 && wear.len() == 0 && cracks.list.len() == 0 {
+        return report
+    }
+    w.check_room(crush.bricks, crush.chunks + wear.len())?
+    let cells = Cells.new(w, 0, mm.to_i64(), seed)
+    let before = w.hold()
+    let tally = Tally {}
+    let broken = w.crush(slot, crush, t, cells, mut tally)
+    w.add_wear_to(slot, wear)
+    if tally.chunks.len() == 0 && cracks.list.len() == 0 {
+        w.let_go(move before)
+        return report
+    }
+    let struck = w.hold()
+    let done = ShatterReport {}
+    let crumbs: Vec<VoxelFragment> = []
+    let lumps = Lumps {}
+    let result = try w.break_off(volume, slot, before.volumes[slot].to_u64(), struck.volumes[slot].to_u64(), cells, broken, tally.chunks, body, cracks, options, mut done, mut crumbs, mut lumps)
+    w.let_go(move struck)
+    match result {
+        .Ok(_ok) => {
+            w.let_go(move before)
+            done.dust = tally.report().removed
+            for c in crumbs {
+                done.add_dust(c.material, c.voxels)
+            }
+            report.struck = w.struck_by(slot, volume, hits, lumps, done.split)
+            report.dust = done.dust
+            report.split = done.split
+            report.empty = done.empty
+            report
+        },
+        .Err(e) => {
+            w.go_back(move before)
+            fail e
+        },
+    }
+}
+
+/// The blows by the brick that they hit, in the order of the bricks. Everything is added up in whole numbers,
+/// so the order of the blows makes no difference.
+priv fn VoxelWorld.find_hits(w: VoxelWorld, node: u64, blows: Vec<VoxelBlow>, mut missed: u64) -> Vec<Hit> {
+    let spec = w.store.volumes[node].spec
+    // The brick, the voxel in it, the impulse, and the energy in 1/32,000 of a joule. An impulse has at most
+    // 2^32 sixteenths and a speed 2^20 steps, so the energy of 1,024 blows stays below 2^62.
+    let found: Vec<(u64, u64, [i64; 3], u64)> = []
+    for b in blows {
+        if b.speed < VOXEL_BLOW_SPEED {
+            continue
+        }
+        let push: [i64; 3] = [b.push_x.to_i64(), b.push_y.to_i64(), b.push_z.to_i64()]
+        let square: u64 = 0
+        for a in 0u64..3 { square += (push[a] * push[a]).to_u64() }
+        if square == 0 {
+            continue
+        }
+        if w.filled_near(node, V3 { x: b.at.x.to_i64(), y: b.at.y.to_i64(), z: b.at.z.to_i64() }) is .Some(p) {
+            let place = (p.x >> 5).to_u64() + spec.chunks_x.to_u64() * ((p.y >> 5).to_u64() + spec.chunks_y.to_u64() * (p.z >> 5).to_u64())
+            let i = (((p.x >> 3) & 3) | (((p.y >> 3) & 3) << 2) | (((p.z >> 3) & 3) << 4)).to_u64()
+            let voxel = ((p.x & 7) | ((p.y & 7) << 3) | ((p.z & 7) << 6)).to_u64()
+            found.push((place * 64 + i, voxel, push, square.isqrt() * b.speed.to_u64()))
+        } else {
+            missed += 1
+        }
+    }
+    found.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    let hits: Vec<Hit> = []
+    let k: u64 = 0
+    while k < found.len() {
+        let key = found[k].0
+        let push: [i64; 3] = [0i64; 3]
+        let energy: u64 = 0
+        // The blow with the most energy says where, and of equal ones the lowest voxel.
+        let (voxel, most) = (found[k].1, found[k].3)
+        while k < found.len() && found[k].0 == key {
+            for a in 0u64..3 { push[a] += found[k].2[a] }
+            energy += found[k].3
+            if found[k].3 > most || (found[k].3 == most && found[k].1 < voxel) {
+                voxel = found[k].1
+                most = found[k].3
+            }
+            k += 1
+        }
+        let corner = w.store.volumes[node].corner_of(key)
+        hits.push(Hit {
+            key
+            brick: [corner.x >> 3, corner.y >> 3, corner.z >> 3]
+            at: [corner.x.to_f64() + (voxel & 7).to_f64() + 0.5, corner.y.to_f64() + ((voxel >> 3) & 7).to_f64() + 0.5, corner.z.to_f64() + (voxel >> 6).to_f64() + 0.5]
+            push: [push[0].to_f64() / 16.0, push[1].to_f64() / 16.0, push[2].to_f64() / 16.0]
+            energy: energy.to_f64() / 32_000.0
+        })
+    }
+    hits
+}
+
+/// The material of a voxel and its damage. Air outside the volume.
+priv fn VoxelWorld.voxel_near(w: VoxelWorld, node: u64, p: V3) -> (u64, u64) {
+    let brick = w.brick_near(node, p)
+    if brick < STORED {
+        return (brick.to_u64(), 0)
+    }
+    let row = ((p.y & 7) | ((p.z & 7) << 3)).to_u64()
+    let shift = ((p.x & 7) * 8).to_u64()
+    ((w.store.rows[brick - STORED][row] >> shift) & 255, (w.store.marks_in(brick, row) >> shift) & MAX_DAMAGE)
+}
+
+/// The voxel itself if it isn't air, or else the nearest one of the 26 around it, of equal ones the first in
+/// the order z, y, x.
+priv fn VoxelWorld.filled_near(w: VoxelWorld, node: u64, p: V3) -> Option<V3> {
+    for far in 0i64..=3 {
+        for z in -1i64..=1 {
+            for y in -1i64..=1 {
+                for x in -1i64..=1 {
+                    if x * x + y * y + z * z == far {
+                        let q = V3 { x: p.x + x, y: p.y + y, z: p.z + z }
+                        if w.voxel_near(node, q).0 != 0 {
+                            return .Some(q)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// What no blast breaks no blow breaks either. The ground under something doesn't break, or everything that
+/// lands would dig it up.
+priv fn VoxelWorld.harden(w: VoxelWorld, held: bool, mut t: Toughness) {
+    let list = w.store.tables[w.now.table].list
+    for i in 0u64..list.len() {
+        if list[i].hardness.to_u64() == MAX_VOXEL_POWER || (held && list[i].ground) {
+            t.tough[i + 1] = UNBREAKABLE
+        }
+    }
+}
+
+// Near the blow
+
+/// A blow and the voxels around it.
+@derive(Copy)
+priv struct Crush {
+    /// In voxels.
+    at: [f64; 3]
+    reach: f64
+    /// Joules that arrive at a voxel face at a distance of one voxel.
+    strength: f64
+}
+
+priv struct CrushPlan {
+    list: Vec<Crush> = []
+    /// Chunks with something in reach of a blow, in rising order, and the number of the blow.
+    near: Vec<(u64, u32)> = []
+    /// To write anew, at most.
+    bricks: u64 = 0
+    chunks: u64 = 0
+    /// Voxels as far away as this turn to dust at most, squared.
+    dust: f64 = 0.0
+}
+
+priv fn VoxelWorld.plan_crush(w: VoxelWorld, node: u64, hits: Vec<Hit>, t: Toughness) -> CrushPlan {
+    let spec = w.store.volumes[node].spec
+    let sides: [i64; 3] = [spec.chunks_x.to_i64() * 4, spec.chunks_y.to_i64() * 4, spec.chunks_z.to_i64() * 4]
+    // The strongest, and of equal ones the first.
+    let order: Vec<(f64, u64)> = std.Vec.with_capacity(hits.len())
+    for k in 0u64..hits.len() { order.push((hits[k].energy, k)) }
+    order.sort_unstable_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    order.truncate(CRUSHES)
+    // Half a ball of this radius for each blow has all voxels that they may reach together.
+    let farthest = std.num.min(FARTHEST_CRUSH, cube_root(CRUSHED_VOXELS * 3.0 / (HALF_BALL * order.len().to_f64())))
+    let p = CrushPlan { dust: farthest * farthest / 16.0 }
+    for (_energy, k) in order {
+        let h = hits[k]
+        let (material, damage) = w.voxel_near(node, V3 { x: h.at[0].floor().to_i64(), y: h.at[1].floor().to_i64(), z: h.at[2].floor().to_i64() })
+        let strength = h.energy * CRUSHING / HALF_BALL
+        let limit = t.tough[material] * (256 - damage).to_f64() / 256.0
+        let reach = std.num.min(farthest, (strength / (limit * TO_DAMAGE)).sqrt())
+        if reach < 0.5 {
+            continue
+        }
+        let number = p.list.len().to_u32()
+        p.list.push(Crush { at: h.at, reach, strength })
+        let (lo, hi) = bricks_around(h.at, reach, sides)
+        p.bricks += ((hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1)).to_u64()
+        chunks_of_box(lo, hi, sides, number, mut p.near)
+    }
+    p.chunks = p.near.len()
+    p.near.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    p
+}
+
+/// The bricks that a ball may touch, as far as the volume goes. The middle of the ball is in the volume.
+priv fn bricks_around(at: [f64; 3], reach: f64, sides: [i64; 3]) -> ([i64; 3], [i64; 3]) {
+    let lo: [i64; 3] = [0i64; 3]
+    let hi: [i64; 3] = [0i64; 3]
+    for a in 0u64..3 {
+        lo[a] = std.num.max(((at[a] - reach) / 8.0).floor().to_i64(), 0)
+        hi[a] = std.num.min(((at[a] + reach) / 8.0).floor().to_i64(), sides[a] - 1)
+    }
+    (lo, hi)
+}
+
+/// Lists the chunks of a box of bricks, with a number.
+priv fn chunks_of_box(lo: [i64; 3], hi: [i64; 3], sides: [i64; 3], number: u32, mut out: Vec<(u64, u32)>) {
+    for z in lo[2] >> 2..=hi[2] >> 2 {
+        for y in lo[1] >> 2..=hi[1] >> 2 {
+            for x in lo[0] >> 2..=hi[0] >> 2 {
+                out.push(((x + (sides[0] >> 2) * (y + (sides[1] >> 2) * z)).to_u64(), number))
+            }
+        }
+    }
+}
+
+/// The third root, by Newton's method with a fixed number of steps. Good for 0.001 to 1,000,000.
+priv fn cube_root(x: f64) -> f64 {
+    let r = 8.0
+    for _i in 0u64..40 {
+        r = (2.0 * r + x / (r * r)) / 3.0
+    }
+    r
+}
+
+/// Breaks and damages voxels around the blows. Returns those that broke without turning to dust, or were
+/// damaged, like `run_blast`.
+priv fn VoxelWorld.crush(mut w: VoxelWorld, slot: u64, p: CrushPlan, t: Toughness, cells: Cells, mut tally: Tally) -> Vec<Broken> {
+    let broken: Vec<Broken> = []
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    let near: Vec<Crush> = []
+    let k: u64 = 0
+    while k < p.near.len() {
+        let place = p.near[k].0
+        let end = k
+        while end < p.near.len() && p.near[end].0 == place { end += 1 }
+        let node = w.now.volumes[slot].to_u64()
+        if w.store.chunk_at(node, place) != 0 {
+            let bricks = w.bricks_at(slot, place)
+            let changed: u64 = 0
+            let corner = w.store.volumes[node].corner_of(place * 64)
+            for i in 0u64..64 {
+                if bricks[i] == 0 {
+                    continue
+                }
+                let at = brick_at(corner, i)
+                near.clear()
+                for n in k..end {
+                    let c = p.list[p.near[n].1]
+                    let d = distance_to_brick(c.at, at)
+                    if d <= c.reach * c.reach { near.push(c) }
+                }
+                if near.len() == 0 {
+                    continue
+                }
+                w.store.read_brick(bricks[i], mut rows, mut extra)
+                let hit = Broken { key: place * 64 + i, touched: [0u64; 8], broken: [0u64; 8] }
+                let voxels: u64 = 0
+                for c in near {
+                    voxels += crush_rows(c, p.dust, at, t, cells, mut rows, mut extra, mut tally.removed, mut hit)
+                }
+                if hit.touched != [0u64; 8] { broken.push(hit) }
+                if voxels > 0 {
+                    tally.changed_voxels += voxels
+                    tally.changed_bricks += 1
+                    bricks[i] = w.add_brick(rows, extra, true)
+                    changed = changed | (1u64 << i)
+                }
+            }
+            if changed != 0 {
+                tally.chunks.push(place.to_u32())
+                w.put_bricks(slot, place, bricks, changed)
+            }
+        }
+        k = end
+    }
+    broken
+}
+
+/// Square of the distance from a point to the middle of the nearest voxel of a brick, or a little less.
+@inline
+priv fn distance_to_brick(p: [f64; 3], at: V3) -> f64 {
+    let low: [f64; 3] = [at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5]
+    let sum: f64 = 0.0
+    for a in 0u64..3 {
+        let d = std.num.max(std.num.max(low[a] - p[a], p[a] - low[a] - 7.0), 0.0)
+        sum += d * d
+    }
+    sum
+}
+
+/// What one blow does to the voxels of one brick. Returns how many are different.
+priv fn crush_rows(c: Crush, dust: f64, at: V3, t: Toughness, cells: Cells, mut rows: [u64; 64], mut extra: [u64; 64], mut removed: [u64; 256], mut hit: Broken) -> u64 {
+    let changed: u64 = 0
+    let most = c.reach * c.reach
+    let x2: [f64; 8] = [0.0; 8]
+    for x in 0u64..8 {
+        let dx = (at.x + x.to_i64()).to_f64() + 0.5 - c.at[0]
+        x2[x] = dx * dx
+    }
+    for z in 0u64..8 {
+        let dz = (at.z + z.to_i64()).to_f64() + 0.5 - c.at[2]
+        for y in 0u64..8 {
+            let dy = (at.y + y.to_i64()).to_f64() + 0.5 - c.at[1]
+            let far = dy * dy + dz * dz
+            if far > most {
+                continue
+            }
+            let k = z * 8 + y
+            let bits = filled_bits(rows[k])
+            while bits != 0 {
+                let x = bits.trailing_zeros()
+                bits = bits.clear_lowest()
+                let d = far + x2[x]
+                if d > most {
+                    continue
+                }
+                let material = (rows[k] >> (x * 8)) & 255
+                let damage = (extra[k] >> (x * 8)) & MAX_DAMAGE
+                // How many times over it breaks.
+                let load = c.strength * 256.0 / (t.tough[material] * (256 - damage).to_f64() * std.num.max(d, 0.25))
+                if load < TO_DAMAGE {
+                    continue
+                }
+                let bit = 1u64 << (y * 8 + x)
+                let new = MAX_DAMAGE
+                if load >= 1.0 {
+                    if cells.width[material] == 0 || (load >= TO_DUST && d <= dust) {
+                        rows[k] = rows[k] & ~(255u64 << (x * 8))
+                        extra[k] = extra[k] & ~(255u64 << (x * 8))
+                        hit.touched[z] = hit.touched[z] & ~bit
+                        hit.broken[z] = hit.broken[z] & ~bit
+                        removed[material] += 1
+                        changed += 1
+                        continue
+                    }
+                    hit.broken[z] = hit.broken[z] | bit
+                } else {
+                    new = std.num.min(damage + ((load - TO_DAMAGE) / (1.0 - TO_DAMAGE) * 127.0).floor().to_u64() + 1, MAX_DAMAGE)
+                }
+                if cells.width[material] > 0 {
+                    hit.touched[z] = hit.touched[z] | bit
+                }
+                if new != damage {
+                    extra[k] = (extra[k] & ~(MAX_DAMAGE << (x * 8))) | (new << (x * 8))
+                    changed += 1
+                }
+            }
+        }
+    }
+    changed
+}
+
+// Joints
+
+/// Wear to add to the joint of a brick with the next one along an axis.
+@derive(Copy)
+struct JointWear {
+    key: u64
+    axis: u32
+    wear: u32
+}
+
+/// A plane that would have cracked with more energy is worn by the share that was there.
+priv fn Body.wear_at(b: Body, c: Cracks, mut out: Vec<JointWear>) {
+    for part in c.parts {
+        if part.plane.stress <= 0.0 {
+            continue
+        }
+        let wear = std.num.min(part.energy / part.plane.cost, 1.0) * 127.0
+        if wear < LEAST_WEAR {
+            continue
+        }
+        for i in part.bricks {
+            if b.at[i][part.plane.axis] == part.plane.layer && b.links[i] & (1u64 << part.plane.axis) != 0 {
+                out.push(JointWear { key: b.shares[i].key, axis: part.plane.axis.to_u32(), wear: wear.floor().to_u32() })
+            }
+        }
+    }
+    out.sort_unstable_by { a, b => if a.key == b.key { a.axis.cmp(b.axis) } else { a.key.cmp(b.key) } }
+}
+
+/// Wears the joints around each blow. The energy is enough for all joints up to some distance. Beyond it the
+/// wear falls with the third power of the distance, as the number of joints grows.
+priv fn VoxelWorld.wear_around(w: VoxelWorld, node: u64, hits: Vec<Hit>, t: Toughness, mut out: Vec<JointWear>) {
+    let spec = w.store.volumes[node].spec
+    let sides: [i64; 3] = [spec.chunks_x.to_i64() * 4, spec.chunks_y.to_i64() * 4, spec.chunks_z.to_i64() * 4]
+    // With many blows each of them gets a smaller box.
+    let farthest: u64 = 4
+    while farthest > 1 && hits.len() * (2 * farthest + 1) * (2 * farthest + 1) * (2 * farthest + 1) > WORN_BRICKS {
+        farthest -= 1
+    }
+    // The middle in bricks, and the third power of the distance up to which the energy suffices.
+    let around: Vec<([f64; 3], f64)> = []
+    let near: Vec<(u64, u32)> = []
+    for h in hits {
+        let material = w.voxel_near(node, V3 { x: h.at[0].floor().to_i64(), y: h.at[1].floor().to_i64(), z: h.at[2].floor().to_i64() }).0
+        let enough = h.energy * (1.0 - CRUSHING) / (HALF_BALL * 64.0 * t.tough[material])
+        // The nearest joint is half a brick away or less.
+        if enough * WORN_OUT.to_f64() < LEAST_WEAR * 0.125 {
+            continue
+        }
+        let lo: [i64; 3] = [0i64; 3]
+        let hi: [i64; 3] = [0i64; 3]
+        for a in 0u64..3 {
+            lo[a] = std.num.max(h.brick[a] - farthest.to_i64(), 0)
+            hi[a] = std.num.min(h.brick[a] + farthest.to_i64(), sides[a] - 1)
+        }
+        chunks_of_box(lo, hi, sides, around.len().to_u32(), mut near)
+        around.push(([h.at[0] / 8.0, h.at[1] / 8.0, h.at[2] / 8.0], enough))
+    }
+    near.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let most = (farthest.to_f64() + 0.5) * (farthest.to_f64() + 0.5)
+    let k: u64 = 0
+    while k < near.len() {
+        let place = near[k].0
+        let end = k
+        while end < near.len() && near[end].0 == place { end += 1 }
+        let chunk = w.store.chunk_at(node, place)
+        if chunk != 0 {
+            let corner = w.store.volumes[node].corner_of(place * 64)
+            for i in 0u64..64 {
+                if w.store.brick_of(chunk, i) == 0 {
+                    continue
+                }
+                let at = brick_at(corner, i)
+                for axis in 0u64..3 {
+                    let middle: [f64; 3] = [(at.x >> 3).to_f64() + 0.5, (at.y >> 3).to_f64() + 0.5, (at.z >> 3).to_f64() + 0.5]
+                    middle[axis] += 0.5
+                    let wear: u64 = 0
+                    for n in k..end {
+                        let (from, enough) = around[near[n].1]
+                        let d: f64 = 0.0
+                        for a in 0u64..3 { d += (middle[a] - from[a]) * (middle[a] - from[a]) }
+                        if d <= most {
+                            let share = enough / std.num.max(d * d.sqrt(), 0.125)
+                            let more = std.num.min(share, 1.0) * WORN_OUT.to_f64()
+                            if more >= LEAST_WEAR { wear += more.floor().to_u64() }
+                        }
+                    }
+                    if wear > 0 && w.touches(node, place, i, axis) {
+                        out.push(JointWear { key: place * 64 + i, axis: axis.to_u32(), wear: std.num.min(wear, WORN_OUT).to_u32() })
+                    }
+                }
+            }
+        }
+        k = end
+    }
+}
+
+/// Writes wear down. The keys rise. Joints whose brick is gone have none.
+priv fn VoxelWorld.add_wear_to(mut w: VoxelWorld, slot: u64, list: Vec<JointWear>) {
+    let k: u64 = 0
+    while k < list.len() {
+        let place = list[k].key >> 6
+        let wear = w.store.wear_of(w.store.chunk_at(w.now.volumes[slot].to_u64(), place))
+        while k < list.len() && list[k].key >> 6 == place {
+            let i = list[k].key & 63
+            let axis = list[k].axis.to_u64()
+            let old = wear_in(wear, i, axis)
+            if old != CRACKED {
+                set_wear(mut wear, i, axis, std.num.min(old + list[k].wear.to_u64(), WORN_OUT))
+            }
+            k += 1
+        }
+        w.put_wear(slot, place, wear)
+    }
+}
+
+/// Which volumes have a voxel in a brick that was hit. If all of those bricks are gone, the blows went into
+/// what lay around them, and that is everything.
+priv fn VoxelWorld.struck_by(w: VoxelWorld, slot: u64, volume: u32, hits: Vec<Hit>, l: Lumps, split: SplitReport) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let node = w.now.volumes[slot].to_u64()
+    for all in [false, true] {
+        let here = all
+        for h in hits { here = here || w.brick_of_key(node, h.key) != 0 }
+        if here { out.push(volume) }
+        for k in 0u64..split.pieces.len() {
+            let there = all
+            for h in hits {
+                there = there || find_share(l.shares, l.lumps[k].from, l.lumps[k].to, h.key) != .None
+            }
+            if there { out.push(split.pieces[k].volume) }
+        }
+        if out.len() > 0 {
+            break
+        }
+    }
+    out.sort_unstable_by { a, b => a.cmp(b) }
+    out
+}

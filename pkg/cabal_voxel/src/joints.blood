@@ -1,0 +1,427 @@
+namespace cabal_voxel
+
+// What holds in a building and no longer in the fall. Two rules say it, and both only look at what is there,
+// so they need no state of their own.
+//
+// What comes loose from a building opens. Beams lie in pockets, columns stand under floors, panes sit in
+// frames: weight and walls keep them there. When a part of a building comes loose, that is over. It divides
+// where a material without a bond (`bond_percent` 0) touches another one, and at joints that are worn to three quarters.
+// So floors, walls and columns fall one by one and not as a box with rooms in it. What nothing held before,
+// such as a chair or a car, stays whole. Whoever made it has joined it well.
+//
+// Nothing hangs from a joint that only presses. The load calculation finds such joints between bricks. Within a
+// brick it takes everything that touches for one thing, so up to seven voxels of a column would stay under the
+// floor that it carried. Near a new crack, what only hangs from another material without a bond comes loose.
+//
+// Some lumps stay with the largest one that they touch: those that would be more than `max_pieces`, and small ones
+// that are held at the side, such as the end of a beam in its pocket, a pane in its frame or a few bricks at a worn
+// joint. Those with fewer than `min_voxels` also stay if nothing is above them. Otherwise they become fragments,
+// such as the end of a column under a floor that falls.
+
+/// Joints with at least this wear open when a part comes loose: three quarters of the way to a crack. With half,
+/// 291 parts of more than half a cubic metre came off `examples/mill` instead of 221, most of them bits of wall.
+priv const NEARLY_THROUGH: u64 = 192
+/// Bricks that are looked at to find out whether something only hangs. A column of 40 cm has 64 bricks in 12 m.
+priv const MOST_HANGING: u64 = 64
+/// A lump with fewer voxels stays where something holds it at the side. It is one brick, half a cubic metre
+/// if voxels are 10 cm wide.
+priv const SMALL: u64 = 512
+
+/// Materials that hold on to each other have the same number: 0 for all with a bond, their own for the others.
+fn VoxelWorld.bond_classes(w: VoxelWorld) -> [u64; 256] {
+    let out: [u64; 256] = [0u64; 256]
+    let list = w.store.tables[w.now.table].list
+    for i in 0u64..list.len() {
+        if (list[i].bond_percent ?? 100) == 0 { out[i + 1] = i + 1 }
+    }
+    out
+}
+
+/// Sorts voxels of a brick by the class of their material.
+priv fn Store.by_class(mut s: Store, brick: u32, mask: [u64; 8], classes: [u64; 256], mut kinds: Vec<(u64, [u64; 8])>) {
+    let plain = s.plain_material(brick)
+    if plain < 256 {
+        kinds.clear()
+        kinds.push((classes[plain], mask))
+        return
+    }
+    s.by_material(brick, mask, mut kinds)
+    let count: u64 = 0
+    for k in 0u64..kinds.len() {
+        let (material, some) = kinds[k]
+        let class = classes[material]
+        let n: u64 = 0
+        while n < count && kinds[n].0 != class { n += 1 }
+        if n == count {
+            kinds[count] = (class, some)
+            count += 1
+        } else {
+            kinds[n] = (class, both(kinds[n].1, some))
+        }
+    }
+    kinds.truncate(count)
+}
+
+/// Is there a joint in this chunk that opens?
+priv fn has_worn(wear: [u64; 24]) -> bool {
+    for word in wear {
+        // Three quarters are the two highest bits of a byte.
+        if word & (word << 1) & 0x8080808080808080 != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// What becomes of lumps that come loose from a building: adds what hangs in the chunks `hanging`, and divides
+/// them all. Returns their voxels by rising keys.
+fn Lumps.come_down(mut l: Lumps, mut w: VoxelWorld, node: u64, hanging: Vec<u32>, options: SplitOptions) -> Vec<Share> {
+    let out = l.all_shares()
+    let count = l.lumps.len()
+    l.add_hanging(mut w, node, hanging, out)
+    if l.lumps.len() > count { out = l.all_shares() }
+    l.open(mut w, node, options)
+    out
+}
+
+/// Divides lumps that come loose from a building.
+priv fn Lumps.open(mut l: Lumps, mut w: VoxelWorld, node: u64, options: SplitOptions) {
+    let classes = w.bond_classes()
+    let least = std.num.max(options.min_voxels, 2)
+    let out = Lumps {}
+    let changed = false
+    let shares: Vec<Share> = []
+    let of: Vec<u64> = []
+    let kinds: Vec<(u64, [u64; 8])> = []
+    for o in l.lumps {
+        shares.clear()
+        of.clear()
+        let opens = false
+        if o.voxels >= 2 * least {
+            let place = std.u64.MAX
+            for k in o.from..o.to {
+                let share = l.shares[k]
+                let brick = w.brick_of_key(node, share.key)
+                w.store.by_class(brick, share.mask, classes, mut kinds)
+                for (class, mask) in kinds {
+                    shares.push(Share { key: share.key, mask })
+                    of.push(class)
+                    opens = opens || class != of[0]
+                }
+                if share.key >> 6 != place {
+                    place = share.key >> 6
+                    let chunk = w.store.chunk_at(node, place)
+                    opens = opens || (w.store.has_wear(chunk) && has_worn(w.store.wear_of(chunk)))
+                }
+            }
+        }
+        if opens {
+            changed = true
+            out.add_connected(w, node, shares, of, NEARLY_THROUGH)
+        } else {
+            let moved = o
+            moved.from = out.shares.len()
+            for k in o.from..o.to { out.shares.push(l.shares[k]) }
+            moved.to = out.shares.len()
+            out.lumps.push(moved)
+        }
+    }
+    if changed {
+        largest_first(mut out.lumps)
+        let stays: Vec<bool> = std.Vec.with_capacity(out.lumps.len())
+        let around: Vec<Side> = [.PlusX, .MinusX, .PlusZ, .MinusZ]
+        let above: Vec<Side> = [.Up]
+        let small = std.num.max(options.min_voxels, SMALL)
+        for n in 0u64..out.lumps.len() {
+            let o = out.lumps[n]
+            let is_held = o.voxels < small && w.is_beside(node, out.shares, o, around)
+            if o.voxels < options.min_voxels {
+                stays.push(is_held || !w.is_beside(node, out.shares, o, above))
+            } else {
+                stays.push(is_held || n >= options.max_pieces)
+            }
+        }
+        out.join_others(w, node, stays)
+        l = out
+    }
+}
+
+/// Joins the marked lumps to the largest others that they touch. Those that touch only marked ones go along
+/// with them. Where all lumps of a part are marked, the part stays whole.
+priv fn Lumps.join_others(mut l: Lumps, w: VoxelWorld, node: u64, marked: Vec<bool>) {
+    let count = l.lumps.len()
+    let left = l.join_marked(w, node, marked)
+    if left.lumps.len() > 0 {
+        let begin = l.lumps.len()
+        let joined = begin + left.lumps.len() < count
+        let from = left.all_shares()
+        let groups = Lumps {}
+        groups.add_connected(w, node, from, std.Vec.filled(from.len(), 0u64), CRACKED)
+        l.add_parts(w, node, groups, 0)
+        if joined {
+            let again: Vec<bool> = []
+            for n in 0u64..l.lumps.len() { again.push(n >= begin) }
+            let alone = l.join_marked(w, node, again)
+            l.add_parts(w, node, alone, 0)
+        }
+    }
+    let long = false
+    for o in l.lumps { long = long || !o.fits() }
+    if long {
+        let all = std.mem.replace(mut l, Lumps {})
+        l.add_parts(w, node, all, 0)
+    }
+}
+
+/// Does something else touch a lump on one of these sides?
+priv fn VoxelWorld.is_beside(w: VoxelWorld, node: u64, shares: Vec<Share>, o: Outline, sides: Vec<Side>) -> bool {
+    for k in o.from..o.to {
+        let key = shares[k].key
+        let solid = w.store.solid_of(w.brick_of_key(node, key))
+        for side in sides {
+            let (inside, beyond) = moved_mask(shares[k].mask, side)
+            for z in 0u64..8 {
+                if inside[z] & solid[z] & ~shares[k].mask[z] != 0 {
+                    return true
+                }
+            }
+            if !has_any(beyond) {
+                continue
+            }
+            if w.store.volumes[node].key_beside(key, side) is .Some(next) {
+                let worn = match side {
+                    .PlusX | .Up | .PlusZ => w.wear_after(node, key, side)
+                    _ => w.wear_after(node, next, side.opposite())
+                }
+                if worn == CRACKED {
+                    continue
+                }
+                let others = w.store.solid_of(w.brick_of_key(node, next))
+                if find_share(shares, o.from, o.to, next) is .Some(own) {
+                    for z in 0u64..8 { others[z] = others[z] & ~shares[own].mask[z] }
+                }
+                if meets(beyond, others) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Joins lumps that would only become fragments to the largest one that they touch.
+fn Lumps.join_small(mut l: Lumps, w: VoxelWorld, node: u64, options: SplitOptions) {
+    largest_first(mut l.lumps)
+    let small: Vec<bool> = std.Vec.with_capacity(l.lumps.len())
+    for n in 0u64..l.lumps.len() {
+        small.push(n >= options.max_pieces || l.lumps[n].voxels < options.min_voxels)
+    }
+    l.join_others(w, node, small)
+}
+
+// What only hangs
+
+priv struct Hanging {
+    /// The search that came to a part first, by the part's first voxel.
+    seen: std.Map<u64, u32> = std.Map.new()
+    search: u32 = 0
+    stack: Vec<Share> = []
+    lump: Vec<Share> = []
+    own: Vec<(u64, [u64; 8])> = []
+    next: Vec<(u64, [u64; 8])> = []
+}
+
+/// Names a connected part of a brick.
+@inline
+priv fn name_of(key: u64, mask: [u64; 8]) -> u64 {
+    let z: u64 = 0
+    while z < 7 && mask[z] == 0 { z += 1 }
+    key * 512 + z * 64 + mask[z].trailing_zeros()
+}
+
+@inline
+priv fn meets(a: [u64; 8], b: [u64; 8]) -> bool {
+    let any: u64 = 0
+    for z in 0u64..8 { any = any | (a[z] & b[z]) }
+    any != 0
+}
+
+@inline
+priv fn has_any(a: [u64; 8]) -> bool {
+    let any: u64 = 0
+    for z in 0u64..8 { any = any | a[z] }
+    any != 0
+}
+
+/// Adds what only hangs from another material in these chunks and those above them. `loose` is what comes out
+/// anyway, by rising keys.
+priv fn Lumps.add_hanging(mut l: Lumps, mut w: VoxelWorld, node: u64, chunks: Vec<u32>, loose: Vec<Share>) {
+    let classes = w.bond_classes()
+    let spec = w.store.volumes[node].spec
+    let row = spec.chunks_x.to_u64()
+    let high = spec.chunks_y.to_u64()
+    let places: Vec<u32> = std.Vec.with_capacity(chunks.len() * 2)
+    for place in chunks {
+        places.push(place)
+        if (place.to_u64() / row) % high + 1 < high { places.push(place + spec.chunks_x) }
+    }
+    places.sort_unstable()
+    places.dedup()
+    let h = Hanging {}
+    let kinds: Vec<(u64, [u64; 8])> = []
+    for place in places {
+        let chunk = w.store.chunk_at(node, place.to_u64())
+        if chunk == 0 {
+            continue
+        }
+        for i in 0u64..64 {
+            let brick = w.store.brick_of(chunk, i)
+            if brick == 0 {
+                continue
+            }
+            let key = place.to_u64() * 64 + i
+            let above: u32 = 0
+            if w.store.volumes[node].key_beside(key, .Up) is .Some(up) {
+                if !w.is_crack_after(node, key, .Up) { above = w.brick_of_key(node, up) }
+            }
+            let plain = w.store.plain_material(brick)
+            if plain < 256 {
+                if above == 0 {
+                    continue
+                }
+                let plain_above = w.store.plain_material(above)
+                if plain_above < 256 && classes[plain_above] == classes[plain] {
+                    continue
+                }
+            }
+            w.store.by_class(brick, w.store.solid_of(brick), classes, mut kinds)
+            for (class, mask) in kinds {
+                // Most don't touch another class above themselves, whichever part of them.
+                if !w.hangs_at(brick, above, class, mask, mask, classes, mut h) {
+                    continue
+                }
+                for part in split_brick(mask) {
+                    if w.hangs_at(brick, above, class, mask, part, classes, mut h) && h.search_from(mut w, node, key, part, class, classes) {
+                        l.add_hung(w, node, h.lump, loose)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Does a part of a brick touch another class above itself?
+priv fn VoxelWorld.hangs_at(mut w: VoxelWorld, brick: u32, above: u32, class: u64, own: [u64; 8], part: [u64; 8], classes: [u64; 256], mut h: Hanging) -> bool {
+    let (inside, beyond) = moved_mask(part, .Up)
+    let solid = w.store.solid_of(brick)
+    for z in 0u64..8 {
+        if inside[z] & solid[z] & ~own[z] != 0 {
+            return true
+        }
+    }
+    if above == 0 || !meets(beyond, w.store.solid_of(above)) {
+        return false
+    }
+    w.store.by_class(above, w.store.solid_of(above), classes, mut h.next)
+    for (other, mask) in h.next {
+        if other != class && meets(beyond, mask) {
+            return true
+        }
+    }
+    false
+}
+
+/// Looks at everything of one class that hangs together from a part on. True if nothing holds it from below or
+/// from the side. `lump` is what it is then. False as well if an earlier search has come by.
+priv fn Hanging.search_from(mut h: Hanging, mut w: VoxelWorld, node: u64, key: u64, part: [u64; 8], class: u64, classes: [u64; 256]) -> bool {
+    if h.seen.contains(name_of(key, part)) {
+        return false
+    }
+    h.search += 1
+    h.seen.insert(name_of(key, part), h.search)
+    h.stack.clear()
+    h.lump.clear()
+    h.stack.push(Share { key, mask: part })
+    let grounded = w.store.volumes[node].spec.grounded
+    // What is looked at last comes off the stack first: whatever stands is found out fastest downwards.
+    let sides: [Side; 6] = [.Up, .PlusX, .MinusX, .PlusZ, .MinusZ, .Down]
+    while h.stack.try_pop() is .Some(at) {
+        h.lump.push(at)
+        let brick = w.brick_of_key(node, at.key)
+        if h.lump.len() > MOST_HANGING || w.store.has_fixed(brick, at.mask) {
+            return false
+        }
+        let solid = w.store.solid_of(brick)
+        w.store.by_class(brick, solid, classes, mut h.own)
+        let same: [u64; 8] = [0u64; 8]
+        for (other, mask) in h.own {
+            if other == class { same = mask }
+        }
+        for side in sides {
+            let (inside, beyond) = moved_mask(at.mask, side)
+            if side != .Up {
+                for z in 0u64..8 {
+                    if inside[z] & solid[z] & ~same[z] != 0 {
+                        return false
+                    }
+                }
+            }
+            if !has_any(beyond) {
+                continue
+            }
+            if w.store.volumes[node].key_beside(at.key, side) is .Some(next) {
+                let cracked = match side {
+                    .PlusX | .Up | .PlusZ => w.is_crack_after(node, at.key, side)
+                    _ => w.is_crack_after(node, next, side.opposite())
+                }
+                let brick_beside = w.brick_of_key(node, next)
+                if cracked || brick_beside == 0 {
+                    continue
+                }
+                w.store.by_class(brick_beside, w.store.solid_of(brick_beside), classes, mut h.next)
+                for (other, mask) in h.next {
+                    if !meets(beyond, mask) {
+                        continue
+                    }
+                    if other != class {
+                        if side != .Up { return false }
+                        continue
+                    }
+                    for piece in split_brick(mask) {
+                        if !meets(beyond, piece) {
+                            continue
+                        }
+                        let name = name_of(next, piece)
+                        if h.seen.lookup(name) is .Some(search) {
+                            // Whatever an earlier search has left unfinished is held.
+                            if search != h.search { return false }
+                        } else {
+                            h.seen.insert(name, h.search)
+                            h.stack.push(Share { key: next, mask: piece })
+                        }
+                    }
+                }
+            } else if side == .Down && grounded {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Adds what hangs as a lump, unless it is loose anyway.
+priv fn Lumps.add_hung(mut l: Lumps, w: VoxelWorld, node: u64, lump: Vec<Share>, loose: Vec<Share>) {
+    if find_share(loose, 0, loose.len(), lump[0].key) is .Some(k) {
+        if meets(loose[k].mask, lump[0].mask) {
+            return
+        }
+    }
+    let o = Outline { from: l.shares.len(), to: 0 }
+    l.shares.append_copy(lump)
+    merge_shares(mut l.shares, o.from)
+    o.to = l.shares.len()
+    for k in o.from..o.to {
+        o.add_mask(l.shares[k].mask, w.store.volumes[node].corner_of(l.shares[k].key))
+    }
+    l.lumps.push(o)
+}

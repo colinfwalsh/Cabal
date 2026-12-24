@@ -18,7 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose pieces become entities; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them | collision, bodies for fragments and pieces, a drawing on the GPU |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns become entities; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them. In `cabal_physics` their pieces fall, land on each other and come to rest | that physics in the engine, pieces that break when they land, which `cabal_voxel` can do (`strike`) but nothing calls yet, fragments that fly, a drawing on the GPU |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -27,7 +27,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 905 unit and property tests | every package |
+| 946 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 374 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -46,6 +46,8 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | `sim.step` of one tick, 5,000 entities without physics | 0.5 ms |
 | `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | 1.5 ms |
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
+| Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
+| Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.0 ms at worst |
 | Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 10 ms |
 | Picture 1280 × 720, same scene | 90 ms |
 | Calls over HTTP, 8 agents | about 13,000 per second |
@@ -54,17 +56,19 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loose parts after a cut through a whole storey, 750,000 voxels come off | 1.3 ms * |
 | Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms * |
 | Explosion of 3 to 4 m radius in a voxel mill, with lumps, loose parts and up to 64 new volumes | 0.4 to 0.8 ms * |
-| Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.2 to 0.3 ms while it collapses, 0.8 ms at worst, 2 ms in the first call after it was built * |
-| The mill collapsing in the running engine, per tick, one and ten at once | 0.2 and 0.4 ms, 1.0 and 1.8 ms at worst; it takes 18 and 89 s of play until the last joint holds * |
+| Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.2 to 0.3 ms while it collapses, 1.2 ms at worst, 2 ms in the first call after it was built * |
+| 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.8 ms, nothing below 1 m/s * |
+| The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.8 ms at worst * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 0.3 and 0.6 ms, 1.3 and 2.7 ms at worst; it takes 5 and 25 s of play until the last joint holds * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 1.0 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | 0.3 ms, 1.1 ms at worst ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | 0.3 ms, 1.7 ms at worst ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
-\* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine` and the one above them `cabal_voxel_bench falling`, best and median of 5 runs, on a machine busy with other work.
+\* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine`, the one above them `falling`, and the two above that `blows` and `fall`, best and median of 5 runs, on a machine busy with other work.
 
 \*\* `cabal_voxel_bench game examples/mill/mill.game.json west`, without states stored for a rewind, on the same busy machine.
 
@@ -72,12 +76,13 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a thir
 
 ## Physics in detail
 
-Measured in December 2026 with the scenes of [the solver's plan](research/physics.md). Two commands print the tables, a third the effect of a late input; `--json` prints JSON.
+Measured in December 2026 with the scenes of [the solver's plan](research/physics.md). Three commands print the tables, `rewind` the effect of a late input; `--json` prints JSON.
 
 ```sh
 blood run --release cabal_bench.main -- speed     # about 10 seconds; --only P for the heap of 2,000 boxes
 blood run --release cabal_bench.main -- checks    # about 15 seconds
 blood run --release cabal_bench.main -- rewind    # about 5 seconds
+blood run --release cabal_bench.main -- voxels    # about 20 seconds; bodies made of voxels
 ```
 
 ### Time per tick
@@ -139,6 +144,24 @@ What the limits don't show:
 **Equal results:** in three large scenes, a second run, another order of insertion, a copy and a restored JSON state all gave the same hash.
 
 `blood test pkg/cabal_physics` checks smaller versions of what passes.
+
+### Bodies made of voxels
+
+One thread, 5 runs, the average of the fastest and of the middle one, with a load of 12 before and 20 after, for the two rows of the mill 13 and 12. Without the edits and the calculation of the loads. The limits are those of [the plan](research/voxels-and-destruction.md).
+
+| Scene | Fastest | Middle | Worst tick | Limit |
+| --- | --- | --- | --- | --- |
+| 1,000 boxes land on a floor that is one box | 0.49 ms | 0.51 ms | 0.7 ms | |
+| The same on a floor of voxels | 0.56 ms | 0.57 ms | 1.2 ms | 1.5 times the row above |
+| The mill comes down in 87 pieces, 306 ticks | 0.32 ms | 0.32 ms | 1.7 ms | average 4 ms, worst 8 ms |
+| The mill under 20 explosions, 256 of 1,461 pieces as bodies, 632 ticks | 1.2 ms | 1.2 ms | 4.0 ms | average 4 ms, worst 8 ms |
+| 64 pieces out of a wall: making the bodies and the first tick | 1.1 ms | 1.2 ms | | 2 ms |
+| A small edit far away from 2,500 boxes asleep on the same floor | 0.45 ms | 0.50 ms | | 2 ms |
+
+- **A box of voxels behaves like a `Box`:** it rests, slides, topples and stacks within 3 mm of one.
+- **Nothing catches on inner edges.** Balls, boxes and capsules slide 10 m over voxels, along the grid and turned by 30° to it, and leave their line by less than 1 mm.
+- **Nothing goes through** a wall of voxels 10 cm thick, at 100 m/s without `ccd` or at 400 m/s with it.
+- **Heavy pieces sink into light rubble.** See the mass ratios under [known limits](#known-limits). In the mill under fire, a block of 62 t stands 7 to 26 cm deep in pieces of 50 to 60 kg.
 
 ### What a late input changes
 
@@ -205,6 +228,8 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A loaded game is deterministic, but not a bit-exact continuation of the session that saved it: solver caches aren't saved.
 - A fast body can pass through another moving body unless it has `ccd`.
 - Long chains stretch when they swing or carry a weight, a ball with restitution 1 loses height, and a rare collision adds a little energy: see [the numbers](#correctness).
+- A body can't rest on others that are far lighter. A plate on four boxes holds with 100 times their mass; with 1,000 times it sinks in by 2 cm, or 12 cm after a fall of 4 m, and with 8,000 times it goes through them to the ground.
+- A very large slab of voxels is slow while it lands. A test in which one of 38 x 38 m hits the ground at an angle at 30 m/s takes 1.3 s for four ticks, with setting it up.
 - Agent names are taken on trust. Everyone with the token has all rights.
 - Two agents that save the same file overwrite each other.
 - `vfx` emitters can't be removed one by one.
