@@ -27,7 +27,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1099 unit and property tests | every package |
+| 1116 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 395 answers of one session, compared to the last bit in CI on macOS arm64, Linux arm64 and Linux x86-64. The 22 about sound have only run on macOS arm64 so far |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -52,7 +52,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
 | Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
 | Sound, 1,024 sources, 256 hits, 32 breaks and 32 sliding bodies in every tick | 1.3 ms, also at worst *** |
-| `audio.listen` instead of `sim.step`, 1,000 boxes landing, and the mill example collapsing | 0.03 to 0.05 and 0.1 to 0.2 ms more per tick, and 4 ms once per call *** |
+| `audio.listen` instead of `sim.step`, 1,000 boxes landing, and the mill example collapsing | 0.03 to 0.05 and 0.2 to 0.3 ms more per tick, and 4 ms once per call *** |
 | Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 13 ms, 4 ms with 8 threads |
 | Picture 1280 × 720, same scene | 70 ms, 11 ms with 8 threads |
 | Calls over HTTP, 8 agents | about 13,000 per second |
@@ -64,13 +64,13 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.2 to 0.3 ms while it collapses, 1.2 ms at worst, 2 ms in the first call after it was built * |
 | 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.8 ms, nothing below 1 m/s * |
 | The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.8 ms at worst * |
-| The mill collapsing in the running engine, per tick, one and ten at once | 1.3 and 1.8 ms, 2.6 and 15 ms at worst; it takes 13 and 105 s of play until the last joint holds * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 3.1 and 4.0 ms, 11 and 15 ms at worst; it takes 20 and 88 s of play until the last joint holds * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
-| `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 1.0 ms * |
+| `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 0.8 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | in the west 2.4 ms, 14 ms at worst, for 15.5 s; in the east 2.0 ms, 5.7 ms at worst, for 19.3 s ** |
-| The same with a state stored for `sim.rewind` at every tick | 0.1 to 0.2 ms more, and 1.7 MB each ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | in the west 2.4 ms, 13 ms at worst, for 32 s; in the east 4.0 ms, 14 ms at worst, for 20 s ** |
+| The same with a state stored for `sim.rewind` at every tick | 0.1 to 0.3 ms more, and 1.3 to 1.4 MB each ** |
 | `sim.rewind` into the middle of it | 0.4 ms ** |
 | The mill standing, per tick | 0.02 ms, 3.8 ms once, when its loads are calculated for the first time ** |
 
@@ -255,6 +255,8 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
+- Rubble can take long to come to rest. A wall that rocks on a narrow foot gains a little energy with each swing, and a jammed heap can tremble for more than a minute. When a collapse rests depends on the tick in which it began: 14 to 33 s in 35 of 36 runs of [the mill](../examples/mill/README.md).
+- What a loose piece carries never breaks it, however long it sticks out. Only blows do.
 - An explosion has no bang of its own. What it breaks is heard, and a rule adds the bang with `play_sound`, as in [the powder house](../examples/powder_house/README.md).
 - `audio.listen` doesn't hear a `voxel.explode` that a call makes between two ticks. One that a rule makes is heard.
 - A recording that is replaced while `cabal play` runs is heard after a restart.
