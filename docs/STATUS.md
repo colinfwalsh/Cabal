@@ -94,7 +94,7 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a 
 | Goal | Result |
 | --- | --- |
 | The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | not measured |
-| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The simulation alone takes 2.5 ms, and 6.8 ms and more in the slowest 1% of the ticks |
+| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The simulation alone takes 3.6 ms in the median tick with one thread and 2.2 ms with 8, and in the slowest 1% of the ticks 10.3 and 4.1 ms or more |
 | From a key to the picture in at most 3 pictures | not measured |
 | First picture of the mill in under 1 s | not measured. Loading and the processor's part take 64 to 150 ms, without the GPU's pipelines |
 | Memory doesn't grow in 60 minutes of play | holds without drawing: the mill 67 to 72 MB, `orb_run` 59 to 61 MB. With drawing not measured |
