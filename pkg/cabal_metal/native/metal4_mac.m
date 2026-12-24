@@ -158,6 +158,12 @@ static uint64_t failWith(NSString *text) {
     return 1;
 }
 
+// This computer never can: 2 instead of 1, so that a program may go on without pictures.
+static uint64_t cannotHere(NSString *text) {
+    lastError = text;
+    return 2;
+}
+
 static NSString *orUnknown(NSError *e) {
     return e.localizedDescription ?: @"no reason given";
 }
@@ -178,6 +184,7 @@ void cabal_metal_use_layer(CAMetalLayer *layer, BOOL use) {
 }
 
 uint64_t cabal_metal_failed(NSString *why) { return failWith(why); }
+uint64_t cabal_metal_cannot(NSString *why) { return cannotHere(why); }
 
 uint64_t cabal_metal_gpu_error(uint8_t *out, size_t out_len) {
     return putText(lastError, out, out_len);
@@ -222,9 +229,9 @@ static uint64_t openGpu(const uint8_t *source, size_t source_len) {
     @autoreleasepool {
         CabalGpu *g = [CabalGpu new];
         g->device = MTLCreateSystemDefaultDevice();
-        if (!g->device) return failWith(@"this Mac has no GPU that Metal can use; use the software renderer");
+        if (!g->device) return cannotHere(@"this Mac has no GPU that Metal can use; use the software renderer");
         if (![g->device supportsFamily:MTLGPUFamilyMetal4]) {
-            return failWith([NSString stringWithFormat:@"%@ doesn't support Metal 4; GPU pictures need a Mac with an M1 chip or newer. Use the software renderer", g->device.name]);
+            return cannotHere([NSString stringWithFormat:@"%@ doesn't support Metal 4; GPU pictures need a Mac with an M1 chip or newer. Use the software renderer", g->device.name]);
         }
         NSError *error = nil;
         MTL4CommandQueueDescriptor *q = [MTL4CommandQueueDescriptor new];
@@ -294,7 +301,7 @@ uint64_t cabal_metal_gpu_open(const uint8_t *source, size_t source_len) {
     if (gpu) return failWith(@"the GPU is already open in this program; close it first");
     if (@available(macOS 26.0, *)) {
     } else {
-        return failWith(@"GPU pictures need macOS 26 or newer; update the system or use the software renderer");
+        return cannotHere(@"GPU pictures need macOS 26 or newer; update the system or use the software renderer");
     }
     if (takeTurn()) return 1;
     uint64_t failed = openGpu(source, source_len);

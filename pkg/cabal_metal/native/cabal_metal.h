@@ -1,6 +1,7 @@
 // The calls between `cabal_metal` and the system's GPU. `src/cabal_metal.blood` declares the same list.
 // One GPU, one window, one thread: the program's first one. A call that can fail returns 0 when it
-// worked; otherwise `cabal_metal_gpu_error` has the reason.
+// worked; otherwise `cabal_metal_gpu_error` has the reason. `gpu_open` and `window_open` return 2 when this
+// computer has nothing to draw with, so that trying again is no use.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

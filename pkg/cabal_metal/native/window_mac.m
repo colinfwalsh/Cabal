@@ -127,7 +127,7 @@ uint64_t cabal_metal_window_open(uint32_t width, uint32_t height, const uint8_t 
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:inBackground ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         NSScreen *screen = [NSScreen mainScreen];
-        if (!screen) return cabal_metal_failed(@"this Mac has no display that a window could open on; log in at the display, or use `--bench` without a window");
+        if (!screen) return cabal_metal_cannot(@"this Mac has no display that a window could open on; log in at the display");
         if (makeLayer(flags)) return 1;
         windowDelegate = [CabalWindowDelegate new];
         makeMenu(app);

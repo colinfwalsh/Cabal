@@ -16,7 +16,7 @@ static uint64_t put(uint8_t *out, size_t out_len) {
     return n;
 }
 
-uint64_t cabal_metal_gpu_open(const uint8_t *s, size_t n) { (void)s; (void)n; return 1; }
+uint64_t cabal_metal_gpu_open(const uint8_t *s, size_t n) { (void)s; (void)n; return 2; }
 void cabal_metal_gpu_close(void) {}
 uint64_t cabal_metal_gpu_error(uint8_t *out, size_t out_len) { return put(out, out_len); }
 uint64_t cabal_metal_gpu_name(uint8_t *out, size_t out_len) { (void)out; (void)out_len; return 0; }
