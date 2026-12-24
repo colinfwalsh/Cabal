@@ -17,7 +17,7 @@ An item is done when its checks pass in CI, its methods are described in `engine
 | --- | --- | --- |
 | 1.1 | **Done: physics benchmarks and tests** in the repository, so that every later step has numbers to beat | [physics](research/physics.md), step 0 |
 | 1.2 | **A voxel world as data.** An agent describes a building, edits it, undoes it and saves it. The library is done; its methods, saving and undo in the engine are next | [voxels](research/voxels-and-destruction.md), steps 1 and 2 |
-| 1.3 | **New collision and solver.** 1,000 awake boxes in 0.7 ms on one thread | [physics](research/physics.md), steps 1 to 3 |
+| 1.3 | **Done: new collision and solver.** 1,000 awake boxes take 0.5 ms on one thread, and three platforms agree on every bit. Still to come: threads, joints solved four at a time, and thousands of new bodies in one tick (5,000 take 71 ms) | [physics](research/physics.md), steps 1 to 3, 5 and 6 |
 | 1.4 | **Voxels in the picture,** in both renderers | [voxels](research/voxels-and-destruction.md), step 3 |
 | 1.5 | **Destruction.** Bodies touch voxels, loose parts fall, explosions break walls, buildings give way under their own weight | [voxels](research/voxels-and-destruction.md), steps 4 to 7 |
 | 1.6 | **A fast state hash** (done) and physics memory that is reused | [core](research/core-performance.md), steps 1 and 2 |
