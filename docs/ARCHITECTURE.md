@@ -151,7 +151,7 @@ Walls hold back the light of the sky, and surfaces light each other. Everything 
 
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
-A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. Only `cabal screenshot --gpu-experimental` uses it so far; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
+A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. Only `cabal screenshot --gpu-experimental` uses it so far; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
 
 ## Voxels
 
