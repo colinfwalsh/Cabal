@@ -11,7 +11,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, bloom | a usable GPU renderer (the one for Macs is [unfinished and unsafe](specs/gpu-renderer.md#lockups)), textures, transparency, anti-aliasing, global illumination |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, bloom | drawing games in a window with the GPU (there is an [experimental GPU renderer](specs/gpu-renderer.md) for screenshots on Macs), textures, transparency, anti-aliasing, global illumination |
 | Models | `.glb` geometry and material factors | skins, animation, textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics | skeletons, blending, state machines |
 | Sound | analysis and synthesis of files | playing anything |
@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | --- | --- |
 | 509 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 (the last one emulated so far) |
+| `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving and replay restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.

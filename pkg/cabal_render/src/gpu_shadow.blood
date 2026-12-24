@@ -1,0 +1,110 @@
+namespace cabal_render
+
+// Views of the scene from its lights. A GPU driver draws the depth of the nearest surface in each view,
+// a shadow map, and a pixel is in shadow when something is nearer to the light than the pixel is.
+//
+// Every view is one matrix, so the driver treats all lights alike: a directional light has three views,
+// each covering more of the distance than the one before, a spot light has one, and a point light six,
+// the sides of a cube.
+
+/// Most shadow maps in one GPU picture.
+pub const MAX_GPU_SHADOW_MAPS: u64 = 12
+/// Texels along one side of a shadow map.
+pub const GPU_SHADOW_SIDE: u64 = 2048
+/// Four rows of four: across, up, depth, and what the other three are divided by. A point relative to
+/// the camera lands from -1 to 1 across and up; its depth is 1 near the light and 0 at the far end.
+pub const GPU_SHADOW_FLOATS: u64 = 16
+
+priv const SUN_MAPS: u64 = 3
+/// Directional shadows reach at least this many metres, if there is anything to see that far away.
+priv const SUN_REACH: f64 = 256.0
+/// Distance from a lamp, in metres, at which its maps begin.
+priv const LAMP_NEAR: f64 = 0.05
+/// Spot lights with a wider beam than this cosine get the six maps of a point light.
+priv const WIDE_BEAM: f64 = 0.2
+
+/// Two directions at right angles to `axis` and to each other.
+priv fn directions_across(axis: Vec3r) -> (Vec3r, Vec3r) {
+    let helper = if axis.y.abs() < 0.99 { Vec3r.new(0.0, 1.0, 0.0) } else { Vec3r.new(1.0, 0.0, 0.0) }
+    let side = helper.cross(axis).normalize()
+    (side, axis.cross(side))
+}
+
+/// The largest power of two that is not above `x`, for `x` in the range of a usable camera.
+priv fn power_of_two_below(x: f64) -> f64 {
+    let p = 1.0
+    while p > x && p > 1.0e-9 { p *= 0.5 }
+    while p * 2.0 <= x && p < 1.0e15 { p *= 2.0 }
+    p
+}
+
+/// Maps for a light from the direction `to_light`, for what is between `nearest` and `farthest` metres in
+/// front of the camera.
+priv fn push_sun_maps(mut out: Vec<f32>, camera: CameraFrame, p: Projection, to_light: Vec3r, nearest: f64, farthest: f64) {
+    let (side, up) = directions_across(to_light)
+    // Powers of two, so that the maps don't change their size with every step that something moves.
+    let first = power_of_two_below(std.f64.max(nearest, p.near))
+    let end = std.f64.min(std.f64.min(farthest, p.far), std.f64.max(first * 64.0, SUN_REACH * 0.5))
+    let last = std.f64.max(power_of_two_below(end) * 2.0, first * 2.0)
+    let step = std.f64.max(first, last / 64.0)
+    let spread = p.tan_x * p.tan_x + p.tan_y * p.tan_y
+    let from = first
+    for k in 0..SUN_MAPS {
+        let to = step * std.f64.pow(last / step, (k + 1u64).to_f64() / SUN_MAPS.to_f64())
+        // The smallest sphere around this part of the view. A sphere keeps its size when the camera turns.
+        let middle = std.f64.min(to, (from + to) * 0.5 * (1.0 + spread))
+        let at_end = (to - middle) * (to - middle) + to * to * spread
+        let at_start = (middle - from) * (middle - from) + from * from * spread
+        let radius = std.f64.sqrt(std.f64.max(at_end, at_start))
+        let center = camera.forward.scale(middle)
+        // The map moves in whole texels, or the edges of shadows would flicker behind a moving camera.
+        let texel = 2.0 * radius / GPU_SHADOW_SIDE.to_f64()
+        let world = center.add(camera.origin)
+        let x = std.f64.floor(world.dot(side) / texel) * texel - camera.origin.dot(side)
+        let y = std.f64.floor(world.dot(up) / texel) * texel - camera.origin.dot(up)
+        push_xyz(mut out, side.scale(1.0 / radius), -x / radius)
+        push_xyz(mut out, up.scale(1.0 / radius), -y / radius)
+        push_xyz(mut out, to_light.scale(0.5 / radius), 0.5 - 0.5 * center.dot(to_light) / radius)
+        push_vec4(mut out, 0.0, 0.0, 0.0, 1.0)
+        from = to
+    }
+}
+
+/// The view from a lamp along `axis`; `tangent` is that of half the angle it covers.
+priv fn push_lamp_map(mut out: Vec<f32>, position: Vec3r, axis: Vec3r, tangent: f64, range: f64) {
+    let (side, up) = directions_across(axis)
+    let far = if std.f64.is_finite(range) { std.f64.max(range * 1.01, LAMP_NEAR * 2.0) } else { 1.0e5 }
+    let k = LAMP_NEAR / (far - LAMP_NEAR)
+    push_xyz(mut out, side.scale(1.0 / tangent), -position.dot(side) / tangent)
+    push_xyz(mut out, up.scale(1.0 / tangent), -position.dot(up) / tangent)
+    push_xyz(mut out, axis.scale(-k), k * (far + position.dot(axis)))
+    push_xyz(mut out, axis, -position.dot(axis))
+}
+
+priv fn has_beam(light: PreparedLight) -> bool {
+    light.kind == SoftLightKind.Spot && light.cos_outer >= WIDE_BEAM
+}
+
+/// How many maps `push_shadow_maps` adds for `light`.
+priv fn shadow_map_count(light: PreparedLight) -> u64 {
+    if light.kind == SoftLightKind.Directional { return SUN_MAPS }
+    if has_beam(light) { 1 } else { 6 }
+}
+
+/// Adds the views that `light` needs. The slightly wider angles leave room to soften the edges.
+priv fn push_shadow_maps(mut out: Vec<f32>, light: PreparedLight, camera: CameraFrame, p: Projection, nearest: f64, farthest: f64) {
+    if light.kind == SoftLightKind.Directional {
+        push_sun_maps(mut out, camera, p, light.axis, nearest, farthest)
+        return
+    }
+    if has_beam(light) {
+        let c = light.cos_outer
+        push_lamp_map(mut out, light.position, light.axis, 1.02 * std.f64.sqrt(std.f64.max(1.0 - c * c, 1.0e-6)) / c, light.range)
+        return
+    }
+    for s in [1.0f64, -1.0f64] {
+        push_lamp_map(mut out, light.position, Vec3r.new(s, 0.0, 0.0), 1.02, light.range)
+        push_lamp_map(mut out, light.position, Vec3r.new(0.0, s, 0.0), 1.02, light.range)
+        push_lamp_map(mut out, light.position, Vec3r.new(0.0, 0.0, s), 1.02, light.range)
+    }
+}

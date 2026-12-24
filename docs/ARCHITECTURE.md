@@ -87,7 +87,7 @@ The server listens on the loopback address only and wants a token on every reque
 
 `render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading with light from the sky, shadow maps, directional, point and spot lights, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 11 ms.
 
-The frame graph and the shaders for a GPU renderer exist and are checked against a simulated GPU. `cabal_metal` is an unfinished driver for Macs that only `cabal screenshot --gpu-experimental` uses; it draws no shadows, and [it has locked up a GPU](specs/gpu-renderer.md#lockups). The demo games bring their own drawing.
+The frame graph and the shaders for a GPU renderer exist and are checked against a simulated GPU. `cabal_metal` draws the same scenes with the GPU of a Mac. Only `cabal screenshot --gpu-experimental` uses it so far; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
 
 ## Limits
 

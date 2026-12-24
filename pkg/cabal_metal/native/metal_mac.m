@@ -5,28 +5,15 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include "cabal_metal.h"
 
-enum { SAMPLES = 4, FRAMES = 2, INSTANCE_FLOATS = 48, INSTANCE_INTS = 2, DRAW_INTS = 6, MATERIAL_FLOATS = 8 };
+enum { SAMPLES = 4, FRAMES = 2, INSTANCE_FLOATS = 48, DRAW_INTS = 6, MATERIAL_FLOATS = 8 };
+enum { SHADOW_SIDE = 2048, SHADOW_FLOATS = 16, SHADOW_MAPS = 12, LIGHT_FLOATS = 16 };
 enum { DOUBLE_SIDED = 1, MIRRORED = 2 };
 
 @interface CabalMesh : NSObject
 @property(nonatomic) id<MTLBuffer> vertices;
 @property(nonatomic) id<MTLBuffer> indices;
-@property(nonatomic) id<MTLAccelerationStructure> shape;
-// How to build `shape`; nil once that is done.
-@property(nonatomic) MTLPrimitiveAccelerationStructureDescriptor *plan;
-@property(nonatomic) NSUInteger scratchSize;
 @end
 @implementation CabalMesh
-@end
-
-// One world structure per frame in flight, so that a frame never rebuilds what the GPU still reads.
-@interface CabalWorld : NSObject
-@property(nonatomic) id<MTLAccelerationStructure> shape;
-@property(nonatomic) id<MTLBuffer> scratch;
-@property(nonatomic) id<MTLBuffer> list; // kept until the GPU has read it
-@property(nonatomic) id<MTLCommandBuffer> commands;
-@end
-@implementation CabalWorld
 @end
 
 @interface CabalWindowDelegate : NSObject <NSWindowDelegate>
@@ -35,16 +22,14 @@ enum { DOUBLE_SIDED = 1, MIRRORED = 2 };
 static NSString *lastError = @"";
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
-static id<MTLRenderPipelineState> scenePipe, skyPipe, idPipe, brightPipe, finishPipe, windowPipe;
+static id<MTLRenderPipelineState> shadowPipe, scenePipe, skyPipe, idPipe, brightPipe, finishPipe, windowPipe;
 static id<MTLDepthStencilState> depthTest, depthOff;
 static NSMutableArray<CabalMesh *> *meshes;
-static NSMutableArray *shapes;
-static NSMutableArray<CabalMesh *> *unbuilt;
-static NSMutableArray<CabalWorld *> *worlds;
+static id<MTLCommandBuffer> inFlight[FRAMES];
 static NSUInteger frameNumber;
 static uint64_t gpuNs;
 
-static id<MTLTexture> recipeColor, recipeSurface, noTexture;
+static id<MTLTexture> recipeColor, recipeSurface, noTexture, shadowMaps;
 static id<MTLTexture> msColor, msDepth, hdr, bright, still, stillId, stillDistance, stillDepth;
 static NSUInteger targetWidth, targetHeight;
 static id<MTLBuffer> readColor, readId, readDistance;
@@ -81,9 +66,9 @@ uint64_t cabal_metal_gpu_ns(void) { return gpuNs; }
 
 static id<MTLRenderPipelineState> pipeline(id<MTLLibrary> lib, NSString *vs, NSString *fs, NSArray<NSNumber *> *colors, BOOL depth, NSUInteger samples, NSError **error) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.label = fs;
+    d.label = fs ?: vs;
     d.vertexFunction = [lib newFunctionWithName:vs];
-    d.fragmentFunction = [lib newFunctionWithName:fs];
+    if (fs) d.fragmentFunction = [lib newFunctionWithName:fs];
     for (NSUInteger i = 0; i < colors.count; i++) d.colorAttachments[i].pixelFormat = (MTLPixelFormat)colors[i].unsignedIntegerValue;
     if (depth) d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     d.rasterSampleCount = samples;
@@ -108,13 +93,25 @@ static id<MTLTexture> newLayers(MTLPixelFormat format, NSUInteger side, NSUInteg
     return [device newTextureWithDescriptor:d];
 }
 
+// Room for `count` shadow maps, one layer each.
+static BOOL makeShadowMaps(NSUInteger count) {
+    if (count == 0 || shadowMaps.arrayLength >= count) return YES;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:SHADOW_SIDE height:SHADOW_SIDE mipmapped:NO];
+    d.textureType = MTLTextureType2DArray;
+    d.arrayLength = count;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    shadowMaps = [device newTextureWithDescriptor:d];
+    return shadowMaps != nil;
+}
+
 uint64_t cabal_metal_open(const uint8_t *source, size_t source_len) {
     @autoreleasepool {
         if (device) return 0;
         id<MTLDevice> found = MTLCreateSystemDefaultDevice();
         if (!found) return failWith(@"this Mac offers no Metal GPU to this program");
-        if (!found.supportsRaytracingFromRender || ![found supportsFamily:MTLGPUFamilyApple7]) {
-            return failWith([NSString stringWithFormat:@"%@ can't trace shadow rays; GPU pictures need Apple silicon", found.name]);
+        if (![found supportsFamily:MTLGPUFamilyApple7]) {
+            return failWith([NSString stringWithFormat:@"%@ is not supported; GPU pictures need Apple silicon", found.name]);
         }
         NSString *text = [[NSString alloc] initWithBytes:source length:source_len encoding:NSUTF8StringEncoding];
         MTLCompileOptions *options = [MTLCompileOptions new];
@@ -126,7 +123,8 @@ uint64_t cabal_metal_open(const uint8_t *source, size_t source_len) {
         device = found;
         queue = [device newCommandQueue];
         NSNumber *half = @(MTLPixelFormatRGBA16Float);
-        scenePipe = pipeline(lib, @"scene_vertex", @"scene_fragment", @[ half ], YES, SAMPLES, &error);
+        shadowPipe = pipeline(lib, @"shadow_vertex", nil, @[], YES, 1, &error);
+        if (shadowPipe) scenePipe = pipeline(lib, @"scene_vertex", @"scene_fragment", @[ half ], YES, SAMPLES, &error);
         if (scenePipe) skyPipe = pipeline(lib, @"cover_vertex", @"sky_fragment", @[ half ], YES, SAMPLES, &error);
         if (skyPipe) idPipe = pipeline(lib, @"id_vertex", @"id_fragment", @[ @(MTLPixelFormatR32Uint), @(MTLPixelFormatR32Float) ], YES, 1, &error);
         if (idPipe) brightPipe = pipeline(lib, @"cover_vertex", @"bright_fragment", @[ half ], NO, 1, &error);
@@ -146,11 +144,11 @@ uint64_t cabal_metal_open(const uint8_t *source, size_t source_len) {
         depthOff = [device newDepthStencilStateWithDescriptor:d];
 
         meshes = [NSMutableArray new];
-        shapes = [NSMutableArray new];
-        unbuilt = [NSMutableArray new];
-        worlds = [NSMutableArray new];
-        for (int i = 0; i < FRAMES; i++) [worlds addObject:[CabalWorld new]];
         noTexture = newLayers(MTLPixelFormatRGBA16Unorm, 1, 1, NO);
+        if (!noTexture || !makeShadowMaps(1)) {
+            cabal_metal_close();
+            return failWith(@"not enough GPU memory");
+        }
         return 0;
     }
 }
@@ -170,14 +168,14 @@ static BOOL finish(id<MTLCommandBuffer> commands) {
 void cabal_metal_close(void) {
     @autoreleasepool {
         cabal_metal_window_close();
-        for (CabalWorld *w in worlds) finish(w.commands);
-        scenePipe = skyPipe = idPipe = brightPipe = finishPipe = windowPipe = nil;
+        for (int i = 0; i < FRAMES; i++) {
+            finish(inFlight[i]);
+            inFlight[i] = nil;
+        }
+        shadowPipe = scenePipe = skyPipe = idPipe = brightPipe = finishPipe = windowPipe = nil;
         depthTest = depthOff = nil;
         meshes = nil;
-        shapes = nil;
-        unbuilt = nil;
-        worlds = nil;
-        recipeColor = recipeSurface = noTexture = nil;
+        recipeColor = recipeSurface = noTexture = shadowMaps = nil;
         msColor = msDepth = hdr = bright = still = stillId = stillDistance = stillDepth = nil;
         targetWidth = targetHeight = readWidth = readHeight = 0;
         readColor = readId = readDistance = nil;
@@ -204,33 +202,15 @@ uint64_t cabal_metal_mesh(uint32_t slot, const float *vertices, size_t vertices_
         CabalMesh *m = [CabalMesh new];
         m.vertices = newBuffer(vertices, vertices_len * sizeof(float));
         m.indices = newBuffer(indices, indices_len * sizeof(uint32_t));
-
-        MTLAccelerationStructureTriangleGeometryDescriptor *g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-        g.vertexBuffer = m.vertices;
-        g.vertexStride = 6 * sizeof(float);
-        g.vertexFormat = MTLAttributeFormatFloat3;
-        g.indexBuffer = m.indices;
-        g.indexType = MTLIndexTypeUInt32;
-        g.triangleCount = indices_len / 3;
-        g.opaque = YES;
-        MTLPrimitiveAccelerationStructureDescriptor *d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-        d.geometryDescriptors = @[ g ];
-        MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:d];
-        m.shape = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-        m.plan = d;
-        m.scratchSize = MAX(sizes.buildScratchBufferSize, 16);
-        if (!m.vertices || !m.indices || !m.shape) return failWith(@"not enough GPU memory for a mesh");
-        [unbuilt addObject:m];
+        if (!m.vertices || !m.indices) return failWith(@"not enough GPU memory for a mesh");
         if (slot == meshes.count) {
             [meshes addObject:m];
-            [shapes addObject:m.shape];
         } else {
             // A frame that the GPU still draws may use the mesh that was here.
-            for (CabalWorld *w in worlds) {
-                if (!finish(w.commands)) return 1;
+            for (int i = 0; i < FRAMES; i++) {
+                if (!finish(inFlight[i])) return 1;
             }
             meshes[slot] = m;
-            shapes[slot] = m.shape;
         }
         return 0;
     }
@@ -256,6 +236,7 @@ uint64_t cabal_metal_recipes(uint32_t side, uint32_t layers, const uint16_t *col
         [e generateMipmapsForTexture:b];
         [e endEncoding];
         [commands commit];
+        if (!finish(commands)) return 1;
         recipeColor = a;
         recipeSurface = b;
         return 0;
@@ -294,68 +275,6 @@ static BOOL makeReadTargets(NSUInteger w, NSUInteger h) {
     return still && stillId && stillDistance && stillDepth && readColor && readId && readDistance;
 }
 
-// Builds what rays search in each new mesh, and waits until the GPU has finished. This was tried against
-// the lockups described in docs/specs/gpu-renderer.md and did not end them.
-static BOOL buildMeshes(void) {
-    NSUInteger next = 0;
-    while (next < unbuilt.count) {
-        id<MTLCommandBuffer> commands = [queue commandBuffer];
-        id<MTLAccelerationStructureCommandEncoder> e = [commands accelerationStructureCommandEncoder];
-        NSMutableArray *scratches = [NSMutableArray new];
-        NSUInteger bytes = 0;
-        while (next < unbuilt.count && scratches.count < 256 && bytes < (256u << 20)) {
-            CabalMesh *m = unbuilt[next];
-            id<MTLBuffer> scratch = [device newBufferWithLength:m.scratchSize options:MTLResourceStorageModePrivate];
-            if (!scratch) {
-                [e endEncoding];
-                failWith(@"not enough GPU memory for a mesh");
-                return NO;
-            }
-            [scratches addObject:scratch];
-            bytes += m.scratchSize;
-            [e buildAccelerationStructure:m.shape descriptor:m.plan scratchBuffer:scratch scratchBufferOffset:0];
-            next += 1;
-        }
-        [e endEncoding];
-        [commands commit];
-        if (!finish(commands)) return NO;
-    }
-    for (CabalMesh *m in unbuilt) m.plan = nil;
-    [unbuilt removeAllObjects];
-    return YES;
-}
-
-// The structure that shadow rays search: every instance, in view or not.
-static BOOL buildWorld(CabalWorld *world, id<MTLCommandBuffer> commands, const float *instances, const uint32_t *ints, NSUInteger count) {
-    id<MTLBuffer> list = [device newBufferWithLength:count * sizeof(MTLAccelerationStructureInstanceDescriptor) options:MTLResourceStorageModeShared];
-    if (!list) return NO;
-    MTLAccelerationStructureInstanceDescriptor *out = list.contents;
-    for (NSUInteger i = 0; i < count; i++) {
-        const float *m = instances + i * INSTANCE_FLOATS;
-        for (int c = 0; c < 4; c++) out[i].transformationMatrix.columns[c] = MTLPackedFloat3Make(m[c], m[4 + c], m[8 + c]);
-        out[i].options = MTLAccelerationStructureInstanceOptionOpaque;
-        out[i].mask = ints[i * INSTANCE_INTS + 1] ? 0xFF : 0;
-        out[i].intersectionFunctionTableOffset = 0;
-        out[i].accelerationStructureIndex = ints[i * INSTANCE_INTS];
-    }
-    MTLInstanceAccelerationStructureDescriptor *d = [MTLInstanceAccelerationStructureDescriptor descriptor];
-    d.instancedAccelerationStructures = shapes;
-    d.instanceDescriptorBuffer = list;
-    d.instanceCount = count;
-    MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:d];
-    if (world.shape.size < sizes.accelerationStructureSize) world.shape = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize * 5 / 4];
-    if (world.scratch.length < sizes.buildScratchBufferSize) {
-        world.scratch = [device newBufferWithLength:sizes.buildScratchBufferSize * 5 / 4 options:MTLResourceStorageModePrivate];
-    }
-    world.list = list;
-    if (!world.shape || !world.scratch) return NO;
-    id<MTLAccelerationStructureCommandEncoder> e = [commands accelerationStructureCommandEncoder];
-    for (id<MTLAccelerationStructure> s in shapes) [e useResource:s usage:MTLResourceUsageRead];
-    [e buildAccelerationStructure:world.shape descriptor:d scratchBuffer:world.scratch scratchBufferOffset:0];
-    [e endEncoding];
-    return YES;
-}
-
 static MTLRenderPassDescriptor *passTo(id<MTLTexture> target) {
     MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
     p.colorAttachments[0].texture = target;
@@ -388,13 +307,7 @@ static void encodeDraws(id<MTLRenderCommandEncoder> e, const uint32_t *draws, NS
 }
 
 // Refuses numbers that would make the GPU read outside its buffers.
-static NSString *checkFrame(const uint32_t *ints, size_t instances, const uint32_t *visible, size_t visible_len, const uint32_t *draws, size_t draw_count) {
-    for (size_t i = 0; i < instances; i++) {
-        if (ints[i * INSTANCE_INTS] >= meshes.count) return @"an instance names a mesh that wasn't uploaded";
-    }
-    for (size_t i = 0; i < visible_len; i++) {
-        if (visible[i] >= instances) return @"the list of visible instances names one that doesn't exist";
-    }
+static NSString *checkDraws(const uint32_t *draws, size_t draw_count, size_t visible_len) {
     for (size_t i = 0; i < draw_count; i++) {
         const uint32_t *d = draws + i * DRAW_INTS;
         if (d[0] >= meshes.count) return @"a draw names a mesh that wasn't uploaded";
@@ -404,22 +317,38 @@ static NSString *checkFrame(const uint32_t *ints, size_t instances, const uint32
     return nil;
 }
 
+// Refuses lights whose shadow maps the frame doesn't have.
+static NSString *checkLights(const float *lights, size_t lights_len, size_t map_count) {
+    for (size_t i = 0; i < lights_len; i += LIGHT_FLOATS) {
+        float first = lights[i + 14], count = lights[i + 15];
+        if (!(first >= 0 && count >= 0 && first + count <= (float)map_count)) return @"a light names a shadow map that doesn't exist";
+    }
+    return nil;
+}
+
 uint64_t cabal_metal_draw(uint32_t width, uint32_t height, uint32_t purpose, const float *frame, size_t frame_len, const float *lights,
-                          size_t lights_len, const float *instances, size_t instances_len, const uint32_t *instance_ints, size_t instance_ints_len,
-                          const uint32_t *visible, size_t visible_len, const uint32_t *draws, size_t draws_len, const float *materials,
-                          size_t materials_len, uint32_t texture_side, const uint8_t *textures, size_t textures_len) {
+                          size_t lights_len, const float *instances, size_t instances_len, const uint32_t *visible, size_t visible_len,
+                          const uint32_t *draws, size_t draws_len, const float *materials, size_t materials_len, const uint32_t *shadow_draws,
+                          size_t shadow_draws_len, const float *shadow_maps, size_t shadow_maps_len, uint32_t texture_side, const uint8_t *textures, size_t textures_len) {
     @autoreleasepool {
         if (!device) return failWith(@"no GPU is open");
         size_t count = instances_len / INSTANCE_FLOATS;
         size_t draw_count = draws_len / DRAW_INTS;
+        size_t map_count = shadow_maps_len / SHADOW_FLOATS;
         size_t layer_bytes = (size_t)texture_side * texture_side * 4;
         if (width == 0 || height == 0 || width > 16384 || height > 16384) return failWith(@"the picture must be 1 to 16384 pixels wide and high");
-        if (frame_len != 36 || lights_len % 16 != 0 || lights_len > 32 * 16 || instances_len % INSTANCE_FLOATS != 0 ||
-            instance_ints_len != count * INSTANCE_INTS || draws_len % DRAW_INTS != 0 || materials_len != draw_count * MATERIAL_FLOATS ||
+        if (frame_len != 36 || lights_len % LIGHT_FLOATS != 0 || lights_len > 32 * LIGHT_FLOATS || instances_len % INSTANCE_FLOATS != 0 ||
+            shadow_draws_len % DRAW_INTS != 0 || shadow_maps_len % SHADOW_FLOATS != 0 || map_count > SHADOW_MAPS ||
+            draws_len % DRAW_INTS != 0 || materials_len != draw_count * MATERIAL_FLOATS ||
             (textures_len > 0 && (layer_bytes == 0 || textures_len % layer_bytes != 0))) {
             return failWith(@"the frame doesn't have the shape this driver expects");
         }
-        NSString *wrong = checkFrame(instance_ints, count, visible, visible_len, draws, draw_count);
+        for (size_t i = 0; i < visible_len; i++) {
+            if (visible[i] >= count) return failWith(@"the list of visible instances names one that doesn't exist");
+        }
+        NSString *wrong = checkDraws(draws, draw_count, visible_len);
+        if (!wrong) wrong = checkDraws(shadow_draws, shadow_draws_len / DRAW_INTS, visible_len);
+        if (!wrong) wrong = checkLights(lights, lights_len, map_count);
         if (wrong) return failWith(wrong);
         BOOL read = (purpose & CABAL_METAL_READ) != 0;
         id<CAMetalDrawable> drawable = nil;
@@ -430,14 +359,11 @@ uint64_t cabal_metal_draw(uint32_t width, uint32_t height, uint32_t purpose, con
             if (!drawable && !read) return 0; // hidden or busy: skip this frame
         }
 
-        CabalWorld *world = worlds[frameNumber % FRAMES];
-        if (!finish(world.commands)) {
-            world.commands = nil;
-            return 1;
-        }
-        world.commands = nil;
-        if (!buildMeshes()) return 1;
-        if (!makeTargets(width, height) || (read && !makeReadTargets(width, height))) return failWith(@"not enough GPU memory for a picture of this size");
+        NSUInteger turn = frameNumber % FRAMES;
+        BOOL drawn = finish(inFlight[turn]);
+        inFlight[turn] = nil;
+        if (!drawn) return 1;
+        if (!makeShadowMaps(map_count) || !makeTargets(width, height) || (read && !makeReadTargets(width, height))) return failWith(@"not enough GPU memory for a picture of this size");
 
         id<MTLBuffer> instanceBuffer = newBuffer(instances, instances_len * sizeof(float));
         id<MTLBuffer> visibleBuffer = newBuffer(visible, visible_len * sizeof(uint32_t));
@@ -452,17 +378,38 @@ uint64_t cabal_metal_draw(uint32_t width, uint32_t height, uint32_t purpose, con
         if (!instanceBuffer || !visibleBuffer || !textureLayers) return failWith(@"not enough GPU memory for the scene");
 
         id<MTLCommandBuffer> commands = [queue commandBuffer];
-        if (count > 0 && !buildWorld(world, commands, instances, instance_ints, count)) return failWith(@"not enough GPU memory for shadows");
+        id<MTLRenderCommandEncoder> e;
+        MTLRenderPassDescriptor *p;
+
+        // What each light sees.
+        for (NSUInteger i = 0; i < map_count; i++) {
+            p = [MTLRenderPassDescriptor renderPassDescriptor];
+            p.depthAttachment.texture = shadowMaps;
+            p.depthAttachment.slice = i;
+            p.depthAttachment.clearDepth = 0.0;
+            p.depthAttachment.loadAction = MTLLoadActionClear;
+            p.depthAttachment.storeAction = MTLStoreActionStore;
+            e = [commands renderCommandEncoderWithDescriptor:p];
+            [e setRenderPipelineState:shadowPipe];
+            [e setDepthStencilState:depthTest];
+            // What is nearer to the light than the map begins still casts its shadow.
+            [e setDepthClipMode:MTLDepthClipModeClamp];
+            [e setVertexBuffer:instanceBuffer offset:0 atIndex:1];
+            [e setVertexBuffer:visibleBuffer offset:0 atIndex:2];
+            [e setVertexBytes:shadow_maps + i * SHADOW_FLOATS length:SHADOW_FLOATS * sizeof(float) atIndex:3];
+            encodeDraws(e, shadow_draws, shadow_draws_len / DRAW_INTS, NULL);
+            [e endEncoding];
+        }
 
         // The picture, in light.
-        MTLRenderPassDescriptor *p = passTo(msColor);
+        p = passTo(msColor);
         p.colorAttachments[0].resolveTexture = hdr;
         p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
         p.depthAttachment.texture = msDepth;
         p.depthAttachment.clearDepth = 0.0;
         p.depthAttachment.loadAction = MTLLoadActionClear;
         p.depthAttachment.storeAction = MTLStoreActionDontCare;
-        id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:p];
+        e = [commands renderCommandEncoderWithDescriptor:p];
         [e setVertexBytes:frame length:frame_len * sizeof(float) atIndex:3];
         [e setFragmentBytes:frame length:frame_len * sizeof(float) atIndex:3];
         [e setRenderPipelineState:skyPipe];
@@ -474,14 +421,10 @@ uint64_t cabal_metal_draw(uint32_t width, uint32_t height, uint32_t purpose, con
             [e setVertexBuffer:instanceBuffer offset:0 atIndex:1];
             [e setVertexBuffer:visibleBuffer offset:0 atIndex:2];
             [e setFragmentBuffer:instanceBuffer offset:0 atIndex:1];
-            if (lights_len > 0) {
-                [e setFragmentBytes:lights length:lights_len * sizeof(float) atIndex:5];
-            } else {
-                float none[16] = {0};
-                [e setFragmentBytes:none length:sizeof(none) atIndex:5];
-            }
-            [e setFragmentAccelerationStructure:world.shape atBufferIndex:6];
-            for (id<MTLAccelerationStructure> s in shapes) [e useResource:s usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+            float none[16] = {0};
+            [e setFragmentBytes:lights_len > 0 ? lights : none length:MAX(lights_len, 16) * sizeof(float) atIndex:5];
+            [e setFragmentBytes:map_count > 0 ? shadow_maps : none length:MAX(shadow_maps_len, 16) * sizeof(float) atIndex:6];
+            [e setFragmentTexture:shadowMaps atIndex:3];
             [e setFragmentTexture:recipeColor ?: noTexture atIndex:0];
             [e setFragmentTexture:recipeSurface ?: noTexture atIndex:1];
             [e setFragmentTexture:textureLayers atIndex:2];
@@ -541,7 +484,7 @@ uint64_t cabal_metal_draw(uint32_t width, uint32_t height, uint32_t purpose, con
         }
         if (drawable) [commands presentDrawable:drawable];
         [commands commit];
-        world.commands = commands;
+        inFlight[turn] = commands;
         frameNumber += 1;
         if (read) {
             if (!finish(commands)) return 1;

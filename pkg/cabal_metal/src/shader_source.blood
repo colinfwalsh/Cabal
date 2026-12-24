@@ -1,12 +1,11 @@
 namespace cabal_metal
 
 // The Metal shaders. The lighting is that of `pkg/cabal_render/src/soft_surface.blood` and
-// `soft_render.blood`, function by function: change both or neither. Shadows are rays, as there.
+// `soft_render.blood`, function by function: change both or neither. Shadows are not: there they are rays,
+// here they are maps, because tracing rays locked up the GPU (docs/specs/gpu-renderer.md).
 priv const SHADER_SOURCE: str = """
 #include <metal_stdlib>
-#include <metal_raytracing>
 using namespace metal;
-using namespace metal::raytracing;
 
 struct Frame {
     float4 right;    // w: tangent of half the horizontal view angle
@@ -16,15 +15,20 @@ struct Frame {
     float4 back;     // w: 1 for a plain background, 0 for the sky
     float4 size;     // width, height, number of lights, view (0 shaded, 1 unlit, 2 normals)
     float4 fx;       // exposure, bloom threshold, bloom strength, vignette
-    float4 flags;    // ACES, effects on, shadows on, shadow bias
-    float4 extra;    // metres per pixel at distance 1, material tiles per metre, shadow rays
+    float4 flags;    // ACES, effects on, shadow bias
+    float4 extra;    // metres per pixel at distance 1, material tiles per metre
 };
 
 struct Light {
     float4 position; // w: 0 directional, 1 point, 2 spot
     float4 axis;     // w: range, 0 for unlimited
-    float4 color;    // w: 1 when it casts shadows
-    float4 cone;     // cosines of the inner and outer angle
+    float4 color;
+    float4 cone;     // cosines of the inner and outer angle, first shadow map, number of shadow maps
+};
+
+// Rows of a matrix; pkg/cabal_render/src/gpu_shadow.blood explains it.
+struct ShadowMap {
+    float4 x, y, z, w;
 };
 
 struct Instance {
@@ -108,6 +112,16 @@ vertex IdSurface id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     return out;
 }
 
+// What a light sees: only the depth counts.
+vertex float4 shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                            const device Vertex* vertices [[buffer(0)]],
+                            const device Instance* instances [[buffer(1)]],
+                            const device uint* visible [[buffer(2)]],
+                            constant ShadowMap& v [[buffer(3)]]) {
+    float4 p = float4(place(instances[visible[iid]], vertices[vid].position), 1.0);
+    return float4(dot(v.x, p), dot(v.y, p), dot(v.z, p), dot(v.w, p));
+}
+
 struct IdPixel {
     uint id [[color(0)]];
     float depth [[color(1)]];
@@ -156,41 +170,41 @@ static float3 sky_color(float3 dir, float3 ambient) {
     return max(mix(low, high, saturate(0.5 * (dir.y + 1.0))), 0.0);
 }
 
-// True when something stands between `origin` and the light.
-static bool blocked(instance_acceleration_structure world, float3 origin, float3 dir, float dist, uint self, bool skip_self) {
-    ray r(origin, dir, 0.0, dist);
-    if (skip_self) {
-        // Round shapes are made of flat triangles; near the edge of the light these would shade each
-        // other, which the true shape does not.
-        intersection_params params;
-        params.force_opacity(forced_opacity::non_opaque);
-        params.assume_geometry_type(geometry_type::triangle);
-        intersection_query<triangle_data, instancing> q;
-        q.reset(r, world, 0xFF, params);
-        while (q.next()) {
-            if (q.get_candidate_instance_id() != self) { return true; }
+// The share of a light that reaches a point: 1 in the open, 0 in shadow.
+static float reach(depth2d_array<float> maps, constant ShadowMap* views, int first, int count, float3 world, float3 face, float3 dir, float bias) {
+    constexpr sampler nearer(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::greater_equal);
+    float side = float(maps.get_width());
+    float cosine = saturate(dot(face, dir));
+    float slope = sqrt(1.0 - cosine * cosine);
+    for (int k = first; k < first + count; k++) {
+        constant ShadowMap& v = views[k];
+        float w = dot(v.w, float4(world, 1.0));
+        if (!(w > 0.0)) { continue; }
+        // Start off the surface, or its own depth, known only once per texel, would put it in shadow.
+        float texel = 2.0 * w / (length(v.x.xyz) * side);
+        float4 p = float4(world + face * (bias + texel * (0.3 + 2.2 * slope)), 1.0);
+        float3 c = float3(dot(v.x, p), dot(v.y, p), dot(v.z, p)) / dot(v.w, p);
+        if (max(abs(c.x), abs(c.y)) > 1.0 - 4.0 / side || !(c.z > 0.0 && c.z < 1.0)) { continue; }
+        float2 uv = float2(0.5 + 0.5 * c.x, 0.5 - 0.5 * c.y);
+        float open = 0.0;
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) { open += maps.sample_compare(nearer, uv, uint(k), c.z, level(0.0), int2(x, y)); }
         }
-        return false;
+        return open / 9.0;
     }
-    intersector<triangle_data, instancing> any;
-    any.accept_any_intersection(true);
-    any.assume_geometry_type(geometry_type::triangle);
-    any.force_opacity(forced_opacity::opaque);
-    return any.intersect(r, world, 0xFF).type != intersection_type::none;
+    return 1.0;
 }
-
-// Where inside a pixel shadow rays start, so that the edge of a shadow has steps in between.
-constant float2 SHADOW_OFFSETS[4] = { float2(-0.125, -0.375), float2(0.375, -0.125), float2(-0.375, 0.125), float2(0.125, 0.375) };
 
 fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facing]],
                                const device Instance* instances [[buffer(1)]],
                                constant Frame& f [[buffer(3)]],
                                constant Material& m [[buffer(4)]],
                                constant Light* lights [[buffer(5)]],
-                               instance_acceleration_structure world [[buffer(6)]],
+                               constant ShadowMap* shadow_views [[buffer(6)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
                                texture2d_array<float> recipe_surface [[texture(1)]],
-                               texture2d_array<float> shader_texture [[texture(2)]]) {
+                               texture2d_array<float> shader_texture [[texture(2)]],
+                               depth2d_array<float> shadow_maps [[texture(3)]]) {
     const device Instance& i = instances[in.index];
     float3 step_x = dfdx(in.world);
     float3 step_y = dfdy(in.world);
@@ -253,8 +267,7 @@ fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facin
 
     Reflectance s = reflectance(base, i.ny.w >= 0.0 ? i.ny.w : metallic, i.nx.w >= 0.0 ? i.nx.w : roughness);
     float3 lit = sky_light(s, normal, to_viewer, f.ambient.rgb) * ao + emissive;
-    float eps = min(f.flags.w, length(in.world) * 1e-3);
-    int rays = int(f.extra.z);
+    float bias = min(f.flags.z, length(in.world) * 1e-3);
     for (int k = 0; k < int(f.size.z); k++) {
         constant Light& light = lights[k];
         float3 dir = light.axis.xyz;
@@ -275,16 +288,10 @@ fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facin
         }
         float n_dot_l = dot(normal, dir);
         if (!(n_dot_l > 0.0)) { continue; }
-        if (rays > 0 && f.flags.z > 0.5 && light.color.w > 0.5) {
-            bool skip_self = i.nz.w > 0.5 && dot(face, dir) < 0.02;
-            float3 origin = in.world + face * eps;
-            float open = 0.0;
-            for (int j = 0; j < rays; j++) {
-                float2 o = rays > 1 ? SHADOW_OFFSETS[j] : float2(0.0);
-                open += blocked(world, origin + step_x * o.x + step_y * o.y, dir, dist - eps, in.index, skip_self) ? 0.0 : 1.0;
-            }
-            if (open == 0.0) { continue; }
-            power *= open / float(rays);
+        if (light.cone.w > 0.0) {
+            float open = reach(shadow_maps, shadow_views, int(light.cone.z), int(light.cone.w), in.world, face, dir, bias);
+            if (open <= 0.0) { continue; }
+            power *= open;
         }
         float3 halfway = normalize(dir + to_viewer);
         float peak = highlight(s, max(dot(normal, halfway), 0.0), max(dot(dir, halfway), 0.0));

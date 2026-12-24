@@ -20,9 +20,9 @@ uint64_t cabal_metal_device(uint8_t *out, size_t out_len);
 uint64_t cabal_metal_mesh(uint32_t slot, const float *vertices, size_t vertices_len, const uint32_t *indices, size_t indices_len);
 uint64_t cabal_metal_recipes(uint32_t side, uint32_t layers, const uint16_t *color, size_t color_len, const uint16_t *surface, size_t surface_len);
 uint64_t cabal_metal_draw(uint32_t width, uint32_t height, uint32_t purpose, const float *frame, size_t frame_len, const float *lights,
-                          size_t lights_len, const float *instances, size_t instances_len, const uint32_t *instance_ints, size_t instance_ints_len,
-                          const uint32_t *visible, size_t visible_len, const uint32_t *draws, size_t draws_len, const float *materials,
-                          size_t materials_len, uint32_t texture_side, const uint8_t *textures, size_t textures_len);
+                          size_t lights_len, const float *instances, size_t instances_len, const uint32_t *visible, size_t visible_len,
+                          const uint32_t *draws, size_t draws_len, const float *materials, size_t materials_len, const uint32_t *shadow_draws,
+                          size_t shadow_draws_len, const float *shadow_maps, size_t shadow_maps_len, uint32_t texture_side, const uint8_t *textures, size_t textures_len);
 // The last frame drawn with CABAL_METAL_READ: colour, instance number plus 1 (0 for none), distance.
 uint64_t cabal_metal_read(uint8_t *rgba, size_t rgba_len, uint32_t *ids, size_t ids_len, float *depth, size_t depth_len);
 // GPU time of the last finished frame, in nanoseconds.

@@ -17,7 +17,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **`.glb` import** of geometry and material factors.
 - **Physics:** capsules, hinge, slider, ball, fixed and distance joints with limits and motors, continuous collision, sleeping, collision groups, sweeps.
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
-- **`cabal screenshot --gpu-experimental`** (Mac only): an unfinished GPU renderer without shadows. Its shadow rays locked up a graphics processor and are switched off; see [the spec](docs/specs/gpu-renderer.md#lockups).
+- **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
 - **The MIT license.**
 - **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
 

@@ -1,6 +1,6 @@
 # Spec: GPU renderer and player
 
-**Status:** paused, because shadow rays lock up the GPU (see [Lockups](#lockups)). **Why:** no Cabal game can be played at 60 frames per second with the engine's own drawing.
+**Status:** stages 1 and 2 are done on a Mac, behind `cabal screenshot --gpu-experimental`. Stage 3 is next. **Why:** no Cabal game can be played at 60 frames per second with the engine's own drawing.
 
 ## Decisions
 
@@ -11,8 +11,8 @@
 
 ## Stages
 
-1. **Offscreen on Metal.** Instanced opaque meshes, depth, metal/roughness shading, sky light, up to 16 lights, tone mapping. *Written; `cabal screenshot --gpu-experimental` drew the example game, without shadows.*
-2. **Shadows and anti-aliasing.** 4× multisampling is written. Shadows were written as rays traced in the pixel shader and are switched off. The alternative is one shadow map for the main directional light, which needs no ray tracing.
+1. **Offscreen on Metal.** Instanced opaque meshes, depth, metal/roughness shading, sky light, up to 16 lights, tone mapping. *Done.*
+2. **Shadows and anti-aliasing.** 4× multisampling and [shadow maps](#shadows). *Done.*
 3. **The player** (below).
 4. **Textures and transparency,** together with [models](models-and-animation.md).
 5. **Linux and browsers** through WebGPU. The shaders move to one source at that point.
@@ -21,22 +21,32 @@
 
 `cabal play GAME.json [--project DIR]` opens a window. The simulation runs at 60 ticks per second and drawing interpolates between ticks. Keys and gamepads set the game's named inputs through a mapping in the game file. `--record FILE` writes the session as a recording, so a person's bug report can be replayed by an agent.
 
+## Shadows
+
+The software renderer traces a ray per pixel and light. The GPU draws the scene once from each light instead and keeps the depths, 2048 × 2048 per map. `gpu_shadow.blood` calculates the maps:
+
+- A directional light gets three: around the near, the middle and the far part of what the camera sees, to a distance of 256 metres or more. They move in whole texels, so shadow edges don't crawl when the camera moves.
+- A spot light gets one, a point light six, one for each side of a cube.
+- A picture has at most 12. Lights that come after that shine without shadows, and a warning names them.
+
 ## Lockups
 
-On 2026-12-23, on an M4 Max with macOS 27.3, four runs of the comparison test with four shadow rays per light each ended in a GPU lockup ("firmware-detected lockup" in the system's `gpuEvent` reports). A lockup resets the GPU for every program: the screen can freeze, and other programs can lose work.
+The first version traced shadow rays on the GPU too. On 2026-12-23, on an M4 Max with macOS 27.3, that locked up the GPU five times ("firmware-detected lockup" in the system's `gpuEvent` reports). A lockup resets the GPU for every program: the screen can freeze, and other programs can lose work.
 
-- Runs with 0 rays before that drew without an error. Another program was using the GPU heavily during the lockups.
-- Waiting for each mesh's acceleration structure before using it, and keeping the instance list alive, did not end them. The cause is unknown.
-- The driver has not run since those two changes, not even with 0 rays.
+- Every lockup came while a scene with several objects was drawn with shadow rays, once with a single ray per pixel at 64 × 64.
+- One box with one ray was fine, and so was every picture without rays.
+- Metal's API and shader validation reported no mistake. Strict floating point, waiting for the acceleration structures and keeping their list alive changed nothing.
+- The cause is unknown. It can be a mistake in how the driver used acceleration structures or one in macOS.
 
-Until the cause is known, `GPU_SHADOW_RAYS` stays 0, a test guards that, and no test uses the GPU. The next attempt belongs on a Mac that nobody is using, with Metal's API and shader validation on, starting with one ray and one object. Stop at the first hang.
+So this renderer traces no rays. Whoever tries it again should do so on a Mac that nobody is using, and stop at the first hang.
 
 ## Checks
 
-None of these has been met yet. Without shadows, entity ids agreed on every pixel in the scenes that were read, and colours differed by up to 19%.
+`CABAL_GPU=1 blood test pkg/cabal_metal` runs the first two on a Mac. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-23 on an M4 Max:
 
-
-- On ten test scenes the mean difference to the software picture is below 4% per channel, and the entity-id views agree on 99% of the pixels.
-- 1,000 objects with 96,000 triangles at 1920 × 1080 take less than 8 ms on an M-series Mac.
-- A machine without a GPU answers with a clear error.
-- `check_determinism.py` gives the same answers with and without GPU drawing.
+| Check | Result |
+| --- | --- |
+| On ten test scenes the mean difference to the software picture is below 4%, and the entity ids agree on 99% of the pixels | at most 1.3% (textured walls; the others are below 0.3%), and all ids agree |
+| 1,000 objects with 96,000 triangles at 1920 × 1080 take less than 8 ms of GPU time | 4.0 ms with 1.1 million triangles. Reading the picture back and preparing it take another 10 ms, which a window won't need in full |
+| A machine without a GPU answers with a clear error | written for Linux, not tested there |
+| `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |

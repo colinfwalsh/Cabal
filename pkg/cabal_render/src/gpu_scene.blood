@@ -15,17 +15,12 @@ pub const MAX_GPU_SHADER_TEXTURES: u64 = 32
 pub const GPU_RECIPE_SIDE: u64 = 512
 pub const GPU_RECIPE_METERS: f64 = 2.0
 
-/// Rays towards each light in a pixel, up to four. 0 draws no shadows, and has to stay until it is
-/// known why tracing them locks up the GPU; see docs/specs/gpu-renderer.md.
-priv const GPU_SHADOW_RAYS: f64 = 0.0
-
 /// Pixels along one side of an entry of `GpuFrame.shader_textures`.
 pub const GPU_TEXTURE_SIDE: u64 = SHADER_TEX_SIDE
 
 pub const GPU_FRAME_FLOATS: u64 = 36
 pub const GPU_LIGHT_FLOATS: u64 = 16
 pub const GPU_INSTANCE_FLOATS: u64 = 48
-pub const GPU_INSTANCE_INTS: u64 = 2
 pub const GPU_DRAW_INTS: u64 = 6
 pub const GPU_DRAW_FLOATS: u64 = 8
 
@@ -59,12 +54,14 @@ pub struct GpuFrame {
     pub frame: Vec<f32>
     pub lights: Vec<f32>
     pub instances: Vec<f32>
-    /// Mesh slot, and 1 when the instance casts shadows.
-    pub instance_ints: Vec<u32>
-    /// Instances in view, grouped by mesh.
+    /// Instances in view, grouped by mesh, and then those that cast shadows, grouped the same way.
     pub visible: Vec<u32>
     /// Mesh slot, first index, index count, first entry of `visible`, number of entries, flags.
     pub draws: Vec<u32>
+    /// What every shadow map shows, in the form of `draws`.
+    pub shadow_draws: Vec<u32>
+    /// `GPU_SHADOW_FLOATS` numbers for each shadow map.
+    pub shadow_maps: Vec<f32>
     /// Base colour, roughness, emission, metallic.
     pub draw_materials: Vec<f32>
     /// The entity of each instance.
@@ -215,9 +212,10 @@ pub fn build_gpu_frame(
         frame: []
         lights: []
         instances: Vec.with_capacity(scene.instances.len() * GPU_INSTANCE_FLOATS)
-        instance_ints: []
         visible: []
         draws: []
+        shadow_draws: []
+        shadow_maps: []
         draw_materials: []
         entity_ids: []
         shader_textures: []
@@ -227,34 +225,14 @@ pub fn build_gpu_frame(
         warnings: []
     }
 
-    let light_count: u64 = 0
-    for i in 0..scene.lights.len() {
-        match prepare_light(scene.lights[i], camera) {
-            .Ok(light) => {
-                if light_count == MAX_GPU_LIGHTS {
-                    f.warnings.push("only the first $MAX_GPU_LIGHTS lights are drawn")
-                    break
-                }
-                light_count += 1u64
-                let kind = match light.kind {
-                    .Directional => 0.0
-                    .Point => 1.0
-                    .Spot => 2.0
-                }
-                push_xyz(mut f.lights, light.position, kind)
-                push_xyz(mut f.lights, light.axis, if std.f64.is_finite(light.range) { light.range } else { 0.0 })
-                push_color(mut f.lights, light.color, if light.cast_shadows { 1.0 } else { 0.0 })
-                push_vec4(mut f.lights, light.cos_inner, light.cos_outer, 0.0, 0.0)
-            }
-            .Err(reason) => f.warnings.push("light $i ignored: $reason")
-        }
-    }
-
     // Shader textures move with time, so they are drawn anew each frame.
     let textures = new_surface_cache()
     let known_layers = cache.baked_surface.len()
     let groups: Vec<(u64, u32, u64)> = []
-    let caster_count: u64 = 0
+    let casters: Vec<(u64, u32, u64)> = []
+    // How far away things in view are, in metres in front of the camera.
+    let nearest = std.f64.INFINITY
+    let farthest = -std.f64.INFINITY
     for inst in scene.instances {
         if !inst.visible { continue }
         let (mesh_index, source) = resolve_mesh_index(library, inst.mesh_asset)
@@ -299,11 +277,12 @@ pub fn build_gpu_frame(
         }
         let index = f.entity_ids.len()
         push_instance(mut f, item, mesh, s)
-        f.instance_ints.push(slot)
-        f.instance_ints.push(if inst.cast_shadows { 1u32 } else { 0u32 })
-        if inst.cast_shadows { caster_count += 1u64 }
+        if inst.cast_shadows { casters.push((slot.to_u64(), index.to_u32(), mesh.indices.len())) }
         f.entity_ids.push(inst.entity_id)
-        if !sphere_outside_view(projection, affine_point(item.to_view, mesh.center), item.radius) {
+        let seen_at = affine_point(item.to_view, mesh.center)
+        if !sphere_outside_view(projection, seen_at, item.radius) {
+            nearest = std.f64.min(nearest, seen_at.z - item.radius)
+            farthest = std.f64.max(farthest, seen_at.z + item.radius)
             // Slot and handedness decide the group; the index keeps the order stable.
             let group = slot.to_u64() * 2u64 + (if item.mirrored { 1u64 } else { 0u64 })
             groups.push((group, index.to_u32(), mesh_index))
@@ -313,6 +292,39 @@ pub fn build_gpu_frame(
         if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
     }
     push_draws(mut f, library, groups)
+
+    let fx: view PostProcessConfig = options.post
+    let shadows = fx.shadows_enabled && options.view == SoftViewMode.Shaded && casters.len() > 0u64 && groups.len() > 0u64
+    let light_count: u64 = 0
+    for i in 0..scene.lights.len() {
+        match prepare_light(scene.lights[i], camera) {
+            .Ok(light) => {
+                if light_count == MAX_GPU_LIGHTS {
+                    f.warnings.push("only the first $MAX_GPU_LIGHTS lights are drawn")
+                    break
+                }
+                light_count += 1u64
+                let kind = match light.kind {
+                    .Directional => 0.0
+                    .Point => 1.0
+                    .Spot => 2.0
+                }
+                push_xyz(mut f.lights, light.position, kind)
+                push_xyz(mut f.lights, light.axis, if std.f64.is_finite(light.range) { light.range } else { 0.0 })
+                push_color(mut f.lights, light.color, 0.0)
+                let first_map = f.shadow_maps.len() / GPU_SHADOW_FLOATS
+                let map_count = if shadows && light.cast_shadows { shadow_map_count(light) } else { 0u64 }
+                if first_map + map_count > MAX_GPU_SHADOW_MAPS {
+                    f.warnings.push("light $i casts no shadow: the lights before it use the $MAX_GPU_SHADOW_MAPS shadow maps of a picture")
+                    map_count = 0
+                }
+                if map_count > 0u64 { push_shadow_maps(mut f.shadow_maps, light, camera, projection, nearest, farthest) }
+                push_vec4(mut f.lights, light.cos_inner, light.cos_outer, first_map.to_f64(), map_count.to_f64())
+            }
+            .Err(reason) => f.warnings.push("light $i ignored: $reason")
+        }
+    }
+    if f.shadow_maps.len() > 0u64 { push_shadow_draws(mut f, mut casters) }
 
     if cache.baked_surface.len() > known_layers {
         f.new_recipes = .Some(GpuRecipes {
@@ -325,8 +337,6 @@ pub fn build_gpu_frame(
         for k in 0..SHADER_TEX_SIDE * SHADER_TEX_SIDE * 4u64 { f.shader_textures.push(textures.textures[i].rgba[k]) }
     }
 
-    let fx: view PostProcessConfig = options.post
-    let shadows = fx.shadows_enabled && caster_count > 0u64
     let (solid, back) = match scene.background {
         .Sky => (0.0f64, RgbColor {})
         .Solid { color } => (1.0f64, color)
@@ -351,10 +361,10 @@ pub fn build_gpu_frame(
         mut f.frame,
         if fx.aces_tonemap { 1.0 } else { 0.0 },
         if fx.enabled && options.view == SoftViewMode.Shaded { 1.0 } else { 0.0 },
-        if shadows { 1.0 } else { 0.0 },
         usable_or(fx.shadow_bias, 0.005),
+        0.0,
     )
-    push_vec4(mut f.frame, projection.tan_y / projection.half_h, 1.0 / GPU_RECIPE_METERS, GPU_SHADOW_RAYS, 0.0)
+    push_vec4(mut f.frame, projection.tan_y / projection.half_h, 1.0 / GPU_RECIPE_METERS, 0.0, 0.0)
     f
 }
 
@@ -383,6 +393,26 @@ priv fn push_draws(mut f: GpuFrame, library: MeshLibrary, groups: [(u64, u32, u6
             push_color(mut f.draw_materials, sub.emissive, sub.material.metallic)
             f.triangles += sub.triangle_count * (end - start)
         }
+        start = end
+    }
+}
+
+/// One draw for each mesh among `casters`, which are mesh slot, instance and number of indices.
+priv fn push_shadow_draws(mut f: GpuFrame, mut casters: Vec<(u64, u32, u64)>) {
+    casters.sort_by { a, b =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    }
+    let start: u64 = 0
+    while start < casters.len() {
+        let (slot, _, index_count) = casters[start]
+        let first = f.visible.len()
+        let end = start
+        while end < casters.len() && casters[end].0 == slot {
+            f.visible.push(casters[end].1)
+            end += 1u64
+        }
+        for x in [slot, 0u64, index_count, first, end - start] { f.shadow_draws.push(x.to_u32()) }
+        f.shadow_draws.push(GPU_DRAW_DOUBLE_SIDED)
         start = end
     }
 }

@@ -8,7 +8,7 @@ An item is done when its checks pass in CI, its methods are described in `engine
 
 | | Outcome | Spec |
 | --- | --- | --- |
-| 1.1 | **GPU renderer.** Metal first, then Vulkan or WebGPU. The same scene as the software renderer, at 60 frames per second. A Metal driver exists, but its shadows lock up the GPU | [gpu-renderer](specs/gpu-renderer.md) |
+| 1.1 | **GPU renderer.** Metal first, then Vulkan or WebGPU. The same scene as the software renderer, at 60 frames per second. The Metal one draws screenshots with shadows; a window comes with 1.2 | [gpu-renderer](specs/gpu-renderer.md) |
 | 1.2 | **Player.** `cabal play GAME.json` opens a window with keyboard, mouse and gamepad | [gpu-renderer](specs/gpu-renderer.md#the-player) |
 | 1.3 | **Textures and characters.** `.glb` files with images, skins and animations | [models-and-animation](specs/models-and-animation.md) |
 | 1.4 | **Sound.** Effects and music in the world, with a silent mode that tests can check | [sound](specs/sound.md) |

@@ -24,10 +24,10 @@ uint64_t cabal_metal_recipes(uint32_t side, uint32_t layers, const uint16_t *c, 
     return 1;
 }
 uint64_t cabal_metal_draw(uint32_t width, uint32_t height, uint32_t purpose, const float *a, size_t an, const float *b, size_t bn,
-                          const float *c, size_t cn, const uint32_t *d, size_t dn, const uint32_t *e, size_t en, const uint32_t *f, size_t fn,
-                          const float *g, size_t gn, uint32_t side, const uint8_t *h, size_t hn) {
+                          const float *c, size_t cn, const uint32_t *d, size_t dn, const uint32_t *e, size_t en, const float *f, size_t fn,
+                          const uint32_t *g, size_t gn, const float *i, size_t in, uint32_t side, const uint8_t *h, size_t hn) {
     (void)width; (void)height; (void)purpose; (void)a; (void)an; (void)b; (void)bn; (void)c; (void)cn; (void)d; (void)dn;
-    (void)e; (void)en; (void)f; (void)fn; (void)g; (void)gn; (void)side; (void)h; (void)hn;
+    (void)e; (void)en; (void)f; (void)fn; (void)g; (void)gn; (void)i; (void)in; (void)side; (void)h; (void)hn;
     return 1;
 }
 uint64_t cabal_metal_read(uint8_t *a, size_t an, uint32_t *b, size_t bn, float *c, size_t cn) {
