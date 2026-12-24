@@ -1,0 +1,348 @@
+// Work on lists whose blocks don't depend on each other: finding pairs, and the contacts of pairs.
+//
+// A block only reads the world and writes what it finds into its `Part`. When all are done, one thread takes the
+// parts in, in the order of the list. So the result is the same as if one thread had gone through the list.
+namespace cabal_physics
+
+/// Pairs in one block. A pair with a volume can take as long as thousands of others, and is a block of its own.
+priv const PART_PAIRS: u64 = 512
+/// Bodies in one block that look for their pairs.
+priv const PART_SEEKERS: u64 = 64
+
+// About how long one thread takes, in nanoseconds. Only for the question whether others should help.
+priv const PAIR_COST: u64 = 25
+priv const VOLUME_PAIR_COST: u64 = 10_000
+priv const SEEKER_COST: u64 = 250
+
+/// What is done with a part.
+pub enum Errand {
+    /// Finds the pairs of the bodies that have left their boxes.
+    Seek
+    /// Finds the contacts of pairs.
+    Meet
+}
+
+/// One block of a list, and what was found there. Memory stays for the next step.
+pub struct Part {
+    /// The range in the list of bodies or pairs.
+    first: u64 = 0
+    end: u64 = 0
+    /// The old contacts from the first pair of this block up to the first pair of the next one.
+    from: u64 = 0
+    to: u64 = 0
+    /// Pairs that were found.
+    found: Vec<u64> = []
+    found_triggers: Vec<u64> = []
+    /// The pair of each contact that there is now.
+    keys: Vec<u64> = []
+    /// Contacts that were looked for anew, and which old one each replaces. `NONE` means that it needs a new place.
+    fresh: Vec<ContactRecord> = []
+    places: Vec<u32> = []
+    /// Old contacts of pairs that don't meet any more.
+    lost: Vec<u32> = []
+    /// Old contacts of pairs that now have another number of them.
+    outdated: Vec<u32> = []
+}
+
+/// Memory that each thread has for itself.
+pub struct PartRoom {
+    stack: Vec<u32> = []
+    hits: Vec<u32> = []
+    buffers: ClipBuffers = ClipBuffers {}
+    patch: Vec<PatchPoint> = []
+    volume: VoxelRoom = VoxelRoom {}
+}
+
+pub fn PartRoom.new() -> PartRoom { PartRoom {} }
+
+/// Does one part. Any number of threads can do so at the same time, each with another part.
+pub fn Part.run(
+    mut part: Part,
+    errand: Errand,
+    pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    s: Scratch,
+    dt: f64,
+    mut room: PartRoom,
+) {
+    match errand {
+        .Seek => seek_pairs(pw, s, mut part, mut room)
+        .Meet => meet_pairs(pw, voxels, s, dt, mut part, mut room)
+    }
+}
+
+/// Leaves the pairs of all stirred bodies in `s.found` and `s.found_triggers`, in no useful order.
+priv fn seek_all(pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mut s: Scratch) needs { Hands } {
+    let count = s.stirred.len()
+    s.found.clear()
+    s.found_triggers.clear()
+    let parts = std.mem.replace(mut s.parts, [])
+    if Hands.can_help(count * SEEKER_COST) {
+        let used = (count + PART_SEEKERS - 1) / PART_SEEKERS
+        make_parts(mut parts, used)
+        for i in 0..used {
+            parts[i].first = i * PART_SEEKERS
+            parts[i].end = min_u64(count, (i + 1) * PART_SEEKERS)
+        }
+        Hands.share(.Seek, pw, voxels, s, 0.0, used, mut parts)
+        for i in 0..used {
+            s.found.append_copy(parts[i].found)
+            s.found_triggers.append_copy(parts[i].found_triggers)
+        }
+    } else {
+        make_parts(mut parts, 1)
+        parts[0].first = 0
+        parts[0].end = count
+        let room = std.mem.replace(mut s.room, PartRoom {})
+        seek_pairs(pw, s, mut parts[0], mut room)
+        s.room = move room
+        std.mem.swap(mut s.found, mut parts[0].found)
+        std.mem.swap(mut s.found_triggers, mut parts[0].found_triggers)
+    }
+    s.parts = move parts
+}
+
+priv fn make_parts(mut parts: Vec<Part>, count: u64) {
+    while parts.len() < count {
+        parts.push(Part {})
+    }
+}
+
+priv fn seek_pairs(pw: PhysicsWorld, s: Scratch, mut part: Part, mut room: PartRoom) {
+    part.found.clear()
+    part.found_triggers.clear()
+    for i in part.first..part.end {
+        find_pairs_of(pw, s, s.stirred[i], mut part, mut room)
+    }
+}
+
+/// Brings the list of contacts up to date. Impulses stay with the points that are still there.
+priv fn update_contacts(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mut s: Scratch, dt: f64) needs { Hands } {
+    if !s.woken.is_empty() {
+        s.woken.sort_by { x, y => compare_records(x, y) }
+        merge_records(mut pw.contacts, s.woken, mut s.spare_records)
+    }
+    s.added.clear()
+    s.keys.clear()
+    let volumes: u64 = 0
+    if !s.grids.is_empty() {
+        for i in 0..s.pairs.len() {
+            volumes += if has_volume(s, s.pairs[i]) { 1 } else { 0 }
+        }
+    }
+    let lost = false
+    let parts = std.mem.replace(mut s.parts, [])
+    if Hands.can_help(s.pairs.len() * PAIR_COST + volumes * VOLUME_PAIR_COST) {
+        let used: u64 = 0
+        let (first, from) = (0u64, 0u64)
+        while first < s.pairs.len() || used == 0 {
+            make_parts(mut parts, used + 1)
+            plan_part(pw.contacts, s, first, from, mut parts[used])
+            first = parts[used].end
+            from = parts[used].to
+            used += 1
+        }
+        Hands.share(.Meet, pw, voxels, s, dt, used, mut parts)
+        for i in 0..used {
+            lost = take_contacts(mut pw.contacts, mut s, parts[i]) || lost
+        }
+    } else {
+        // One part after another, so that each is taken in while it's still in the cache.
+        let room = std.mem.replace(mut s.room, PartRoom {})
+        make_parts(mut parts, 1)
+        let (first, from) = (0u64, 0u64)
+        loop {
+            plan_part(pw.contacts, s, first, from, mut parts[0])
+            meet_pairs(pw, voxels, s, dt, mut parts[0], mut room)
+            lost = take_contacts(mut pw.contacts, mut s, parts[0]) || lost
+            first = parts[0].end
+            from = parts[0].to
+            if first == s.pairs.len() {
+                break
+            }
+        }
+        s.room = move room
+    }
+    s.parts = move parts
+    if lost || !s.added.is_empty() {
+        merge_records(mut pw.contacts, s.added, mut s.spare_records)
+    }
+    // One key for each contact, in the same order.
+    std.mem.swap(mut s.ends, mut s.keys)
+}
+
+priv fn has_volume(s: Scratch, pair: u64) -> bool {
+    ((s.proxies[first_of(pair)].flags | s.proxies[second_of(pair)].flags) & IS_VOLUME) != 0
+}
+
+/// Lets a part begin with the pair `first` and the contact `from`, and decides where it ends.
+priv fn plan_part(contacts: Vec<ContactRecord>, s: Scratch, first: u64, from: u64, mut part: Part) {
+    let end = min_u64(first + PART_PAIRS, s.pairs.len())
+    if !s.grids.is_empty() {
+        for i in first..end {
+            if has_volume(s, s.pairs[i]) {
+                end = if i == first { i + 1 } else { i }
+                break
+            }
+        }
+    }
+    part.first = first
+    part.end = end
+    part.from = from
+    part.to = contacts.len()
+    if end < s.pairs.len() {
+        // The first contact that isn't before the next pair.
+        let (id_a, id_b) = (s.ids[first_of(s.pairs[end])], s.ids[second_of(s.pairs[end])])
+        let lo = from
+        let hi = contacts.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if compare_pair_ids(contacts[mid].entity_a, contacts[mid].entity_b, id_a, id_b) is .Less {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        part.to = lo
+    }
+}
+
+/// Finds the contacts of the pairs of a part.
+priv fn meet_pairs(
+    pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    s: Scratch,
+    dt: f64,
+    mut part: Part,
+    mut room: PartRoom,
+) {
+    part.keys.clear()
+    part.fresh.clear()
+    part.places.clear()
+    part.lost.clear()
+    part.outdated.clear()
+    let old = part.to
+    let at = part.from
+    for i in part.first..part.end {
+        let key = s.pairs[i]
+        let (ia, ib) = (first_of(key), second_of(key))
+        let (id_a, id_b) = (s.ids[ia], s.ids[ib])
+        while at < old && (compare_pair_ids(pw.contacts[at].entity_a, pw.contacts[at].entity_b, id_a, id_b) is .Less) {
+            part.lost.push(at.to_u32())
+            at += 1
+        }
+        let known = at < old && pw.contacts[at].entity_a == id_a && pw.contacts[at].entity_b == id_b
+        if has_volume(s, key) {
+            // The only pairs that can have several contacts.
+            let from = at
+            while at < old && pw.contacts[at].entity_a == id_a && pw.contacts[at].entity_b == id_b {
+                at += 1
+            }
+            let count = if boxes_meet(pw, s, ia, ib) {
+                update_volume_pair(pw, voxels, s, key, from, at, dt, mut part, mut room.volume)
+            } else {
+                0
+            }
+            for _k in 0..count {
+                part.keys.push(key)
+            }
+            if count == 0 {
+                for k in from..at {
+                    part.lost.push(k.to_u32())
+                }
+            }
+            continue
+        }
+        let found = false
+        if boxes_meet(pw, s, ia, ib) {
+            let a = mover_at(pw, s, ia)
+            let b = mover_at(pw, s, ib)
+            let same_shapes = !pw.bodies[ia].reshaped && !pw.bodies[ib].reshaped
+            if known && same_shapes && still_holds(pw.contacts[at], a, b, dt) {
+                found = true
+            } else if meet(a, b, dt, mut room.buffers, mut room.patch) is .Some(m) {
+                found = true
+                let r = record_meeting(id_a, id_b, a, b, m, room.patch)
+                if known {
+                    if same_shapes {
+                        take_impulses(mut r, pw.contacts[at])
+                    } else {
+                        r.touched = pw.contacts[at].touched
+                    }
+                }
+                part.fresh.push(r)
+                part.places.push(if known { at.to_u32() } else { NONE })
+            }
+        }
+        if found {
+            part.keys.push(key)
+        }
+        if known {
+            if !found {
+                part.lost.push(at.to_u32())
+            }
+            at += 1
+        }
+    }
+    while at < old {
+        part.lost.push(at.to_u32())
+        at += 1
+    }
+}
+
+/// Takes in what a part found, and says whether some of the old contacts are no longer needed.
+priv fn take_contacts(mut contacts: Vec<ContactRecord>, mut s: Scratch, part: Part) -> bool {
+    for i in 0..part.fresh.len() {
+        if part.places[i] == NONE {
+            s.added.push(part.fresh[i])
+        } else {
+            contacts[part.places[i].to_u64()] = part.fresh[i]
+        }
+    }
+    for i in 0..part.lost.len() {
+        lose_contact(mut contacts[part.lost[i].to_u64()], mut s.doubtful)
+    }
+    for i in 0..part.outdated.len() {
+        contacts[part.outdated[i].to_u64()].count = 0
+    }
+    s.keys.append_copy(part.keys)
+    !part.lost.is_empty() || !part.outdated.is_empty()
+}
+
+/// Marks a contact as gone. Whether the two still touch is decided at the end of the step.
+priv fn lose_contact(mut r: ContactRecord, mut doubtful: Vec<TouchPair>) {
+    r.count = 0
+    if r.touched {
+        doubtful.push(TouchPair { entity_a: r.entity_a, entity_b: r.entity_b, is_trigger: false })
+    }
+}
+
+/// Takes `more` into the sorted list and leaves out contacts without points.
+priv fn merge_records(mut list: Vec<ContactRecord>, more: Vec<ContactRecord>, mut out: Vec<ContactRecord>) {
+    out.clear()
+    let next: u64 = 0
+    for i in 0..list.len() {
+        while next < more.len() && (compare_records(more[next], list[i]) is .Less) {
+            if more[next].count > 0 {
+                out.push(more[next])
+            }
+            next += 1
+        }
+        if next < more.len() && (compare_records(more[next], list[i]) is .Equal) {
+            if list[i].count == 0 && more[next].count > 0 {
+                out.push(more[next])
+            }
+            next += 1
+        }
+        if list[i].count > 0 {
+            out.push(list[i])
+        }
+    }
+    while next < more.len() {
+        if more[next].count > 0 {
+            out.push(more[next])
+        }
+        next += 1
+    }
+    std.mem.swap(mut list, mut out)
+}
