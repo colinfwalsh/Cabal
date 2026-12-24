@@ -15,13 +15,13 @@ An item is done when its checks pass in CI, its methods are described in `engine
 
 | | Outcome | Basis |
 | --- | --- | --- |
-| 1.1 | **Physics benchmarks and tests** in the repository, so that every later step has numbers to beat | [physics](research/physics.md), step 0 |
-| 1.2 | **A voxel world as data.** An agent describes a building, edits it, undoes it and saves it | [voxels](research/voxels-and-destruction.md), steps 1 and 2 |
+| 1.1 | **Done: physics benchmarks and tests** in the repository, so that every later step has numbers to beat | [physics](research/physics.md), step 0 |
+| 1.2 | **A voxel world as data.** An agent describes a building, edits it, undoes it and saves it. The library is done; its methods, saving and undo in the engine are next | [voxels](research/voxels-and-destruction.md), steps 1 and 2 |
 | 1.3 | **New collision and solver.** 1,000 awake boxes in 0.7 ms on one thread | [physics](research/physics.md), steps 1 to 3 |
 | 1.4 | **Voxels in the picture,** in both renderers | [voxels](research/voxels-and-destruction.md), step 3 |
 | 1.5 | **Destruction.** Bodies touch voxels, loose parts fall, explosions break walls, buildings give way under their own weight | [voxels](research/voxels-and-destruction.md), steps 4 to 7 |
-| 1.6 | **A fast state hash** and physics memory that is reused | [core](research/core-performance.md), steps 1 and 2 |
-| 1.7 | **Rewind.** The game goes back up to 15 seconds within one frame, and a recording contains the rewind | [demo](research/targets-and-demo.md#how-the-rewind-works), steps 3 and 5 |
+| 1.6 | **A fast state hash** (done) and physics memory that is reused | [core](research/core-performance.md), steps 1 and 2 |
+| 1.7 | **Rewind.** The game goes back up to 15 seconds within one frame, and a recording contains the rewind. Done for 5,000 entities with 1,000 awake bodies; 5,000 awake boxes fill the 256 MB after 10 seconds, so the size of a state has to shrink | [demo](research/targets-and-demo.md#how-the-rewind-works), steps 3 and 5 |
 
 **Done when** a play test takes the supports from a building that an agent described, the building comes down, a rewind puts it back up with its old hash, and all three platforms agree on every hash.
 
