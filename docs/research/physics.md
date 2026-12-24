@@ -66,7 +66,7 @@ Milliseconds per step of 1/60 s. "Falls" means that the pyramid didn't stand.
 
 | Part | Decision | Reason |
 | --- | --- | --- |
-| `PhysicsWorld` as one value with exact restore and hash | **Keep** | Better than Box3D, whose FAQ says it "does not have rollback determinism" [2] |
+| `PhysicsWorld` as one value with exact restore and hash | **Keep** | Box3D's FAQ says it "does not have rollback determinism" [2], but its recordings contain exact snapshots now. Ours cover the whole game, not only the solids |
 | Contacts of boxes, spheres, capsules, planes; block solving of joints, limits, motors | **Keep**; joints become soft | Sound; the collision spec is right to keep the special cases beside a general routine |
 | `carry_spin` (gyroscopic step), own `sin_cos`; islands and sleeping | **Keep** | Box3D's author reports trees behaving wildly in an engine that lacked gyroscopic torque [1]. Islands are also the unit of work for threads |
 | Grid with 4 m cells, built anew each substep; `limit_fast_motion` against all bodies | Replace both by trees | Hundreds of small pieces share one cell, and each is tested against each. The sweep costs fast bodies × all bodies |

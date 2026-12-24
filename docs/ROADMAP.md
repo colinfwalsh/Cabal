@@ -5,7 +5,9 @@ The aim has two parts:
 1. An agent builds, proves and ships a game with Cabal that people want to play.
 2. The engine gets more out of the same hardware than others do, in worlds that can be broken: full physics, voxels, and light that follows every hole.
 
-The second part is a goal and not a claim. We will claim it for one area at a time, with a benchmark that anybody can repeat. Today it is far off: in stacks of awake boxes our physics takes about 20 times as long as [Box3D](research/core-performance.md). [STATUS.md](STATUS.md) says what else is missing.
+The second part is a goal and not a claim, and today it is far off: in stacks of awake boxes our physics takes about 20 times as long as [Box3D](research/core-performance.md). [STATUS.md](STATUS.md) says what else is missing. We will claim it for one area at a time, with a benchmark that anybody can repeat.
+
+What we want to be first at is narrower: **a world that breaks at 60 frames per second on a laptop, and that can be replayed, rewound and tested to the last bit.** [Twelve targets](research/targets-and-demo.md#targets) say where we want to lead, where to draw level, and where others stay ahead.
 
 An item is done when its checks pass in CI, its methods are described in `engine.describe`, and its state survives undo, saving and replay. The last column names the spec, or the report and the steps in it. [research/README.md](research/README.md) settles where the reports disagree.
 
@@ -19,8 +21,9 @@ An item is done when its checks pass in CI, its methods are described in `engine
 | 1.4 | **Voxels in the picture,** in both renderers | [voxels](research/voxels-and-destruction.md), step 3 |
 | 1.5 | **Destruction.** Bodies touch voxels, loose parts fall, explosions break walls, buildings give way under their own weight | [voxels](research/voxels-and-destruction.md), steps 4 to 7 |
 | 1.6 | **A fast state hash** and physics memory that is reused | [core](research/core-performance.md), steps 1 and 2 |
+| 1.7 | **Rewind.** The game goes back up to 15 seconds within one frame, and a recording contains the rewind | [demo](research/targets-and-demo.md#how-the-rewind-works), steps 3 and 5 |
 
-**Done when** a play test takes the supports from a building that an agent described, the building comes down, and all three platforms agree on every hash.
+**Done when** a play test takes the supports from a building that an agent described, the building comes down, a rewind puts it back up with its old hash, and all three platforms agree on every hash.
 
 ## 2. A game you can see, hear and play
 
@@ -52,17 +55,22 @@ An item is done when its checks pass in CI, its methods are described in `engine
 
 **Done when** a wall is removed and the light in the room agrees with the path tracer within a stated number of frames, at 60 frames per second on an M4 Max, drawn at 1707 × 960 and upscaled to 2560 × 1440.
 
-## 4. The demo
+## 4. The demo: "Load-bearing"
 
-A few minutes, playable, in real time, built by agents through the public API.
+About three minutes, playable, in real time, built by agents through the public API. The player breaks light into a dark brick mill, takes away its columns and brings it down. Then the player rewinds: the mill stands up again, the same input gives the same collapse and the same hash, and another choice makes it fall another way. At the end an agent reinforces the building until it survives the same attack. The [report](research/targets-and-demo.md#the-demo-shot-by-shot) describes every shot with its budget.
 
 | | Outcome | Basis |
 | --- | --- | --- |
-| 4.1 | **Origin of every asset:** source, licence, tool and hash. Nothing is packed without it | [content](research/characters-and-content.md), step 1 |
-| 4.2 | **Content checks** that a script runs: scale, seams, overlaps, sliding feet, loudness | [content](research/characters-and-content.md), step 2 |
-| 4.3 | **The demo itself:** scene, character, sound and music | [content](research/characters-and-content.md), steps 12 and 13 |
+| 4.1 | **The mill as data,** with both outcomes as play tests. First clips from the software renderer | [demo](research/targets-and-demo.md#4-build-order), step 4 |
+| 4.2 | **The grey mill, playable:** hammer, charge, free camera, plain colours. The first thing to give to strangers | step 6 |
+| 4.3 | **The agent's part:** load report, test worlds side by side, recorded session | step 8 |
+| 4.4 | **Origin of every asset:** source, licence, tool and hash. Nothing is packed without it | [content](research/characters-and-content.md), step 1 |
+| 4.5 | **Content checks** that a script runs: scale, seams, overlaps, loudness | [content](research/characters-and-content.md), step 2 |
+| 4.6 | **Surfaces, light, dust and sound** as planned for each shot | [demo](research/targets-and-demo.md#4-build-order), steps 7, 9 and 11 |
 
-**Done when** a script says so: frame times, an exact replay of the whole demo, pictures, memory, and an empty error log.
+**Done when** `scripts/check_demo.py` passes: frame times, an exact replay on three platforms, pictures, memory, an empty error log, and 200 random players without a crash. A script can't judge whether the demo is exciting. That takes people.
+
+The demo needs milestones 1 and 2 without 2.5 (characters), and 3.2 to 3.5 without rain. A traveller in a storm can follow as a second demo.
 
 ## 5. A game you can ship, everywhere
 
@@ -82,7 +90,8 @@ A few minutes, playable, in real time, built by agents through the public API.
 - **Profiling through the API:** time and memory per system and tick. It comes first, because the milestones need it.
 - **Rights:** a token per agent; leases on files.
 - **Short clips from `play`,** for motion that one picture can't show.
-- **A public benchmark run,** to find out whether the interface really helps.
+- **A public benchmark run,** the same tasks with Cabal and with Godot, to find out whether the interface really helps.
+- **Public comparisons with other engines,** time beside error, including the ones we lose. Never with Unity, whose [terms](research/targets-and-demo.md#a-comparison-that-is-fair-and-can-be-repeated) appear to forbid it.
 - **A judge for drawing code.** An agent rewrites a shader, and a program accepts it only if it is measurably faster and looks the same ([frontier](research/rendering-frontier.md), bet 1).
 
 ## Experiments that decide something
@@ -95,6 +104,7 @@ Each takes about a day and has a number that ends it. The reports describe them.
 | Does a detailed mesh over a voxel wall show gaps where the wall breaks? | how buildings look in the demo |
 | Can bounced light be rebuilt every frame, without a history? | which light cache we build |
 | Do opaque points draw leaves and rubble better than triangles? | plants and debris in 3.5 and 3.8 |
+| Does a restore during a collapse take less than a frame, and do 15 seconds fit into 256 MB? | how the rewind in 1.7 works |
 | How much of the world does a late input change? | how large a collapse multiplayer can carry |
 
 ## Not planned

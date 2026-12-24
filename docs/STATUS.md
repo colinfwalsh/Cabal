@@ -13,7 +13,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
 | Rendering | software renderer for screenshots: metal/roughness, shadows, bloom | drawing games in a window with the GPU (there is an [experimental GPU renderer](specs/gpu-renderer.md) for screenshots on Macs), textures, transparency, anti-aliasing, global illumination |
 | Models | `.glb` geometry and material factors | skins, animation, textures, other formats |
-| Animation | clips, eases and springs on properties, inverse kinematics | skeletons, blending, state machines |
+| Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
 | Sound | analysis and synthesis of files | playing anything |
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
@@ -54,15 +54,15 @@ A frame at 60 Hz lasts 16.7 ms. The physics fits games with up to about 2,000 mo
 
 Checked in December 2026.
 
-- **Unity** ships a [command line for agents](https://unity.com/blog/unity-pipeline-meet-you-where-you-work) and [an MCP server in it](https://docs.unity.com/en-us/unity-cli/replace-mcp-server-unity-cli). It drives a running editor.
-- **Unreal** 5.8 has an [experimental MCP plugin](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-mcp-in-unreal-editor), also in the editor: one call at a time, without authentication.
+- **Unity** 6.7 LTS ships a [command line for agents](https://unity.com/blog/unity-pipeline-meet-you-where-you-work) and [an MCP server in it](https://docs.unity.com/en-us/unity-cli/replace-mcp-server-unity-cli). It drives a running editor.
+- **Unreal** has an [experimental MCP plugin](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-mcp-in-unreal-editor), also in the editor. In 5.8 it took one call at a time, without authentication. [Version 5.9](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-5-9-release-notes) of 10 December adds tools, among them profiling and giving input to a running game's interface.
 - **Roblox** Studio has a [built-in MCP server](https://create.roblox.com/docs/studio/mcp.md) with play control and screen capture.
 
 So an MCP server is no longer an advantage by itself. Users report [lost connections when Unity reloads code](https://github.com/CoplayDev/unity-mcp/issues/1207) and [failures that Unreal reports as success](https://forums.unrealengine.com/t/unreal-mcp-codex-issue-analysis-report/2730883).
 
 Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBench](https://arxiv.org/html/2602.11103v2) and 53% of [GameLogicBench](https://arxiv.org/abs/2609.21562), where most failures ran without an error but behaved wrongly. Screenshots and video raised one model from 41% to 52% on GameDevBench.
 
-**Our conclusion:** compete on proof. Conditions per tick, replay, undo and screenshots without an editor are what Cabal has and what those results ask for. We have not run Cabal on any of these benchmarks.
+**Our conclusion:** compete on proof. Conditions per tick, replay, undo and screenshots without an editor are what Cabal has and what those results ask for. The lead is getting smaller. We have not run Cabal on any of these benchmarks.
 
 ## Known limits
 
