@@ -1,6 +1,6 @@
 # Spec: effects
 
-**Status:** what breaks throws chips and gives off dust in every screenshot. The GPU renderer, and with it `cabal play`, doesn't show them yet. Weather, smoke, sparks and water don't exist yet.
+**Status:** what breaks throws chips and gives off dust in every screenshot. The passes for the GPU, and with them for `cabal play`, are written and have never run on a GPU. Weather, smoke, sparks and water don't exist yet.
 
 ## Decisions
 
@@ -39,6 +39,20 @@ A material's `look` says what it gives off: `dust` and `chips` from 0 to 1, `dus
 
 A coarse grid of rays knows for 24 distances how much light gets through and how much the dust adds. Each pixel reads that for the distance of its own surface, so there is no line where dust meets a wall. If more than 3 million crossings of a ray with a ball come together, the rays are farther apart.
 
+## On the GPU
+
+`gpu_dust.blood` places the balls with the code of the software renderer and plans three passes: the light on each ball, all balls in a small picture, and the small picture over the scene. The small picture has half the width and height, with more dust a third or a quarter. If the balls then still cover more than four whole pictures, the smallest are left out, and the last ones fade.
+
+In the mill at 1280 × 720 the boxes around the balls cover 1 to 6 whole pictures from outside and 5 to 33 from the yard. That needs half the size from outside and a third in the thickest dust, and no ball is left out.
+
+**It has never run on a GPU.** Apple's compiler accepts it, in CI. A mistake that only shows on a GPU would be seen in `cabal play`, which draws dust as soon as something breaks. The first thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a small picture of dust. What was checked without a GPU:
+
+- The plan, the lists of balls and the sizes, with the stand-in for a GPU.
+- Each pipeline names a shader that exists, and the slots that its text reads.
+- Once, by hand: the text of the shaders, compiled as C++ and run on the processor over the depths of the software renderer. It differed from the software picture by 3 of 255 on average where there is dust, and by 21 at most. Shadow maps were replaced by something simple.
+
+It differs from the software renderer on purpose: a roof above the dust doesn't hold back light of the sky, and the light on a ball is known at four points. **It draws no chips.** They would need a list of small boxes for each picture, about 16,000 at most, with their places from the processor, and one more draw call; the rays that let them lie on rubble cost the processor time in every picture.
+
 ## Limits
 
 | Limit | |
@@ -46,6 +60,7 @@ A coarse grid of rays knows for 24 distances how much light gets through and how
 | Records, and what a scene may have of them | 256 |
 | Chips and balls of dust of one record | 64 and 8 |
 | Pixels looked at for chips in one software picture | 4 whole pictures |
+| Balls on the GPU, and in one tile of the picture | 2,048 and 256 |
 | Dust that a material may give | 60 seconds |
 
 ## What is missing or wrong
@@ -65,3 +80,4 @@ A coarse grid of rays knows for 24 distances how much light gets through and how
 | A game in which nothing breaks gives the same pictures as before | `break_picture_tests.blood`, `scripts/check_determinism.py` |
 | Chips lie on what is below them, dust has no line at a wall, and a camera inside of dust sees only what is in front of it | `puff_tests.blood` |
 | The same picture with every number of threads | `painter_tests.blood` |
+| The plan for the GPU | `gpu_dust_tests.blood`, `shader_text_tests.blood` |
