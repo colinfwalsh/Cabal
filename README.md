@@ -1,4 +1,6 @@
-# Cabal
+# Cabal Engine
+
+[![CI](https://github.com/colinfwalsh/Cabal/actions/workflows/ci.yml/badge.svg)](https://github.com/colinfwalsh/Cabal/actions/workflows/ci.yml)
 
 **A 3D game engine that AI agents drive, written in [Blood](https://github.com/anomalyco/blood).**
 
@@ -23,6 +25,7 @@ An agent can build a game with Cabal, play it, look at it and prove that it work
 You need `git` and, on Linux, `clang` and `lld`. Supported: macOS 15 on Apple silicon, Linux on x86-64 (v3) and arm64.
 
 ```sh
+git clone https://github.com/colinfwalsh/Cabal.git && cd Cabal
 scripts/install-blood.sh                       # the pinned compiler, checked by checksum
 export PATH="$PWD/.toolchain/blood:$PATH"
 blood pkg fetch
@@ -119,4 +122,6 @@ scripts/check.sh types tests     # the quick part
 
 [AGENTS.md](AGENTS.md) has the rules and traps for people and agents who change the code. See also [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).
 
-No license has been chosen yet, so all rights are reserved for now.
+## License
+
+[MIT](LICENSE). The Blood language reference in `.agents/skills/blood` comes from the Blood project and has [its own MIT notice](.agents/skills/blood/LICENSE).

@@ -48,8 +48,6 @@ An item is done when its checks pass in CI, its methods are described in `engine
 - **Matching Nanite or Lumen.** Good direct light, shadows and image-based light cover the games that agents build now.
 - **An asset store.**
 
-## Decisions for the owner
+## An accepted risk
 
-1. **A license.** Nobody can use or contribute to the code without one.
-2. **A public repository,** so that CI runs and releases have a home.
-3. **Blood as a dependency.** It is pre-release and has no Windows toolchain. The plan accepts this risk and pins the version.
+**Blood as a dependency.** It is pre-release and has no Windows toolchain. The plan accepts this risk and pins the version.

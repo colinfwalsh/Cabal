@@ -18,6 +18,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Physics:** capsules, hinge, slider, ball, fixed and distance joints with limits and motors, continuous collision, sleeping, collision groups, sweeps.
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): an unfinished GPU renderer without shadows. Its shadow rays locked up a graphics processor and are switched off; see [the spec](docs/specs/gpu-renderer.md#lockups).
+- **The MIT license.**
 - **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
 
 ### Changed

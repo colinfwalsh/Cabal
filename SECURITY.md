@@ -2,7 +2,7 @@
 
 ## Report a problem
 
-The project has no public home or security address yet. Until it does, tell the owner privately and don't open a public issue. The latest version is the only one that gets fixes.
+[Report it privately on GitHub](https://github.com/colinfwalsh/Cabal/security/advisories/new). Please don't open a public issue. The latest version is the only one that gets fixes.
 
 ## What Cabal protects
 

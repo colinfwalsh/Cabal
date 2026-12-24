@@ -31,7 +31,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 (the last one emulated so far) |
 | `fuzz_engine.py` | random and hostile calls; undo, saving and replay restore every hash |
 
-The CI workflow is written but has never run on GitHub, because the repository has no remote yet.
+CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
 
 ## Speed
 
