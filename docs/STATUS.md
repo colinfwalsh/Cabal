@@ -163,27 +163,28 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 
 | Scene | Brightness | Correct | Error | FLIP |
 | --- | --- | --- | --- | --- |
-| Simple shapes in the open | 0.85 | 0.85 | 0.6% | 0.01 |
-| A crowd of 100 objects | 0.74 | 0.74 | 0.4% | 0.02 |
-| One million triangles | 0.62 | 0.62 | 0.3% | 0.02 |
-| 4,096 lamps | 0.34 | 0.34 | 1.1% | 0.03 |
-| Mirrors | 0.41 | 0.41 | 2.0% | 0.03 |
+| Simple shapes in the open | 0.85 | 0.85 | 0.7% | 0.01 |
+| A crowd of 100 objects | 0.74 | 0.74 | 0.5% | 0.02 |
+| One million triangles | 0.62 | 0.62 | 0.5% | 0.02 |
+| 4,096 lamps | 0.34 | 0.34 | 1.2% | 0.03 |
+| Mirrors | 0.41 | 0.41 | 2.5% | 0.03 |
 | White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
-| A room, lit only through a hole in its wall | 0.134 | 0.132 | 3.8% | 0.12 |
+| A room, lit only through a hole in its wall | 0.134 | 0.132 | 4.0% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
-| A room of voxels with a hole in its wall | 0.38 | 0.37 | 2.7% | 0.12 |
-| A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
+| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 28% | 0.48 |
+| A room of voxels with a hole in its wall | 0.38 | 0.37 | 3.0% | 0.13 |
+| A house of voxels after an explosion | 0.35 | 0.35 | 0.4% | 0.02 |
 
-In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10. What is still wrong or missing:
+In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
-- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays. A sharp mirror can show that as soft blotches.
+- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives square patches on its walls. A sharp mirror can show that as soft blotches.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
 - **The experimental GPU renderer has none of this light yet.** Its closed rooms are bright.
 
 The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.
 
-Most of the time goes into lighting. At 1280 × 720 most scenes take 75 to 140 ms, 205 ms with textured materials, 390 ms with a million triangles, and 570 ms with 4,096 lamps. 8 to 22 ms of each are bloom and tone mapping. A picture of 100 objects at 320 × 240 takes 27 ms, 17 of them for the rays that look for light.
+Most of the time goes into lighting. At 1280 × 720 most scenes take 75 to 140 ms, 205 ms with textured materials, 390 ms with a million triangles, and 570 ms with 4,096 lamps. 8 to 22 ms of each are bloom and tone mapping. A picture of 100 objects at 320 × 240 takes 12 ms, 5 of them for the rays that look for light.
 
 ## What the others offer agents
 

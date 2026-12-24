@@ -141,11 +141,11 @@ The server listens on the loopback address only and wants a token on every reque
 
 ## Rendering
 
-`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading, traced shadows, directional, point and spot lights, light that bounces, mirrors, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 27 ms.
+`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading, traced shadows, directional, point and spot lights, light that bounces, mirrors, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 12 ms.
 
 Walls hold back the light of the sky, and surfaces light each other. Everything for that is built anew for each picture, so an edit shows at once and no picture depends on the one before:
 
-1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges.
+1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges. In pictures of up to 320 × 240 pixels, half of them do where a quarter or more find the sky.
 2. **Cells** are pieces of surface about a metre wide where those rays end. They look around too, and a few rounds of adding up give the light after several bounces.
 3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
 

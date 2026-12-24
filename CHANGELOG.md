@@ -53,7 +53,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - `ccd` now means: this body also can't pass through *moving* bodies. Static ones hold every fast body, with or without `ccd`.
 - `cabal_physics.PhysicsConfig` lost `solver_iterations`, `position_iterations` and `cell_size`. `substeps` is what is left to set: more of them make chains and heavy stacks stiffer.
 - Navigation takes the rotation and offset of colliders into account.
-- **Screenshots show light as it falls.** Shading uses metal and roughness, walls hold back the light of the sky, surfaces and glowing things light each other, and mirrors show what stands around them. Closed rooms without a lamp are black now. All pixel hashes changed. A picture of 1280 × 720 usually takes 1 to 1.7 times as long as before, and up to 2.7 times when it is full of metal or small pieces; one of 320 × 240 takes about 3 times as long. The numbers are in [the status](docs/STATUS.md#pictures-in-detail).
+- **Screenshots show light as it falls.** Shading uses metal and roughness, walls hold back the light of the sky, surfaces and glowing things light each other, and mirrors show what stands around them. Closed rooms without a lamp are black now. All pixel hashes changed. A picture of 1280 × 720 usually takes 1 to 1.7 times as long as before, and up to 2.7 times when it is full of metal or small pieces; one of 320 × 240 takes 1 to 1.5 times as long in the open, 3 to 4 times in a room, and up to 7 times when it is full of metal. The numbers are in [the status](docs/STATUS.md#pictures-in-detail).
 
 ### Fixed
 
