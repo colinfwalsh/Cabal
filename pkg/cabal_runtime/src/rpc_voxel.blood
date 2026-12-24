@@ -6,6 +6,8 @@ namespace cabal_runtime
 pub const MAX_VOXEL_PARTS_LISTED: u64 = 32
 /// Entities that the answer of `voxel.explode` lists.
 pub const MAX_VOXEL_BLAST_ENTITIES_LISTED: u64 = 32
+/// Pieces that the answer of `voxel.explode` lists.
+pub const MAX_VOXEL_BLAST_PIECES_LISTED: u64 = 32
 
 /// The last two are there if they aren't what most materials have, 1 and false.
 @derive(Eq, std.Json)
@@ -110,6 +112,8 @@ struct VoxelExplodeParams {
     at: cabal_core.Vec3Data
     radius: f64
     power: u32
+    /// Whether lumps break off as entities of their own. Otherwise the explosion makes a plain hole.
+    pieces: bool = true
     dry_run: bool = false
     agent: Option<str> = .None
 }
@@ -130,6 +134,31 @@ struct VoxelExploded {
     /// Those that lost most come first.
     entities: Vec<EntityBlast>
     entities_in_reach: u64
+    /// What came off, the largest first, up to `MAX_VOXEL_BLAST_PIECES_LISTED`.
+    @std.Json(omit_empty)
+    pieces: Vec<BlastPieceLine> = []
+    /// Missing for a plain hole.
+    @std.Json(omit_empty)
+    pieces_total: Option<u64> = .None
+    /// Pieces of earlier explosions and collapses of which nothing is left.
+    @std.Json(omit_empty)
+    removed_entities: Vec<u64> = []
+}
+
+@derive(std.Json)
+struct BlastPieceLine {
+    /// The new entity. Missing in a dry run.
+    @std.Json(omit_empty)
+    entity_id: Option<u64>
+    /// The entity that it came off.
+    from: u64
+    voxels: u64
+    /// Missing for a piece that is too large to weigh.
+    @std.Json(omit_empty)
+    kg: Option<f64>
+    @std.Json(omit_empty)
+    center: Option<cabal_core.Vec3Data>
+    bounds: WorldBounds
 }
 
 @derive(Copy, Eq, std.Json)
@@ -480,7 +509,7 @@ priv fn edit_volume(mut engine: Engine, p: VoxelEditParams) -> VoxelEdited fails
     let steps = plan.steps.len()
     let outside = plan.outside
     let outcome = change_voxels(mut engine, .Edit { volume, plan: move plan }, !p.dry_run)?
-    let report = outcome.reports[0].clone()
+    let report = outcome.edit ?? cabal_voxel.EditReport {}
     VoxelEdited {
         entity_id: p.entity_id
         dry_run: p.dry_run
@@ -506,27 +535,112 @@ priv fn explode_at(mut engine: Engine, p: VoxelExplodeParams) -> VoxelExploded f
         for hit in hits {
             authorize_entity_write(mut engine, p.agent, EntityWrite { entity_id: hit.entity, touched: .Some(ball), subsystem: "voxels" })?
         }
+        // What comes off may reach further than the blast, so somebody who may not write everywhere tries it
+        // first. The same explosion breaks everything the same way again.
+        if p.pieces && writes_are_limited(engine, p.agent) {
+            let tried = explode_hits(mut engine, hits, true, false)?
+            for i in 0u64..hits.len() {
+                if box_of_loose(engine, hits[i], tried.reports[i].split) is .Some(part) {
+                    authorize_entity_write(mut engine, p.agent, EntityWrite { entity_id: hits[i].entity, touched: .Some(part), subsystem: "voxels" })?
+                }
+            }
+        }
     }
-    let reports = explode_hits(mut engine, hits, !p.dry_run)?
+    let places: Vec<Option<VolumePlace>> = Vec.with_capacity(hits.len())
+    for hit in hits {
+        places.push(volume_place(engine, hit.entity))
+    }
+    let sizes: Vec<u32> = Vec.with_capacity(hits.len())
+    for hit in hits {
+        sizes.push(volume_mm(engine, hit.volume))
+    }
+    let explosion = explode_hits(mut engine, hits, p.pieces, !p.dry_run)?
+    let pieces: Vec<BlastPieceLine> = []
+    let removed_entities: Vec<u64> = []
     let entities: Vec<EntityBlast> = Vec.with_capacity(hits.len())
     let materials: Vec<MaterialMass> = []
     let broken: u64 = 0
     let damaged: u64 = 0
-    for i in 0u64..reports.len() {
-        let gone = reports[i].removed_voxels()
-        let one = EntityBlast { entity_id: hits[i].entity.to_u64(), broken: gone, damaged: reports[i].changed_voxels - gone }
+    for i in 0u64..explosion.reports.len() {
+        let report = explosion.reports[i]
+        let one = EntityBlast { entity_id: hits[i].entity.to_u64(), broken: report.gone_voxels(), damaged: report.damaged }
         broken += one.broken
         damaged += one.damaged
         entities.push(one)
         // Voxels of different volumes may have different sizes, so masses are added, not counts.
-        let mm = volume_mm(engine, hits[i].volume)
-        for lost in masses(engine, reports[i].removed, mm) {
+        for lost in masses(engine, report.gone, sizes[i]) {
             add_mass(mut materials, lost)
+        }
+        if report.used_up {
+            removed_entities.push(one.entity_id)
+        }
+        if places[i] is .Some(place) {
+            for k in 0u64..report.split.pieces.len() {
+                let id: Option<u64> = if p.dry_run { .None } else { .Some(explosion.pieces[i][k].to_u64()) }
+                pieces.push(piece_line(place, sizes[i], one.entity_id, id, report.split.pieces[k]))
+            }
         }
     }
     entities.sort_by { a, b => more_broken_first(a, b) }
     entities.truncate(MAX_VOXEL_BLAST_ENTITIES_LISTED)
-    VoxelExploded { dry_run: p.dry_run, broken, damaged, materials, entities, entities_in_reach: hits.len() }
+    let pieces_total: Option<u64> = if p.pieces { .Some(pieces.len()) } else { .None }
+    pieces.sort_by { a, b => b.voxels.cmp(a.voxels) }
+    pieces.truncate(MAX_VOXEL_BLAST_PIECES_LISTED)
+    VoxelExploded { dry_run: p.dry_run, broken, damaged, materials, entities, entities_in_reach: hits.len(), pieces, pieces_total, removed_entities }
+}
+
+/// `place` is that of the volume that the piece came off.
+priv fn piece_line(place: VolumePlace, voxel_mm: u32, from: u64, entity_id: Option<u64>, piece: cabal_voxel.VoxelPiece) -> BlastPieceLine {
+    let room = bounds_of(part_box(place, voxel_mm, in_parent(piece, piece.min), in_parent(piece, piece.max)))
+    let line = BlastPieceLine {
+        entity_id
+        from
+        voxels: piece.voxels
+        kg: .None
+        center: .None
+        bounds: WorldBounds { min: to_millimetre(room.min), max: to_millimetre(room.max) }
+    }
+    if piece.sums is .Some(sums) {
+        let mass = cabal_voxel.mass_of(sums, voxel_mm)
+        line.kg = .Some(tidy_kg(mass.kg))
+        line.center = .Some(to_millimetre(mass_center(place, voxel_mm, in_parent(piece, piece.min), mass)))
+    }
+    line
+}
+
+/// A voxel of a piece, counted in the volume that it came off.
+priv fn in_parent(piece: cabal_voxel.VoxelPiece, v: cabal_voxel.Voxel) -> cabal_voxel.Voxel {
+    cabal_voxel.Voxel { x: piece.offset.x + v.x, y: piece.offset.y + v.y, z: piece.offset.z + v.z }
+}
+
+/// The room in the world of everything that came off a volume, if anything did.
+priv fn box_of_loose(engine: Engine, hit: BlastHit, split: cabal_voxel.SplitReport) -> Option<cabal_loom.WorldBox> {
+    let .Some(place) = volume_place(engine, hit.entity) else {
+        return .None
+    }
+    let mm = volume_mm(engine, hit.volume)
+    let all: Option<cabal_loom.WorldBox> = .None
+    for piece in split.pieces {
+        all = .Some(joined_box(all, part_box(place, mm, in_parent(piece, piece.min), in_parent(piece, piece.max))))
+    }
+    for f in split.fragments {
+        all = .Some(joined_box(all, part_box(place, mm, f.min, f.max)))
+    }
+    all
+}
+
+priv fn joined_box(a: Option<cabal_loom.WorldBox>, b: cabal_loom.WorldBox) -> cabal_loom.WorldBox {
+    let .Some(first) = a else {
+        return b
+    }
+    cabal_loom.WorldBox {
+        min_x: std.num.min(first.min_x, b.min_x)
+        min_y: std.num.min(first.min_y, b.min_y)
+        min_z: std.num.min(first.min_z, b.min_z)
+        max_x: std.num.max(first.max_x, b.max_x)
+        max_y: std.num.max(first.max_y, b.max_y)
+        max_z: std.num.max(first.max_z, b.max_z)
+    }
 }
 
 priv fn more_broken_first(a: EntityBlast, b: EntityBlast) -> std.Ordering {
