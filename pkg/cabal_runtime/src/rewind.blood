@@ -18,7 +18,12 @@ pub struct StoredState {
     /// Rises with every state stored, so that a mark knows which ones came after it.
     pub serial: u64
     pub tick: u64
+    /// With `voxel_bytes`.
     pub bytes: u64
+    /// Bytes in the voxel store that this state uses and the next stored one doesn't.
+    pub voxel_bytes: u64 = 0
+    /// The voxel mark of the state that `voxel_bytes` compares with. Its own while it is the newest.
+    pub counted_to: u64
     pub state: EngineState
 }
 
@@ -98,48 +103,125 @@ pub struct RewindResult {
     pub physics_hash: str
 }
 
-priv fn drop_state(mut store: RewindStore, at: u64) {
-    let .Ok(gone) = try store.states.remove(at) else {
+// Voxels. A stored state holds a mark, and what the marks keep alive counts towards `MAX_REWIND_BYTES`.
+// States share most of their bricks, so each entry of the voxel store is counted once, for the newest
+// state that uses it. A state therefore takes what dropping it gives back once everything older is gone,
+// which is how states go. The newest one takes nothing: the game itself still uses its voxels, or did
+// until a moment ago.
+
+/// Counts the voxels of the state at `at` anew if the state after it is another one than before.
+priv fn count_voxels(mut engine: Engine, at: u64) {
+    if at >= engine.rewind.states.len() {
         return
     }
-    store.bytes -= gone.bytes
-    if !store.marks.is_empty() {
-        let last = store.marks.len() - 1
-        if gone.serial < store.marks[last].first_serial {
-            store.marks[last].dropped.push(gone)
+    let mark = engine.rewind.states[at].state.voxels
+    let newer = if at + 1 < engine.rewind.states.len() { engine.rewind.states[at + 1].state.voxels } else { mark }
+    if engine.rewind.states[at].counted_to == newer {
+        return
+    }
+    let bytes = if (try cabal_voxel.bytes_between(engine.voxels, mark, newer)) is .Ok(found) { found } else { 0u64 }
+    let before = engine.rewind.states[at].voxel_bytes
+    engine.rewind.states[at].counted_to = newer
+    engine.rewind.states[at].voxel_bytes = bytes
+    engine.rewind.states[at].bytes = engine.rewind.states[at].bytes - before + bytes
+    engine.rewind.bytes = engine.rewind.bytes - before + bytes
+}
+
+/// Every stored state that leaves the engine without being restored comes through here.
+priv fn release_stored(mut engine: Engine, move gone: StoredState) {
+    forget_state(mut engine, take_state(move gone.state))
+}
+
+/// Takes out the state at `at`. If a transaction may bring it back, the mark holds on to it.
+priv fn drop_state(mut engine: Engine, at: u64) {
+    let .Ok(gone) = try engine.rewind.states.remove(at) else {
+        return
+    }
+    engine.rewind.bytes -= gone.bytes
+    if !engine.rewind.marks.is_empty() {
+        let last = engine.rewind.marks.len() - 1
+        if gone.serial < engine.rewind.marks[last].first_serial {
+            engine.rewind.marks[last].dropped.push(gone)
+            return
         }
     }
+    release_stored(mut engine, move gone)
 }
 
 /// Drops the oldest states until both limits hold.
-priv fn keep_limits(mut store: RewindStore, now: u64) {
-    while !store.states.is_empty() && (store.bytes > MAX_REWIND_BYTES || store.states[0].tick + MAX_REWIND_TICKS < now) {
-        drop_state(mut store, 0)
+priv fn keep_limits(mut engine: Engine, now: u64) {
+    while !engine.rewind.states.is_empty() && (engine.rewind.bytes > MAX_REWIND_BYTES || engine.rewind.states[0].tick + MAX_REWIND_TICKS < now) {
+        drop_state(mut engine, 0)
+    }
+}
+
+/// Voxel marks that dropping all stored states would release.
+fn releasable_marks(engine: Engine) -> Vec<u64> {
+    let marks = engine.rewind.marks.len()
+    let first = if marks == 0 { 0u64 } else { engine.rewind.marks[marks - 1].first_serial }
+    let out: Vec<u64> = []
+    for i in 0..engine.rewind.states.len() {
+        if engine.rewind.states[i].serial >= first {
+            out.push(engine.rewind.states[i].state.voxels)
+        }
+    }
+    out
+}
+
+/// Drops the oldest states until the voxel store is within its limits again.
+fn pay_back_room(mut engine: Engine) {
+    while !engine.rewind.states.is_empty() && cabal_voxel.is_over_limit(engine.voxels) {
+        drop_state(mut engine, 0)
+    }
+}
+
+/// Forgets all states, also those that a transaction could have brought back, and stores no more.
+fn forget_stored_states(mut engine: Engine) {
+    let old = std.mem.replace(mut engine.rewind, RewindStore {})
+    for one in move old.states {
+        release_stored(mut engine, move one)
+    }
+    for mark in move old.marks {
+        for one in move mark.dropped {
+            release_stored(mut engine, move one)
+        }
     }
 }
 
 /// The state as it is now. Physics catches up first, as at the end of a `sim.step`.
 priv fn state_now(mut engine: Engine) -> StoredState {
     sync_ecs_to_physics(mut engine)
-    let state = capture_state(engine)
-    StoredState { serial: 0, tick: engine.world.tick, bytes: state_size(state), state }
+    let state = shelve_state(capture_state(mut engine))
+    StoredState { serial: 0, tick: engine.world.tick, bytes: state_size(state), counted_to: state.voxels, state }
+}
+
+/// What a state of this moment takes, without its voxels.
+fn state_bytes_now(mut engine: Engine) -> u64 {
+    let held = capture_state(mut engine)
+    let bytes = state_size(held.state)
+    forget_state(mut engine, move held)
+    bytes
 }
 
 /// Adds a state in its place by tick. It replaces one of the same tick.
-priv fn put_state(mut store: RewindStore, move one: StoredState) {
+priv fn put_state(mut engine: Engine, move one: StoredState) {
     let now = one.tick
-    let at = store.states.len()
-    while at > 0 && store.states[at - 1].tick >= now {
+    let at = engine.rewind.states.len()
+    while at > 0 && engine.rewind.states[at - 1].tick >= now {
         at -= 1
     }
-    if at < store.states.len() && store.states[at].tick == now {
-        drop_state(mut store, at)
+    if at < engine.rewind.states.len() && engine.rewind.states[at].tick == now {
+        drop_state(mut engine, at)
     }
-    one.serial = store.next_serial
-    store.next_serial += 1
-    store.bytes += one.bytes
-    let _ = try store.states.insert(at, one)
-    keep_limits(mut store, now)
+    one.serial = engine.rewind.next_serial
+    engine.rewind.next_serial += 1
+    engine.rewind.bytes += one.bytes
+    let _ = try engine.rewind.states.insert(at, one)
+    count_voxels(mut engine, at)
+    if at > 0 {
+        count_voxels(mut engine, at - 1)
+    }
+    keep_limits(mut engine, now)
 }
 
 /// Called after every tick. The game went on from here, so stored states of this tick and later ones
@@ -149,13 +231,17 @@ fn store_after_tick(mut engine: Engine) {
         return
     }
     let now = engine.world.tick
+    let count = engine.rewind.states.len()
     while !engine.rewind.states.is_empty() && engine.rewind.states[engine.rewind.states.len() - 1].tick >= now {
-        drop_state(mut engine.rewind, engine.rewind.states.len() - 1)
+        drop_state(mut engine, engine.rewind.states.len() - 1)
     }
-    keep_limits(mut engine.rewind, now)
+    if engine.rewind.states.len() < count && !engine.rewind.states.is_empty() {
+        count_voxels(mut engine, engine.rewind.states.len() - 1)
+    }
+    keep_limits(mut engine, now)
     if now % engine.rewind.every == 0 {
         let one = state_now(mut engine)
-        put_state(mut engine.rewind, move one)
+        put_state(mut engine, move one)
     }
 }
 
@@ -165,10 +251,10 @@ fn store_new_game(mut engine: Engine) {
         return
     }
     while !engine.rewind.states.is_empty() {
-        drop_state(mut engine.rewind, engine.rewind.states.len() - 1)
+        drop_state(mut engine, engine.rewind.states.len() - 1)
     }
     let one = state_now(mut engine)
-    put_state(mut engine.rewind, move one)
+    put_state(mut engine, move one)
 }
 
 fn mark_stored_states(mut store: RewindStore) {
@@ -176,25 +262,40 @@ fn mark_stored_states(mut store: RewindStore) {
 }
 
 /// Ends the newest mark. With `undo` the stored states are again what they were when it began.
-fn end_mark(mut store: RewindStore, undo: bool) {
-    let .Ok(mark) = try store.marks.pop() else {
+fn end_mark(mut engine: Engine, undo: bool) {
+    let .Ok(mark) = try engine.rewind.marks.pop() else {
         return
     }
     let first = mark.first_serial
     if undo {
-        store.states.retain { s => s.serial < first }
-        store.states.append_move(mark.dropped)
-        store.states.sort_by { a, b => a.tick.cmp(b.tick) }
-        store.bytes = 0
-        for i in 0..store.states.len() {
-            store.bytes += store.states[i].bytes
+        let kept: Vec<StoredState> = move mark.dropped
+        for one in move std.mem.replace(mut engine.rewind.states, []) {
+            if one.serial < first {
+                kept.push(one)
+            } else {
+                release_stored(mut engine, move one)
+            }
         }
-    } else if !store.marks.is_empty() {
-        // The transaction around a batch still needs what is older than itself.
-        let outer = store.marks.len() - 1
-        let limit = store.marks[outer].first_serial
-        mark.dropped.retain { s => s.serial < limit }
-        store.marks[outer].dropped.append_move(mark.dropped)
+        kept.sort_by { a, b => a.tick.cmp(b.tick) }
+        engine.rewind.states = kept
+        engine.rewind.bytes = 0
+        for i in 0..engine.rewind.states.len() {
+            engine.rewind.bytes += engine.rewind.states[i].bytes
+        }
+        for i in 0..engine.rewind.states.len() {
+            count_voxels(mut engine, i)
+        }
+        return
+    }
+    // A transaction around a batch still needs what is older than itself.
+    let limit = if engine.rewind.marks.is_empty() { 0u64 } else { engine.rewind.marks[engine.rewind.marks.len() - 1].first_serial }
+    for one in move mark.dropped {
+        if one.serial < limit {
+            let outer = engine.rewind.marks.len() - 1
+            engine.rewind.marks[outer].dropped.push(one)
+        } else {
+            release_stored(mut engine, move one)
+        }
     }
 }
 
@@ -208,15 +309,16 @@ priv fn keep_states(mut engine: Engine, every: u64) -> KeepStatesResult fails { 
     refuse_in_transaction(engine, "sim.keep_states")?
     let state_bytes: u64 = 0
     if every == 0 {
-        engine.rewind = RewindStore {}
+        forget_stored_states(mut engine)
     } else {
-        let one = state_now(mut engine)
-        state_bytes = one.bytes
+        sync_ecs_to_physics(mut engine)
+        state_bytes = state_bytes_now(mut engine)
         if state_bytes > MAX_REWIND_BYTES {
             fail jsonrpc.RpcError.new(-32008i32, "limit_exceeded: one state of this game takes ${state_bytes} bytes, and stored states may take ${MAX_REWIND_BYTES} together")
         }
         engine.rewind.every = every
-        put_state(mut engine.rewind, move one)
+        let one = state_now(mut engine)
+        put_state(mut engine, move one)
     }
     KeepStatesResult {
         every
@@ -249,13 +351,13 @@ priv fn stored_states(engine: Engine) -> StoredStatesResult {
 }
 
 /// Where the state of `tick` is stored, or an error that says what to ask for instead.
-priv fn find_state(engine: Engine, tick: u64) -> u64 fails { jsonrpc.RpcError } {
+priv fn find_state(mut engine: Engine, tick: u64) -> u64 fails { jsonrpc.RpcError } {
     let count = engine.rewind.states.len()
     if engine.rewind.every == 0 {
         fail jsonrpc.RpcError.new(-32015i32, "state_not_stored: tick ${tick} can't be reached, because the engine keeps no states. Call sim.keep_states first; from then on it stores one every ${REWIND_DEFAULT_EVERY} ticks, or as often as `every` says")
     }
     if count == 0 {
-        let bytes = state_size(capture_state(engine))
+        let bytes = state_bytes_now(mut engine)
         fail jsonrpc.RpcError.new(-32015i32, "state_not_stored: tick ${tick} can't be reached, because nothing is stored: one state of this game takes ${bytes} bytes, and stored states may take ${MAX_REWIND_BYTES} together")
     }
     let next: u64 = 0
@@ -277,17 +379,16 @@ priv fn find_state(engine: Engine, tick: u64) -> u64 fails { jsonrpc.RpcError } 
 
 priv fn rewind(mut engine: Engine, tick: u64, agent: Option<str>) -> RewindResult fails { jsonrpc.RpcError } {
     refuse_in_transaction(engine, "sim.rewind")?
-    let at = find_state(engine, tick)?
+    let at = find_state(mut engine, tick)?
     authorize_agent_write(mut engine, agent, cabal_loom.ScopeRegion.Global, .None, .None)?
     let from_tick = engine.world.tick
-    let state = engine.rewind.states[at].state.clone()
-    let discarded_entities = restore_state(mut engine, move state)
+    let discarded_entities = restore_state(mut engine, copy_state(mut engine, engine.rewind.states[at].state))
     RewindResult {
         tick: engine.world.tick
         from_tick
         last_event_seq: engine.game.next_seq - 1
         discarded_entities
-        world_hash: cabal_core.snapshot_hash(engine.world)
+        world_hash: game_hash(engine)
         physics_hash: cabal_physics.state_hash(engine.physics)
     }
 }

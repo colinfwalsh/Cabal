@@ -1,12 +1,12 @@
 # Spec: collision shapes and terrain
 
-**Status:** proposed. **Why:** levels made of single boxes, spheres and capsules limit what agents can build.
+**Status:** proposed. The trees that the broad phase keeps between ticks are done. **Why:** levels made of single boxes, spheres and capsules limit what agents can build.
 
 ## Decisions
 
 1. **Convex shapes meet in one routine:** GJK for distance and EPA or face clipping for depth. The special cases for boxes and spheres stay, because they are faster.
 2. **Meshes and height fields are static.** Moving objects use compounds of convex shapes.
-3. **Order is part of the result.** Contacts are sorted by entity, child and feature before solving. Today they are sorted by entity pair; children and features come with the new shapes.
+3. **Order is part of the result.** Contacts are sorted by entities and parts before solving, and this order decides which color of the solver each one gets. Compounds put the child into the part.
 
 ## Work
 
@@ -14,8 +14,7 @@
 2. `ConvexHull`: up to 64 points, hull built at import.
 3. `TriangleMesh`: static, with a tree over its triangles. Contacts on inner edges are removed, so a ball rolls smoothly over a flat mesh.
 4. `HeightField`: made from the terrain; also a source for the navigation mesh and the renderers.
-5. A dynamic tree for the broad phase that persists between ticks.
-6. Character controller: slides, steps, stays on slopes, follows moving ground.
+5. Character controller: slides, steps, stays on slopes, follows moving ground.
 
 ## Checks
 

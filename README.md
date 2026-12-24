@@ -65,7 +65,7 @@ build/cabal_cli screenshot orb_run.game.json shot.png --width 640 --height 400 -
 build/cabal_cli describe --category physics            # methods with their parameters
 ```
 
-[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py).
+[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into.
 
 | Command | What it does |
 | --- | --- |
@@ -93,7 +93,7 @@ build/cabal_cli describe --category physics            # methods with their para
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
 | `pkg/cabal_assets` | content-addressed assets and their dependencies |
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
-| `pkg/cabal_voxel` | destructible voxel worlds, as a library that nothing uses yet |
+| `pkg/cabal_voxel` | destructible voxel worlds |
 | `pkg/cabal_runtime` | the engine: game rules, transactions, recordings and the JSON-RPC methods |
 | `pkg/cabal_host`, `pkg/cabal_web` | project files, test runner, MCP, HTTP and its guards |
 | `pkg/cabal_arena`, `pkg/cabal_cowboy` | the logic of the two demo games |
@@ -129,4 +129,4 @@ scripts/check.sh types tests     # the quick part
 
 ## License
 
-[MIT](LICENSE). The Blood language reference in `.agents/skills/blood` comes from the Blood project and has [its own MIT notice](.agents/skills/blood/LICENSE). Three benchmark scenes are translated from Box3D, whose MIT notice stands in [their file](pkg/cabal_physics_scenes/src/box3d_scenes.blood). The FLIP picture comparison follows NVIDIA's reference code, whose BSD 3-clause notice stands in [its file](pkg/cabal_render/src/flip.blood).
+[MIT](LICENSE). The physics solver, three benchmark scenes and the FLIP picture comparison are translated in part from other projects, and the Blood language reference in `.agents/skills/blood` comes from the Blood project. Their notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -20,7 +20,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
 - **`cabal_crew`,** a package that spreads work over several CPU cores and gives the same bits with every number of threads. Only the reference pictures use it so far; the simulation still runs on one thread.
-- **`cabal_voxel`,** a library for destructible voxel worlds: edits, undo, a hash, rays, explosions that throw lumps and splinters, and buildings that give way when they lose their supports. Nothing in the engine uses it yet; see [the architecture](docs/ARCHITECTURE.md#voxels).
+- **`cabal_voxel`,** a library for destructible voxel worlds: edits, undo, a hash, rays, explosions that throw lumps and splinters, and buildings that give way when they lose their supports. See [the architecture](docs/ARCHITECTURE.md#voxels).
+- **Buildings that agents can break:** `voxel.create` builds an entity from a recipe, `voxel.edit` changes it, `voxel.explode` blows holes into everything in reach, and `voxel.describe`, `voxel.slice` and `voxel.raycast` look at the result. Rules have an action `explode` and a topic `voxels_broke`. Undo, rewinding, saved games and recordings contain the voxels. Nothing draws them or collides with them yet. An example is [the powder house](examples/powder_house/README.md).
 - **The MIT license.**
 - **A physics benchmark,** `cabal_bench`: speed scenes, correctness scenes with limits, and the effect of a late input. The results are in [the status](docs/STATUS.md#physics-in-detail).
 - **A judge for pictures,** so that a renderer can be built without a person looking: a path tracer that computes the correct light of a scene, NVIDIA's FLIP comparison, and 17 scenes. `cabal_bench pictures` compares the software renderer with the correct light, `cabal_bench frames` times its stages, and `cabal_bench flip` compares two PNG files. The results are in [the status](docs/STATUS.md#pictures-in-detail).
@@ -39,12 +40,19 @@ The first version meant for others. If you used an earlier state of the reposito
 - `net.receive_input` reports refused packets as errors.
 - World hashes start with their version, `w2:`, and are computed six to seven times faster. Every world has another hash than before; the worlds themselves are the same. A recording made before this is refused, with a message that says what to do.
 - Recordings also compare the physics state after every `sim.step` and `sim.expect` that ran a tick (format version 2).
+- **A new physics solver. Bodies move differently than before, so the results of every game with physics have changed, and recordings made before this don't play back.** It takes 4 small steps per tick instead of sweeping many times over one, and finds collisions once per tick. Large scenes run 4 to 14 times as fast, and sleeping bodies cost nothing: see [the numbers](docs/STATUS.md#time-per-tick). It follows the design of [Box3D](THIRD_PARTY_NOTICES.md).
+- `ccd` now means: this body also can't pass through *moving* bodies. Static ones hold every fast body, with or without `ccd`.
+- `cabal_physics.PhysicsConfig` lost `solver_iterations`, `position_iterations` and `cell_size`. `substeps` is what is left to set: more of them make chains and heavy stacks stiffer.
 - Navigation takes the rotation and offset of colliders into account.
 - Screenshots use metal/roughness shading with light from the sky, so all pixel hashes changed.
 
 ### Fixed
 
 - Recordings contained no calls.
+- `sim.expect` with more inputs than a game has room for was refused in the middle of the run, and the ticks before that stayed. It is refused before the first tick now.
+- Fast bodies went through thin static walls unless they had `ccd`.
+- A ball with restitution 1 rose above the height it was dropped from.
+- Tall stacks of boxes leaned to one side.
 - Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
 

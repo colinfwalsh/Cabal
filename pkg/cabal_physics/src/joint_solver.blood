@@ -1,0 +1,393 @@
+// Joints, solved one at a time in single precision.
+//
+// The order of the work and the soft constraints follow Box3D (https://github.com/erincatto/box3d, joint.c and
+// the files of the single joints), Copyright (c) 2026 Erin Catto, MIT License. THIRD_PARTY_NOTICES.md has the
+// full text.
+namespace cabal_physics
+
+/// What every joint needs while a step is solved. A ball joint needs nothing else.
+@derive(Copy)
+struct JointWork {
+    /// Places of the bodies in `Solver.bodies`.
+    a: u32
+    b: u32
+    /// The joint in `PhysicsWorld.joints`.
+    index: u32
+    /// Place in `Solver.extras`, or `NONE` for a ball joint.
+    extra: u32
+    inertia_a: Sym3
+    inertia_b: Sym3
+    /// Anchors from the centres of the bodies, and from the anchor of A to that of B, at the start of the step.
+    ra: V3
+    rb: V3
+    gap: V3
+    /// Impulse on B at the anchor. On A acts the opposite.
+    pull: V3
+    /// The anchors, the way between them, and how easily they give way, where the bodies are now.
+    /// `place_joints` calculates these when bodies have moved.
+    arm_a: V3 = V3 {}
+    arm_b: V3 = V3 {}
+    apart: V3 = V3 {}
+    give: Sym3 = Sym3 {}
+    /// How often the joint is relaxed in each part of the step.
+    rounds: u32 = 0
+}
+
+/// The rest, for joints that also hold a direction, or have limits or a motor.
+@derive(Copy)
+struct JointExtra {
+    kind: JointKind
+    has_limits: bool
+    has_motor: bool
+    /// The axis in world space at the start of the step, once fixed to A and once to B.
+    axis_a: V3 = V3 {}
+    axis_b: V3 = V3 {}
+    /// Rotation of A with the reference of the joint, rotation of B, and the axis as seen from both.
+    frame_a: Q4 = Q4 {}
+    frame_b: Q4 = Q4 {}
+    axis_local: V3 = V3 {}
+    /// How far B was turned away from its place at A at the start of the step.
+    turned: Q4 = Q4 {}
+    /// Turning impulse on B that keeps the directions.
+    twist: V3 = V3 {}
+    /// Impulses along or around the free axis.
+    motor: f32 = 0.0
+    lower: f32 = 0.0
+    upper: f32 = 0.0
+    speed: f32 = 0.0
+    /// Largest impulse of the motor in one part of the step.
+    strength: f32 = 0.0
+    low: f32 = 0.0
+    high: f32 = 0.0
+    length: f32 = 0.0
+}
+
+/// Joints hold their bodies without giving way when only the velocities are corrected.
+priv const RIGID: Softness = Softness { rate: 0.0, share: 1.0, ease: 0.0 }
+
+/// Finds out where the anchors are, after bodies have moved.
+fn place_joints(mut joints: Vec<JointWork>, from: u64, to: u64, bodies: Vec<HotBody>) {
+    for i in from..to {
+        let a = bodies[joints[i].a.to_u64()]
+        let b = bodies[joints[i].b.to_u64()]
+        let (shift_a, shift_b) = (a.dq.shift(joints[i].ra), b.dq.shift(joints[i].rb))
+        let (arm_a, arm_b) = (joints[i].ra.add(shift_a), joints[i].rb.add(shift_b))
+        joints[i].arm_a = arm_a
+        joints[i].arm_b = arm_b
+        joints[i].apart = joints[i].gap.add(b.dp.sub(a.dp)).add(shift_b.sub(shift_a))
+        joints[i].give = Sym3.at_point(joints[i].inertia_a, a.inv_m, arm_a).add(
+            Sym3.at_point(joints[i].inertia_b, b.inv_m, arm_b),
+        )
+    }
+}
+
+/// Pushes B with `p` at `rb`, and A the other way at `ra`.
+@inline(always)
+priv fn pull_at(j: JointWork, mut a: HotBody, mut b: HotBody, p: V3, ra: V3, rb: V3) {
+    a.v = a.v.sub(p.scale(a.inv_m))
+    a.w = a.w.sub(j.inertia_a.mul(ra.cross(p)))
+    b.v = b.v.add(p.scale(b.inv_m))
+    b.w = b.w.add(j.inertia_b.mul(rb.cross(p)))
+}
+
+@inline(always)
+priv fn turn_apart(j: JointWork, mut a: HotBody, mut b: HotBody, l: V3) {
+    a.w = a.w.sub(j.inertia_a.mul(l))
+    b.w = b.w.add(j.inertia_b.mul(l))
+}
+
+@inline(always)
+priv fn store_joined(mut bodies: Vec<HotBody>, at: u32, b: HotBody) {
+    if b.inv_m > 0.0 {
+        bodies[at.to_u64()].v = b.v
+        bodies[at.to_u64()].w = b.w
+    }
+}
+
+priv fn inverse_or_zero(x: f32) -> f32 {
+    if x > 0.0 { 1.0f32 / x } else { 0.0 }
+}
+
+/// Speed at which the point at `rb` of B moves away from the one at `ra` of A.
+@inline(always)
+priv fn slip_at(a: HotBody, b: HotBody, ra: V3, rb: V3) -> V3 {
+    b.v.add(b.w.cross(rb)).sub(a.v.add(a.w.cross(ra)))
+}
+
+/// Applies the impulses that held the joints in the part before.
+fn warm_start_joints(joints: Vec<JointWork>, from: u64, to: u64, extras: Vec<JointExtra>, mut bodies: Vec<HotBody>) {
+    for i in from..to {
+        let j = joints[i]
+        let a = bodies[j.a.to_u64()]
+        let b = bodies[j.b.to_u64()]
+        let (ra, rb) = (j.arm_a, j.arm_b)
+        if j.extra == NONE {
+            pull_at(j, mut a, mut b, j.pull, ra, rb)
+        } else {
+            let x = extras[j.extra.to_u64()]
+            let along = x.motor + x.lower - x.upper
+            match x.kind {
+                .Slider => {
+                    let p = j.pull.add(a.dq.rotate(x.axis_a).scale(along))
+                    pull_at(j, mut a, mut b, p, ra.add(j.apart), rb)
+                }
+                .Distance => {
+                    pull_at(j, mut a, mut b, j.pull.add(direction_of(j.apart).scale(along)), ra, rb)
+                }
+                .Hinge => {
+                    pull_at(j, mut a, mut b, j.pull, ra, rb)
+                    turn_apart(j, mut a, mut b, a.dq.rotate(x.axis_a).scale(along))
+                }
+                _ => pull_at(j, mut a, mut b, j.pull, ra, rb)
+            }
+            turn_apart(j, mut a, mut b, x.twist)
+        }
+        store_joined(mut bodies, j.a, a)
+        store_joined(mut bodies, j.b, b)
+    }
+}
+
+/// Pulls joined bodies into place, like a stiff spring.
+fn push_joints(
+    mut joints: Vec<JointWork>,
+    from: u64,
+    to: u64,
+    mut extras: Vec<JointExtra>,
+    mut bodies: Vec<HotBody>,
+    soft: Softness,
+    inv_h: f32,
+) {
+    for i in from..to {
+        solve_joint(mut joints[i], mut extras, mut bodies, soft, inv_h)
+    }
+}
+
+/// Corrects only the velocities of joined bodies.
+fn relax_joints(
+    mut joints: Vec<JointWork>,
+    from: u64,
+    to: u64,
+    mut extras: Vec<JointExtra>,
+    mut bodies: Vec<HotBody>,
+    inv_h: f32,
+    round: u32,
+) {
+    for i in from..to {
+        if round < joints[i].rounds {
+            solve_joint(mut joints[i], mut extras, mut bodies, RIGID, inv_h)
+        }
+    }
+}
+
+@inline(always)
+priv fn solve_joint(
+    mut j: JointWork,
+    mut extras: Vec<JointExtra>,
+    mut bodies: Vec<HotBody>,
+    soft: Softness,
+    inv_h: f32,
+) {
+    if j.extra == NONE {
+        hold_point(mut j, mut bodies, soft)
+    } else if solve_extra(mut j, mut extras[j.extra.to_u64()], mut bodies, soft, inv_h) {
+        hold_point(mut j, mut bodies, soft)
+    }
+}
+
+/// Keeps the two anchors together.
+@inline(always)
+priv fn hold_point(mut j: JointWork, mut bodies: Vec<HotBody>, soft: Softness) {
+    let a = bodies[j.a.to_u64()]
+    let b = bodies[j.b.to_u64()]
+    let error = if soft.rate > 0.0 { j.apart.scale(soft.rate) } else { V3 {} }
+    let old = j.pull
+    let p = j.give.solve(slip_at(a, b, j.arm_a, j.arm_b).add(error)).scale(-soft.share).sub(old.scale(soft.ease))
+    j.pull = old.add(p)
+    pull_at(j, mut a, mut b, p, j.arm_a, j.arm_b)
+    store_joined(mut bodies, j.a, a)
+    store_joined(mut bodies, j.b, b)
+}
+
+priv fn direction_of(d: V3) -> V3 {
+    let len = d.length()
+    if len > 1.0e-6f32 { d.scale(1.0f32 / len) } else { V3 { x: 0.0, y: 1.0, z: 0.0 } }
+}
+
+/// A new impulse for a limit with `room` left before it is reached, when the two approach it at `-speed`.
+@inline(always)
+priv fn stop_at_limit(old: f32, room: f32, speed: f32, inv_k: f32, soft: Softness, inv_h: f32) -> f32 {
+    let next = if room > 0.0 {
+        // It may be reached within this part, but not passed.
+        old - inv_k * (speed + room * inv_h)
+    } else {
+        old - soft.share * inv_k * (speed + room * soft.rate) - soft.ease * old
+    }
+    max_f32(next, 0.0)
+}
+
+/// Solves the motor, the limits and the directions of a joint, and the distance or the way off a slider's axis.
+/// Returns whether its anchors have to be held together as well.
+priv fn solve_extra(
+    mut j: JointWork,
+    mut x: JointExtra,
+    mut bodies: Vec<HotBody>,
+    soft: Softness,
+    inv_h: f32,
+) -> bool {
+    let a = bodies[j.a.to_u64()]
+    let b = bodies[j.b.to_u64()]
+    let (ra, rb) = (j.arm_a, j.arm_b)
+    let by_point = match x.kind {
+        .Fixed => {
+            hold_rotation(j, mut x, mut a, mut b, soft)
+            true
+        }
+        .Ball => true
+        .Hinge => {
+            let axis = a.dq.rotate(x.axis_a)
+            let both = j.inertia_a.add(j.inertia_b)
+            if x.has_motor || x.has_limits {
+                let inv_k = inverse_or_zero(axis.dot(both.mul(axis)))
+                if x.has_motor {
+                    let speed = axis.dot(b.w.sub(a.w)) - x.speed
+                    let next = max_f32(min_f32(x.motor - inv_k * speed, x.strength), -x.strength)
+                    turn_apart(j, mut a, mut b, axis.scale(next - x.motor))
+                    x.motor = next
+                }
+                if x.has_limits {
+                    let angle = turned_about(a.dq.mul(x.frame_a), b.dq.mul(x.frame_b), x.axis_local)
+                    let lower = stop_at_limit(x.lower, angle - x.low, axis.dot(b.w.sub(a.w)), inv_k, soft, inv_h)
+                    turn_apart(j, mut a, mut b, axis.scale(lower - x.lower))
+                    x.lower = lower
+                    let upper = stop_at_limit(x.upper, x.high - angle, axis.dot(a.w.sub(b.w)), inv_k, soft, inv_h)
+                    turn_apart(j, mut a, mut b, axis.scale(x.upper - upper))
+                    x.upper = upper
+                }
+            }
+            let (t1, t2) = single_basis(axis)
+            let error = axis.cross(b.dq.rotate(x.axis_b)).scale(soft.rate)
+            let speed = b.w.sub(a.w).add(error)
+            let (k1, k2) = (both.mul(t1), both.mul(t2))
+            let (l1, l2) = solve_two(t1.dot(k1), t1.dot(k2), t2.dot(k2), speed.dot(t1), speed.dot(t2))
+            let l = t1.scale(-soft.share * l1 - soft.ease * x.twist.dot(t1)).add(
+                t2.scale(-soft.share * l2 - soft.ease * x.twist.dot(t2)),
+            )
+            x.twist = x.twist.add(l)
+            turn_apart(j, mut a, mut b, l)
+            true
+        }
+        .Slider => {
+            let axis = a.dq.rotate(x.axis_a)
+            let gap = j.apart
+            let arm = ra.add(gap)
+            if x.has_motor || x.has_limits {
+                let inv_k = ease_along(j, a, b, axis, arm, rb)
+                if x.has_motor {
+                    let speed = axis.dot(slip_at(a, b, arm, rb)) - x.speed
+                    let next = max_f32(min_f32(x.motor - inv_k * speed, x.strength), -x.strength)
+                    pull_at(j, mut a, mut b, axis.scale(next - x.motor), arm, rb)
+                    x.motor = next
+                }
+                if x.has_limits {
+                    let travel = gap.dot(axis)
+                    let away = axis.dot(slip_at(a, b, arm, rb))
+                    let lower = stop_at_limit(x.lower, travel - x.low, away, inv_k, soft, inv_h)
+                    pull_at(j, mut a, mut b, axis.scale(lower - x.lower), arm, rb)
+                    x.lower = lower
+                    let back = -axis.dot(slip_at(a, b, arm, rb))
+                    let upper = stop_at_limit(x.upper, x.high - travel, back, inv_k, soft, inv_h)
+                    pull_at(j, mut a, mut b, axis.scale(x.upper - upper), arm, rb)
+                    x.upper = upper
+                }
+            }
+            hold_rotation(j, mut x, mut a, mut b, soft)
+            let (t1, t2) = single_basis(axis)
+            let speed = slip_at(a, b, arm, rb).add(gap.scale(soft.rate))
+            let inv_m = a.inv_m + b.inv_m
+            let (a1, a2) = (arm.cross(t1), arm.cross(t2))
+            let (b1, b2) = (rb.cross(t1), rb.cross(t2))
+            let (ka2, kb2) = (j.inertia_a.mul(a2), j.inertia_b.mul(b2))
+            let k11 = inv_m + a1.dot(j.inertia_a.mul(a1)) + b1.dot(j.inertia_b.mul(b1))
+            let k12 = a1.dot(ka2) + b1.dot(kb2)
+            let k22 = inv_m + a2.dot(ka2) + b2.dot(kb2)
+            let (p1, p2) = solve_two(k11, k12, k22, speed.dot(t1), speed.dot(t2))
+            let p = t1.scale(-soft.share * p1 - soft.ease * j.pull.dot(t1)).add(
+                t2.scale(-soft.share * p2 - soft.ease * j.pull.dot(t2)),
+            )
+            j.pull = j.pull.add(p)
+            pull_at(j, mut a, mut b, p, arm, rb)
+            false
+        }
+        .Distance => {
+            let gap = j.apart
+            let dir = direction_of(gap)
+            let len = gap.length()
+            let inv_k = ease_along(j, a, b, dir, ra, rb)
+            if x.has_limits {
+                let away = dir.dot(slip_at(a, b, ra, rb))
+                let lower = stop_at_limit(x.lower, len - x.low, away, inv_k, soft, inv_h)
+                pull_at(j, mut a, mut b, dir.scale(lower - x.lower), ra, rb)
+                x.lower = lower
+                let back = -dir.dot(slip_at(a, b, ra, rb))
+                let upper = stop_at_limit(x.upper, x.high - len, back, inv_k, soft, inv_h)
+                pull_at(j, mut a, mut b, dir.scale(x.upper - upper), ra, rb)
+                x.upper = upper
+            } else {
+                let speed = dir.dot(slip_at(a, b, ra, rb)) + (len - x.length) * soft.rate
+                let old = j.pull.dot(dir)
+                let l = -soft.share * inv_k * speed - soft.ease * old
+                j.pull = dir.scale(old + l)
+                pull_at(j, mut a, mut b, dir.scale(l), ra, rb)
+            }
+            false
+        }
+    }
+    store_joined(mut bodies, j.a, a)
+    store_joined(mut bodies, j.b, b)
+    by_point
+}
+
+/// Inverse of how easily the points give way to a push along `dir`.
+priv fn ease_along(j: JointWork, a: HotBody, b: HotBody, dir: V3, ra: V3, rb: V3) -> f32 {
+    let (ta, tb) = (ra.cross(dir), rb.cross(dir))
+    inverse_or_zero(a.inv_m + b.inv_m + ta.dot(j.inertia_a.mul(ta)) + tb.dot(j.inertia_b.mul(tb)))
+}
+
+/// Keeps B from turning against A.
+priv fn hold_rotation(j: JointWork, mut x: JointExtra, mut a: HotBody, mut b: HotBody, soft: Softness) {
+    let speed = b.w.sub(a.w)
+    if soft.rate > 0.0 {
+        let e = b.dq.mul(x.turned).mul(a.dq.conjugate())
+        let side = if e.w < 0.0 { -2.0f32 } else { 2.0f32 }
+        speed = speed.add(V3 { x: e.x, y: e.y, z: e.z }.scale(side * soft.rate))
+    }
+    let l = j.inertia_a.add(j.inertia_b).solve(speed).scale(-soft.share).sub(x.twist.scale(soft.ease))
+    x.twist = x.twist.add(l)
+    turn_apart(j, mut a, mut b, l)
+}
+
+/// Angle in -PI..=PI by which `to` is turned from `from` about `axis`, which is given in the space of both.
+priv fn turned_about(from: Q4, to: Q4, axis: V3) -> f32 {
+    let rel = from.conjugate().mul(to)
+    let along = rel.x * axis.x + rel.y * axis.y + rel.z * axis.z
+    if rel.w < 0.0 { 2.0f32 * std.f32.atan2(-along, -rel.w) } else { 2.0f32 * std.f32.atan2(along, rel.w) }
+}
+
+/// Two unit vectors that complete `n` to a right-handed orthonormal basis.
+priv fn single_basis(n: V3) -> (V3, V3) {
+    let sign = if n.z >= 0.0 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (sign + n.z)
+    let b = n.x * n.y * a
+    (V3 { x: 1.0f32 + sign * n.x * n.x * a, y: sign * b, z: -sign * n.x }, V3 { x: b, y: sign + n.y * n.y * a, z: -n.y })
+}
+
+/// Solves two equations with a symmetric matrix. When it can't be inverted, each on its own.
+priv fn solve_two(k11: f32, k12: f32, k22: f32, b1: f32, b2: f32) -> (f32, f32) {
+    let det = k11 * k22 - k12 * k12
+    if det > 1.0e-6f32 * k11 * k22 {
+        let inv = 1.0f32 / det
+        ((k22 * b1 - k12 * b2) * inv, (k11 * b2 - k12 * b1) * inv)
+    } else {
+        (b1 * inverse_or_zero(k11), b2 * inverse_or_zero(k22))
+    }
+}

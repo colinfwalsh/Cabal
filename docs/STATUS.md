@@ -6,7 +6,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 138 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 146 described methods, 18 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
@@ -18,7 +18,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | a voxel library: edits, explosions with lumps and splinters, loads and collapse, undo, hash, rays. Agents can't reach it yet | methods, saving, drawing, collision, falling parts as bodies, a collapse that fits a tick |
+| Destructible worlds | buildings of voxels from recipes; edits, explosions, also from rules, layers as text, rays, loose parts; undo, saving, recordings. The library also throws lumps and splinters and lets buildings collapse, which agents can't reach yet | drawing, collision, fragments and falling parts as bodies, a collapse that fits a tick |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -27,9 +27,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 692 unit and property tests | every package |
+| 758 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 219 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
+| `check_determinism.py` | 286 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -40,11 +40,12 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 
 | What | Time |
 | --- | --- |
-| Physics tick, 1,000 boxes in stacks | 1.4 ms asleep, 5.2 ms at rest but awake, 6.0 ms at worst while landing |
-| Physics tick, 2,000 boxes in one heap | 19 ms falling, 22 ms after 5 s |
+| Physics tick, 1,000 boxes in stacks | nothing asleep, 0.5 ms at rest but awake, 0.8 ms at worst while landing |
+| Physics tick, 2,000 boxes in one heap | 5.2 ms falling, 2.6 ms after 5 s, nothing once asleep |
+| Physics tick, a wall of 10,000 bricks breaking | 16 ms, 18 ms at worst |
 | `sim.step` of one tick, 5,000 entities without physics | 0.5 ms |
-| `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | 1.8 ms |
-| Storing one state of that game | 0.7 ms and 7.7 MB, so 15 seconds at every 30 ticks take 239 MB |
+| `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | 1.5 ms |
+| Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
 | Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 10 ms |
 | Picture 1280 × 720, same scene | 90 ms |
 | Calls over HTTP, 8 agents | about 13,000 per second |
@@ -54,68 +55,84 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms * |
 | Explosion of 3 to 4 m radius in a voxel mill, with lumps, loose parts and up to 64 new volumes | 0.4 to 0.8 ms * |
 | Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 5 to 7 ms while it collapses, 9 ms at worst * |
+| Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
+| `voxel.explode` in that game | 0.2 to 0.9 ms * |
+| Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
+| The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
-\* `cabal_voxel_bench`, best and median of 5 runs, on a machine busy with other work.
+\* `cabal_voxel_bench`, the last four rows `cabal_voxel_bench engine`, best and median of 5 runs, on a machine busy with other work.
 
-A frame at 60 Hz lasts 16.7 ms. 1,000 stacked boxes take about a third of that, and a heap of 2,000 more than all of it. The renderer doesn't fit play at all, and isn't meant to.
+A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The renderer doesn't fit play at all, and isn't meant to.
 
 ## Physics in detail
 
-Measured in December 2026 with scenes for judging the next solver. Two commands print the tables, a third the effect of a late input; `--json` prints JSON.
+Measured in December 2026 with the scenes of [the solver's plan](research/physics.md). Two commands print the tables, a third the effect of a late input; `--json` prints JSON.
 
 ```sh
-blood run --release cabal_bench.main -- speed     # about 1 minute; --only P for the heap of 2,000 boxes
-blood run --release cabal_bench.main -- checks    # about 1.5 minutes
-blood run --release cabal_bench.main -- rewind    # about 30 seconds
+blood run --release cabal_bench.main -- speed     # about 10 seconds; --only P for the heap of 2,000 boxes
+blood run --release cabal_bench.main -- checks    # about 15 seconds
+blood run --release cabal_bench.main -- rewind    # about 5 seconds
 ```
 
 ### Time per tick
 
-One thread, best of 5 runs, on a Mac that other programs were using (load 13 before, 9 after; 19 and 14 for the heap). Physics only, without the rest of the engine's tick. "Limit" is what the plan asks of the next solver.
+One thread, best of 5 runs, on a Mac that other programs were using (load 28 before, 25 after). Physics only, without the rest of the engine's tick. "Limit" is what the plan asks.
 
 | Scene | Ticks | Average | Worst | Limit |
 | --- | --- | --- | --- | --- |
-| Pyramid of 5,050 boxes, sleeping off | 20 | 79.5 ms | 83.2 ms | average 9.5 ms |
-| 196 pyramids, 10,780 boxes, sleeping off | 12 | 139 ms | 142 ms | average 20 ms |
-| Net of 10,000 balls, 19,800 joints, sleeping off | 20 | 40.0 ms | 40.8 ms | average 14 ms |
-| 1,000 boxes in stacks, landing | 60 | 4.7 ms | 6.0 ms | worst 2 ms |
-| The same after 5 s, kept awake | 60 | 5.2 ms | 5.4 ms | average 0.7 ms |
-| The same after 5 s, all asleep | 60 | 1.4 ms | 1.4 ms | |
-| 50,000 boxes, all asleep | 3 | 140 ms | 140 ms | 0.2 ms |
-| Wall of 10,000 bricks, hit by a 2 t ball | 12 | 154 ms | 156 ms | average 4 ms, worst 8 ms, on 8 threads |
-| Creating 5,000 pieces in one tick | | 0.3 ms | | 2 ms |
-| The first tick with these pieces | 1 | 200 ms | | |
-| Copy of the world and 8 ticks, 1,500 boxes landing | 8 | 51.6 ms in all | | 8 ms on 8 threads |
-| The same at rest, kept awake | 8 | 64.6 ms in all | | 8 ms on 8 threads |
-| Heap of 2,000 boxes, falling | 120 | 18.6 ms | 22.0 ms | |
-| The same after 5 s, kept awake | 30 | 21.8 ms | 22.5 ms | |
-| The same after 15 s, sleeping on | 30 | 26.5 ms | 26.9 ms | |
+| Pyramid of 5,050 boxes, sleeping off | 20 | 9.2 ms | 11.9 ms | average 9.5 ms |
+| 196 pyramids, 10,780 boxes, sleeping off | 12 | 17.1 ms | 26.8 ms | average 20 ms |
+| Net of 10,000 balls, 19,800 joints, sleeping off | 20 | 10.4 ms | 14.2 ms | average 14 ms |
+| 1,000 boxes in stacks, landing | 60 | 0.5 ms | 0.8 ms | worst 2 ms |
+| The same after 5 s, kept awake | 60 | 0.5 ms | 0.5 ms | average 0.7 ms |
+| The same after 5 s, all asleep | 60 | under 0.01 ms | under 0.01 ms | |
+| 50,000 boxes, all asleep | 3 | under 0.01 ms | 0.01 ms | 0.2 ms |
+| Wall of 10,000 bricks, hit by a 2 t ball | 12 | 15.7 ms | 18.2 ms | average 4 ms, worst 8 ms, on 8 threads |
+| Creating 5,000 pieces in one tick | | 0.4 ms | | 2 ms |
+| The first tick with these pieces | 1 | 71 ms | | |
+| Copy of the world and 8 ticks, 1,500 boxes landing | 8 | 6.3 ms in all | | 8 ms on 8 threads |
+| The same at rest, kept awake | 8 | 6.1 ms in all | | 8 ms on 8 threads |
+| Heap of 2,000 boxes, falling | 120 | 5.2 ms | 7.3 ms | |
+| The same after 5 s, kept awake | 30 | 2.6 ms | 2.8 ms | |
+| The same after 15 s, sleeping on | 30 | under 0.01 ms | under 0.01 ms | |
 
-- **"Settled" most likely meant asleep.** This page used to give 1.4 ms for 1,000 "settled" boxes, without a way to repeat it. Sleeping boxes take exactly that long. Boxes that lie still but are kept awake take 5.2 ms.
-- **Sleeping isn't free.** The time grows with the number of sleeping bodies.
-- **A large heap doesn't fall asleep quickly.** After 15 s, 1,835 of the 2,000 boxes were still awake.
-- The four largest scenes run for fewer ticks than the plan says. With all of its ticks (`--full`, 100 to 200, best of 2 runs, load 8 to 23) the averages were 90, 161, 66 and 192 ms.
+- **Only what is awake takes time.** The heap of 2,000 is completely asleep after 10 s.
+- **Many new bodies at once are slow.** The first tick with 5,000 pieces finds 27,000 pairs that touch and takes more than four frames. The three ticks after it take 40 to 44 ms each.
+- **The wall misses its limit,** which is meant for 8 threads. The solver still has one.
+- A step makes 9 memory allocations with 1,000 boxes awake, 13 with 10,000, and none when all sleep.
+- The four largest scenes run for fewer ticks than the plan says. With all of its ticks (`--full`, 100 to 200, load 25 to 18) the averages were 7.9, 16.2, 10.2 and 15.3 ms.
 - Convex hulls and triangle meshes are left out, because the solver doesn't have them.
 
 ### Correctness
 
-28 of 36 numbers are within the plan's limits or were only recorded. These 8 miss:
+All 32 numbers with a limit are within it. The closest ones:
 
 | Test | Measured | Limit |
 | --- | --- | --- |
-| Top box of a stack of 10 moves sideways | 12.9 mm, or 13.1 mm kept awake | under 10 mm |
-| Top box of a stack of 20 moves sideways | 187 mm, or 216 mm kept awake | under 10 mm |
-| Chain of 100 links, swinging from level, stretches | 3.5% | under 1% |
-| Chain with a weight of 100 links stretches | 2.5% (0.16% with 16 substeps) | under 2% |
-| Ball with restitution 1 rises above its start in 10 bounces | 0.40 m after a drop of 5 m | 0 |
-| Bodies at 100 m/s go through a 10 cm wall without `ccd` | 48 of 108 | 0 |
+| Top box of a stack of 20 moves sideways in 60 s | 2.3 mm, or 5.5 mm kept awake | under 10 mm |
+| A box of a pyramid 30 boxes wide moves | 25 mm | under 50 mm |
+| A box carries 100 times its mass and sinks in | 8.6 mm (0.5 mm with 16 substeps) | under 35 mm (5 mm) |
+| Chain of 100 links, hanging, stretches | 0.83% | under 1% |
+| Chain with a weight of 100 links, 16 substeps, stretches | 0.16% | under 2% |
+| Bodies at 100 m/s go through a 10 cm wall without `ccd` | 0 of 108 | 0 |
 
-- **Within the limits:** no stack fell in 60 s, no box of a pyramid 30 boxes wide moves more than 17 mm, friction and rolling follow the formulas, a box carries 100 times its mass, a hanging chain stretches 0.8%, and nothing went through the wall at 100 or 400 m/s with `ccd`.
-- **Open:** the plan doesn't say whether its bodies at 100 m/s have `ccd`. Both cases were measured.
-- **Recorded, without a limit in the plan:** a box tumbling freely keeps its spin energy, but its angular momentum is 38% off after 60 s.
-- **Equal results:** in three large scenes, a second run, another order of insertion, a copy and a restored JSON state all gave the same hash.
+No stack fell, friction and rolling follow the formulas, a pile of 200 bodies gained no energy, and nothing went through the wall at 100 or 400 m/s with `ccd`.
+
+Four numbers are recorded without a limit:
+
+- A chain of 100 links that swings from level stretches 3.1%.
+- A chain with a weight of 100 links stretches 2.5% with the usual 4 substeps.
+- A box tumbling freely keeps its spin energy, but its angular momentum is 38% off after 60 s.
+- A rolling ball loses 13% of its speed in 10 s with the default angular damping.
+
+What the limits don't show:
+
+- **A ball with restitution 1 loses height.** It never rises above its start, but after a drop of 5 m the tenth bounce reaches 3.6 m.
+- **A collision can still add a little energy.** Of 120,000 small random worlds with a few bodies each, 170 gained some, at most 1.5 J. Two cases are known: a light body squeezed between the ground and a heavy one, and a body that is pushed out of an overlap against one that bounces.
+
+**Equal results:** in three large scenes, a second run, another order of insertion, a copy and a restored JSON state all gave the same hash.
 
 `blood test pkg/cabal_physics` checks smaller versions of what passes.
 
@@ -125,9 +142,9 @@ One thread, best of 5 runs, on a Mac that other programs were using (load 13 bef
 
 | Scene | Median | Largest | Trials below 20% |
 | --- | --- | --- | --- |
-| 250 stacks of 4, 5 m apart | 3 and 4 bodies | 11 | 60 of 60 |
-| 4 heaps of 250 | 171 and 174 | 365 | 58 of 60 |
-| One heap of 1,000 | 914 and 914 | 929 | 5 of 60 |
+| 250 stacks of 4, 5 m apart | 3 and 4 bodies | 13 | 60 of 60 |
+| 4 heaps of 250 | 180 and 179 | 365 | 58 of 60 |
+| One heap of 1,000 | 931 and 931 | 941 | 0 of 60 |
 
 ## Pictures in detail
 
@@ -179,9 +196,11 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 ## Known limits
 
 - A loaded game is deterministic, but not a bit-exact continuation of the session that saved it: solver caches aren't saved.
-- Fast bodies can go through thin walls unless they have `ccd`.
-- Tall stacks lean, long chains stretch when they swing, and a ball with restitution 1 gains height: see [the numbers](#correctness).
+- A fast body can pass through another moving body unless it has `ccd`.
+- Long chains stretch when they swing or carry a weight, a ball with restitution 1 loses height, and a rare collision adds a little energy: see [the numbers](#correctness).
 - Agent names are taken on trust. Everyone with the token has all rights.
 - Two agents that save the same file overwrite each other.
 - `vfx` emitters can't be removed one by one.
+- Voxels aren't replicated: `net.*` sends the component that names a volume, but not what is in it.
+- An edit inside an open transaction is refused when the voxel store is full of what the transaction and its batches still hold.
 - Blood itself is pre-release (0.0.19), so a compiler update can break the build. The version is pinned.

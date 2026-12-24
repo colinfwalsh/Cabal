@@ -8,6 +8,9 @@ namespace cabal_voxel
 // and what follows from two rewinds to one mark are two lines of history side by side. The engine needs
 // that: captured states are kept by transactions, by `sim.expect` and by rollback at the same time, a
 // rollback may go back to a tick before a transaction began, and states are dropped in any order.
+//
+// The engine takes a mark for every state it captures, and most ticks change no voxel. So a world that is
+// what it was at a mark gets that mark again, held once more, instead of a new one.
 
 fn Store.keep_version(mut s: Store, v: Version) {
     for node in v.volumes {
@@ -42,25 +45,54 @@ fn VoxelWorld.go_back(mut w: VoxelWorld, move version: Version) {
     w.store.drop_version(old)
 }
 
+/// Whether two versions, both alive, are the same. Numbers are enough: what a version uses is never
+/// changed in place once another one uses it too.
+priv fn Version.is(a: Version, b: Version) -> bool {
+    a.table == b.table && a.next_volume == b.next_volume && a.volumes == b.volumes
+}
+
 priv fn mark_slot(w: VoxelWorld, mark: u64) -> u64 fails { VoxelError } {
-    for i in 0u64..w.marks.len() {
-        if w.marks[i].id == mark {
-            return i
+    let lo: u64 = 0
+    let hi = w.marks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if w.marks[mid].id < mark {
+            lo = mid + 1
+        } else {
+            hi = mid
         }
+    }
+    if lo < w.marks.len() && w.marks[lo].id == mark {
+        return lo
     }
     fail VoxelError.UnknownMark { mark }
 }
 
 /// Remembers the world as it is. Takes no time to speak of; the edits that follow copy what they change.
+///
+/// If nothing has changed since the world last was at a mark, this is that mark again. It lasts until it
+/// has been released as often as it was given out.
 pub fn mark(mut w: VoxelWorld) -> u64 fails { VoxelError } {
+    if (try mark_slot(w, w.last_mark)) is .Ok(slot) {
+        if w.marks[slot].version.is(w.now) {
+            w.marks[slot].holds += 1
+            return w.last_mark
+        }
+    }
     if w.marks.len() >= MAX_VOXEL_MARKS {
         fail VoxelError.TooManyMarks { max: MAX_VOXEL_MARKS }
     }
     let version = w.hold()
     let id = w.next_mark
     w.next_mark += 1
-    w.marks.push(SavedVersion { id, version })
+    w.last_mark = id
+    w.marks.push(SavedVersion { id, holds: 1, version })
     id
+}
+
+/// Holds a mark once more, as if `mark` had given it out again.
+pub fn hold_mark(mut w: VoxelWorld, mark: u64) fails { VoxelError } {
+    w.marks[mark_slot(w, mark)?].holds += 1
 }
 
 /// Makes the world what it was at the mark, byte for byte. The mark stays and can be used again.
@@ -68,16 +100,20 @@ pub fn rewind(mut w: VoxelWorld, mark: u64) fails { VoxelError } {
     let version = w.marks[mark_slot(w, mark)?].version.clone()
     // Keep first: both versions may share everything.
     w.store.keep_version(version)
-    let old = std.mem.replace(mut w.now, move version)
-    w.store.drop_version(old)
+    w.last_mark = mark
+    w.go_back(move version)
 }
 
-/// Forgets a mark, and frees what only it still used.
+/// Gives a mark back. When nobody holds it any more it is forgotten, with what only it still used.
 pub fn release(mut w: VoxelWorld, mark: u64) fails { VoxelError } {
     let slot = mark_slot(w, mark)?
-    let version = w.marks[slot].version.clone()
-    w.marks.retain { saved => saved.id != mark }
-    w.store.drop_version(version)
+    w.marks[slot].holds -= 1
+    if w.marks[slot].holds > 0 {
+        return
+    }
+    if (try w.marks.remove(slot)) is .Ok(gone) {
+        w.store.drop_version(gone.version)
+    }
 }
 
 /// Marks that are held, oldest first.
@@ -87,6 +123,106 @@ pub fn marks(w: VoxelWorld) -> Vec<u64> {
         out.push(saved.id)
     }
     out
+}
+
+/// How many calls of `release` it takes until no mark is left.
+pub fn mark_holds(w: VoxelWorld) -> u64 {
+    let sum: u64 = 0
+    for saved in w.marks {
+        sum += saved.holds
+    }
+    sum
+}
+
+/// Whether the world is as a new one: no material, and no volume ever.
+pub fn is_untouched(w: VoxelWorld) -> bool {
+    w.now.next_volume == 0 && w.store.tables[w.now.table].list.is_empty()
+}
+
+/// Takes out all volumes and materials. Marks stay, and ids start again at 0.
+pub fn clear(mut w: VoxelWorld) {
+    let table = w.store.add_table([])
+    w.go_back(Version { volumes: [], next_volume: 0, table })
+}
+
+// What a mark costs
+
+/// What entries take, for counting. Fixed numbers, so that a limit is reached at the same moment on every
+/// machine.
+const BRICK_BYTES: u64 = 608
+const EXTRA_BYTES: u64 = 512
+const CHUNK_BYTES: u64 = 576
+const WEAR_BYTES: u64 = 192
+const PAGE_BYTES: u64 = 264
+const VOLUME_BYTES: u64 = 112
+/// A calculation of the loads. Most of it is the list of joints that will have worn.
+priv const LOAD_START_BYTES: u64 = 4096
+
+/// Bytes that `mark` keeps alive and `newer` doesn't use: what releasing `mark` gives back if everything
+/// older is gone. Entries that both use cost nothing here, and marks without a change in between cost 0.
+///
+/// Looks only at places where the two differ, so it takes as long as the edits between them did.
+pub fn bytes_between(w: VoxelWorld, mark: u64, newer: u64) -> u64 fails { VoxelError } {
+    if mark == newer {
+        return 0
+    }
+    let old = w.marks[mark_slot(w, mark)?].version
+    let new = w.marks[mark_slot(w, newer)?].version
+    let bytes: u64 = 0
+    let k: u64 = 0
+    for node in old.volumes {
+        let id = w.store.volumes[node].id
+        while k < new.volumes.len() && w.store.volumes[new.volumes[k]].id < id {
+            k += 1
+        }
+        let same_id = k < new.volumes.len() && w.store.volumes[new.volumes[k]].id == id
+        let other: Option<u32> = if same_id { .Some(new.volumes[k]) } else { .None }
+        bytes += w.store.volume_bytes_beyond(node, other)
+    }
+    bytes
+}
+
+priv fn Store.volume_bytes_beyond(s: Store, node: u32, other: Option<u32>) -> u64 {
+    if other == .Some(node) {
+        return 0
+    }
+    let count = s.volumes[node].pages.len()
+    let bytes = VOLUME_BYTES + 4 * count
+    let recipe = s.volumes[node].recipe
+    let recipe_then = if other is .Some(o) { s.volumes[o].recipe } else { 0u32 }
+    if recipe != 0 && recipe != recipe_then {
+        bytes += s.recipes[recipe - 1].bytes
+    }
+    // The same for every calculation: how much of it is worked out already isn't part of the state.
+    let start = s.volumes[node].load.start
+    let start_then = if other is .Some(o) { s.volumes[o].load.start } else { 0u32 }
+    if start != 0 && start != start_then {
+        bytes += LOAD_START_BYTES
+    }
+    for i in 0u64..count {
+        let page = s.volumes[node].pages[i]
+        let page_then = if other is .Some(o) { s.volumes[o].pages[i] } else { 0u32 }
+        if page == 0 || page == page_then {
+            continue
+        }
+        bytes += PAGE_BYTES
+        for k in 0u64..PAGE_CHUNKS {
+            let chunk = s.pages[page - 1].chunks[k]
+            let chunk_then = if page_then == 0 { 0u32 } else { s.pages[page_then - 1].chunks[k] }
+            if chunk < STORED || chunk == chunk_then {
+                continue
+            }
+            bytes += CHUNK_BYTES + if s.has_wear(chunk) { WEAR_BYTES } else { 0u64 }
+            for b in 0u64..64 {
+                let brick = s.chunks[chunk - STORED].bricks[b]
+                if brick < STORED || brick == s.brick_of(chunk_then, b) {
+                    continue
+                }
+                bytes += BRICK_BYTES + if s.brick_extra[brick - STORED] == 0 { 0u64 } else { EXTRA_BYTES }
+            }
+        }
+    }
+    bytes
 }
 
 /// Hash of the world as it was at the mark.
