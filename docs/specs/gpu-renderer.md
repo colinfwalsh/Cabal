@@ -53,7 +53,7 @@ There are no coarser versions for the distance yet. 144 mills in one picture, 61
 
 Bounced light and reflections are planned as rays through the bricks. `GpuTracer` measures whether a compute shader is fast enough for that. No picture uses it. The shader walks from chunk to chunk, brick to brick and voxel to voxel, without ray-tracing hardware. After 1,023 steps it gives up and says so; the longest ray through the mill took 363.
 
-Up to the end of the ray it finds the voxel that `VoxelGeometry.trace` finds: for all of 100,000 rays each through a random world, the mill, the collapsed mill and its loose pieces, and for all but 9 of 2 million through the mill. Those 9 pass within a ten-thousandth of a voxel of an edge, where 32 and 64 bits round to different sides.
+It finds the voxel that `VoxelGeometry.trace` finds: for all of 100,000 rays each through a random world, the mill, the collapsed mill and its loose pieces, and for all but 9 of 2 million through the mill. Those 9 pass within a ten-thousandth of a voxel of an edge, where 32 and 64 bits round to different sides.
 
 Rays through the main volume of the [mill](../../examples/mill/README.md), a million voxels of 10 cm, on an M4 Max with other programs running, median of 5:
 

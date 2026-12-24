@@ -27,7 +27,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 982 unit and property tests | every package |
+| 1028 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 374 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64 |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -48,8 +48,8 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.0 ms at worst |
-| Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 10 ms |
-| Picture 1280 × 720, same scene | 90 ms |
+| Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 13 ms, 4 ms with 8 threads |
+| Picture 1280 × 720, same scene | 70 ms, 11 ms with 8 threads |
 | Calls over HTTP, 8 agents | about 13,000 per second |
 | Explosion of 4 m radius in a voxel house, 28,000 to 143,000 voxels of 10 cm removed, with undo and hash | 0.2 to 0.4 ms * |
 | Loose parts after it | under 0.1 ms * |
@@ -189,28 +189,39 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 
 | Scene | Brightness | Correct | Error | FLIP |
 | --- | --- | --- | --- | --- |
-| Simple shapes in the open | 0.85 | 0.85 | 0.6% | 0.01 |
-| A crowd of 100 objects | 0.74 | 0.74 | 0.4% | 0.02 |
-| One million triangles | 0.62 | 0.62 | 0.3% | 0.02 |
-| 4,096 lamps | 0.34 | 0.34 | 1.1% | 0.03 |
-| Mirrors | 0.41 | 0.41 | 2.0% | 0.03 |
+| Simple shapes in the open | 0.85 | 0.85 | 0.7% | 0.01 |
+| A crowd of 100 objects | 0.74 | 0.74 | 0.5% | 0.02 |
+| One million triangles | 0.62 | 0.62 | 0.5% | 0.02 |
+| 4,096 lamps | 0.34 | 0.34 | 1.2% | 0.03 |
+| Mirrors | 0.41 | 0.41 | 2.5% | 0.03 |
 | White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
-| A room, lit only through a hole in its wall | 0.134 | 0.132 | 3.8% | 0.12 |
+| A room, lit only through a hole in its wall | 0.134 | 0.132 | 4.0% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
-| A room of voxels with a hole in its wall | 0.38 | 0.37 | 2.7% | 0.12 |
-| A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
+| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 28% | 0.48 |
+| A room of voxels with a hole in its wall | 0.38 | 0.37 | 3.0% | 0.13 |
+| A house of voxels after an explosion | 0.35 | 0.35 | 0.4% | 0.02 |
 
-In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10. What is still wrong or missing:
+In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
-- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays. A sharp mirror can show that as soft blotches.
+- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives square patches on its walls. A sharp mirror can show that as soft blotches.
+- **Distant brickwork of voxels shows faint waves** where a brick is only one or two pixels wide.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
-- **A lamp close in front of voxels can stay dark.** `VoxelGeometry.trace` finds voxels up to one brick, 8 voxels, behind the end of a ray, so the wall behind the lamp shadows what the lamp should light.
 - **The experimental GPU renderer has none of this light yet.** It draws games with voxels too, but its closed rooms are bright. How fast rays for such light cross the voxels on a GPU [is measured](specs/gpu-renderer.md#rays-through-voxels-a-measurement).
 
 The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.
 
-Most of the time goes into lighting. At 1280 × 720 most scenes take 75 to 140 ms, 205 ms with textured materials, 390 ms with a million triangles, and 570 ms with 4,096 lamps. 8 to 22 ms of each are bloom and tone mapping. A picture of 100 objects at 320 × 240 takes 27 ms, 17 of them for the rays that look for light.
+Most of the time goes into lighting. At 1280 × 720 and with one thread, most scenes take 55 to 100 ms, 145 to 205 ms with voxels or textured materials, 230 ms with a million triangles, and 440 ms with 4,096 lamps. 8 threads are 5.5 to 7 times as fast. Of what is left, shading usually takes half to two thirds and the search for light a tenth to a third, and more than half with a lot of metal.
+
+**Packing the PNG file comes next.** It takes another 10 to 14 ms at 1280 × 720 on one thread, whatever the number of threads, as long as 8 threads need to draw most scenes. So a whole `render.screenshot` of the powder house gains less than its drawing:
+
+| Size | 1 thread | 2 | 4 | 8 |
+| --- | --- | --- | --- | --- |
+| 320 × 240 | 9.4 ms | 6.2 ms | 4.5 ms | 4.0 ms |
+| 640 × 360 | 19 ms | 12 ms | 8.6 ms | 7.4 ms |
+| 1280 × 720 | 59 ms | 35 ms | 25 ms | 20 ms |
+
+Several threads also help when a few servers run side by side: four of them that took pictures of 640 × 360 without a pause managed 220 a second in all with one thread each, and 400 with 7. With eight servers the gain is small, and with fourteen there is none. So a server takes half of the computer's threads for a picture, at most 8, unless `--threads` says otherwise.
 
 ## What the others offer agents
 
