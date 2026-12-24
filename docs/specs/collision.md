@@ -6,7 +6,7 @@
 
 1. **Convex shapes meet in one routine:** GJK for distance and EPA or face clipping for depth. The special cases for boxes and spheres stay, because they are faster.
 2. **Meshes and height fields are static.** Moving objects use compounds of convex shapes.
-3. **Order is part of the result.** Contacts are sorted by entity, child and feature before solving, as they are now.
+3. **Order is part of the result.** Contacts are sorted by entity, child and feature before solving. Today they are sorted by entity pair; children and features come with the new shapes.
 
 ## Work
 

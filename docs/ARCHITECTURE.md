@@ -70,7 +70,7 @@ Two limits. A saved game doesn't contain the solver's caches, so a loaded game i
 | --- | --- | --- |
 | Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
 | Scene (`scene.save`) | entities, rules, clips, trees, emitters, navigation, terrain | `*.game.json` files |
-| Recording (`sim.start_recording`) | a start state and every accepted call with the state hash after it | bug reports, regression tests |
+| Recording (`sim.start_recording`) | a start state and every accepted call, with the hash of the world after each `sim.step` and `sim.expect` | bug reports, regression tests |
 
 Agents and leases aren't rolled back with a transaction: they describe who is working, not the game.
 

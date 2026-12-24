@@ -11,7 +11,7 @@
 
 ## Stages
 
-1. **Offscreen on Metal.** Instanced opaque meshes, depth, metal/roughness shading, sky light, up to 16 lights, tone mapping. *Done.*
+1. **Offscreen on Metal.** Instanced opaque meshes, depth, metal/roughness shading, sky light, up to 32 lights, tone mapping. *Done.*
 2. **Shadows and anti-aliasing.** 4× multisampling and [shadow maps](#shadows). *Done.*
 3. **The player** (below).
 4. **Textures and transparency,** together with [models](models-and-animation.md).

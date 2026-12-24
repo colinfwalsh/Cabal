@@ -1,53 +1,111 @@
 # Roadmap
 
-The aim: an agent builds, proves and ships a game with Cabal that people want to play. [STATUS.md](STATUS.md) lists what is missing for that. The order below puts first what blocks the most games.
+The aim has two parts:
 
-An item is done when its checks pass in CI, its methods are described in `engine.describe`, and its state survives undo, saving and replay.
+1. An agent builds, proves and ships a game with Cabal that people want to play.
+2. The engine gets more out of the same hardware than others do, in worlds that can be broken: full physics, voxels, and light that follows every hole.
 
-## 1. A game you can see and hear
+The second part is a goal and not a claim. We will claim it for one area at a time, with a benchmark that anybody can repeat. Today it is far off: in stacks of awake boxes our physics takes about 20 times as long as [Box3D](research/core-performance.md). [STATUS.md](STATUS.md) says what else is missing.
 
-| | Outcome | Spec |
+An item is done when its checks pass in CI, its methods are described in `engine.describe`, and its state survives undo, saving and replay. The last column names the spec, or the report and the steps in it. [research/README.md](research/README.md) settles where the reports disagree.
+
+## 1. A building comes down
+
+| | Outcome | Basis |
 | --- | --- | --- |
-| 1.1 | **GPU renderer.** Metal first, then Vulkan or WebGPU. The same scene as the software renderer, at 60 frames per second. The Metal one draws screenshots with shadows; a window comes with 1.2 | [gpu-renderer](specs/gpu-renderer.md) |
-| 1.2 | **Player.** `cabal play GAME.json` opens a window with keyboard, mouse and gamepad | [gpu-renderer](specs/gpu-renderer.md#the-player) |
-| 1.3 | **Textures and characters.** `.glb` files with images, skins and animations | [models-and-animation](specs/models-and-animation.md) |
-| 1.4 | **Sound.** Effects and music in the world, with a silent mode that tests can check | [sound](specs/sound.md) |
-| 1.5 | **Interface.** Text, bars, buttons and menus as entities | [interface](specs/interface.md) |
+| 1.1 | **Physics benchmarks and tests** in the repository, so that every later step has numbers to beat | [physics](research/physics.md), step 0 |
+| 1.2 | **A voxel world as data.** An agent describes a building, edits it, undoes it and saves it | [voxels](research/voxels-and-destruction.md), steps 1 and 2 |
+| 1.3 | **New collision and solver.** 1,000 awake boxes in 0.7 ms on one thread | [physics](research/physics.md), steps 1 to 3 |
+| 1.4 | **Voxels in the picture,** in both renderers | [voxels](research/voxels-and-destruction.md), step 3 |
+| 1.5 | **Destruction.** Bodies touch voxels, loose parts fall, explosions break walls, buildings give way under their own weight | [voxels](research/voxels-and-destruction.md), steps 4 to 7 |
+| 1.6 | **A fast state hash** and physics memory that is reused | [core](research/core-performance.md), steps 1 and 2 |
 
-## 2. A game with more in it
+**Done when** a play test takes the supports from a building that an agent described, the building comes down, and all three platforms agree on every hash.
 
-| | Outcome | Spec |
+## 2. A game you can see, hear and play
+
+| | Outcome | Basis |
 | --- | --- | --- |
-| 2.1 | **Collision shapes.** Compound, convex hull, triangle mesh, height field; a character controller | [collision](specs/collision.md) |
-| 2.2 | **Terrain that counts.** Drawn, walked on and navigated | [collision](specs/collision.md) |
-| 2.3 | **Multiplayer.** Rollback matches through the API, then over UDP | [multiplayer](specs/multiplayer.md) |
-| 2.4 | **Navigation** on several levels, with links and updates by tile | to be written |
+| 2.1 | **A renderer that measures itself:** time per pass, picture difference, a slow path tracer as the truth | [rendering](research/rendering.md), step 1 |
+| 2.2 | **A new GPU driver** on Metal 4 with a render graph, and the test of how fast rays cross the voxel grid | [rendering](research/rendering.md), steps 2 and 3 |
+| 2.3 | **Player.** `cabal play GAME.json` opens a window with keyboard, mouse and gamepad | [gpu-renderer](specs/gpu-renderer.md#the-player) |
+| 2.4 | **Physics on several cores.** 10,000 awake bodies in 4 ms on 8 threads, with the same bits as on one | [core](research/core-performance.md), steps 4 and 5 |
+| 2.5 | **Characters** that walk, climb and fall, with skins and clips from `.glb` files | [models-and-animation](specs/models-and-animation.md), [content](research/characters-and-content.md) |
+| 2.6 | **Sound,** with hits and breaks computed from the physics, and a silent mode that tests can check | [sound](specs/sound.md), [content](research/characters-and-content.md) |
+| 2.7 | **Interface.** Text, bars, buttons and menus as entities | [interface](specs/interface.md) |
+| 2.8 | **More shapes and joints.** Compounds, hulls, triangle meshes, ragdolls, vehicles | [collision](specs/collision.md), [physics](research/physics.md), steps 4 and 9 |
 
-## 3. A game you can ship
+**Done when** a person walks through the building of milestone 1 in a window at 60 frames per second, hears it, and blows it up.
 
-| | Outcome |
+## 3. A world that looks real
+
+| | Outcome | Basis |
+| --- | --- | --- |
+| 3.1 | **Dense geometry.** Clusters with detail levels, chosen and culled on the GPU | [rendering](research/rendering.md), steps 5 and 6 |
+| 3.2 | **Textures and materials** of glTF files | [rendering](research/rendering.md), step 7 |
+| 3.3 | **Thousands of lamps,** and shadows redrawn only where something changed | [rendering](research/rendering.md), step 8 |
+| 3.4 | **Bounced light and reflections** through the bricks of the simulation, without ray-tracing hardware | [rendering](research/rendering.md), step 10 |
+| 3.5 | **Air and weather.** Sky, fog, smoke, dust, rain, wet ground | [content](research/characters-and-content.md), steps 10 and 11 |
+| 3.6 | **Detailed surfaces over voxels,** and smooth ground that can be dug and navigated | [voxels](research/voxels-and-destruction.md), step 8 and bet 1 |
+| 3.7 | **Large scenes.** Resting entities cost nothing; drawing runs beside the next tick | [core](research/core-performance.md), steps 6 to 8 |
+| 3.8 | **Debris, ropes, cloth and water** | [physics](research/physics.md), steps 7, 10, 11 and 13 |
+
+**Done when** a wall is removed and the light in the room agrees with the path tracer within a stated number of frames, at 60 frames per second on an M4 Max, drawn at 1707 × 960 and upscaled to 2560 × 1440.
+
+## 4. The demo
+
+A few minutes, playable, in real time, built by agents through the public API.
+
+| | Outcome | Basis |
+| --- | --- | --- |
+| 4.1 | **Origin of every asset:** source, licence, tool and hash. Nothing is packed without it | [content](research/characters-and-content.md), step 1 |
+| 4.2 | **Content checks** that a script runs: scale, seams, overlaps, sliding feet, loudness | [content](research/characters-and-content.md), step 2 |
+| 4.3 | **The demo itself:** scene, character, sound and music | [content](research/characters-and-content.md), steps 12 and 13 |
+
+**Done when** a script says so: frame times, an exact replay of the whole demo, pictures, memory, and an empty error log.
+
+## 5. A game you can ship, everywhere
+
+| | Outcome | Basis |
+| --- | --- | --- |
+| 5.1 | `cabal export` makes a signed macOS app and a Linux build in CI | |
+| 5.2 | **Linux** with Vulkan | [rendering](research/rendering.md), step 12 |
+| 5.3 | **Browsers,** with a simpler renderer | [rendering](research/rendering.md), step 13 |
+| 5.4 | **Multiplayer,** with destruction in it | [multiplayer](specs/multiplayer.md), [voxels](research/voxels-and-destruction.md), step 11 |
+| 5.5 | **Streaming** of worlds larger than memory | [core](research/core-performance.md), step 9 |
+| 5.6 | **Windows,** as soon as Blood has a toolchain for it | |
+| 5.7 | Crash reports with the recording that led there | |
+| 5.8 | iOS and Android. Consoles need licensed hardware and partners | |
+
+## Beside all of it: better for agents
+
+- **Profiling through the API:** time and memory per system and tick. It comes first, because the milestones need it.
+- **Rights:** a token per agent; leases on files.
+- **Short clips from `play`,** for motion that one picture can't show.
+- **A public benchmark run,** to find out whether the interface really helps.
+- **A judge for drawing code.** An agent rewrites a shader, and a program accepts it only if it is measurably faster and looks the same ([frontier](research/rendering-frontier.md), bet 1).
+
+## Experiments that decide something
+
+Each takes about a day and has a number that ends it. The reports describe them.
+
+| Question | Decides |
 | --- | --- |
-| 3.1 | `cabal export` makes a signed macOS app and a Linux build in CI |
-| 3.2 | The engine and the renderer run in browsers |
-| 3.3 | Windows, as soon as Blood has a toolchain for it |
-| 3.4 | Crash reports with the recording that led there |
-| 3.5 | iOS and Android. Consoles need licensed hardware and partners |
-
-## 4. Better for agents
-
-| | Outcome |
-| --- | --- |
-| 4.1 | A token per agent, with rights; leases on files |
-| 4.2 | Short clips from `play`, for motion that one picture can't show |
-| 4.3 | A public benchmark run, to find out whether the interface really helps |
-| 4.4 | Profiling through the API: time per system and per tick |
+| How many rays per second cross the voxel grid on an M4 Max? | the light in 3.4 |
+| Does a detailed mesh over a voxel wall show gaps where the wall breaks? | how buildings look in the demo |
+| Can bounced light be rebuilt every frame, without a history? | which light cache we build |
+| Do opaque points draw leaves and rubble better than triangles? | plants and debris in 3.5 and 3.8 |
+| How much of the world does a late input change? | how large a collapse multiplayer can carry |
 
 ## Not planned
 
 - **A visual editor to rival Unity's.** The interface for people is the player, the viewer and their agent.
-- **Matching Nanite or Lumen.** Good direct light, shadows and image-based light cover the games that agents build now.
+- **Hardware ray tracing as a requirement.** It may become an option.
+- **Neural networks in the frame, or pictures finished by a generative model.**
+- **Simulation on the GPU.** Different GPUs give different results.
 - **An asset store.**
 
-## An accepted risk
+## Accepted risks
 
-**Blood as a dependency.** It is pre-release and has no Windows toolchain. The plan accepts this risk and pins the version.
+- **Blood as a dependency.** It is pre-release and has no Windows toolchain. The version is pinned.
+- **One test machine for the GPU.** All budgets are for an M4 Max. Other GPUs follow with 5.2.
