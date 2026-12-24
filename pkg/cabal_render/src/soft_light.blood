@@ -57,7 +57,9 @@ pub struct LightWork {
     pub probes: u64 = 0
     pub extra_probes: u64 = 0
     pub cells: u64 = 0
-    /// Rays from probes and cells.
+    /// Pixels, or blocks of pixels, that send rays for their reflections.
+    pub mirrors: u64 = 0
+    /// Rays from probes, cells and mirrors.
     pub rays: u64 = 0
     /// Short rays that find out whether two points see each other, from probes, cells and pixels.
     pub checks: u64 = 0
@@ -128,6 +130,7 @@ priv struct LightField {
     /// Light of the open sky on a surface, by the height of its normal, for an ambient light of 1.
     sky: Vec<f64>
     ambient: RgbColor
+    mirrors: MirrorField
     work: LightWork
 }
 
@@ -219,9 +222,15 @@ priv fn cell_key(p: RayScene, camera: Vec3r, s: PathSurface) -> (u64, f64) {
     } else {
         if s.face.z > 0.0 { 4 } else { 5 }
     }
-    // A little above the surface, so that a floor at a round height lies in one layer of cells.
-    let at = camera.add(s.origin).add(s.face.scale(0.1 * side)).scale(1.0 / side)
+    let at = point_in_cells(camera, s, side)
     (wrapped(at.x) | (wrapped(at.y) << 16) | (wrapped(at.z) << 32) | (facing << 48) | (level << 51) | (1u64 << 63), side)
+}
+
+/// A surface point in sides of cells: a little above the surface, so that a floor at a round height lies in
+/// one layer of cells.
+@inline(always)
+priv fn point_in_cells(camera: Vec3r, s: PathSurface, side: f64) -> Vec3r {
+    camera.add(s.origin).add(s.face.scale(0.1 * side)).scale(1.0 / side)
 }
 
 /// The last 16 bits of the whole number below `x`, however large `x` is.
@@ -231,13 +240,26 @@ priv fn wrapped(x: f64) -> u64 {
     (whole - 65536.0 * std.f64.floor(whole / 65536.0)).to_u64() & 0xFFFFu64
 }
 
+/// The slot of the hash table where a key is, or where it would go.
+@inline(always)
+priv fn slot_of(keys: [u64], key: u64) -> u64 {
+    let slot = key.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) >> CELL_SLOT_SHIFT
+    while keys[slot] != 0u64 && keys[slot] != key { slot = (slot + 1u64) & (CELL_SLOTS - 1u64) }
+    slot
+}
+
+/// The cell with a key, or `NO_CELL`.
+priv fn existing_cell(b: LightBench, key: u64) -> u32 {
+    let slot = slot_of(b.keys, key)
+    if b.keys[slot] == 0u64 { NO_CELL } else { b.numbers[slot] }
+}
+
 /// The cell that a surface point belongs to, a new one if there is none yet and `create` is set.
 priv fn cell_of(p: RayScene, library: MeshLibrary, camera: Vec3r, s: PathSurface, create: bool, mut b: LightBench) -> u32 {
     let (place, side) = cell_key(p, camera, s)
     for variant in 0..CELL_VARIANTS {
         let key = place | (variant << 57)
-        let slot = key.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) >> CELL_SLOT_SHIFT
-        while b.keys[slot] != 0u64 && b.keys[slot] != key { slot = (slot + 1u64) & (CELL_SLOTS - 1u64) }
+        let slot = slot_of(b.keys, key)
         if b.keys[slot] == 0u64 {
             if !create || b.cells.len() >= MAX_LIGHT_CELLS { return NO_CELL }
             let number = b.cells.len().to_u32()
@@ -286,11 +308,12 @@ priv fn follow_light(
     if hit.from_behind && !is_two_sided(p, library, hit) { return end }
     let there = path_surface(p, library, hit, s.origin, dir, 0.1 * hit.t)
     let lobes = path_lobes(there.normal, dir.scale(-1.0), there.base, there.metallic, there.roughness, true)
-    end.albedo = scale_color(add_color(lobes.scatter_total, lobes.mirror_total), there.ao)
+    let color = add_color(lobes.scatter_total, lobes.mirror_total)
+    end.albedo = scale_color(color, there.ao)
     let white = b.chalk
     white.normal = there.normal
     let lamps = light_from_all_lamps(p, library, there, white, mut b.scratch)
-    end.light = add_color(there.emissive, tint_color(end.albedo, lamps))
+    end.light = add_color(there.emissive, tint_color(color, lamps))
     end.cell = cell_of(p, library, camera, there, create, mut b)
     end
 }
@@ -659,6 +682,7 @@ priv fn gather_light(f: PreparedFrame, library: MeshLibrary) -> LightField {
         split: []
         sky: sky_by_normal(directions)
         ambient: f.rays.ambient
+        mirrors: no_mirrors()
         work: LightWork {}
     }
     let b = LightBench {
@@ -683,7 +707,9 @@ priv fn gather_light(f: PreparedFrame, library: MeshLibrary) -> LightField {
         probes[i].first_end = send_rays(f.rays, library, camera, s, s.normal, set, if i < tiles { PROBE_RAYS } else { FEW_RAYS }, true, mut b)
     }
     let probe_ends = b.ends.len()
+    field.mirrors = trace_mirrors(f, library, mut b)
     settle_cells(f.rays, library, camera, mut b)
+    settle_mirrors(f.rays, library, camera, mut field.mirrors, mut b)
     for k in 0..probe_ends {
         let e = b.ends[k]
         if e.cell == NO_CELL { continue }
@@ -697,6 +723,7 @@ priv fn gather_light(f: PreparedFrame, library: MeshLibrary) -> LightField {
         field.probes[i].light = light
     }
     field.work = b.work
+    field.work.mirrors = field.mirrors.blocks.len()
     field.work.checks = b.scratch.checks
     for i in 0..probes.len() {
         if !probes[i].used { continue }
@@ -815,7 +842,7 @@ priv fn shared_light(field: LightField, probes: [LightProbe], ends: [RayEnd], in
 
 /// A field for a picture whose surfaces all see the whole sky.
 priv fn open_field() -> LightField {
-    LightField { spacing: 8, columns: 0, rows: 0, probes: [], extras: [], groups: [], split: [], sky: [], ambient: RgbColor {}, work: LightWork {} }
+    LightField { spacing: 8, columns: 0, rows: 0, probes: [], extras: [], groups: [], split: [], sky: [], ambient: RgbColor {}, mirrors: no_mirrors(), work: LightWork {} }
 }
 
 /// Side of the blocks of pixels that share their light when they lie on one surface.
@@ -889,10 +916,13 @@ priv fn scattered_by(s: PathLobes, a: Arriving, field: LightField) -> RgbColor {
     tint_color(s.scatter_total, add_color(scale_color(field.ambient, open_sky(field, s.normal.y) * a.visible), a.light))
 }
 
-/// Light from everything but lamps that a surface mirrors toward the viewer, as if it came from all sides
-/// evenly except for the open sky.
+/// Light from everything but lamps that a surface at pixel `(x, y)` mirrors toward the viewer. What mirror
+/// rays do not find comes from the probes, as if it arrived from all sides evenly except for the open sky.
 @inline(always)
-priv fn mirrored_by(s: PathLobes, a: Arriving, field: LightField) -> RgbColor {
+priv fn mirrored_by(s: PathLobes, a: Arriving, field: LightField, x: u64, y: u64, at: Vec3r) -> RgbColor {
     let sky = surroundings(2.0 * s.nv * s.normal.y - s.to_viewer.y, s.roughness)
-    tint_color(s.mirror_total, add_color(scale_color(field.ambient, sky * a.visible), a.light))
+    let light = add_color(scale_color(field.ambient, sky * a.visible), a.light)
+    let part = traced_part(s)
+    if part > 0.0 && mirror_light(field.mirrors, x, y, at, s.normal) is .Some(found) { light = mix_color(light, found, part) }
+    tint_color(s.mirror_total, light)
 }
