@@ -10,7 +10,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **HTTP server** for several agents in one world, with a token and named agents: `--http PORT`.
 - **Game rules as data:** triggers, checks and actions, with inputs and events.
 - **`sim.expect`** runs the game until conditions hold and explains what didn't.
-- **Play tests** in `*.test.json` files: `cabal test`.
+- **Play tests** in `*.test.json` files: `cabal test`. A test with `continues` goes on where the one above it ended.
 - **Recordings** that replay a session and compare the state after every call.
 - **Rewinding:** `sim.keep_states` keeps the game at every nth tick of the last 900, `sim.rewind` goes back to one of them, `sim.list_states` lists them. Recordings contain it.
 - **Project files:** save and load games below one folder.
