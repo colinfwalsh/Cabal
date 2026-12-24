@@ -51,6 +51,8 @@ claude mcp add --transport http cabal http://127.0.0.1:7777/mcp \
 
 Set `CABAL_TOKEN` (16 characters or more) to choose the token yourself. The server listens on this computer only.
 
+Pictures are drawn by several threads, half of what the computer runs at once and at most 8. `--threads 1` leaves the other cores alone, for example when many servers run side by side. The picture is the same for every number, and the simulation always has one thread.
+
 Any other program can speak JSON-RPC 2.0, one message per line:
 
 ```sh

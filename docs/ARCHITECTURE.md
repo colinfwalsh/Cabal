@@ -86,6 +86,8 @@ A renderer can be built without a person looking at it, because `cabal_render` h
 
 The software renderer makes a picture in steps, and each step in blocks that only read what earlier steps left (`soft_steps.blood`). A block returns a piece; when all are there, one thread puts them together in the order of the blocks. So a new step needs no lock, and the size of its blocks depends on the scene and the picture, never on the number of threads.
 
+The engine doesn't know about threads. It asks the service `cabal_render.Painter` for a picture, and whoever starts the program decides who that is: `cabal_runtime.call_method` and `handle_rpc` paint alone, and `call_with_painter` takes the painter of its caller. The command line provides `cabal_painter.CrewPainter` with the number from `--threads`. Play tests and replays paint alone.
+
 A crew runs a list of stages. A stage is a number of blocks, a block is a fixed range of items, and the next stage starts when every block of this one is done. A physics solver has one stage per color of contacts and sweep, all in one parallel region, because starting a region costs more than passing from one stage to the next.
 
 | Rule | Who sees to it |
@@ -143,7 +145,7 @@ The server listens on the loopback address only and wants a token on every reque
 
 ## Rendering
 
-`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading, traced shadows, directional, point and spot lights, light that bounces, mirrors, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 12 ms.
+`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading, traced shadows, directional, point and spot lights, light that bounces, mirrors, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 13 ms, and 4 ms with 8 threads.
 
 Walls hold back the light of the sky, and surfaces light each other. Everything for that is built anew for each picture, so an edit shows at once and no picture depends on the one before:
 
