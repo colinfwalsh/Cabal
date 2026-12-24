@@ -66,7 +66,7 @@ The same calls give the same bits on every supported machine. This rests on a fe
 
 `scripts/check_determinism.py` plays one session through every subsystem and compares 348 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 67 answers are about buildings of voxels. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 129 answers are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md). The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
