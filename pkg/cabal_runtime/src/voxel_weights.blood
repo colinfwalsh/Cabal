@@ -1,0 +1,158 @@
+namespace cabal_runtime
+
+// What lies on buildings. Physics knows how hard bodies lean on a volume, and the load calculation carries that
+// down with the weight of the volume itself.
+//
+// While collapse is on, each volume that is a fixed body is looked at once in `cabal_voxel.VOXEL_LOAD_TICKS`
+// ticks. It is told of new weights, and calculated again, if they differ from those that it knows by more than
+// 1000 N and a twentieth. So it isn't calculated for ever because a crate rocks.
+
+/// Differences in newtons that are never noticed: about 100 kg.
+priv const UNNOTICED_N: f64 = 1000.0
+/// And the part of the whole weight that isn't either.
+priv const UNNOTICED_PART: f64 = 0.05
+
+/// Weights within one of these cubes of voxels are added up. If there are too many cubes, larger ones do.
+priv const WEIGHT_CELL: u32 = 8
+
+/// What pushes down on one cube of a volume.
+@derive(Copy)
+priv struct CellWeight {
+    cell: (u32, u32, u32)
+    /// Where the hardest of the pushes is.
+    at: cabal_voxel.Voxel
+    hardest: f64
+    newtons: f64
+}
+
+priv fn CellWeight.of(at: cabal_voxel.Voxel, newtons: f64) -> CellWeight {
+    CellWeight { cell: (at.x / WEIGHT_CELL, at.y / WEIGHT_CELL, at.z / WEIGHT_CELL), at, hardest: newtons, newtons }
+}
+
+/// Tells the volumes what lies on them after a step of physics.
+fn weigh_down(mut engine: Engine, began: Vec<cabal_physics.TouchPair>) {
+    if !engine.game.collapse.on {
+        return
+    }
+    let due: Vec<(u64, u32)> = []
+    for i in 0u64..engine.physics.bodies.len() {
+        if engine.physics.bodies[i].kind is .Static && engine.physics.bodies[i].shape is .Voxels { volume } {
+            if (engine.world.tick + volume.to_u64()) % cabal_voxel.VOXEL_LOAD_TICKS == 0 {
+                due.push((engine.physics.bodies[i].entity_id, volume))
+            }
+        }
+    }
+    for (entity, volume) in due {
+        // A rule may have removed the volume since the step.
+        let .Ok(known) = try cabal_voxel.weights_on(engine.voxels, volume) else { continue }
+        // What lands in this step hits, and doesn't lie yet.
+        let new: Vec<u64> = []
+        for pair in began {
+            if pair.entity_a == entity { new.push(pair.entity_b) }
+            if pair.entity_b == entity { new.push(pair.entity_a) }
+        }
+        let weights = weights_from_physics(engine, entity, volume, new)
+        if differ_noticeably(known, weights) {
+            // They are as many and as large as they may be.
+            let _ = try cabal_voxel.set_weights(mut engine.voxels, volume, weights)
+            wake_volume(mut engine, volume)
+        }
+    }
+}
+
+/// Without collapse nobody keeps the weights up to date.
+fn forget_weights(mut engine: Engine) {
+    for volume in cabal_voxel.volume_ids(engine.voxels) {
+        let _ = try cabal_voxel.set_weights(mut engine.voxels, volume, [])
+    }
+}
+
+/// What pushed down on a volume at the end of the last step, but for some bodies: the hardest push of each cube of
+/// voxels, with the sum of all in the cube. What presses on the ground doesn't count. Empty for a moving volume.
+fn weights_from_physics(engine: Engine, entity: u64, volume: u32, but_for: Vec<u64>) -> Vec<cabal_voxel.VoxelWeight> {
+    let weights: Vec<cabal_voxel.VoxelWeight> = []
+    let .Ok(spec) = try cabal_voxel.volume_spec(engine.voxels, volume) else { return weights }
+    let .Ok(pushes) = try engine.physics.pushes_on(entity) else { return weights }
+    let cells: Vec<CellWeight> = []
+    for push in pushes {
+        let down = -push.force.y
+        if down > 0.0 && !but_for.contains(push.from) {
+            cells.push(CellWeight.of(pushed_voxel(spec, push), down))
+        }
+    }
+    let sums = add_up(cells)
+    // As many times as it takes: at last everything is in one cube.
+    while sums.len() > cabal_voxel.MAX_VOXEL_WEIGHTS {
+        for i in 0u64..sums.len() {
+            let (x, y, z) = sums[i].cell
+            sums[i].cell = (x / 2, y / 2, z / 2)
+        }
+        sums = add_up(sums)
+    }
+    for one in sums {
+        let newtons = std.num.min(one.newtons, cabal_voxel.MAX_VOXEL_WEIGHT_N.to_f64()).round().to_u32()
+        let ground = try cabal_voxel.is_on_ground(engine.voxels, volume, one.at)
+        if newtons > 0 && !(ground is .Ok(true)) {
+            weights.push(cabal_voxel.VoxelWeight { at: one.at, newtons })
+        }
+    }
+    weights
+}
+
+/// The voxel behind the point of the surface that is pushed.
+priv fn pushed_voxel(spec: cabal_voxel.VolumeSpec, push: cabal_physics.VoxelPush) -> cabal_voxel.Voxel {
+    let per_metre = 1000.0 / spec.voxel_mm.to_f64()
+    // A quarter of a voxel along the push.
+    let inward = 0.25 / push.force.length()
+    cabal_voxel.Voxel {
+        x: voxel_within(push.at.x * per_metre + inward * push.force.x, spec.chunks_x)
+        y: voxel_within(push.at.y * per_metre + inward * push.force.y, spec.chunks_y)
+        z: voxel_within(push.at.z * per_metre + inward * push.force.z, spec.chunks_z)
+    }
+}
+
+priv fn voxel_within(place: f64, chunks: u32) -> u32 {
+    std.num.max(0.0f64, std.num.min(place.floor(), (32 * chunks - 1).to_f64())).to_u32()
+}
+
+/// One entry for each cube, in the order of the cubes.
+priv fn add_up(list: Vec<CellWeight>) -> Vec<CellWeight> {
+    let order: Vec<((u32, u32, u32), u64)> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        order.push((list[i].cell, i))
+    }
+    order.sort()
+    let sums: Vec<CellWeight> = []
+    for (cell, i) in order {
+        let last = sums.len()
+        if last == 0 || sums[last - 1].cell != cell {
+            sums.push(list[i])
+            continue
+        }
+        sums[last - 1].newtons += list[i].newtons
+        if list[i].hardest > sums[last - 1].hardest {
+            sums[last - 1].hardest = list[i].hardest
+            sums[last - 1].at = list[i].at
+        }
+    }
+    sums
+}
+
+/// Is so much more, less or elsewhere that a building should be calculated again?
+priv fn differ_noticeably(known: Vec<cabal_voxel.VoxelWeight>, now: Vec<cabal_voxel.VoxelWeight>) -> bool {
+    // What is known counts as negative, so that sums are differences.
+    let cells: Vec<CellWeight> = []
+    let total: f64 = 0.0
+    for one in known {
+        cells.push(CellWeight.of(one.at, 0.0 - one.newtons.to_f64()))
+    }
+    for one in now {
+        cells.push(CellWeight.of(one.at, one.newtons.to_f64()))
+        total += one.newtons.to_f64()
+    }
+    let difference: f64 = 0.0
+    for one in add_up(cells) {
+        difference += one.newtons.abs()
+    }
+    difference > UNNOTICED_N + UNNOTICED_PART * total
+}

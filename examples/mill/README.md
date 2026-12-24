@@ -1,6 +1,6 @@
 # Mill
 
-A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Timber floors lie on sixteen iron columns in each of its four storeys. Charges are strapped to the columns of the ground floor. Press `west` or `east`, and eight of them go off one after the other: the mill comes down, first on that side. Rewind, and it stands again. A reinforced copy survives `west` with holes in it.
+A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Timber floors lie on sixteen iron columns in each of its four storeys. Charges are strapped to the columns of the ground floor. Press `west` or `east`, and eight of them go off one after the other: the mill gives way on that side, and what comes off falls onto the yard. Rewind, and it stands again. A reinforced copy survives `west` with holes in it.
 
 ```sh
 build/cabal_cli test --project examples/mill
@@ -10,7 +10,13 @@ python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json 
 
 The mill holds 980,808 voxels of 10 cm and weighs 1,497 t. It carries itself with a reserve of 140 %: the joint with the most load, a timber beam, carries 41.5 % of what it could.
 
-What you see today: a part that has lost its hold comes off as an entity of its own and stays where it was. It doesn't fall yet, because loose parts have no bodies. So in a screenshot the mill looks almost whole after an attack, apart from the ground floor; `voxel.slice` shows as text what is gone inside.
+What you see today: every part that has lost its hold is a body of its own. It falls, lands on the yard or on other rubble, and lies still after 16 seconds (`west`) or 19 (`east`).
+
+- `west`: the tower sinks into the building, and the corner below the clock breaks open and slides out onto the yard. The walls on the far side stay up.
+- `east`: the tower falls through the floors, and a gap opens in the wall. The other walls have come off the ground floor too, but as large pieces that stand on one another like blocks without mortar.
+- Nothing breaks when it lands yet, so floors and walls come down whole and lean on each other.
+
+At most 256 pieces move at once. When more come off, the smallest turn to dust, as does a piece that is far too light for what lies on it.
 
 | File | What it is |
 | --- | --- |
@@ -34,15 +40,18 @@ What you see today: a part that has lost its hold comes off as an entity of its 
 | Test | Says |
 | --- | --- |
 | untouched | the mill is whole for 10 seconds |
-| west, twice | the tower's top is below 6 m and four fifths of the mill are gone. The engine then goes back, which gives the old hash, and plays the same again, which ends with the same hash |
-| west | the west wall is down while the east wall still stands |
+| west, twice | less than 6 m of the tower still stands on its own ground floor, and four fifths of the mill have come off. The engine then goes back, which gives the old hash, and plays the same again, which ends with the same hash |
+| west, at rest | pieces lie on the yard, and none of them moves any more |
+| west | the west wall has come off while the east wall still stands |
 | east | the other way round |
 | reinforced, west | the tower's top stays above 20 m, and some voxels are gone |
 
-They ask with the checks `height` and `voxels`, which count only what still stands. So they stay right when loose parts begin to fall.
+The checks `height` and `voxels` count only what is still joined to the ground. A wall that has come off doesn't count, even if it stands on its own rubble. The pieces have the tag `voxel_piece`; `touching` and `speed` say where they are and whether they lie still.
 
 ## How the reinforcement works
 
-`reinforce.py` knows nothing about mills. In each round it opens a transaction, takes one step that `voxel.check` advises, lets the charges go off while nothing gives way, asks `voxel.check` again, and rolls everything back. If fewer joints carried too much, it takes the step for good. This mill needed 15 rounds and kept 11 steps: steel in place of iron at the columns that the charges reach, 392 t of it.
+`reinforce.py` knows nothing about mills. In each round it opens a transaction, takes one step that `voxel.check` advises, lets the charges go off while nothing gives way, asks `voxel.check` before and after them, and rolls everything back. If fewer joints carried too much, it takes the step for good. If no step helps by itself, it takes the least bad one and goes on from there, at most five times.
 
-The advice looks at one joint at a time. It makes the mill survive the attack it was tried with, and no other: `east` still brings the reinforced mill down. Run the script again on the reinforced file with `--input east`, and it survives either side. Nor is it stronger everywhere: untouched, the reinforced mill has a reserve of only 31 %. Its weakest place is the timber under the roof, beside a steel pillar that now reaches up through all four storeys.
+This mill needed 41 rounds and kept 12 steps: steel in place of iron at the columns that the charges reach, 995 t of it. Three of the steps didn't help at first. Without them the script gets stuck with a mill that survives the charges and gives way without them.
+
+The advice looks at one joint at a time. It makes the mill survive the attack it was tried with, and no other: `east` still brings the reinforced mill down. Run the script again on the reinforced file with `--input east`, and it survives either side, with 4,185 t and hardly any reserve. Nor is it stronger everywhere: untouched, the reinforced mill has a reserve of only 15 %. Its weakest place is the timber under the roof, beside a steel pillar that now reaches up through all four storeys.

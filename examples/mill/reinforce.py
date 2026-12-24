@@ -6,8 +6,9 @@
 
 It knows neither the building nor the attack: only a name, an input that sets the attack off, and after how many
 ticks the damage is done. In each round it tries one step of the advice. It opens a transaction, takes the step,
-lets the attack happen while nothing gives way, and asks `voxel.check` what the damaged building would do. Then it
-rolls all of that back. A step that helped is done again for good, on the undamaged building.
+lets the attack happen while nothing gives way, and asks `voxel.check` before and after it. Then it rolls all of that
+back. A step that helped is done again for good, on the undamaged building. If no step helps by itself, it takes the
+least bad one and goes on from there.
 """
 
 import argparse
@@ -29,13 +30,17 @@ class Engine:
         return answer["result"]
 
 
-def badness(found):
-    """Smaller is better: first nothing may hang in the air, then no joint may carry too much."""
-    return found["loose_parts_total"], found["joints_over"], found["peak_percent"]
+def badness(whole, damaged):
+    """Smaller is better: first nothing may hang in the air, then no joint may carry too much, before the attack or
+    after it."""
+    both = whole, damaged
+    return (sum(found["loose_parts_total"] for found in both), sum(found["joints_over"] for found in both),
+            max(found["peak_percent"] for found in both))
 
 
-def advice(found):
-    return [part["help"]["step"] for part in found["loose_parts"]] + [joint["help"]["step"] for joint in found["joints"]]
+def advice(whole, damaged):
+    """The damaged building comes first: it needs more."""
+    return [part["help"]["step"] for found in (damaged, whole) for part in found["loose_parts"] + found["joints"]]
 
 
 def main():
@@ -45,7 +50,8 @@ def main():
     parser.add_argument("--building", required=True, help="name of the entity")
     parser.add_argument("--input", required=True, help="name of the input that starts the attack")
     parser.add_argument("--ticks", type=int, required=True, help="when the attack is over")
-    parser.add_argument("--rounds", type=int, default=30)
+    parser.add_argument("--rounds", type=int, default=60)
+    parser.add_argument("--detours", type=int, default=5, help="how often it may take a step that doesn't help yet")
     parser.add_argument("--save", help="where to write the game with the reinforced building")
     options = parser.parse_args()
 
@@ -59,10 +65,11 @@ def main():
         return call("voxel.edit", entity_id=building, recipe={"steps": [step]})
 
     def attacked(step, collapse):
-        """What `voxel.check` finds after the attack, on a building with one more step. Changes nothing."""
+        """What `voxel.check` finds before and after the attack, on a building with one more step. Changes nothing."""
         before = call("tx.begin")["world_hash"]
         if step:
             edit(step)
+        whole = call("voxel.check", entity_id=building)
         call("sim.step", ticks=1)  # Rules that run at the start may switch the collapse on.
         call("voxel.set_collapse", on=collapse)
         call("sim.set_input", name=options.input, value=1)
@@ -72,34 +79,39 @@ def main():
         found = call("voxel.check", entity_id=building)
         if call("tx.rollback")["world_hash"] != before:
             sys.exit("the rollback didn't bring the old state back")
-        return found
+        return whole, found
 
     found = attacked(None, False)
-    kept, refused, rounds = [], [], 0
-    print(f"unchanged: loose parts, joints with too much load, highest load in %: {badness(found)}")
-    while not found["stands"] and rounds < options.rounds:
-        step = next((s for s in advice(found) if s not in refused), None)
-        if not step:
-            break
-        rounds += 1
-        tried = attacked(step, False)
-        helps = badness(tried) < badness(found)
-        print(f"round {rounds}: {step['material']} from {list(step['box']['min'].values())} to "
-              f"{list(step['box']['max'].values())}: {badness(tried)}{'' if helps else ', no help'}")
-        if helps:
-            edit(step)
-            kept.append(step)
-            found = tried
-            refused = []  # What didn't help before may help now.
+    kept, tried, detours, rounds = [], [], 0, 0
+    print(f"unchanged: loose parts, joints with too much load, highest load in %: {badness(*found)}")
+    while not (found[0]["stands"] and found[1]["stands"]) and rounds < options.rounds:
+        step = next((s for s in advice(*found) if s not in kept and all(s != other for other, _ in tried)), None)
+        if step:
+            rounds += 1
+            then = attacked(step, False)
+            helps = badness(*then) < badness(*found)
+            print(f"round {rounds}: {step['material']} from {list(step['box']['min'].values())} to "
+                  f"{list(step['box']['max'].values())}: {badness(*then)}{'' if helps else ', no help'}")
+            if not helps:
+                tried.append((step, then))
+                continue
+        elif tried and detours < options.detours:
+            # Nothing helps by itself. The least bad step may need another one beside it.
+            detours += 1
+            step, then = min(tried, key=lambda t: badness(*t[1]))
+            print(f"nothing helps by itself: takes the one that led to {badness(*then)}")
         else:
-            refused.append(step)
+            break
+        edit(step)
+        kept.append(step)
+        found = then
+        tried = []  # What didn't help before may help now.
 
-    played = attacked(None, True)
-    whole = call("voxel.check", entity_id=building)
+    whole, played = attacked(None, True)
     print(f"{rounds} rounds, {len(kept)} steps kept, {whole['weight_kg'] / 1000:,.0f} t")
     print(f"undamaged: stands {whole['stands']}, reserve {whole['reserve_percent']} %")
     print(f"after the attack: stands {played['stands']}, reserve {played['reserve_percent']} %, {played['weight_kg'] / 1000:,.0f} t")
-    if not (found["stands"] and played["stands"]):
+    if not (whole["stands"] and played["stands"]):
         sys.exit("The advice wasn't enough.")
     if options.save:
         with open(options.save, "w") as file:
