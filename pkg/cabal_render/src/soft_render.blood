@@ -125,10 +125,12 @@ priv struct PreparedFrame {
     target: RasterTarget
 }
 
-/// A picture between two stages of `render_soft_scene`, for callers that want to time each stage:
-/// `SoftDrawing.place`, then `draw`, `light`, `shade` and `finish`, always in this order.
+/// A picture that is being made. `SoftDrawing.place` starts it, steps carry it on until its `stage` is
+/// `Done`, and `finish` gives the frame. See `PictureStage`.
 pub struct SoftDrawing {
     frame: PreparedFrame
+    options: SoftRenderOptions
+    step: PictureStep
     tallies: Vec<EntityTally>
     unresolved: Vec<UnresolvedMesh>
     missing_volumes: Vec<UnresolvedVolume>
@@ -137,10 +139,11 @@ pub struct SoftDrawing {
     background: u64
     depth: Vec<f32>
     entity_ids: Vec<u64>
-    /// Linear light, three numbers for each pixel; empty for views without light.
-    hdr: Vec<f64>
-    /// Light between surfaces, from `light`.
+    /// Light between surfaces.
     field: LightField
+    /// Linear light of the picture; empty for views without light.
+    light: LightRows
+    rgba: Vec<u8>
 }
 
 /// The part of the light that `shade_hdr` adds up.
@@ -363,13 +366,11 @@ pub fn render_soft_scene(
     options: SoftRenderOptions,
 ) -> SoftFrame fails { SoftRenderError } {
     let drawing = SoftDrawing.place(scene, library, width, height, options)?
-    drawing.draw(library)
-    drawing.light(library, options)
-    drawing.shade(scene, library, options)
-    SoftDrawing.finish(move drawing, scene, library, options)
+    drawing.run_until(PictureStage.Done, scene, library)
+    SoftDrawing.finish(move drawing, scene)
 }
 
-/// First stage: checks the input, finds the meshes and places instances and lights before the camera.
+/// Starts a picture: checks the input, finds the meshes and places instances and lights before the camera.
 /// Fails as `render_soft_scene` does.
 pub fn SoftDrawing.place(
     scene: SoftScene,
@@ -478,26 +479,28 @@ pub fn SoftDrawing.place(
     }
 
     let target = new_raster_target(projection)
-    let pixels = projection.width * projection.height
     let caster_tree = build_caster_tree(casters)
     let rays = new_ray_scene(items, surfaces, looks, scene.ambient)
     SoftDrawing {
         frame: PreparedFrame { projection, camera, rays, chunks: [], casters, caster_tree, lights, target }
+        options: options.clone()
+        step: PictureStep.Raster
         tallies
         unresolved
         missing_volumes
         skipped_lights
         submitted: 0
         background: 0
-        depth: Vec.filled(pixels, std.f64.INFINITY.to_f32())
-        entity_ids: Vec.filled(pixels, NO_ENTITY)
-        hdr: []
+        depth: []
+        entity_ids: []
         field: open_field()
+        light: LightRows { rows: TILE_SIDE, parts: [] }
+        rgba: []
     }
 }
 
-/// Second stage: finds the triangle or the voxel face in front at every pixel.
-pub fn SoftDrawing.draw(mut d: SoftDrawing, library: MeshLibrary) {
+/// Finds the triangle or the voxel face in front at every pixel.
+priv fn draw_items(mut d: SoftDrawing, library: MeshLibrary) {
     // Local copies: the compiler would otherwise read them again after every pixel written.
     let projection = d.frame.projection
     let scratch = RasterScratch { verts: [], poly: [], clipped: [] }
@@ -539,39 +542,13 @@ pub fn SoftDrawing.draw(mut d: SoftDrawing, library: MeshLibrary) {
     }
     d.frame.target = target
     d.frame.chunks = chunks
-    d.background = resolve_visibility(d.frame, mut d.tallies, mut d.depth, mut d.entity_ids)
 }
 
-/// Third stage: sends rays to find the light that the sky and other surfaces send to what is in the picture,
-/// if `options` ask for it.
-pub fn SoftDrawing.light(mut d: SoftDrawing, library: MeshLibrary, options: SoftRenderOptions) {
-    let is_traced = options.view == SoftViewMode.Shaded && options.indirect == IndirectLight.Traced && options.post.shadows_enabled
-    if is_traced {
-        make_ready(mut d.frame.rays, library, d.frame.casters, d.frame.lights)
-        d.field = gather_light(d.frame, library)
-    }
-}
-
-/// What it took to find the light between surfaces, complete after `shade`.
+/// What it took to find the light between surfaces, complete when the stage `Shade` is over.
 pub fn SoftDrawing.light_work(d: SoftDrawing) -> LightWork { d.field.work }
 
-/// Fourth stage: linear light for every pixel, with shadows, textures and the sky. Views that show
-/// something else than light skip it.
-pub fn SoftDrawing.shade(mut d: SoftDrawing, scene: SoftScene, library: MeshLibrary, options: SoftRenderOptions) {
-    if options.view != SoftViewMode.Shaded && options.view != SoftViewMode.Unlit { return }
-    let (hdr, checks) = shade_hdr(scene, library, d.frame, d.field, options, LightPart.All)
-    d.hdr = hdr
-    d.field.work.checks += checks
-    if options.grid is .Some(g) { overlay_grid(mut d.hdr, d.frame, g) }
-}
-
-/// Last stage: tone mapping and the report.
-pub fn SoftDrawing.finish(
-    move d: SoftDrawing,
-    scene: SoftScene,
-    library: MeshLibrary,
-    options: SoftRenderOptions,
-) -> SoftFrame {
+/// The frame of a picture whose stage is `Done`, with its report. `scene` is the one that it shows.
+pub fn SoftDrawing.finish(move d: SoftDrawing, scene: SoftScene) -> SoftFrame {
     let width = d.frame.projection.width.to_u32()
     let height = d.frame.projection.height.to_u32()
     let report = SoftFrameReport {
@@ -586,11 +563,10 @@ pub fn SoftDrawing.finish(
         skipped_lights: std.mem.replace(mut d.skipped_lights, [])
         triangles_submitted: d.submitted
     }
-    let rgba = shade_frame(library, d.frame, options, std.mem.replace(mut d.hdr, []), d.depth, d.entity_ids)
     SoftFrame {
         width
         height
-        rgba
+        rgba: std.mem.replace(mut d.rgba, [])
         depth: std.mem.replace(mut d.depth, [])
         entity_ids: std.mem.replace(mut d.entity_ids, [])
         report
@@ -630,11 +606,10 @@ pub fn soft_light_layers(
 ) -> LightLayers fails { SoftRenderError } {
     let lit = SoftRenderOptions { view: SoftViewMode.Shaded, grid: .None, ..options.clone() }
     let drawing = SoftDrawing.place(scene, library, width, height, lit)?
-    drawing.draw(library)
-    drawing.light(library, lit)
-    let (direct, _) = shade_hdr(scene, library, drawing.frame, drawing.field, lit, LightPart.Lamps)
-    let (bounced, _) = shade_hdr(scene, library, drawing.frame, drawing.field, lit, LightPart.ScatteredSky)
-    let (reflections, _) = shade_hdr(scene, library, drawing.frame, drawing.field, lit, LightPart.All)
+    drawing.run_until(PictureStage.Shade, scene, library)
+    let direct = whole_light(drawing, scene, library, LightPart.Lamps)
+    let bounced = whole_light(drawing, scene, library, LightPart.ScatteredSky)
+    let reflections = whole_light(drawing, scene, library, LightPart.All)
     for i in 0..reflections.len() { reflections[i] -= direct[i] + bounced[i] }
     LightLayers { width, height, direct, bounced, reflections }
 }
@@ -658,14 +633,20 @@ priv fn new_tally(entity_id: u64, instance: u64, p: Projection) -> EntityTally {
     }
 }
 
-/// Reads the visibility buffer into depths, entity ids and per-entity totals; returns how many pixels
-/// are background.
-priv fn resolve_visibility(
-    f: PreparedFrame,
-    mut tallies: Vec<EntityTally>,
-    mut depth: Vec<f32>,
-    mut entity_ids: Vec<u64>,
-) -> u64 {
+/// What the pixels say about the entities.
+priv struct SeenPixels {
+    tallies: Vec<EntityTally>
+    depth: Vec<f32>
+    entity_ids: Vec<u64>
+    background: u64
+}
+
+/// Reads the visibility buffer into depths, entity ids and the totals of each entity.
+priv fn resolve_visibility(f: PreparedFrame, before: [EntityTally]) -> SeenPixels {
+    let pixels = f.projection.width * f.projection.height
+    let tallies = before.to_vec()
+    let depth: Vec<f32> = Vec.filled(pixels, std.f64.INFINITY.to_f32())
+    let entity_ids: Vec<u64> = Vec.filled(pixels, NO_ENTITY)
     let background: u64 = 0
     for y in 0..f.projection.height {
         for x in 0..f.projection.width {
@@ -687,7 +668,7 @@ priv fn resolve_visibility(
             tallies[e].max_y = std.num.max(tallies[e].max_y, y)
         }
     }
-    background
+    SeenPixels { tallies, depth, entity_ids, background }
 }
 
 priv fn classify_visibility(t: EntityTally) -> EntityVisibility {
@@ -1120,22 +1101,18 @@ priv fn add_light(
     }
 }
 
-/// Computes linear light for every pixel: three numbers each. Also returns the number of short rays that
-/// asked which probes a pixel sees.
-priv fn shade_hdr(
-    scene: SoftScene,
-    library: MeshLibrary,
-    f: PreparedFrame,
-    field: LightField,
-    options: SoftRenderOptions,
-    part: LightPart,
-) -> (Vec<f64>, u64) {
-    let hdr: Vec<f64> = Vec.filled(f.projection.width * f.projection.height * 3u64, 0.0)
-    let checks = shade_tiles(scene, library, f, field, options, part, 0, tiles_along(f.projection.height, TILE_SIDE), mut hdr)
-    (hdr, checks)
+/// The light of a picture that has reached the stage `Shade`, row by row.
+priv fn whole_light(d: SoftDrawing, scene: SoftScene, library: MeshLibrary, part: LightPart) -> Vec<f64> {
+    let all: Vec<f64> = Vec.with_capacity(d.frame.projection.width * d.frame.projection.height * 3u64)
+    for ty in 0..tiles_along(d.frame.projection.height, TILE_SIDE) {
+        let (light, _) = shade_tiles(scene, library, d.frame, d.field, d.options, part, ty)
+        all.append_copy(light)
+    }
+    all
 }
 
-/// Shades the rows `first..end` of tiles. A pixel does not depend on which others are shaded with it.
+/// Linear light for the pixels in row `ty` of the tiles, three numbers each. Also returns the number of
+/// short rays that asked which probes a pixel sees.
 @overflow(wrap)
 priv fn shade_tiles(
     scene: SoftScene,
@@ -1144,12 +1121,12 @@ priv fn shade_tiles(
     field: LightField,
     options: SoftRenderOptions,
     part: LightPart,
-    first: u64,
-    end: u64,
-    mut hdr: Vec<f64>,
-) -> u64 {
+    ty: u64,
+) -> (Vec<f64>, u64) {
     let w = f.projection.width
     let h = f.projection.height
+    let first = ty * TILE_SIDE * w
+    let light: Vec<f64> = Vec.filled(std.num.min(TILE_SIDE * w, h * w - first) * 3u64, 0.0)
     let tri = empty_triangle_frame()
     let tile = TileScratch {
         hits: []
@@ -1162,45 +1139,43 @@ priv fn shade_tiles(
         stack: node_stack()
     }
     let is_lit = options.view == SoftViewMode.Shaded
-    for ty in first..end {
-        for tx in 0..tiles_along(w, TILE_SIDE) {
-            tile.hits.truncate(0)
-            tile.places.truncate(0)
-            for k in 0..TILE_SIDE * TILE_SIDE {
-                let px = tx * TILE_SIDE + k % TILE_SIDE
-                let py = ty * TILE_SIDE + k / TILE_SIDE
-                tile.places.push(NO_HIT)
-                if px >= w || py >= h { continue }
-                let i = py * w + px
-                if f.target.item[i] == 0u32 {
-                    if part == LightPart.ScatteredSky { continue }
-                    let c = match scene.background {
-                        .Sky => sky_color(pixel_direction(f.camera, f.projection, px, py).normalize(), scene.ambient)
-                        .Solid { color } => color
-                    }
-                    set_light(mut hdr, i, c)
-                    continue
+    for tx in 0..tiles_along(w, TILE_SIDE) {
+        tile.hits.truncate(0)
+        tile.places.truncate(0)
+        for k in 0..TILE_SIDE * TILE_SIDE {
+            let px = tx * TILE_SIDE + k % TILE_SIDE
+            let py = ty * TILE_SIDE + k / TILE_SIDE
+            tile.places.push(NO_HIT)
+            if px >= w || py >= h { continue }
+            let i = py * w + px
+            if f.target.item[i] == 0u32 {
+                if part == LightPart.ScatteredSky { continue }
+                let c = match scene.background {
+                    .Sky => sky_color(pixel_direction(f.camera, f.projection, px, py).normalize(), scene.ambient)
+                    .Solid { color } => color
                 }
-                tile.places[k] = tile.hits.len().to_u32()
-                tile.hits.push(surface_hit(f, library, mut tri, px, py))
+                set_light(mut light, i - first, c)
+                continue
             }
-            if tile.hits.len() == 0u64 { continue }
-            if is_lit { light_hits(scene, library, f, field, options, part, mut tile) }
-            for k in 0..tile.hits.len() {
-                let hit: view SurfaceHit = tile.hits[k]
-                set_light(mut hdr, hit.pixel, if is_lit { tile.lit[k] } else { add_color(hit.base, hit.emissive) })
-            }
+            tile.places[k] = tile.hits.len().to_u32()
+            tile.hits.push(surface_hit(f, library, mut tri, px, py))
+        }
+        if tile.hits.len() == 0u64 { continue }
+        if is_lit { light_hits(scene, library, f, field, options, part, mut tile) }
+        for k in 0..tile.hits.len() {
+            let hit: view SurfaceHit = tile.hits[k]
+            set_light(mut light, hit.pixel - first, if is_lit { tile.lit[k] } else { add_color(hit.base, hit.emissive) })
         }
     }
-    tile.rays.checks
+    (light, tile.rays.checks)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn set_light(mut hdr: Vec<f64>, pixel: u64, c: RgbColor) {
-    hdr[pixel * 3u64] = c.r
-    hdr[pixel * 3u64 + 1u64] = c.g
-    hdr[pixel * 3u64 + 2u64] = c.b
+priv fn set_light(mut light: Vec<f64>, pixel: u64, c: RgbColor) {
+    light[pixel * 3u64] = c.r
+    light[pixel * 3u64 + 1u64] = c.g
+    light[pixel * 3u64 + 2u64] = c.b
 }
 
 /// Fills `tile.lit` with the light that the surfaces of a tile send to the viewer.
@@ -1251,13 +1226,14 @@ priv fn light_hits(
     }
 }
 
-/// Blends grid lines over `hdr` wherever the grid plane is not hidden behind a surface.
-priv fn overlay_grid(mut hdr: Vec<f64>, f: PreparedFrame, g: SoftGrid) {
+/// Blends grid lines over `light`, which holds whole rows from row `first` on, wherever the grid plane is
+/// not hidden behind a surface.
+priv fn overlay_grid(mut light: Vec<f64>, first: u64, f: PreparedFrame, g: SoftGrid) {
     let cam: view CameraFrame = f.camera
     let height = g.y - cam.origin.y
     let step_x = cam.right.scale(f.projection.tan_x / f.projection.half_w)
     let step_y = cam.up.scale(f.projection.tan_y / f.projection.half_h)
-    for py in 0..f.projection.height {
+    for py in first..first + light.len() / (f.projection.width * 3u64) {
         for px in 0..f.projection.width {
             let dir = pixel_direction(cam, f.projection, px, py)
             if dir.y.abs() < 1.0e-9 { continue }
@@ -1281,9 +1257,10 @@ priv fn overlay_grid(mut hdr: Vec<f64>, f: PreparedFrame, g: SoftGrid) {
                 color = RgbColor { r: 0.12, g: 0.25, b: 0.95 }
                 alpha = 0.85
             }
-            hdr[i * 3u64] = mix(hdr[i * 3u64], color.r, alpha)
-            hdr[i * 3u64 + 1u64] = mix(hdr[i * 3u64 + 1u64], color.g, alpha)
-            hdr[i * 3u64 + 2u64] = mix(hdr[i * 3u64 + 2u64], color.b, alpha)
+            let k = (i - first * f.projection.width) * 3u64
+            light[k] = mix(light[k], color.r, alpha)
+            light[k + 1u64] = mix(light[k + 1u64], color.g, alpha)
+            light[k + 2u64] = mix(light[k + 2u64], color.b, alpha)
         }
     }
 }
@@ -1307,38 +1284,32 @@ priv fn push_rgb(mut out: Vec<u8>, r: u8, g: u8, b: u8) {
     out.push(255u8)
 }
 
-/// Produces the RGBA image for the selected view. `hdr` is only read by views that show light.
-priv fn shade_frame(
-    library: MeshLibrary,
-    f: PreparedFrame,
-    options: SoftRenderOptions,
-    move hdr: Vec<f64>,
-    depth: [f32],
-    entity_ids: [u64],
-) -> Vec<u8> {
-    let w = f.projection.width
-    let h = f.projection.height
-    let out: Vec<u8> = Vec.with_capacity(w * h * 4u64)
-    match options.view {
-        .Shaded => return apply_post_process(w.to_u32(), h.to_u32(), hdr, options.post),
+/// The pixels of the rows `first..end` in the view that `d` shows. The views of depths and entities have one
+/// scale for the whole picture, so they come as a whole.
+priv fn show_rows(d: SoftDrawing, library: MeshLibrary, first: u64, end: u64) -> Vec<u8> {
+    let w = d.frame.projection.width
+    let h = d.frame.projection.height
+    let out: Vec<u8> = Vec.with_capacity(w * (end - first) * 4u64)
+    match d.options.view {
+        .Shaded => finish_rows(w, h, d.light, d.options.post, first, end, mut out)
         .Unlit => {
-            let plain = PostProcessConfig { enabled: false, ..options.post }
-            return apply_post_process(w.to_u32(), h.to_u32(), hdr, plain)
+            let plain = PostProcessConfig { enabled: false, ..d.options.post }
+            finish_rows(w, h, d.light, plain, first, end, mut out)
         }
         .Normals => {
             let tri = empty_triangle_frame()
-            for py in 0..h {
+            for py in first..end {
                 for px in 0..w {
-                    if f.target.item[py * w + px] == 0u32 {
+                    if d.frame.target.item[py * w + px] == 0u32 {
                         push_rgb(mut out, 0, 0, 0)
                         continue
                     }
-                    let n = surface_hit(f, library, mut tri, px, py).normal
+                    let n = surface_hit(d.frame, library, mut tri, px, py).normal
                     push_rgb(mut out, quantize_u8(n.x * 0.5 + 0.5), quantize_u8(n.y * 0.5 + 0.5), quantize_u8(n.z * 0.5 + 0.5))
                 }
             }
         }
-        .Depth | .EntityId => return false_colors(options.view, depth, entity_ids),
+        .Depth | .EntityId => return false_colors(d.options.view, d.depth, d.entity_ids),
     }
     out
 }
