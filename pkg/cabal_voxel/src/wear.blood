@@ -1,0 +1,201 @@
+namespace cabal_voxel
+
+// How worn the joints between bricks are. Load that is too great for a joint wears it a little in every
+// tick (`load.blood`), until it is a crack. The two sides of a crack may touch, but nothing holds them
+// together any more.
+//
+// A joint is the face between two bricks. It belongs to the brick on the lower side, so a brick has three:
+// towards x+, y+ and z+. A chunk with worn joints has one byte for each of its 192: 0 for a sound joint,
+// `CRACKED` for a crack. This is state like the voxels: hashed, marked and rewound with the chunk.
+//
+// A joint needs a brick on its lower side. When that becomes air, the wear is forgotten. Filling or
+// stamping over a brick makes all six joints around it sound again.
+
+/// Wear of a joint that is a crack.
+const CRACKED: u64 = 255
+/// Words in the wear of a chunk: joint `3 i + axis` is byte `(3 i + axis) & 7` of word `(3 i + axis) >> 3`.
+const WEAR_WORDS: u64 = 24
+const NO_WEAR: [u64; 24] = [0u64; 24]
+
+/// The byte of joint `axis` (0 for x, 1 for y, 2 for z) of brick `i`.
+@inline
+fn wear_in(wear: [u64; 24], i: u64, axis: u64) -> u64 {
+    let k = 3 * i + axis
+    (wear[k >> 3] >> ((k & 7) * 8)) & 255
+}
+
+@inline
+fn set_wear(mut wear: [u64; 24], i: u64, axis: u64, value: u64) {
+    let k = 3 * i + axis
+    let shift = (k & 7) * 8
+    wear[k >> 3] = (wear[k >> 3] & ~(255u64 << shift)) | (value << shift)
+}
+
+/// The wear of a chunk's joints.
+fn Store.wear_of(s: Store, chunk: u32) -> [u64; 24] {
+    if s.has_wear(chunk) { s.wears[s.chunks[chunk - STORED].wear - 1] } else { NO_WEAR }
+}
+
+@inline
+fn Store.has_wear(s: Store, chunk: u32) -> bool {
+    chunk >= STORED && s.chunks[chunk - STORED].wear != 0
+}
+
+/// Nothing goes from brick `i` of a chunk to the next one along the axis, though they may touch.
+@inline
+fn Store.is_crack(s: Store, chunk: u32, i: u64, axis: u64) -> bool {
+    if !s.has_wear(chunk) {
+        return false
+    }
+    let k = 3 * i + axis
+    (s.wears[s.chunks[chunk - STORED].wear - 1][k >> 3] >> ((k & 7) * 8)) & 255 == CRACKED
+}
+
+/// The same for two bricks of which the second lies at `side` of the first. Each is given by its chunk
+/// and its number in it.
+fn Store.is_crack_beside(s: Store, chunk: u32, i: u64, side: Side, next: u32, j: u64) -> bool {
+    match side {
+        .PlusX => s.is_crack(chunk, i, 0),
+        .Up => s.is_crack(chunk, i, 1),
+        .PlusZ => s.is_crack(chunk, i, 2),
+        .MinusX => s.is_crack(next, j, 0),
+        .Down => s.is_crack(next, j, 1),
+        .MinusZ => s.is_crack(next, j, 2),
+    }
+}
+
+/// Do two planes have the same cracks?
+fn same_cracks(a: [u64; 24], b: [u64; 24]) -> bool {
+    for n in 0u64..WEAR_WORDS {
+        if a[n] != b[n] && full_bytes(a[n]) != full_bytes(b[n]) {
+            return false
+        }
+    }
+    true
+}
+
+/// The lowest bit of each byte that is 255.
+priv fn full_bytes(word: u64) -> u64 {
+    let x = word & (word >> 4)
+    x = x & (x >> 2)
+    x & (x >> 1) & EVERY_BYTE
+}
+
+/// Forgets the wear of joints that have no brick on their lower side.
+fn clean_wear(mut wear: [u64; 24], bricks: [u32; 64]) {
+    if wear == NO_WEAR {
+        return
+    }
+    for i in 0u64..64 {
+        if bricks[i] == 0 {
+            for axis in 0u64..3 {
+                set_wear(mut wear, i, axis, 0)
+            }
+        }
+    }
+}
+
+/// Part of a chunk's hash. Nothing for a chunk without wear.
+fn hash_wear(wear: [u64; 24]) -> Hash128 {
+    if wear == NO_WEAR {
+        return Hash128.ZERO
+    }
+    let h = Hash128 { a: 3, b: WEAR_WORDS }
+    for word in wear {
+        h = h.with(word)
+    }
+    // Bricks have places 0 to 63.
+    h.placed(64)
+}
+
+/// Keeps a plane for one chunk. Returns what `ChunkNode.wear` should be.
+fn Store.add_wear(mut s: Store, wear: [u64; 24]) -> u32 {
+    if wear == NO_WEAR {
+        return 0
+    }
+    if s.free_wears.try_pop() is .Some(i) {
+        s.wears[i] = wear
+        return i + 1
+    }
+    s.wears.push(wear)
+    s.wears.len().to_u32()
+}
+
+fn Store.drop_wear(mut s: Store, i: u64) {
+    if s.chunks[i].wear != 0 {
+        s.free_wears.push(s.chunks[i].wear - 1)
+        s.chunks[i].wear = 0
+    }
+}
+
+/// Is there a worn joint anywhere, also in what is marked?
+fn Store.any_wear(s: Store) -> bool {
+    s.wears.len() > s.free_wears.len()
+}
+
+/// Gives the chunk at a place new wear and leaves its bricks alone.
+fn VoxelWorld.put_wear(mut w: VoxelWorld, slot: u64, place: u64, wear: [u64; 24]) {
+    let old = w.store.chunk_at(w.now.volumes[slot].to_u64(), place)
+    let bricks = w.bricks_at(slot, place)
+    let clean = wear
+    clean_wear(mut clean, bricks)
+    if clean != w.store.wear_of(old) {
+        w.put_contents(slot, place, bricks, 0, clean)
+    }
+}
+
+/// Makes the six joints around some bricks of a chunk sound. Adds the chunks where that changed something
+/// to a list, and returns how many joints it was.
+fn VoxelWorld.mend(mut w: VoxelWorld, slot: u64, place: u64, bricks: u64, mut chunks: Vec<u32>) -> u64 {
+    let node = w.now.volumes[slot].to_u64()
+    let nx = w.store.volumes[node].spec.chunks_x.to_u64()
+    let ny = w.store.volumes[node].spec.chunks_y.to_u64()
+    let before: [Option<u64>; 3] = [
+        if place % nx == 0 { .None } else { .Some(place - 1) },
+        if (place / nx) % ny == 0 { .None } else { .Some(place - nx) },
+        if place < nx * ny { .None } else { .Some(place - nx * ny) },
+    ]
+    let down: [Side; 3] = [.MinusX, .Down, .MinusZ]
+    let mended: u64 = 0
+    let own = w.store.wear_of(w.store.chunk_at(node, place))
+    for axis in 0u64..3 {
+        let next = NO_WEAR
+        if before[axis] is .Some(p) {
+            next = w.store.wear_of(w.store.chunk_at(node, p))
+        }
+        let from_next: u64 = 0
+        let rest = bricks
+        while rest != 0 {
+            let i = rest.trailing_zeros()
+            rest = rest.clear_lowest()
+            mended += clear_wear(mut own, i, axis)
+            let j = beside(i, down[axis])
+            if on_side(i, down[axis]) {
+                from_next += clear_wear(mut next, j, axis)
+            } else {
+                mended += clear_wear(mut own, j, axis)
+            }
+        }
+        if from_next > 0 {
+            if before[axis] is .Some(p) {
+                w.put_wear(slot, p, next)
+                chunks.push(p.to_u32())
+            }
+            mended += from_next
+        }
+    }
+    if own != w.store.wear_of(w.store.chunk_at(w.now.volumes[slot].to_u64(), place)) {
+        w.put_wear(slot, place, own)
+        chunks.push(place.to_u32())
+    }
+    mended
+}
+
+/// Returns 1 if the joint was worn.
+priv fn clear_wear(mut wear: [u64; 24], i: u64, axis: u64) -> u64 {
+    if wear_in(wear, i, axis) == 0 {
+        return 0
+    }
+    set_wear(mut wear, i, axis, 0)
+    1
+}
