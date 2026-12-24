@@ -210,13 +210,13 @@ The path tracer agrees with the formulas for a white ball in even light, a close
 
 Most of the time goes into lighting. At 1280 × 720 and with one thread, most scenes take 55 to 100 ms, 145 to 205 ms with voxels or textured materials, 230 ms with a million triangles, and 440 ms with 4,096 lamps. 8 threads are 5.5 to 7 times as fast. Of what is left, shading usually takes half to two thirds and the search for light a tenth to a third, and more than half with a lot of metal.
 
-**Packing the PNG file comes next.** It takes another 10 to 14 ms at 1280 × 720 on one thread, whatever the number of threads, as long as 8 threads need to draw most scenes. So a whole `render.screenshot` of the powder house gains less than its drawing:
+**The PNG file is packed in parts,** one for every 90 rows at 1280 × 720, by the same threads. That takes 2 to 3.5 ms with 8 threads. With one thread it takes 10 to 18 ms, up to 5 ms more than packing in one piece. The files of the 23 scenes are 2 % smaller in all, and the worst is 1.2 % bigger. A whole `render.screenshot` of the powder house, seen by the client, in the middle of 30:
 
 | Size | 1 thread | 2 | 4 | 8 |
 | --- | --- | --- | --- | --- |
-| 320 × 240 | 9.4 ms | 6.2 ms | 4.5 ms | 4.0 ms |
-| 640 × 360 | 19 ms | 12 ms | 8.6 ms | 7.4 ms |
-| 1280 × 720 | 59 ms | 35 ms | 25 ms | 20 ms |
+| 320 × 240 | 8.9 ms | 5.6 ms | 4.0 ms | 3.7 ms |
+| 640 × 360 | 22 ms | 15 ms | 8.9 ms | 6.6 ms |
+| 1280 × 720 | 68 ms | 37 ms | 21 ms | 12 ms |
 
 Several threads also help when a few servers run side by side: four of them that took pictures of 640 × 360 without a pause managed 220 a second in all with one thread each, and 400 with 7. With eight servers the gain is small, and with fourteen there is none. So a server takes half of the computer's threads for a picture, at most 8, unless `--threads` says otherwise.
 

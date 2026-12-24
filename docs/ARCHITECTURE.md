@@ -84,7 +84,7 @@ A renderer can be built without a person looking at it, because `cabal_render` h
 
 `cabal_crew` is the package through which a tick will use several CPU cores. **The simulation doesn't use it yet** and runs on one thread. Two packages use it for pictures: `cabal_reference` shares out the pixels of reference pictures, and `cabal_painter` the steps of the software renderer. It exists so that the number and the timing of threads can never change a result.
 
-The software renderer makes a picture in steps, and each step in blocks that only read what earlier steps left (`soft_steps.blood`). A block returns a piece; when all are there, one thread puts them together in the order of the blocks. So a new step needs no lock, and the size of its blocks depends on the scene and the picture, never on the number of threads.
+The software renderer makes a picture in steps, and each step in blocks that only read what earlier steps left (`soft_steps.blood`). A block returns a piece; when all are there, one thread puts them together in the order of the blocks. So a new step needs no lock, and the size of its blocks depends on the scene and the picture, never on the number of threads. The PNG file is made the same way (`png_parts.blood`): every part is packed for itself, and all of them together are one stream.
 
 The engine doesn't know about threads. It asks the service `cabal_render.Painter` for a picture, and whoever starts the program decides who that is: `cabal_runtime.call_method` and `handle_rpc` paint alone, and `call_with_painter` takes the painter of its caller. The command line provides `cabal_painter.CrewPainter` with the number from `--threads`. Play tests and replays paint alone.
 
