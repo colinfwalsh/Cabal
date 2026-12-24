@@ -1,0 +1,278 @@
+namespace cabal_render
+
+// How pictures lie on triangles. A pixel, a mirror ray and a path all ask the same way: at which weights of the
+// corners is the point, and how far does the sample reach along the surface.
+
+/// A point on a triangle whose material has textures.
+@derive(Copy)
+priv struct MappedPoint {
+    triangle: u64
+    /// Weights of the second and the third corner.
+    b1: f64
+    b2: f64
+    /// How these weights grow along the surface, as in `TriangleFrame`.
+    g1: Vec3r
+    g2: Vec3r
+    /// Unit normal, on the side that is seen.
+    normal: Vec3r
+    from_behind: bool
+    /// From this sample to its neighbours at the right and below, along the surface.
+    right: Vec3r
+    down: Vec3r
+}
+
+/// What a textured surface shows at one point, with all that its instance changes.
+@derive(Copy)
+priv struct MappedLook {
+    base: RgbColor
+    metallic: f64
+    roughness: f64
+    emissive: RgbColor
+    ao: f64
+    normal: Vec3r
+    alpha: f64
+}
+
+/// The material of a part of a mesh in the store. A recipe or a shader of the instance takes its place.
+@inline(always)
+priv fn surface_number(item: DrawItem, sub: SoftSubmesh) -> Option<u32> {
+    if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT { return .None }
+    sub.surface
+}
+
+/// How far it is along a flat surface to where the neighbouring pixel meets it. `dir` has the forward part 1 and
+/// meets the surface at depth `z`; `turn` leads to the direction of the neighbour.
+@inline(always)
+priv fn step_along(dir: Vec3r, z: f64, face: Vec3r, turn: Vec3r) -> Vec3r {
+    turn.sub(dir.scale(face.dot(turn) / face.dot(dir))).scale(z)
+}
+
+/// From the direction of a pixel to that of the pixel at its right, and to that of the one below.
+@inline(always)
+priv fn pixel_turns(cam: CameraFrame, p: Projection) -> (Vec3r, Vec3r) {
+    (cam.right.scale(p.tan_x / p.half_w), cam.up.scale(-p.tan_y / p.half_h))
+}
+
+/// Two steps of length `width` along a surface, square to each other, for samples that aren't pixels.
+priv fn even_steps(face: Vec3r, width: f64) -> (Vec3r, Vec3r) {
+    let right = unit_beside(face, Vec3r.new(1.0, 0.0, 0.0))
+    (right.scale(width), face.cross(right).scale(width))
+}
+
+@overflow(wrap)
+priv fn place_on_triangle(mesh: SoftMesh, at: MappedPoint) -> TexturePlace {
+    let still = TextureStep { u_right: 0.0, v_right: 0.0, u_down: 0.0, v_down: 0.0 }
+    let out = TexturePlace { u: [0.0, 0.0], v: [0.0, 0.0], step: [still, still] }
+    if mesh.uvs.len() > 0 { set_place(mut out, 0, mesh.uvs, mesh.indices, at) }
+    if mesh.uvs_1.len() > 0 { set_place(mut out, 1, mesh.uvs_1, mesh.indices, at) }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn set_place(mut out: TexturePlace, set: u64, uvs: [f32], indices: [u32], at: MappedPoint) {
+    let k = at.triangle * 3
+    let (u0, v0) = uv_at(uvs, indices[k].to_u64())
+    let (u1, v1) = uv_at(uvs, indices[k + 1].to_u64())
+    let (u2, v2) = uv_at(uvs, indices[k + 2].to_u64())
+    let (du1, dv1, du2, dv2) = (u1 - u0, v1 - v0, u2 - u0, v2 - v0)
+    let (r1, r2) = (at.g1.dot(at.right), at.g2.dot(at.right))
+    let (d1, d2) = (at.g1.dot(at.down), at.g2.dot(at.down))
+    out.u[set] = u0 + at.b1 * du1 + at.b2 * du2
+    out.v[set] = v0 + at.b1 * dv1 + at.b2 * dv2
+    out.step[set] = TextureStep {
+        u_right: r1 * du1 + r2 * du2
+        v_right: r1 * dv1 + r2 * dv2
+        u_down: d1 * du1 + d2 * du2
+        v_down: d1 * dv1 + d2 * dv2
+    }
+}
+
+/// Reads the material `number` of the store at a point of the mesh of `item`.
+priv fn mapped_look(item: DrawItem, library: MeshLibrary, number: u32, at: MappedPoint) -> MappedLook {
+    let mesh: view SoftMesh = library.meshes[item.mesh]
+    let m: view SurfaceMaterial = library.store.materials[number.to_u64()]
+    let s = read_material(m, library.store.textures, place_on_triangle(mesh, at))
+    let normal = at.normal
+    if m.normal_map is .Some(use) { normal = mapped_normal(item, mesh, use, at, s.lean) }
+    finished_look(item, m, s, normal)
+}
+
+/// Puts what the instance changes on top of what the material says.
+priv fn finished_look(item: DrawItem, m: SurfaceMaterial, s: MappedSurface, normal: Vec3r) -> MappedLook {
+    let base = tint_color(s.base, item.tint)
+    // The alpha of a texture means nothing to a material that isn't blended.
+    let alpha = if m.alpha_mode == .Blend { s.alpha } else { 1.0 }
+    if m.unlit {
+        // A black metal scatters and mirrors nothing, so all that is seen of it is its own colour.
+        return MappedLook {
+            base: RgbColor {}
+            metallic: 1.0
+            roughness: 1.0
+            emissive: add_color(base, item.emissive)
+            ao: 1.0
+            normal
+            alpha
+        }
+    }
+    MappedLook {
+        base
+        metallic: item.metallic ?? s.metallic
+        roughness: item.roughness ?? s.roughness
+        emissive: add_color(s.emissive, item.emissive)
+        ao: s.ao
+        normal
+        alpha
+    }
+}
+
+/// The normal that a normal map gives. On the back of a surface it is that of the front, turned around.
+@overflow(wrap)
+priv fn mapped_normal(item: DrawItem, mesh: SoftMesh, use: TextureUse, at: MappedPoint, lean: Vec3r) -> Vec3r {
+    let k = at.triangle * 3
+    let v = [mesh.indices[k].to_u64(), mesh.indices[k + 1].to_u64(), mesh.indices[k + 2].to_u64()]
+    let local = Vec3r {}
+    let hand: f64 = 0.0
+    if mesh.tangents.len() > 0 {
+        hand = mesh.tangents[v[0] * 4 + 3].to_f64()
+        local = blend3(tangent_at(mesh, v[0]), tangent_at(mesh, v[1]), tangent_at(mesh, v[2]), 1.0 - at.b1 - at.b2, at.b1, at.b2)
+    }
+    if hand == 0.0 {
+        // Nobody knows the tangents of these corners: the triangle's own direction has to do.
+        let uvs = if use.uv_set == 1 { [uv_of(mesh.uvs_1, v[0]), uv_of(mesh.uvs_1, v[1]), uv_of(mesh.uvs_1, v[2])] } else {
+            [uv_of(mesh.uvs, v[0]), uv_of(mesh.uvs, v[1]), uv_of(mesh.uvs, v[2])]
+        }
+        let place = [vec3_at(mesh.positions, v[0]), vec3_at(mesh.positions, v[1]), vec3_at(mesh.positions, v[2])]
+        let (along, area) = direction_of_u(place, uvs, use)
+        local = along
+        hand = if area > 0.0 { -1.0 } else { 1.0 }
+    }
+    if item.mirrored { hand = -hand }
+    let front = if at.from_behind { at.normal.scale(-1.0) } else { at.normal }
+    let bent = lean_normal(front, affine_vector(item.to_world, local), hand, lean)
+    if at.from_behind { bent.scale(-1.0) } else { bent }
+}
+
+/// Leans the unit normal `n` as a normal map says that lies along `tangent`. `hand` is 1 where the picture isn't
+/// mirrored, otherwise -1.
+@inline(always)
+priv fn lean_normal(n: Vec3r, tangent: Vec3r, hand: f64, lean: Vec3r) -> Vec3r {
+    let t = unit_beside(n, tangent)
+    let b = n.cross(t).scale(hand)
+    let bent = t.scale(lean.x).add(b.scale(lean.y)).add(n.scale(lean.z))
+    let length = bent.length()
+    if length > 1.0e-12 && std.f64.is_finite(length) { bent.scale(1.0 / length) } else { n }
+}
+
+@inline(always)
+priv fn tangent_at(mesh: SoftMesh, vertex: u64) -> Vec3r {
+    let o = vertex * 4
+    Vec3r { x: mesh.tangents[o].to_f64(), y: mesh.tangents[o + 1].to_f64(), z: mesh.tangents[o + 2].to_f64() }
+}
+
+/// `uv_at` for a mesh that may have no such coordinates.
+priv fn uv_of(uvs: [f32], vertex: u64) -> (f64, f64) { if uvs.len() == 0 { (0.0, 0.0) } else { uv_at(uvs, vertex) } }
+
+/// What a pixel or a ray finds where it meets a surface.
+@derive(Copy, Eq)
+priv enum Opening {
+    /// Nothing is there.
+    Hole
+    /// Something that shows what is behind it.
+    Glass
+    Solid
+}
+
+/// From this alpha on, a surface that lets light through counts as solid. The step below 1 in a picture of 8 bits
+/// is 0.996.
+priv const SOLID_ALPHA: f64 = 0.998
+
+/// What the material is at a place, for the eye.
+priv fn opening_at(m: SurfaceMaterial, textures: [Texture], place: TexturePlace) -> Opening {
+    match m.alpha_mode {
+        .Opaque => .Solid
+        .Mask => if is_solid(m, textures, place) { .Solid } else { .Hole }
+        .Blend => {
+            let alpha = alpha_at(m, textures, place)
+            if alpha >= SOLID_ALPHA { .Solid } else if alpha > 0.0 { .Glass } else { .Hole }
+        }
+    }
+}
+
+/// What the material of a pixel is on the triangle that `t` holds.
+@overflow(wrap)
+priv fn opening_of_pixel(f: PreparedFrame, library: MeshLibrary, mesh: SoftMesh, t: TriangleFrame, m: SurfaceMaterial, px: u64, py: u64, iz: f64) -> Opening {
+    if m.color_map == .None { return opening_at(m, library.store.textures, no_place()) }
+    let dir = pixel_direction(f.camera, f.projection, px, py)
+    opening_at(m, library.store.textures, place_on_triangle(mesh, point_of_pixel(f, t, dir, 1.0 / iz)))
+}
+
+priv fn no_place() -> TexturePlace {
+    let still = TextureStep { u_right: 0.0, v_right: 0.0, u_down: 0.0, v_down: 0.0 }
+    TexturePlace { u: [0.0, 0.0], v: [0.0, 0.0], step: [still, still] }
+}
+
+/// Where the direction of a pixel meets the plane of the triangle that `t` holds, at depth `z`. The normal is left
+/// to those who need it.
+@inline(always)
+priv fn point_of_pixel(f: PreparedFrame, t: TriangleFrame, dir: Vec3r, z: f64) -> MappedPoint {
+    let (b1, b2) = weights_in(t, dir.scale(z).sub(t.p0))
+    let (to_right, to_below) = pixel_turns(f.camera, f.projection)
+    MappedPoint {
+        triangle: t.triangle.to_u64()
+        b1
+        b2
+        g1: t.g1
+        g2: t.g2
+        normal: t.face
+        from_behind: t.face.dot(dir) > 0.0
+        right: step_along(dir, z, t.face, to_right)
+        down: step_along(dir, z, t.face, to_below)
+    }
+}
+
+/// Weights of the second and third corner at `rel` from the first. Pixels on a snapped edge can fall just outside
+/// the true triangle; they are pulled back in.
+@inline(always)
+priv fn weights_in(t: TriangleFrame, rel: Vec3r) -> (f64, f64) {
+    let b1 = greater(t.g1.dot(rel), 0.0)
+    let b2 = greater(t.g2.dot(rel), 0.0)
+    let sum = b1 + b2
+    if sum > 1.0 { (b1 / sum, b2 / sum) } else { (b1, b2) }
+}
+
+/// Whether a ray that meets a triangle of a mesh with holes meets its material there. `camera` tells the ray of
+/// a picture, which stops at everything that can be seen, from one that carries light: that one passes what covers
+/// less than half. `b1` and `b2` are the weights of the second and the third corner.
+@inline(never)
+priv fn stops_ray(library: MeshLibrary, mesh: SoftMesh, triangle: u64, b1: f64, b2: f64, camera: bool) -> bool {
+    let .Some(number) = mesh.submeshes[submesh_of(mesh, triangle)].surface else { return true }
+    let m: view SurfaceMaterial = library.store.materials[number.to_u64()]
+    if m.alpha_mode == .Opaque { return true }
+    let none = Vec3r {}
+    let place = place_on_triangle(mesh, MappedPoint { triangle, b1, b2, g1: none, g2: none, normal: none, from_behind: false, right: none, down: none })
+    if camera && m.alpha_mode == .Blend { return alpha_at(m, library.store.textures, place) > 0.0 }
+    is_solid(m, library.store.textures, place)
+}
+
+/// The point of a triangle that a ray met. `steps` lead to the neighbouring samples along the surface.
+priv fn point_of_ray(item: DrawItem, mesh: SoftMesh, hit: PathHit, normal: Vec3r, from_behind: bool, steps: (Vec3r, Vec3r)) -> MappedPoint {
+    let k = hit.triangle * 3
+    let p0 = vec3_at(mesh.positions, mesh.indices[k].to_u64())
+    let e1 = affine_vector(item.to_world, vec3_at(mesh.positions, mesh.indices[k + 1].to_u64()).sub(p0))
+    let e2 = affine_vector(item.to_world, vec3_at(mesh.positions, mesh.indices[k + 2].to_u64()).sub(p0))
+    let n = e1.cross(e2)
+    let share = 1.0 / greater(n.length_sq(), 1.0e-300)
+    let (right, down) = steps
+    MappedPoint {
+        triangle: hit.triangle
+        b1: hit.b1
+        b2: hit.b2
+        g1: e2.cross(n).scale(share)
+        g2: n.cross(e1).scale(share)
+        normal
+        from_behind
+        right
+        down
+    }
+}

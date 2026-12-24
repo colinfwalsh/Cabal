@@ -15,7 +15,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Rewinding:** `sim.keep_states` keeps the game at every nth tick of the last 900, `sim.rewind` goes back to one of them, `sim.list_states` lists them. Recordings contain it.
 - **Project files:** save and load games below one folder.
 - **`render.screenshot`** from a software renderer, with views for depth, normals and entity ids, and `render.pick`.
-- **`.glb` import** of geometry and material factors.
+- **`.glb` import** of geometry, materials and textures: colour, normals, roughness and metal, occlusion, emission; cut-outs and glass; `KHR_texture_transform`, `KHR_materials_emissive_strength` and `KHR_materials_unlit`. The software renderer shows all of it. A file that requires another extension is refused, one that only uses it gets a warning.
 - **Physics:** capsules, hinge, slider, ball, fixed and distance joints with limits and motors, continuous collision, sleeping, collision groups, sweeps.
 - **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with buildings of voxels, shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).

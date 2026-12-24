@@ -69,6 +69,8 @@ priv struct DrawItem {
     emissive: RgbColor
     recipe: u64
     texture: u64
+    /// Some part of it has holes or lets light through.
+    see_through: bool
 }
 
 /// Light with its direction normalized and its cone precomputed.
@@ -290,6 +292,7 @@ priv fn place_instance(
         emissive: if is_usable_color(inst.emissive) { inst.emissive } else { RgbColor {} }
         recipe
         texture
+        see_through: mesh.see_through && recipe == NO_SURFACE_SLOT && texture == NO_SURFACE_SLOT
     })
 }
 
@@ -474,6 +477,7 @@ pub fn SoftDrawing.place(
                 mesh: mesh_index
                 shape: mesh.shape
                 shaft: item.shaft
+                see_through: item.see_through
                 to_local
                 center: item.center
                 radius: item.radius
@@ -647,6 +651,7 @@ priv fn resolve_visibility(f: PreparedFrame, before: [EntityTally]) -> SeenPixel
             tallies[f.rays.items[item_of_tag(f, tag)].entity] = t
         }
     }
+    for b in 0..f.target.bands.len() { count_layers(f, f.target.bands[b], b * BAND_ROWS, mut tallies) }
     SeenPixels { tallies, depth, entity_ids, background }
 }
 
@@ -773,6 +778,8 @@ priv struct SurfaceHit {
     item: u64
     position: Vec3r
     normal: Vec3r
+    /// The normal without what a normal map adds, for the light of the surroundings.
+    smooth: Vec3r
     face: Vec3r
     to_viewer: Vec3r
     base: RgbColor
@@ -780,6 +787,8 @@ priv struct SurfaceHit {
     roughness: f64
     emissive: RgbColor
     ao: f64
+    /// How much of what is behind it the surface covers. Only layers have less than 1.
+    alpha: f64
 }
 
 /// Place and direction of a surface, with what its material needs to know of the triangle.
@@ -827,8 +836,13 @@ priv fn triangle_shape(item: DrawItem, mesh: SoftMesh, mut t: TriangleFrame, fro
 /// Evaluates position, normal and material at pixel `(px, py)`, whose visibility entry must be set.
 @overflow(wrap)
 priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame, px: u64, py: u64) -> SurfaceHit {
+    surface_at(f, library, mut t, px, py, front_at(f.target, px, py))
+}
+
+/// `surface_hit` for a surface that need not be the nearest one.
+@overflow(wrap)
+priv fn surface_at(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame, px: u64, py: u64, front: Front) -> SurfaceHit {
     let i = py * f.projection.width + px
-    let front = front_at(f.target, px, py)
     let tag = front.item
     let dir = pixel_direction(f.camera, f.projection, px, py)
     if tag.to_u64() > f.rays.items.len() { return voxel_surface_hit(f, library, front, i, dir) }
@@ -836,6 +850,25 @@ priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame
     let mesh: view SoftMesh = library.meshes[item.mesh]
     let shape = triangle_shape(item, mesh, mut t, front, dir)
     let sub: view SoftSubmesh = mesh.submeshes[t.submesh]
+    if surface_number(item, sub) is .Some(number) {
+        let point = point_of_pixel(f, t, dir, shape.z)
+        let look = mapped_look(item, library, number, MappedPoint { normal: shape.normal, ..point })
+        return SurfaceHit {
+            pixel: i
+            item: tag.to_u64() - 1u64
+            position: shape.position
+            normal: look.normal
+            smooth: shape.normal
+            face: shape.face
+            to_viewer: dir.normalize().scale(-1.0)
+            base: look.base
+            metallic: look.metallic
+            roughness: look.roughness
+            emissive: look.emissive
+            ao: look.ao
+            alpha: look.alpha
+        }
+    }
     let s = mesh_material(sub)
     if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
         let (b0, b1, b2) = shape.corners
@@ -848,6 +881,7 @@ priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame
         item: tag.to_u64() - 1u64
         position: shape.position
         normal: shape.normal
+        smooth: shape.normal
         face: shape.face
         to_viewer: dir.normalize().scale(-1.0)
         base
@@ -859,6 +893,7 @@ priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame
             b: sub.emissive.b + item.emissive.b
         }
         ao: s.ao
+        alpha: 1.0
     }
 }
 
@@ -1141,11 +1176,14 @@ priv fn shade_tiles(
             tile.places[k] = tile.hits.len().to_u32()
             tile.hits.push(surface_hit(f, library, mut tri, px, py))
         }
-        if tile.hits.len() == 0u64 { continue }
+        if tile.hits.len() == 0u64 && band.first_layer.len() == 0u64 { continue }
         if is_lit { light_hits(scene, library, f, field, options, part, mut tile) }
         for k in 0..tile.hits.len() {
             let hit: view SurfaceHit = tile.hits[k]
             set_light(mut light, hit.pixel - first, if is_lit { tile.lit[k] } else { add_color(hit.base, hit.emissive) })
+        }
+        if band.first_layer.len() > 0u64 {
+            shade_layers(scene, library, f, field, options, part, tx, ty, mut tri, mut tile, mut light)
         }
     }
     (light, tile.rays.checks)
@@ -1186,7 +1224,9 @@ priv fn light_hits(
             if is_traced {
                 let a = tile.arriving[k]
                 c = scattered_by(lobes, a, field)
-                if part == LightPart.All { c = add_color(c, mirrored_by(lobes, a, field, hit.pixel, f.projection.width, hit.position)) }
+                // The mirrors belong to the solid surface of a pixel, not to what is blended in front of it.
+                let mirrors = hit.alpha >= SOLID_ALPHA
+                if part == LightPart.All { c = add_color(c, mirrored_by(lobes, a, field, hit.pixel, f.projection.width, hit.position, hit.smooth, mirrors)) }
             } else if part == LightPart.All {
                 c = sky_light(lobes, scene.ambient)
             } else {
