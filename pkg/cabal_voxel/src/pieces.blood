@@ -91,7 +91,7 @@ pub fn split_loose(mut w: VoxelWorld, volume: u32, options: SplitOptions) -> Spl
     let node = volume_node(w, volume)?
     let s = new_search(w, node)
     s.follow_all(mut w)
-    split_found(mut w, volume, mut s, options)?
+    split_found(mut w, volume, mut s, [], options)?
 }
 
 /// The same for loose parts with a voxel in one of these chunks or in a chunk beside one; see
@@ -102,7 +102,16 @@ pub fn split_loose_near(mut w: VoxelWorld, volume: u32, chunks: Vec<u32>, option
     check_chunks(w, volume, node, chunks)?
     let s = new_search(w, node)
     s.follow_near(mut w, chunks)
-    split_found(mut w, volume, mut s, options)?
+    split_found(mut w, volume, mut s, [], options)?
+}
+
+/// The same after joints have cracked in these chunks. What only hangs there comes loose, too (`joints.blood`).
+fn split_cracked(mut w: VoxelWorld, volume: u32, chunks: Vec<u32>, options: SplitOptions) -> SplitReport fails { VoxelError } {
+    check_options(options)?
+    let node = volume_node(w, volume)?
+    let s = new_search(w, node)
+    s.follow_near(mut w, chunks)
+    split_found(mut w, volume, mut s, chunks, options)?
 }
 
 fn check_options(o: SplitOptions) fails { VoxelError } {
@@ -114,18 +123,20 @@ fn check_options(o: SplitOptions) fails { VoxelError } {
     }
 }
 
-priv fn split_found(mut w: VoxelWorld, volume: u32, mut s: Search, options: SplitOptions) -> SplitReport fails { VoxelError } {
+/// Something may hang in the chunks `hanging`.
+priv fn split_found(mut w: VoxelWorld, volume: u32, mut s: Search, hanging: Vec<u32>, options: SplitOptions) -> SplitReport fails { VoxelError } {
     let slot = volume_slot(w, volume)?
     let node = s.volume
     let report = SplitReport {}
     let found = s.outlines(w)
-    if found.len() == 0 {
+    if found.len() == 0 && hanging.len() == 0 {
         return report
     }
     largest_first(mut found)
     let begin: u64 = 0
-    if !w.is_held(node) {
-        if found.len() == 1 {
+    let held = w.is_held(node)
+    if !held {
+        if found.len() < 2 {
             return report
         }
         report.stays = .Some(s.staying(w, volume, found[0]))
@@ -133,7 +144,10 @@ priv fn split_found(mut w: VoxelWorld, volume: u32, mut s: Search, options: Spli
     }
     let lumps = Lumps {}
     lumps.add_loose(w, mut s, found, begin, mut report)
-    let out = lumps.all_shares()
+    let out = if held { lumps.come_down(mut w, node, hanging, options) } else { lumps.all_shares() }
+    if out.len() == 0 {
+        return report
+    }
     separate(mut w, slot, node, mut lumps, out, options, mut report)?
     report
 }
@@ -158,6 +172,28 @@ fn Lumps.add_loose(mut l: Lumps, w: VoxelWorld, mut s: Search, found: Vec<Outlin
             }
         }
     }
+}
+
+/// Adds the lumps of another list from `begin` on, all of the volume at `node`.
+fn Lumps.add_parts(mut l: Lumps, w: VoxelWorld, node: u64, parts: Lumps, begin: u64) {
+    for k in begin..parts.lumps.len() {
+        let from = l.shares.len()
+        let o = parts.lumps[k]
+        for t in o.from..o.to { l.shares.push(parts.shares[t]) }
+        if o.fits() {
+            o.from = from
+            o.to = l.shares.len()
+            l.lumps.push(o)
+        } else {
+            l.cut_long(w, node, from, o)
+        }
+    }
+}
+
+/// What a lump is that stays in its volume.
+fn Lumps.staying(l: Lumps, w: VoxelWorld, node: u64, volume: u32, o: Outline) -> VoxelPiece {
+    let sums: Option<MassSums> = if o.fits() { .Some(w.sums_of(node, l.shares, o.from, o.to, o.min, w.densities())) } else { .None }
+    VoxelPiece { volume, offset: Voxel { x: 0, y: 0, z: 0 }, min: voxel_at_corner(o.min), max: voxel_at_corner(o.max), voxels: o.voxels, sums }
 }
 
 /// What all lumps have of each brick, by rising key.
@@ -332,40 +368,103 @@ fn VoxelWorld.is_crack_after(w: VoxelWorld, node: u64, key: u64, side: Side) -> 
     w.store.is_crack_beside(chunk, key & 63, side, 0, 0)
 }
 
+/// The wear of that joint.
+@inline
+fn VoxelWorld.wear_after(w: VoxelWorld, node: u64, key: u64, side: Side) -> u64 {
+    let chunk = w.store.chunk_at(node, key >> 6)
+    if !w.store.has_wear(chunk) {
+        return 0
+    }
+    wear_in(w.store.wears[w.store.chunks[chunk - STORED].wear - 1], key & 63, if side == .PlusX { 0 } else if side == .Up { 1 } else { 2 })
+}
+
+/// Where a chunk is in a list with rising places, or its length.
+fn place_in(places: Vec<u64>, place: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = places.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if places[mid] < place { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < places.len() && places[lo] == place { lo } else { places.len() }
+}
+
 /// Adds the connected parts of `from`, whose keys rise, as one lump each. A key may come several times
-/// with different cells: only voxels of the same cell hang together.
-fn Lumps.add_connected(mut l: Lumps, w: VoxelWorld, node: u64, from: Vec<Share>, cells: Vec<u64>) {
+/// with different cells: only voxels of the same cell hang together. Joints with a wear of `open` or more
+/// don't hold.
+fn Lumps.add_connected(mut l: Lumps, w: VoxelWorld, node: u64, from: Vec<Share>, cells: Vec<u64>, open: u64) {
     // The parts of share k are masks[first[k]] up to masks[first[k + 1]].
     let first: Vec<u32> = std.Vec.with_capacity(from.len() + 1)
     let masks: Vec<[u64; 8]> = std.Vec.with_capacity(from.len())
-    for share in from {
+    // Many bricks have the same voxels. These are shares whose mask has been divided, by some bits of it.
+    let alike: [u32; 32] = [std.u32.MAX; 32]
+    for k in 0u64..from.len() {
         first.push(masks.len().to_u32())
-        masks.append_copy(split_brick(share.mask))
+        let bits: u64 = 0
+        for z in 0u64..8 { bits = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ from[k].mask[z] }
+        let entry = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59
+        let like = alike[entry].to_u64()
+        if like < k && from[like].mask == from[k].mask {
+            for p in first[like].to_u64()..first[like + 1].to_u64() { masks.push(masks[p]) }
+        } else {
+            alike[entry] = k.to_u32()
+            masks.append_copy(split_brick(from[k].mask))
+        }
     }
     first.push(masks.len().to_u32())
     let up: Vec<u32> = std.Vec.with_capacity(masks.len())
     for p in 0u64..masks.len() {
         up.push(p.to_u32())
     }
-    let forward: [Side; 3] = [.PlusX, .Up, .PlusZ]
+    // The chunks, and the first share of each of their bricks.
+    let places: Vec<u64> = []
+    let begins: Vec<u64> = []
+    let firsts: Vec<[u32; 64]> = []
     for k in 0u64..from.len() {
-        for side in forward {
-            if w.store.volumes[node].key_beside(from[k].key, side) is .Some(key) {
-                // Upwards the key of a neighbour is larger, but not the one of the first brick of a row.
-                if find_share(from, 0, from.len(), key) is .Some(found) {
-                    let other = found
-                    while other < from.len() && from[other].key == key && cells[other] != cells[k] {
-                        other += 1
-                    }
-                    if other == from.len() || from[other].key != key || w.is_crack_after(node, from[k].key, side) {
-                        continue
-                    }
-                    for p in first[k].to_u64()..first[k + 1].to_u64() {
-                        let face = face_bits(masks[p], side)
-                        for q in first[other].to_u64()..first[other + 1].to_u64() {
-                            if face & face_bits(masks[q], side.opposite()) != 0 {
-                                unite(mut up, p, q)
-                            }
+        if places.len() == 0 || places[places.len() - 1] != from[k].key >> 6 {
+            places.push(from[k].key >> 6)
+            begins.push(k)
+            firsts.push([std.u32.MAX; 64])
+        }
+        let i = from[k].key & 63
+        if firsts[firsts.len() - 1][i] == std.u32.MAX { firsts[firsts.len() - 1][i] = k.to_u32() }
+    }
+    begins.push(from.len())
+    let forward: [Side; 3] = [.PlusX, .Up, .PlusZ]
+    for n in 0u64..places.len() {
+        let chunk = w.store.chunk_at(node, places[n])
+        let has_wear = w.store.has_wear(chunk)
+        let wear = w.store.wear_of(chunk)
+        let next: [u64; 3] = [places.len(); 3]
+        for axis in 0u64..3 {
+            if w.store.volumes[node].key_beside(places[n] * 64 + 63, forward[axis]) is .Some(key) {
+                next[axis] = place_in(places, key >> 6)
+            }
+        }
+        for k in begins[n]..begins[n + 1] {
+            let i = from[k].key & 63
+            for axis in 0u64..3 {
+                let side = forward[axis]
+                let m = if on_side(i, side) { next[axis] } else { n }
+                if m == places.len() {
+                    continue
+                }
+                let j = beside(i, side)
+                let other = firsts[m][j].to_u64()
+                if other >= from.len() || (has_wear && wear_in(wear, i, axis) >= open) {
+                    continue
+                }
+                while other < begins[m + 1] && from[other].key & 63 == j && cells[other] != cells[k] {
+                    other += 1
+                }
+                if other == begins[m + 1] || from[other].key & 63 != j {
+                    continue
+                }
+                for p in first[k].to_u64()..first[k + 1].to_u64() {
+                    let face = face_bits(masks[p], side)
+                    for q in first[other].to_u64()..first[other + 1].to_u64() {
+                        if face & face_bits(masks[q], side.opposite()) != 0 {
+                            unite(mut up, p, q)
                         }
                     }
                 }
@@ -462,7 +561,7 @@ priv fn Lumps.cut_long(mut l: Lumps, w: VoxelWorld, node: u64, from: u64, o: Out
     for n in 0u64..order.len() {
         inside.push(part[order[n].1])
         if n + 1 == order.len() || order[n + 1].0 != order[n].0 {
-            l.add_connected(w, node, inside, std.Vec.filled(inside.len(), 0u64))
+            l.add_connected(w, node, inside, std.Vec.filled(inside.len(), 0u64), CRACKED)
             inside.clear()
         }
     }
