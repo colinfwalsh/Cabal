@@ -47,7 +47,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | 1.5 ms |
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
-| Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.1 to 1.3 ms, 7.6 ms at worst |
+| Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.0 ms at worst |
 | Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 10 ms |
 | Picture 1280 × 720, same scene | 90 ms |
 | Calls over HTTP, 8 agents | about 13,000 per second |
@@ -59,12 +59,12 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.2 to 0.3 ms while it collapses, 1.2 ms at worst, 2 ms in the first call after it was built * |
 | 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.8 ms, nothing below 1 m/s * |
 | The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.8 ms at worst * |
-| The mill collapsing in the running engine, per tick, one and ten at once | 0.3 and 0.6 ms, 1.2 and 2.6 ms at worst; it takes 5 and 25 s of play until the last joint holds * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 0.3 and 0.6 ms, 1.3 and 2.7 ms at worst; it takes 5 and 25 s of play until the last joint holds * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 1.0 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | 0.4 ms, 1.8 ms at worst ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | 0.3 ms, 1.7 ms at worst ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
@@ -147,21 +147,21 @@ What the limits don't show:
 
 ### Bodies made of voxels
 
-One thread, 5 runs, the average of the fastest and of the middle one, with a load of 12 before and 20 after. Without the edits and the calculation of the loads. The limits are those of [the plan](research/voxels-and-destruction.md).
+One thread, 5 runs, the average of the fastest and of the middle one, with a load of 12 before and 20 after, for the two rows of the mill 13 and 12. Without the edits and the calculation of the loads. The limits are those of [the plan](research/voxels-and-destruction.md).
 
 | Scene | Fastest | Middle | Worst tick | Limit |
 | --- | --- | --- | --- | --- |
 | 1,000 boxes land on a floor that is one box | 0.49 ms | 0.51 ms | 0.7 ms | |
 | The same on a floor of voxels | 0.56 ms | 0.57 ms | 1.2 ms | 1.5 times the row above |
-| The mill comes down in 22 pieces, 403 ticks | 0.22 ms | 0.23 ms | 1.7 ms | average 4 ms, worst 8 ms |
-| The mill under 20 explosions, 256 of 1,286 pieces as bodies, 2,291 ticks | 1.3 ms | 2.0 ms | 7.6 ms | average 4 ms, worst 8 ms |
+| The mill comes down in 87 pieces, 306 ticks | 0.32 ms | 0.32 ms | 1.7 ms | average 4 ms, worst 8 ms |
+| The mill under 20 explosions, 256 of 1,461 pieces as bodies, 632 ticks | 1.2 ms | 1.2 ms | 4.0 ms | average 4 ms, worst 8 ms |
 | 64 pieces out of a wall: making the bodies and the first tick | 1.1 ms | 1.2 ms | | 2 ms |
 | A small edit far away from 2,500 boxes asleep on the same floor | 0.45 ms | 0.50 ms | | 2 ms |
 
 - **A box of voxels behaves like a `Box`:** it rests, slides, topples and stacks within 3 mm of one.
 - **Nothing catches on inner edges.** Balls, boxes and capsules slide 10 m over voxels, along the grid and turned by 30° to it, and leave their line by less than 1 mm.
 - **Nothing goes through** a wall of voxels 10 cm thick, at 100 m/s without `ccd` or at 400 m/s with it.
-- **Heavy pieces sink into light rubble.** See the mass ratios under [known limits](#known-limits). In the mill under fire, a block of 400 t stands 5 to 25 cm deep in pieces of 50 kg.
+- **Heavy pieces sink into light rubble.** See the mass ratios under [known limits](#known-limits). In the mill under fire, a block of 62 t stands 7 to 26 cm deep in pieces of 50 to 60 kg.
 
 ### What a late input changes
 
