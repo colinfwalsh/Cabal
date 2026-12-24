@@ -157,6 +157,6 @@ The built-in font is Noto Sans, regular and bold, with the letters of most Europ
 
 ## Checks
 
-- Play tests start Orb Run and the mill from their menus, win, and read the score from the screen. Both are looked at in 16:9, 4:3 and 9:16, at 640 × 360 and at 3840 × 2160: nothing is cut off or covered. The recording of a round replays to the same hash.
+- Play tests start Orb Run and the mill from their menus, win, and read the score from the screen. At the menu and at the end, with the numbers and the end card on the screen, nothing is cut off or covered at 16:9, 4:3 and 9:16, at 640 × 360 and at 3840 × 2160. The recording of a round replays to the same hash.
 - 83 of the stored answers are about the interface, rectangles included.
 - The times are in [the status](../STATUS.md#speed).

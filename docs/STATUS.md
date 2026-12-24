@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1273 unit and property tests | every package |
+| 1374 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 478 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. The 83 about the interface have only run on macOS so far |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
