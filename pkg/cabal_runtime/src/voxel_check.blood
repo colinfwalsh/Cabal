@@ -1,0 +1,291 @@
+namespace cabal_runtime
+
+// `voxel.check`: how a volume carries its own weight, in the words of somebody who has to repair it.
+
+/// Joints and loose parts that `voxel.check` lists at most.
+pub const MAX_VOXEL_CHECK_LISTED: u64 = 32
+
+@derive(std.Json)
+struct VoxelCheckParams {
+    entity_id: u64
+    most: u32 = 5
+}
+
+/// A step for `voxel.edit` that helps, and why.
+@derive(Eq, std.Json)
+struct VoxelHelp {
+    text: str
+    step: cabal_voxel.RecipeStep
+}
+
+@derive(Eq, std.Json)
+struct WeakJoint {
+    /// The middle of the joint in the world, and in metres from the low corner of the volume.
+    at: cabal_core.Vec3Data
+    in_volume: cabal_core.Vec3Data
+    /// The weaker one of the two that touch. This is the one that gives way.
+    material: str
+    kind: str
+    load_percent: f64
+    help: VoxelHelp
+}
+
+@derive(Eq, std.Json)
+struct HangingPart {
+    voxels: u64
+    /// Missing for a part that is too large to weigh.
+    @std.Json(omit_empty)
+    kg: Option<f64>
+    bounds: WorldBounds
+    help: VoxelHelp
+}
+
+@derive(std.Json)
+struct VoxelChecked {
+    entity_id: u64
+    stands: bool
+    /// Load of the most loaded joint. Up to 100 it holds.
+    peak_percent: f64
+    /// Missing if no joint carries anything.
+    @std.Json(omit_empty)
+    reserve_percent: Option<i64>
+    joints_total: u64
+    joints_over: u64
+    /// Of what is held.
+    weight_kg: u64
+    /// The most loaded first.
+    joints: Vec<WeakJoint>
+    /// The largest first.
+    loose_parts: Vec<HangingPart>
+    loose_parts_total: u64
+    notes: Vec<str>
+}
+
+/// Voxels along a side of a brick. Joints lie between bricks, so help comes in whole bricks.
+priv const BRICK: u32 = 8
+
+fn check_volume(mut engine: Engine, p: VoxelCheckParams) -> VoxelChecked fails { jsonrpc.RpcError } {
+    let (_, volume, spec, place) = entity_with_voxels(engine, p.entity_id)?
+    let most = p.most.to_u64()
+    let report = try { cabal_voxel.load_report(mut engine.voxels, volume, most)? } catch { e => fail voxel_refusal(e) }
+    let counts = volume_materials(engine, volume)
+    // Without ground under it a volume has pieces in its report only if fixed voxels hold it.
+    let held = spec.grounded || report.pieces > 0 || report.too_large
+    let builder = Helper { spec, material: strongest_material(engine) }
+    let names = cabal_voxel.materials(engine.voxels)
+    let joints: Vec<WeakJoint> = Vec.with_capacity(report.joints.len())
+    for j in report.joints {
+        let middle = middle_of(j.at, j.to, spec.voxel_mm)
+        joints.push(WeakJoint {
+            at: place.to_world(middle)
+            in_volume: as_vec(middle)
+            material: names[j.material - 1].name.clone()
+            kind: load_kind_name(j.kind)
+            load_percent: j.load.to_f64() / 10.0
+            help: builder.for_joint(j)
+        })
+    }
+    let loose_parts: Vec<HangingPart> = []
+    let loose_total: u64 = 0
+    if held && !report.too_large {
+        let loose = try { cabal_voxel.loose_parts(mut engine.voxels, volume)? } catch { e => fail voxel_refusal(e) }
+        loose_total = loose.parts.len() + loose.more
+        for i in largest_parts(loose, most) {
+            let part = loose.parts[i]
+            loose_parts.push(HangingPart {
+                voxels: part.voxels
+                kg: if part.sums is .Some(sums) { .Some(cabal_voxel.mass_of(sums, spec.voxel_mm).kg) } else { .None }
+                bounds: bounds_of(part_box(place, spec.voxel_mm, part.min, part.max))
+                help: builder.for_loose_part(lowest_voxel(loose, part))
+            })
+        }
+    }
+    let stands = held && report.peak <= 1000 && loose_total == 0
+    VoxelChecked {
+        entity_id: p.entity_id
+        stands
+        peak_percent: report.peak.to_f64() / 10.0
+        reserve_percent: if report.peak == 0 { .None } else { .Some(report.capacity.to_i64() - 100) }
+        joints_total: report.joint_count
+        joints_over: report.over
+        weight_kg: report.weight_kg
+        joints
+        loose_parts
+        loose_parts_total: loose_total
+        notes: check_notes(engine, spec, place, counts, held, report.too_large)
+    }
+}
+
+/// What the numbers don't say, and what would make somebody trust them too much.
+priv fn check_notes(engine: Engine, spec: cabal_voxel.VolumeSpec, place: VolumePlace, counts: Vec<cabal_voxel.MaterialCount>, held: bool, too_large: bool) -> Vec<str> {
+    let notes: Vec<str> = []
+    if counts.is_empty() {
+        notes.push("The volume is empty")
+        return notes
+    }
+    if !held {
+        notes.push("Nothing holds this volume: it isn't grounded and has no fixed voxels. So it carries no load, and nothing in it gives way. Fix what should hold it, for example its lowest layer: voxel.edit with {\"do\":\"fix\",\"box\":...}")
+    }
+    if too_large {
+        notes.push("The volume has more than ${cabal_voxel.MAX_VOXEL_LOAD_PIECES} separate pieces of bricks, so its load isn't calculated and it stands whatever it is. Divide it into several entities, or use larger voxels")
+    }
+    let names = cabal_voxel.materials(engine.voxels)
+    let unknown: Vec<str> = []
+    for c in counts {
+        let m = names[c.material - 1].clone()
+        if m.tension_kpa == 0 && m.compression_kpa == 0 && m.shear_kpa == 0 && !m.ground {
+            unknown.push("'${m.name}'")
+        }
+    }
+    if !unknown.is_empty() {
+        notes.push("Nobody has said how strong these materials are, so they carry any load: ${std.text.join(unknown, ", ")}. voxel.set_material sets tension_kpa, compression_kpa and shear_kpa")
+    }
+    let up = place.turned_to_world(cabal_voxel.Point { x: 0.0, y: 1.0, z: 0.0 })
+    if held && spec.grounded && up.y < 0.999 {
+        notes.push("The entity is tilted, and the weight is calculated as if it stood upright: it pulls along the volume's own y axis")
+    }
+    notes
+}
+
+priv fn load_kind_name(kind: cabal_voxel.LoadKind) -> str {
+    match kind {
+        .Tension => "tension",
+        .Compression => "compression",
+        .Shear => "shear",
+        .Bending => "bending",
+    }
+}
+
+/// The middle of the box around two voxels, in metres.
+priv fn middle_of(a: cabal_voxel.Voxel, b: cabal_voxel.Voxel, voxel_mm: u32) -> cabal_voxel.Point {
+    cabal_voxel.Point { x: half_way(a.x, b.x, voxel_mm), y: half_way(a.y, b.y, voxel_mm), z: half_way(a.z, b.z, voxel_mm) }
+}
+
+priv fn half_way(a: u32, b: u32, voxel_mm: u32) -> f64 {
+    ((a + b + 1).to_u64() * voxel_mm.to_u64()).to_f64() / 2000.0
+}
+
+/// Numbers of the largest loose parts, the largest first.
+fn largest_parts(loose: cabal_voxel.LooseParts, most: u64) -> Vec<u64> {
+    let order: Vec<(u64, u64)> = Vec.with_capacity(loose.parts.len())
+    for i in 0u64..loose.parts.len() {
+        order.push((loose.parts[i].voxels, i))
+    }
+    order.sort_by { a, b => larger_part_first(a, b) }
+    order.truncate(most)
+    let out: Vec<u64> = Vec.with_capacity(order.len())
+    for (_, i) in order {
+        out.push(i)
+    }
+    out
+}
+
+/// The box in the world around voxels of a volume, both ends included.
+fn part_box(place: VolumePlace, voxel_mm: u32, min: cabal_voxel.Voxel, max: cabal_voxel.Voxel) -> cabal_loom.WorldBox {
+    let side = voxel_mm.to_f64() / 1000.0
+    place.world_box(
+        cabal_voxel.Point { x: min.x.to_f64() * side, y: min.y.to_f64() * side, z: min.z.to_f64() * side },
+        cabal_voxel.Point { x: (max.x.to_f64() + 1.0) * side, y: (max.y.to_f64() + 1.0) * side, z: (max.z.to_f64() + 1.0) * side },
+    )
+}
+
+/// One of the lowest voxels of a loose part. For a part that is too large to list, the first one that is known.
+priv fn lowest_voxel(loose: cabal_voxel.LooseParts, part: cabal_voxel.LoosePart) -> cabal_voxel.Voxel {
+    let best = part.first
+    for k in part.first_brick..part.first_brick + part.brick_count {
+        let b = loose.bricks[k]
+        for z in 0u32..BRICK {
+            let layer = b.mask[z]
+            if layer == 0 {
+                continue
+            }
+            let bit = layer.trailing_zeros().to_u32()
+            let y = b.brick.y * BRICK + bit / BRICK
+            if y < best.y {
+                best = cabal_voxel.Voxel { x: b.brick.x * BRICK + bit % BRICK, y, z: b.brick.z * BRICK + z }
+            }
+        }
+    }
+    best
+}
+
+/// The name of the material that carries most: the one whose weakest strength is the highest.
+priv fn strongest_material(engine: Engine) -> str {
+    let best: u32 = 0
+    let name: str = ""
+    for m in cabal_voxel.materials(engine.voxels) {
+        let weakest = std.num.min(m.tension_kpa, std.num.min(m.compression_kpa, m.shear_kpa))
+        if weakest > best {
+            best = weakest
+            name = m.name.clone()
+        }
+    }
+    name
+}
+
+/// Says what helps in one volume.
+struct Helper {
+    spec: cabal_voxel.VolumeSpec
+    /// "" if no material has all three strengths.
+    material: str
+}
+
+/// What `load_report` advises for its first joint, as a recipe step.
+fn Helper.for_joint(h: Helper, j: cabal_voxel.VoxelJoint) -> VoxelHelp {
+    let low = cabal_voxel.Voxel { x: brick_start(j.at.x), y: 0, z: brick_start(j.at.z) }
+    let high = cabal_voxel.Voxel { x: brick_start(j.to.x) + BRICK, y: j.at.y, z: brick_start(j.to.z) + BRICK }
+    let beside = j.at.y == j.to.y
+    if !h.spec.grounded || h.material.is_empty() || high.y == 0 {
+        return h.fixed(low, high, j.at.y, "This joint is too weak for what hangs on it, and no pillar can stand here. Use more or a stronger material around it, or fix it as this step does: fixed voxels never fall and hold what is connected to them")
+    }
+    if beside {
+        return VoxelHelp { text: "A floor or an arm is too weak here. Put a pillar under it, from the ground up", step: h.filled(low, high) }
+    }
+    low = cabal_voxel.Voxel { x: low.x.saturating_sub(BRICK), y: 0, z: low.z.saturating_sub(BRICK) }
+    high = cabal_voxel.Voxel { x: high.x + BRICK, y: j.to.y + BRICK, z: high.z + BRICK }
+    VoxelHelp { text: "A wall or a pillar is too weak here. Put more material around it, from the ground up, or a stronger one in its place", step: h.filled(low, high) }
+}
+
+fn Helper.for_loose_part(h: Helper, lowest: cabal_voxel.Voxel) -> VoxelHelp {
+    let low = cabal_voxel.Voxel { x: brick_start(lowest.x), y: 0, z: brick_start(lowest.z) }
+    let high = cabal_voxel.Voxel { x: low.x + BRICK, y: lowest.y, z: low.z + BRICK }
+    if !h.spec.grounded || h.material.is_empty() || high.y == 0 {
+        return h.fixed(low, high, lowest.y, "Nothing holds this part. Connect it to what stands, or fix some of it as this step does: fixed voxels never fall and hold what is connected to them")
+    }
+    VoxelHelp { text: "Nothing holds this part. Put a pillar under it, from the ground up, or connect it to what stands", step: h.filled(low, high) }
+}
+
+/// Fills from `low` up to, but not including, `high`.
+priv fn Helper.filled(h: Helper, low: cabal_voxel.Voxel, high: cabal_voxel.Voxel) -> cabal_voxel.RecipeStep {
+    cabal_voxel.RecipeStep { act: "fill", box: .Some(h.box_of(low, high)), material: h.material.clone() }
+}
+
+/// Fixes the bricks between `low` and `high` at one height.
+priv fn Helper.fixed(h: Helper, low: cabal_voxel.Voxel, high: cabal_voxel.Voxel, y: u32, text: str) -> VoxelHelp {
+    let from = cabal_voxel.Voxel { x: low.x, y: brick_start(y), z: low.z }
+    let to = cabal_voxel.Voxel { x: high.x, y: brick_start(y) + BRICK, z: high.z }
+    VoxelHelp { text: text.clone(), step: cabal_voxel.RecipeStep { act: "fix", box: .Some(h.box_of(from, to)) } }
+}
+
+/// The part of a box that lies in the volume, in metres.
+priv fn Helper.box_of(h: Helper, low: cabal_voxel.Voxel, high: cabal_voxel.Voxel) -> cabal_voxel.RecipeBox {
+    let top = cabal_voxel.Voxel {
+        x: std.num.min(high.x, h.spec.chunks_x * 32)
+        y: std.num.min(high.y, h.spec.chunks_y * 32)
+        z: std.num.min(high.z, h.spec.chunks_z * 32)
+    }
+    cabal_voxel.RecipeBox { min: recipe_point(low, h.spec.voxel_mm), max: .Some(recipe_point(top, h.spec.voxel_mm)) }
+}
+
+priv fn recipe_point(v: cabal_voxel.Voxel, voxel_mm: u32) -> cabal_voxel.RecipePoint {
+    cabal_voxel.RecipePoint { x: .Some(metres_of(v.x, voxel_mm)), y: .Some(metres_of(v.y, voxel_mm)), z: .Some(metres_of(v.z, voxel_mm)) }
+}
+
+/// Whole millimetres first: 56 voxels are 5.6 m and not 5.6000000000000005.
+priv fn metres_of(voxels: u32, voxel_mm: u32) -> std.json.Value {
+    std.json.Value.from_f64((voxels.to_u64() * voxel_mm.to_u64()).to_f64() / 1000.0)
+}
+
+priv fn brick_start(v: u32) -> u32 {
+    v / BRICK * BRICK
+}
