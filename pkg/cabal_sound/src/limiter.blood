@@ -1,0 +1,160 @@
+/// The last stage: takes out what is too low to hear, and turns loud moments down in time, so that no
+/// peak passes −1 dB, not even between two samples where a sound card would make one.
+namespace cabal_sound
+
+/// The highest peak of what the mixer gives out, in dB below full scale, also between the samples.
+pub const HIGHEST_PEAK_DB: f64 = -1.0
+/// So much lower is what the limiter aims at, because it only looks at three places between two samples.
+priv const PEAK_SPARE_DB: f64 = 0.35
+/// The limiter works in steps of so many samples.
+priv const STEP: u64 = 16
+/// It sees so many steps ahead.
+priv const AHEAD: u64 = 8
+/// So many steps make up the slope with which it turns down.
+priv const SLOPE: u64 = 7
+/// Samples that go out later than they came in: 2.7 ms.
+pub const MIXER_DELAY_FRAMES: u64 = 128
+/// No peak between two samples is more than so many times the largest sample around it.
+priv const MOST_BETWEEN: f32 = 2.5
+/// The part of the way back to full loudness per step: 63 % after 150 ms.
+priv const RECOVERY: f32 = 0.0022
+
+priv struct Limiter {
+    ceiling: f32
+    /// What came in, the newest at the end: the delay, one block, and 8 samples before for the weights.
+    left: Vec<f32>
+    right: Vec<f32>
+    /// The factor that every step needs, for those before the current block and those in it.
+    need: Vec<f32>
+    /// The same after looking ahead and recovering slowly.
+    held: Vec<f32>
+    /// Steps that still need the limiter, before it can rest.
+    busy: u64
+    low_left: f32
+    low_right: f32
+    /// The smallest factor since somebody asked.
+    lowest: f32
+}
+
+priv const LINE: u64 = MIXER_DELAY_FRAMES + BLOCK_FRAMES + 8
+priv const STEPS: u64 = AHEAD + BLOCK_FRAMES / STEP
+
+priv fn new_limiter() -> Limiter {
+    Limiter {
+        ceiling: factor_of_db(HIGHEST_PEAK_DB - PEAK_SPARE_DB).to_f32()
+        left: Vec.filled(LINE, 0.0f32)
+        right: Vec.filled(LINE, 0.0f32)
+        need: Vec.filled(STEPS, 1.0f32)
+        held: Vec.filled(STEPS, 1.0f32)
+        busy: 0
+        low_left: 0.0f32
+        low_right: 0.0f32
+        lowest: 1.0f32
+    }
+}
+
+/// Takes one block of both sides and writes the one before it, left and right in turns.
+priv fn limit_block(mut l: Limiter, taps: [Taps], left: [f32], right: [f32], silent: bool, mut out: [f32]) {
+    if silent && l.busy == 0 {
+        for i in 0u64..(2 * BLOCK_FRAMES) {
+            out[i] = 0.0f32
+        }
+        return
+    }
+    // What is held back below 20 Hz has to fade as well, or its rest would end in a click.
+    let faded = l.low_left.abs().max(l.low_right.abs()) < 1.0e-5f32
+    l.busy = if silent && faded && l.busy > 0 { l.busy - 1 } else { 4 }
+    take_in(mut l.left, left, mut l.low_left)
+    take_in(mut l.right, right, mut l.low_right)
+    for s in 0u64..AHEAD {
+        l.need[s] = l.need[s + BLOCK_FRAMES / STEP]
+        l.held[s] = l.held[s + BLOCK_FRAMES / STEP]
+    }
+    // The new steps end 16 samples before the newest sample, since the weights reach 8 further.
+    let first = LINE - BLOCK_FRAMES - STEP
+    let largest = most_in(l.left[first - 8..LINE]).max(most_in(l.right[first - 8..LINE]))
+    for s in 0u64..(BLOCK_FRAMES / STEP) {
+        let from = first + s * STEP
+        let peak = if largest * MOST_BETWEEN <= l.ceiling {
+            0.0f32
+        } else {
+            peak_in(l.left, taps, from).max(peak_in(l.right, taps, from))
+        }
+        let step = AHEAD + s
+        l.need[step] = if peak <= l.ceiling { 1.0f32 } else { l.ceiling / peak }
+        let low = l.need[step]
+        for k in 1u64..AHEAD {
+            low = low.min(l.need[step - k])
+        }
+        let before = l.held[step - 1]
+        l.held[step] = low.min(before + (1.0f32 - before) * RECOVERY)
+        l.lowest = l.lowest.min(low)
+    }
+    // The factor at the start of a step is the mean of the seven that follow, and none of them is
+    // higher than what this step and the one before it need.
+    for s in 0u64..(BLOCK_FRAMES / STEP) {
+        let from = mean_of(l.held, s + 1)
+        let to = mean_of(l.held, s + 2)
+        let start = 8 + s * STEP
+        let rise = (to - from) / 16.0f32
+        for i in 0u64..STEP {
+            let f = from + rise * i.to_f32()
+            out[2 * (s * STEP + i)] = l.left[start + i] * f
+            out[2 * (s * STEP + i) + 1] = l.right[start + i] * f
+        }
+    }
+}
+
+priv fn mean_of(held: Vec<f32>, from: u64) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0u64..SLOPE {
+        sum = sum + held[from + k]
+    }
+    sum / 7.0f32
+}
+
+/// Moves the line on by a block and appends the new one without what lies below 20 Hz: nobody hears it,
+/// and it would take the room of what can be heard.
+priv fn take_in(mut line: Vec<f32>, block: [f32], mut low: f32) {
+    for i in 0u64..(LINE - BLOCK_FRAMES) {
+        line[i] = line[i + BLOCK_FRAMES]
+    }
+    let l = low
+    for i in 0u64..BLOCK_FRAMES {
+        l = l + (block[i] - l) * 0.0026f32
+        line[LINE - BLOCK_FRAMES + i] = block[i] - l
+    }
+    low = if l.abs() < 1.0e-12f32 { 0.0f32 } else { l }
+}
+
+priv fn most_in(xs: [f32]) -> f32 {
+    let most4 = std.simd.f32x4.splat(0.0f32)
+    let whole = xs.len() / 4
+    for i in 0u64..whole {
+        most4 = std.simd.f32x4.max(most4, std.simd.f32x4.abs(std.simd.f32x4.load_slice(xs, i * 4)))
+    }
+    let most1 = std.simd.f32x4.reduce_max(most4)
+    for i in (whole * 4)..xs.len() {
+        most1 = most1.max(xs[i].abs())
+    }
+    most1
+}
+
+/// The largest value of 16 samples and at three places after each of them.
+priv fn peak_in(line: Vec<f32>, taps: [Taps], from: u64) -> f32 {
+    let t1 = taps[TAP_PHASES / 4]
+    let t2 = taps[TAP_PHASES / 2]
+    let t3 = taps[TAP_PHASES * 3 / 4]
+    let peak: f32 = 0.0
+    for i in from..(from + STEP) {
+        let a = std.simd.f32x4.load_slice(line, i - 7)
+        let b = std.simd.f32x4.load_slice(line, i - 3)
+        let c = std.simd.f32x4.load_slice(line, i + 1)
+        let d = std.simd.f32x4.load_slice(line, i + 5)
+        let q1 = sum_of((a * t1.a + b * t1.b) + (c * t1.c + d * t1.d))
+        let q2 = sum_of((a * t2.a + b * t2.b) + (c * t2.c + d * t2.d))
+        let q3 = sum_of((a * t3.a + b * t3.b) + (c * t3.c + d * t3.d))
+        peak = peak.max(line[i].abs()).max(q1.abs()).max(q2.abs().max(q3.abs()))
+    }
+    peak
+}

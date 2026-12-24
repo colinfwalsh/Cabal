@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 146 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 154 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -11,7 +11,7 @@ host      cabal_host ── cabal_web    │          cabal_arena            cab
              │  files, tests, MCP    │               │                      │
 runtime   cabal_runtime ─────────────┴───────────────┴──────────────────────┘
              │  methods, checks, transactions, game rules, the tick, recordings
-systems   core  crew  physics  render  media  ai  vfx  net  assets  loom
+systems   core  crew  physics  render  sound  media  ai  vfx  net  assets  loom
              │
 data      voxel  (render draws it, physics collides with it)
              │
@@ -21,6 +21,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
 - **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer, but not to physics yet, so nothing touches the voxels of an entity.
+- **`cabal_sound` is a library too:** a mixer that makes samples from recordings and from hits. It knows no other package of the engine. `cabal_runtime` tells it what sounds, and `cabal_speakers` brings its samples to the sound card; only `cabal_cli` uses that one.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -53,6 +54,7 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 5. Rules for touches run.
 6. Particles move.
 7. Rules for topics run, and with them whatever was raised during the tick.
+8. Sounds that are over end, and if somebody listens, the mixer is told what sounds in this tick.
 
 A game is data: entities with components, plus rules of the form *on this trigger, when these checks hold, do these actions*. `engine.describe` lists the triggers, checks and actions. Games that need code can use the packages from Blood, as `cabal_arena` does.
 
@@ -65,9 +67,9 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays one session through every subsystem and compares 374 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays one session through every subsystem and compares 395 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 155 answers are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 21 answers are about sound, with the hashes of the samples. The 155 before them are about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game contains what physics remembers only if the game has voxels. Without them a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
@@ -258,6 +260,34 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - `upsert_voxel_body` refuses a volume that doesn't exist, and for a moving body also one that is empty or too large to weigh. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
 `apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, times 256 blows with `blows` and the whole collapse of the mill with landing with `fall`, which `landing` draws, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. Pieces fall and land there by a small stand-in for physics. `game FILE INPUT` plays a game file until all is at rest and times every tick, the states stored for a rewind, and the way back into the middle.
+
+## Sound
+
+The simulation decides what sounds, and a mixer plays it. Nothing comes back from the mixer, so no result of a game depends on who listens.
+
+### What the game says
+
+- **Sounds that somebody starts** are state: `audio_source` on an entity, `audio.play`, and the rule actions `play_sound` and `stop_sound`. The state holds the clip, the start tick, the place, group, priority and fade (`game_sound.blood`). Undo, rewinding, saved games, recordings and the world hash know them.
+- **Hits, slides and breaks** follow from what happens in a tick and need no state (`sound_ears.blood`, `sound_breaks.blood`). A hit comes from the contacts of physics with their closing speed; a break from what an explosion, a collapse or crushed rubble takes out of a volume. The material is that of the voxels, or the entity's data `sound_material`.
+- **Nobody listens** most of the time. Then no contact is looked at and no sample is made.
+
+### Who listens
+
+- `audio.listen` runs ticks with a mixer of its own and lists what was heard, with cause, loudness, direction and distance. `project.listen` also saves a WAV file, and the check `heard` lets play tests ask. The same session gives the same samples, bit for bit.
+- `cabal play` sends what each tick says to a mixer that runs beside the game (`live_sound.blood`). It gets the same commands from the same code, so it makes the same samples as long as no tick is late.
+- `cabal_speakers` has a thread of its own that mixes about 20 ms ahead into a ring. The thread of the sound card runs a few lines of C that empty the ring and never lock or wait. The mixer doesn't run on that thread itself, because Blood doesn't say that its code may run on a thread it didn't start. If the game stalls, what plays goes on; if the ring ever runs dry, more is mixed ahead from then on.
+
+### The mixer
+
+`cabal_sound` makes stereo at 48 kHz, 800 samples per tick. The samples have the same bits on every computer, because it only uses `+ - * /`, square roots and whole numbers; the sines and powers in `maths.blood` are made of them.
+
+- **Recordings** are WAV or FLAC. 64 voices are heard: those with the highest priority, and among them the loudest. The others go on silently and fade in where they would be.
+- **Hits** are computed (`hits.blood`, `bank.blood`): a body rings at up to 32 frequencies that follow from its material and size, plus noise. A row of `common_sounds` says how a material does that, in the order of the materials of `cabal_voxel`. Of the hits in a tick the 256 strongest count, spread over the tick. Bodies of one material and nearly the same pitch share a voice, and `audio.listen` then names the loudest of them. `break_apart` adds a crack and the pieces that fall after it, and `slide` a scraping noise.
+- A caller takes off the speed that gravity adds in a tick before it reports a hit. Otherwise everything that lies still drums.
+- **A limiter** keeps the peak below −1 dB, also between the samples, and delays everything by 128 samples.
+- Rendering doesn't allocate. Clips and materials do, when they are added.
+
+`apps/cabal_sound_bench` times it, and with `scenes DIR` writes WAV files of single hits and breaks. `cabal_voxel_bench sound` writes that of the collapsing mill.
 
 ## Limits
 
