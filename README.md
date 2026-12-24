@@ -81,6 +81,7 @@ build/cabal_cli describe --category physics            # methods with their para
 | Package | What it holds |
 | --- | --- |
 | `pkg/cabal_core` | entities, components, hierarchy, prefabs, scene files, state hashes |
+| `pkg/cabal_crew` | work on several CPU cores with the same result for every number of threads; nothing uses it yet |
 | `pkg/cabal_physics` | rigid bodies, joints, continuous collision, sleeping, queries |
 | `pkg/cabal_render` | software renderer, materials, `.glb` meshes, frame graph, level-of-detail planning |
 | `pkg/cabal_media` | clips, springs, audio analysis |

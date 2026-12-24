@@ -1,0 +1,143 @@
+/// Several CPU cores for one piece of work, with the same result for every number of threads.
+///
+/// A crew runs a list of stages. A stage is a number of blocks, and a block is a fixed range of
+/// items. The blocks of one stage may run at the same time and in any order. The next stage starts
+/// when all of them are done.
+///
+/// ```
+/// let crew = cabal_crew.Crew.new(width, stages)?
+/// cabal_crew.Crew.run(crew, |me| {
+///     cabal_crew.Crew.work(crew, me, |turn| solve(bodies, chunks, turn))
+/// })
+/// ```
+///
+/// **The compiler checks** that blocks don't race: a block can only read what it captures, unless
+/// it's an atomic or a lock. `SharedWords` and `Slots` are made of those.
+///
+/// **This package checks** the limits, that every block runs exactly once, and that no two blocks
+/// of a stage use the same slot of a `Slots`.
+///
+/// **The caller guarantees** that the order of blocks within a stage doesn't matter:
+///
+/// - If a block writes an element of a `SharedWords`, no other block of that stage reads or writes
+///   that element. Solvers get there by coloring their contacts.
+/// - Block sizes come from the work and never from the number of threads.
+/// - A block doesn't use the thread's number `me`, and leaves nothing behind for the thread's next
+///   block.
+///
+/// `Crew.shuffled` finds mistakes: it runs the blocks in another order for every seed, even with
+/// one thread. If a result changes with the seed, blocks depend on each other.
+///
+/// **WebAssembly** has one thread, and a crew would run everything on it. But Blood 0.0.19 can't
+/// build a `Mutex`, a `WaitFlag` or a `parallel_for` for it, so this package doesn't build there
+/// yet.
+namespace cabal_crew
+
+/// The most threads a crew may have.
+pub const MAX_CREW_THREADS: u64 = 16
+
+/// The most stages of one crew.
+pub const MAX_CREW_STAGES: u64 = 4096
+
+/// The most blocks of one stage.
+pub const MAX_STAGE_BLOCKS: u64 = 65536
+
+/// The most words of one `SharedWords`: 128 MiB.
+pub const MAX_SHARED_WORDS: u64 = 16777216
+
+/// A number that is out of range.
+@derive(Eq, Show)
+pub struct CrewError { pub parameter: str, pub got: u64, pub least: u64, pub most: u64 }
+
+/// What came and what would be right.
+pub fn CrewError.message(e: CrewError) -> str {
+    "${e.parameter} is ${e.got}, but must be from ${e.least} to ${e.most}"
+}
+
+priv fn check_range(parameter: str, got: u64, least: u64, most: u64) fails { CrewError } {
+    if got < least || got > most { fail CrewError { parameter: parameter.clone(), got, least, most } }
+}
+
+/// One step of the work: `items` items in blocks of `block_len`. The last block may be shorter. A
+/// stage without items is allowed. `kind` tells the block what to do.
+@derive(Copy)
+pub struct Stage<K> { pub kind: K, pub items: u64, pub block_len: u64 = 1 }
+
+/// How many blocks the stage has. `block_len` must be at least 1.
+pub fn Stage.blocks<K>(s: Stage<K>) -> u64 {
+    s.items / s.block_len + (if s.items % s.block_len == 0 { 0 } else { 1 })
+}
+
+/// One block to run: the items from `first` up to but not including `end`.
+@derive(Copy)
+pub struct Turn<K> {
+    pub kind: K
+    pub stage: u64
+    pub block: u64
+    pub first: u64
+    pub end: u64
+    /// Differs for every block of every crew.
+    priv stamp: u64
+}
+
+/// The work of one parallel region. It runs once.
+pub struct Crew<K> {
+    priv stages: Vec<Stage<K>>
+    /// How many blocks are done when stage `i` is.
+    priv ends: Vec<u64>
+    priv parties: u64
+    priv seed: Option<u64>
+    priv id: u64
+    priv started: std.sync.Atomic<bool>
+    /// For each block, the last stage in which a thread took it, plus one.
+    priv taken: Vec<std.sync.Atomic<u64>>
+    /// Finished blocks of all stages.
+    priv finished: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// Threads that gave their core away while they wait.
+    priv sleepers: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv done: Vec<std.sync.WaitFlag>
+    /// Set when a block failed. The stages after it don't run.
+    priv stopped: std.sync.Atomic<bool>
+}
+
+/// A crew of up to `width` threads. With 1, everything runs on the calling thread and in order.
+pub fn Crew.new<K: std.Copy + std.Shareable + std.Storable>(width: u64, move stages: Vec<Stage<K>>) -> Crew<K> fails { CrewError } {
+    make_crew<K>(width, move stages, .None)?
+}
+
+/// Like `new`, but every stage runs its blocks in an order drawn from `seed`. For tests.
+pub fn Crew.shuffled<K: std.Copy + std.Shareable + std.Storable>(width: u64, move stages: Vec<Stage<K>>, seed: u64) -> Crew<K> fails { CrewError } {
+    make_crew<K>(width, move stages, .Some(seed))?
+}
+
+priv fn make_crew<K: std.Copy + std.Shareable + std.Storable>(width: u64, move stages: Vec<Stage<K>>, seed: Option<u64>) -> Crew<K> fails { CrewError } {
+    check_range("width", width, 1, MAX_CREW_THREADS)?
+    check_range("the number of stages", stages.len(), 0, MAX_CREW_STAGES)?
+    let ends: Vec<u64> = Vec.with_capacity(stages.len())
+    let done: Vec<std.sync.WaitFlag> = Vec.with_capacity(stages.len())
+    let total: u64 = 0
+    let widest: u64 = 0
+    for i in 0..stages.len() {
+        check_range("block_len of stage $i", stages[i].block_len, 1, u64.MAX)?
+        let blocks = Stage.blocks(stages[i])
+        check_range("the number of blocks of stage $i", blocks, 0, MAX_STAGE_BLOCKS)?
+        total += blocks
+        widest = std.num.max(widest, blocks)
+        ends.push(total)
+        done.push(std.sync.WaitFlag.new())
+    }
+    Crew<K> {
+        stages: move stages
+        ends
+        // More threads than blocks would only wait.
+        parties: std.num.max(1, std.num.min(width, widest))
+        seed
+        id: std.sync.next_unique_id()
+        started: std.sync.Atomic.new(false)
+        taken: Vec.zeroed_atomic_u64(widest)
+        finished: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        sleepers: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        done
+        stopped: std.sync.Atomic.new(false)
+    }
+}

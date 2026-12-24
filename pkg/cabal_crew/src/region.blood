@@ -1,0 +1,178 @@
+namespace cabal_crew
+
+/// How often a waiting thread looks before it gives its core away. That takes at least 5
+/// microseconds. Waking a sleeping thread takes longer than most stages have left to run.
+const SPINS: u64 = 20000
+
+/// How long a sleeping thread sleeps at most before it looks again. It's normally woken earlier.
+const NAP_NS: u64 = 100000000
+
+/// Calls `member` once on each thread, with the thread's number, and returns when all are back.
+/// `member` has to call `Crew.work` or `Crew.try_work` with that number.
+///
+/// Ends the process if this crew has run before, or if `member` returned without the work.
+pub fn Crew.run<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>, member: |u64| -> () from {}) needs { std.tasks.Tasks } {
+    let (_, first_run) = c.started.compare_exchange(false, true, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+    assert first_run
+    // With one core, no thread could help.
+    if c.parties == 1 || std.tasks.Tasks.width() == 1 { member(0) } else { std.tasks.parallel_for(c.parties, member) }
+    assert all_done(c) || c.stopped.load(std.sync.Ordering.Acquire)
+}
+
+/// Runs blocks until none is left. `f` runs once for every block of every stage.
+pub fn Crew.work<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>, me: u64, f: |Turn<K>| -> () from {}) {
+    work_until(c, me, |turn| { f(turn); true })
+}
+
+/// Like `work`, for blocks that can fail. When one fails, the other blocks of its stage still run
+/// and the later stages don't, so that what has happened is the same for every number of threads.
+pub fn Crew.try_work<K: std.Copy + std.Shareable + std.Storable, E: std.Clone + std.Portable + std.Storable>(c: Crew<K>, me: u64, faults: Faults<E>, f: |Turn<K>| -> Result<(), E> from {}) {
+    work_until(c, me, |turn| {
+        match f(turn) {
+            .Ok(_) => true
+            .Err(e) => { note_fault(faults, turn.stage, turn.block, e); false }
+        }
+    })
+}
+
+priv fn all_done<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>) -> bool {
+    let n = c.ends.len()
+    n == 0 || c.finished.value.load(std.sync.Ordering.Acquire) == c.ends[n - 1]
+}
+
+priv fn work_until<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>, me: u64, f: |Turn<K>| -> bool from {}) {
+    for stage in 0..c.stages.len() {
+        // A thread that starts late finds stages that the others have finished without it.
+        if c.finished.value.load(std.sync.Ordering.Acquire) < c.ends[stage] {
+            let ran = run_stage(c, stage, me, f)
+            finish_blocks(c, stage, ran)
+            wait_for_stage(c, stage)
+        }
+        if c.stopped.load(std.sync.Ordering.Relaxed) { break }
+    }
+}
+
+/// Runs the blocks of a stage that this thread gets hold of, and counts them.
+priv fn run_stage<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>, stage: u64, me: u64, f: |Turn<K>| -> bool from {}) -> u64 {
+    let s = c.stages[stage]
+    let blocks = Stage.blocks(s)
+    if blocks == 0 { return 0 }
+    let order: Vec<u32> = if c.seed is .Some(seed) { shuffled_order(blocks, seed, stage) } else { [] }
+    let walk = start_walk(blocks, me % c.parties, c.parties)
+    let ran: u64 = 0
+    while walk.way != Way.Done {
+        let won = take(c.taken, walk.at, stage)
+        if won {
+            let block = if order.is_empty() { walk.at } else { order[walk.at].to_u64() }
+            let first = block * s.block_len
+            let end = first + std.num.min(s.block_len, s.items - first)
+            let stamp = make_stamp(c.id, stage, block)
+            if !f(Turn<K> { kind: s.kind, stage, block, first, end, stamp }) { c.stopped.store(true, std.sync.Ordering.Relaxed) }
+            ran += 1
+        }
+        step(mut walk, won)
+    }
+    ran
+}
+
+/// True for exactly one thread per block and stage. An old value of `taken` does no harm: then the
+/// exchange fails, because it compares with the newest one.
+@inline(always)
+priv fn take(taken: [std.sync.Atomic<u64>], at: u64, stage: u64) -> bool {
+    let seen = taken[at].load(std.sync.Ordering.Relaxed)
+    if seen > stage { return false }
+    let (_, won) = taken[at].compare_exchange(seen, stage + 1, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+    won
+}
+
+/// `SeqCst` here and in `wait_for_stage`: either this thread sees the sleeper, or the sleeper sees
+/// that the stage is done. So nobody sleeps through the signal.
+priv fn finish_blocks<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>, stage: u64, ran: u64) {
+    if ran == 0 { return }
+    let before = c.finished.value.fetch_add(ran, std.sync.Ordering.SeqCst)
+    if before + ran == c.ends[stage] && c.sleepers.value.load(std.sync.Ordering.SeqCst) > 0 { c.done[stage].notify_all() }
+}
+
+/// Returns when all blocks of the stage are done. It counts blocks and not threads: on a machine
+/// with fewer cores some threads may not have started yet.
+priv fn wait_for_stage<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>, stage: u64) {
+    let end = c.ends[stage]
+    for _ in 0..SPINS {
+        if c.finished.value.load(std.sync.Ordering.Acquire) >= end { return }
+    }
+    let _ = c.sleepers.value.fetch_add(1, std.sync.Ordering.SeqCst)
+    while c.finished.value.load(std.sync.Ordering.SeqCst) < end { let _ = c.done[stage].wait_timeout(NAP_NS) }
+    let _ = c.sleepers.value.fetch_sub(1, std.sync.Ordering.SeqCst)
+}
+
+@derive(Copy, Eq)
+priv enum Way { Up, Down, Rest, Done }
+
+/// The order in which a thread tries blocks. First from its home upwards until it meets one that is
+/// taken, then from below its home downwards. In the next stage of the same size it gets mostly the
+/// same blocks again, and they are still in its cache. Last it tries every block once, to help a
+/// thread that has fallen behind. So no block is left over, even if only one thread walks.
+@derive(Copy)
+priv struct Walk { home: u64, count: u64, at: u64, way: Way }
+
+/// Needs at least one block, and `me` below `parties`.
+priv fn start_walk(count: u64, me: u64, parties: u64) -> Walk {
+    let home = count * me / parties
+    Walk { home, count, at: home, way: .Up }
+}
+
+/// Goes on after trying the block at `at`.
+priv fn step(mut w: Walk, won: bool) {
+    match w.way {
+        .Up => {
+            if won && w.at + 1 < w.count {
+                w.at += 1
+            } else if w.home > 0 {
+                w.way = .Down
+                w.at = w.home - 1
+            } else {
+                w.way = .Rest
+                w.at = 0
+            }
+        }
+        .Down => {
+            if won && w.at > 0 {
+                w.at -= 1
+            } else {
+                w.way = .Rest
+                w.at = 0
+            }
+        }
+        .Rest => {
+            w.at += 1
+            if w.at == w.count { w.way = .Done }
+        }
+        .Done => {}
+    }
+}
+
+/// The numbers below `count` in an order that depends only on the seed and the stage.
+priv fn shuffled_order(count: u64, seed: u64, stage: u64) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { order.push(i.to_u32()) }
+    let state = scramble(seed ^ scramble(stage + 1))
+    let i = count
+    while i > 1 {
+        state = scramble(state)
+        let j = state % i
+        i -= 1
+        let x = order[i]
+        order[i] = order[j]
+        order[j] = x
+    }
+    order
+}
+
+/// SplitMix64: every bit of the input changes about half the bits of the output.
+@overflow(wrap)
+priv fn scramble(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}

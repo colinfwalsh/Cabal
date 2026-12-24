@@ -11,7 +11,7 @@ host      cabal_host ── cabal_web    │          cabal_arena            cab
              │  files, tests, MCP    │               │                      │
 runtime   cabal_runtime ─────────────┴───────────────┴──────────────────────┘
              │  methods, checks, transactions, game rules, the tick, recordings
-systems   core  physics  render  media  ai  vfx  net  assets  loom
+systems   core  crew  physics  render  media  ai  vfx  net  assets  loom
              │
 Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  audio  lz4  jsonrpc  http
 ```
@@ -63,6 +63,27 @@ The same calls give the same bits on every supported machine. This rests on a fe
 `scripts/check_determinism.py` plays one session through every subsystem and compares 219 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
 Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
+
+### Several cores
+
+`cabal_crew` is the package through which a tick will use several CPU cores. **Nothing uses it yet:** today the whole simulation runs on one thread. It exists so that the number and the timing of threads can never change a result.
+
+A crew runs a list of stages. A stage is a number of blocks, a block is a fixed range of items, and the next stage starts when every block of this one is done. A physics solver has one stage per color of contacts and sweep, all in one parallel region, because starting a region costs more than passing from one stage to the next.
+
+| Rule | Who sees to it |
+| --- | --- |
+| Blocks don't race | the compiler: a block can only change atomics and what is behind a lock |
+| Every block runs exactly once, and stages run in order | the package |
+| Two blocks of a stage don't use the same slot for their results | the package; it ends the process, with every number of threads |
+| A block doesn't read or write shared words that another block of its stage writes | the caller, by coloring; tests look for mistakes with `Crew.shuffled` |
+| Block sizes come from the work, never from the number of threads | the caller |
+
+- **Sums** go into a `Slots`, one per block, and are added up in block order. `SharedWords` has no "add", because a sum of floats depends on the order.
+- **A failing block** doesn't stop the others of its stage. The later stages don't run, and the error of the lowest block is reported. So a failure looks the same with every number of threads.
+- **One thread** runs all blocks in order and starts no thread.
+- **`Crew.shuffled`** runs the blocks of each stage in an order drawn from a seed. If a result changes with the seed, blocks depend on each other. It finds this even with one thread.
+
+Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engine.describe`, because no call reaches them.
 
 ## Undo, save, record
 

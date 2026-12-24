@@ -1,0 +1,222 @@
+namespace cabal_crew
+
+priv fn stages_of(items: [u64], block_len: u64) -> Vec<Stage<u64>> {
+    let out: Vec<Stage<u64>> = []
+    for i in 0..items.len() { out.push(Stage<u64> { kind: 100 + i, items: items[i], block_len }) }
+    out
+}
+
+/// For counters only. `SharedWords` has no such function on purpose.
+priv fn count_up(counts: [std.sync.Atomic<u64>], at: u64) -> u64 { counts[at].fetch_add(1, std.sync.Ordering.AcqRel) }
+
+priv fn read_count(counts: [std.sync.Atomic<u64>], at: u64) -> u64 { counts[at].load(std.sync.Ordering.Acquire) }
+
+/// Runs a crew and checks that every item of every stage was handled once, that the turns are
+/// right, and that no stage began before the one before it was done.
+priv fn check_coverage(items: [u64], block_len: u64, crew: Crew<u64>) needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = [0u64]
+    for n in items { starts.push(starts[starts.len() - 1] + n) }
+    let seen = Vec.zeroed_atomic_u64(starts[items.len()] + 1)
+    let handled = Vec.zeroed_atomic_u64(1)
+    let wrong = Vec.zeroed_atomic_u64(1)
+    Crew.run(crew, |me| {
+        Crew.work(crew, me, |turn| {
+            let fits = turn.kind == 100 + turn.stage && turn.first == turn.block * block_len && turn.first < turn.end
+                && turn.end <= items[turn.stage] && turn.end - turn.first <= block_len
+            if !fits || read_count(handled, 0) < starts[turn.stage] { let _ = count_up(wrong, 0) }
+            for i in turn.first..turn.end {
+                let _ = count_up(seen, starts[turn.stage] + i)
+                let _ = count_up(handled, 0)
+            }
+        })
+    })
+    assert read_count(wrong, 0) == 0
+    for i in 0..starts[items.len()] { assert read_count(seen, i) == 1 }
+}
+
+test "every item runs once and every stage waits for the one before" {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = [40u64, 0, 1, 7, 0, 0, 64, 3, 33]
+        for width in [1u64, 2, 3, 5, 8, 16] {
+            for block_len in [1u64, 4, 100] {
+                check_coverage(items, block_len, Crew.new(width, stages_of(items, block_len))?)
+                check_coverage(items, block_len, Crew.shuffled(width, stages_of(items, block_len), width)?)
+            }
+        }
+    }
+}
+
+test "a crew without blocks or with a single one" {
+    provide { std.tasks.PoolTasks } {
+        let none: Vec<u64> = []
+        for items in [none, [0u64], [1u64], [0u64, 1, 0]] { check_coverage(items, 1, Crew.new(8, stages_of(items, 1))?) }
+    }
+}
+
+test "one thread runs the blocks in order" {
+    provide { std.tasks.PoolTasks } {
+        let crew = Crew.new(1, stages_of([3u64, 2], 1))?
+        let next = Vec.zeroed_atomic_u64(1)
+        let places = SharedWords.new(5)?
+        Crew.run(crew, |me| { Crew.work(crew, me, |turn| {
+            SharedWords.store(places, count_up(next, 0), turn.stage * 10 + turn.block)
+        }) })
+        let got: Vec<u64> = []
+        for i in 0..5 { got.push(SharedWords.load(places, i)) }
+        assert got == [0u64, 1, 2, 10, 11]
+    }
+}
+
+test "many more threads than cores finish" {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = Vec.filled(60, 20u64)
+        // Six crews of 16 threads at once: no machine that runs this has 96 cores to spare.
+        let crews: Vec<Crew<u64>> = []
+        for _ in 0..6 { crews.push(Crew.new(16, stages_of(items, 1))?) }
+        let sum = Vec.zeroed_atomic_u64(1)
+        std.tasks.parallel_for(6, |i| {
+            Crew.run(crews[i], |me| { Crew.work(crews[i], me, |_turn| { let _ = count_up(sum, 0) }) })
+        })
+        assert read_count(sum, 0) == 6 * 60 * 20
+    }
+}
+
+test "threads sleep when a block takes long and wake up again" {
+    provide { std.tasks.PoolTasks } {
+        let crew = Crew.new(4, stages_of([4u64, 4, 4], 1))?
+        let sum = Vec.zeroed_atomic_u64(1)
+        Crew.run(crew, |me| { Crew.work(crew, me, |turn| {
+            if turn.block == 0 { for i in 0..400000u64 { let _ = i.black_box() } }
+            let _ = count_up(sum, 0)
+        }) })
+        assert read_count(sum, 0) == 12
+        assert crew.sleepers.value.load(std.sync.Ordering.Relaxed) == 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Refusal { TooDeep { item: u64 } }
+
+/// Fails in blocks 3, 7 and 12 of stage 1. Returns the error and how many blocks of each stage ran.
+priv fn run_failing(width: u64, seed: Option<u64>) -> (Option<BlockFault<Refusal>>, Vec<u64>) needs { std.tasks.Tasks } fails { CrewError } {
+    let stages = stages_of([5u64, 20, 5], 1)
+    let crew = make_crew(width, move stages, seed)?
+    let faults: Faults<Refusal> = Faults.new()
+    let ran = Vec.zeroed_atomic_u64(3)
+    Crew.run(crew, |me| { Crew.try_work(crew, me, faults, |turn| {
+        let _ = count_up(ran, turn.stage)
+        if turn.stage == 1 && (turn.block == 3 || turn.block == 7 || turn.block == 12) {
+            .Err(Refusal.TooDeep { item: turn.first })
+        } else {
+            .Ok(())
+        }
+    }) })
+    (Faults.first(move faults), [read_count(ran, 0), read_count(ran, 1), read_count(ran, 2)])
+}
+
+test "a failing block ends the crew the same way with every width" {
+    provide { std.tasks.PoolTasks } {
+        for width in [1u64, 2, 3, 5, 8] {
+            for seed in 0..10u64 {
+                let (fault, ran) = run_failing(width, if seed == 0 { .None } else { .Some(seed) })?
+                assert fault == .Some(BlockFault<Refusal> { stage: 1, block: 3, error: .TooDeep { item: 3 } })
+                assert ran == [5u64, 20, 0]
+            }
+        }
+    }
+}
+
+test "results per block come back in block order" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..10u64 {
+            let crew = Crew.shuffled(8, stages_of([50u64], 4), seed)?
+            let lists = Slots.new(Vec.filled(13, []))
+            Crew.run(crew, |me| { Crew.work(crew, me, |turn| {
+                Slots.with(lists, turn, turn.block, |mut list: Vec<u64>| { for i in turn.first..turn.end { list.push(i) } })
+            }) })
+            let joined: Vec<u64> = []
+            for list in Slots.into_vec(move lists) { for x in list { joined.push(x) } }
+            assert joined.len() == 50
+            for i in 0..50 { assert joined[i] == i }
+        }
+    }
+}
+
+test "two blocks of a stage may not share a slot" {
+    let a = make_stamp(7, 2, 5)
+    assert is_conflict(a, make_stamp(7, 2, 6))
+    // The same block again, another stage, another crew, and a slot that nobody used yet.
+    assert !is_conflict(a, a)
+    assert !is_conflict(a, make_stamp(7, 3, 6))
+    assert !is_conflict(a, make_stamp(8, 2, 6))
+    // No crew may look like that unused slot, not even when its id has no low bits.
+    for crew in [0u64, 1, 0xf_ffff_ffff, 0x10_0000_0000, u64.MAX] { assert !is_conflict(0, make_stamp(crew, 0, 3)) }
+    // The largest stage and block stay in their bits.
+    assert make_stamp(1, MAX_CREW_STAGES - 1, MAX_STAGE_BLOCKS - 1) < make_stamp(2, 0, 0)
+}
+
+/// The final value depends on the order of the blocks: a mistake that a crew's user could make.
+priv fn run_dependent(width: u64, seed: u64) -> u64 needs { std.tasks.Tasks } fails { CrewError } {
+    let crew = Crew.shuffled(width, stages_of([12u64], 1), seed)?
+    let words = SharedWords.new(1)?
+    Crew.run(crew, |me| { Crew.work(crew, me, |turn| { SharedWords.store(words, 0, SharedWords.load(words, 0) * 3 + turn.block) }) })
+    SharedWords.load(words, 0)
+}
+
+test "shuffling shows a dependency even with one thread" {
+    provide { std.tasks.PoolTasks } {
+        let first = run_dependent(1, 1)?
+        assert run_dependent(1, 1)? == first
+        let different: u64 = 0
+        for seed in 2..12u64 { if run_dependent(1, seed)? != first { different += 1 } }
+        assert different >= 9
+    }
+}
+
+test "a shuffled order holds every block once" {
+    for count in [1u64, 2, 3, 100, 1000] {
+        let order = shuffled_order(count, 5, 0)
+        order.sort()
+        assert order.len() == count
+        for i in 0..count { assert order[i].to_u64() == i }
+    }
+    assert shuffled_order(100, 5, 0) == shuffled_order(100, 5, 0)
+    assert shuffled_order(100, 5, 0) != shuffled_order(100, 5, 1)
+    assert shuffled_order(100, 5, 0) != shuffled_order(100, 6, 0)
+}
+
+test "one thread alone reaches every block from any home" {
+    for count in 1..20u64 { for parties in 1..9u64 { for me in 0..parties {
+        let taken: Vec<bool> = Vec.filled(count, false)
+        let walk = start_walk(count, me, parties)
+        while walk.way != Way.Done {
+            let won = !taken[walk.at]
+            taken[walk.at] = true
+            step(mut walk, won)
+        }
+        for t in taken { assert t }
+    } } }
+}
+
+priv fn refusal(width: u64, move stages: Vec<Stage<u64>>) -> str {
+    try { let _ = Crew.new(width, move stages)?; "accepted" } catch { e => e.message() }
+}
+
+test "a refused crew says what would be right" {
+    std.r#test.assert_eq_str("width", refusal(0, []), "width is 0, but must be from 1 to 16")
+    std.r#test.assert_eq_str("width", refusal(17, []), "width is 17, but must be from 1 to 16")
+    std.r#test.assert_eq_str("block_len", refusal(1, stages_of([1u64, 1], 0)), "block_len of stage 0 is 0, but must be from 1 to 18446744073709551615")
+    std.r#test.assert_eq_str("blocks", refusal(1, stages_of([1u64, 65537], 1)), "the number of blocks of stage 1 is 65537, but must be from 0 to 65536")
+    std.r#test.assert_eq_str("stages", refusal(1, Vec.filled(4097, Stage<u64> { kind: 0, items: 0 })), "the number of stages is 4097, but must be from 0 to 4096")
+    std.r#test.assert_eq_str("huge", refusal(16, stages_of([u64.MAX], u64.MAX)), "accepted")
+    let words = try { let _ = SharedWords.new(MAX_SHARED_WORDS + 1)?; "accepted" } catch { e => e.message() }
+    std.r#test.assert_eq_str("words", words, "the number of shared words is 16777217, but must be from 0 to 16777216")
+}
+
+test "shared words keep every bit" {
+    let words = SharedWords.new(2)?
+    SharedWords.store_pair(words, 1, -0.0f32, f32.from_bits(0x7fc0_1234))
+    let (x, y) = SharedWords.load_pair(words, 1)
+    assert x.to_bits() == 0x8000_0000 && y.to_bits() == 0x7fc0_1234
+    assert SharedWords.load(words, 0) == 0 && SharedWords.len(words) == 2
+}

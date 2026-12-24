@@ -1,0 +1,119 @@
+namespace cabal_crew
+
+/// Numbers that blocks read and write at scattered places, such as the velocities of bodies.
+///
+/// Reading and writing is as fast as with ordinary memory, and never a data race. What the package
+/// can't see is a dependency: if a block writes a word, no other block of the stage may touch it.
+/// There is no "add to a word" on purpose. A sum of floats depends on the order of the blocks. Keep
+/// one sum per block in a `Slots` and add them up in block order.
+pub struct SharedWords { priv words: Vec<std.sync.Atomic<u64>> }
+
+/// `len` words, all zero.
+pub fn SharedWords.new(len: u64) -> SharedWords fails { CrewError } {
+    check_range("the number of shared words", len, 0, MAX_SHARED_WORDS)?
+    SharedWords { words: Vec.zeroed_atomic_u64(len) }
+}
+
+pub fn SharedWords.len(w: SharedWords) -> u64 { w.words.len() }
+
+@inline(always)
+pub fn SharedWords.load(w: SharedWords, at: u64) -> u64 { load_word(w.words, at) }
+
+@inline(always)
+pub fn SharedWords.store(w: SharedWords, at: u64, value: u64) { store_word(w.words, at, value) }
+
+@inline(always)
+priv fn load_word(words: [std.sync.Atomic<u64>], at: u64) -> u64 { words[at].load(std.sync.Ordering.Relaxed) }
+
+@inline(always)
+priv fn store_word(words: [std.sync.Atomic<u64>], at: u64, value: u64) { words[at].store(value, std.sync.Ordering.Relaxed) }
+
+/// The two `f32` of one word.
+@inline(always)
+pub fn SharedWords.load_pair(w: SharedWords, at: u64) -> (f32, f32) {
+    let bits = SharedWords.load(w, at)
+    (f32.from_bits((bits & 0xffff_ffff).to_u32()), f32.from_bits((bits >> 32).to_u32()))
+}
+
+@inline(always)
+pub fn SharedWords.store_pair(w: SharedWords, at: u64, x: f32, y: f32) {
+    SharedWords.store(w, at, x.to_bits().to_u64() | (y.to_bits().to_u64() << 32))
+}
+
+/// Values that a block changes in place, one block at a time: a result per block, or a chunk of the
+/// work per block.
+///
+/// Two blocks of one stage may not use the same slot, because the order would then decide. That
+/// ends the process, with every number of threads.
+pub linear struct Slots<T> {
+    priv slots: Vec<std.sync.Mutex<T>>
+    /// The stamp of the last block that used the slot.
+    priv users: Vec<std.sync.Atomic<u64>>
+}
+
+/// One slot for each value.
+pub fn Slots.new<T: std.Portable + std.Storable>(move values: Vec<T>) -> Slots<T> {
+    let users = Vec.zeroed_atomic_u64(values.len())
+    let slots: Vec<std.sync.Mutex<T>> = Vec.with_capacity(values.len())
+    for v in move values { slots.push(std.sync.Mutex.new(move v)) }
+    Slots<T> { slots, users }
+}
+
+pub fn Slots.len<T: std.Portable + std.Storable>(s: Slots<T>) -> u64 { s.slots.len() }
+
+/// Lets the block of `turn` change slot `at`.
+pub fn Slots.with<T: ?Discard + std.Portable, K: std.Copy, R: ?Discard>(s: Slots<T>, turn: Turn<K>, at: u64, body: |mut T| -> R from { body }) -> R {
+    note_user(s.users, at, turn.stamp)
+    std.sync.Mutex.with(s.slots[at], body)
+}
+
+/// The values in the order of the slots, whichever thread wrote them.
+pub fn Slots.into_vec<T: std.Portable + std.Storable>(move s: Slots<T>) -> Vec<T> {
+    let Slots { slots, users: _ } = s
+    let out: Vec<T> = Vec.with_capacity(slots.len())
+    for m in move slots { out.push(std.sync.Mutex.into_inner(move m)) }
+    out
+}
+
+/// Crew, stage and block in one number. 16 bits hold any block and 12 bits any stage. The crew's
+/// part is never 0, because 0 is the stamp of a slot that nobody has used.
+priv fn make_stamp(crew: u64, stage: u64, block: u64) -> u64 {
+    ((crew % 0xf_ffff_ffff + 1) << 28) | (stage << 16) | block
+}
+
+/// Of two blocks of one stage, the later one finds the stamp of the other, whoever is faster.
+@inline(always)
+priv fn note_user(users: [std.sync.Atomic<u64>], at: u64, stamp: u64) {
+    let last = users[at].swap(stamp, std.sync.Ordering.Relaxed)
+    // Two blocks of one stage use this slot: give each block its own.
+    assert !is_conflict(last, stamp)
+}
+
+/// True for different blocks of the same stage and crew.
+@inline(always)
+priv fn is_conflict(a: u64, b: u64) -> bool { a != b && a >> 16 == b >> 16 }
+
+/// Which block failed, and how.
+@derive(Eq, Show)
+pub struct BlockFault<E> { pub stage: u64, pub block: u64, pub error: E }
+
+/// Collects the errors of a crew's blocks.
+pub linear struct Faults<E> { priv first: std.sync.Mutex<Option<BlockFault<E>>> }
+
+pub fn Faults.new<E: std.Clone + std.Portable + std.Storable>() -> Faults<E> {
+    Faults<E> { first: std.sync.Mutex.new(.None) }
+}
+
+/// The failed block with the lowest number, if any failed.
+pub fn Faults.first<E: std.Clone + std.Portable + std.Storable>(move f: Faults<E>) -> Option<BlockFault<E>> {
+    let Faults { first } = f
+    std.sync.Mutex.into_inner(move first)
+}
+
+/// All failures of a crew are in one stage, because the later ones don't run.
+priv fn note_fault<E: std.Clone + std.Portable + std.Storable>(f: Faults<E>, stage: u64, block: u64, error: E) {
+    std.sync.Mutex.with(f.first, |mut first| {
+        let lower = if first is .Some(old) { block < old.block } else { true }
+        if lower { first = .Some(BlockFault<E> { stage, block, error: error.clone() }) }
+    })
+}
