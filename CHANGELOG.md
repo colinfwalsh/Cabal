@@ -24,7 +24,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Buildings that agents can break:** `voxel.create` builds an entity from a recipe, `voxel.edit` changes it, `voxel.explode` blows holes into everything in reach, and `voxel.describe`, `voxel.slice` and `voxel.raycast` look at the result. Rules have an action `explode` and a topic `voxels_broke`. Undo, rewinding, saved games and recordings contain the voxels. Screenshots don't show them yet, and nothing collides with them. An example is [the powder house](examples/powder_house/README.md).
 - **The MIT license.**
 - **A physics benchmark,** `cabal_bench`: speed scenes, correctness scenes with limits, and the effect of a late input. The results are in [the status](docs/STATUS.md#physics-in-detail).
-- **A judge for pictures,** so that a renderer can be built without a person looking: a path tracer that computes the correct light of a scene, NVIDIA's FLIP comparison, and 17 scenes. `cabal_bench pictures` compares the software renderer with the correct light, `cabal_bench frames` times its stages, and `cabal_bench flip` compares two PNG files. The results are in [the status](docs/STATUS.md#pictures-in-detail).
+- **A judge for pictures,** so that a renderer can be built without a person looking: a path tracer that computes the correct light of a scene, NVIDIA's FLIP comparison, and 22 scenes. `cabal_bench pictures` compares the software renderer with the correct light, `cabal_bench frames` times its stages, and `cabal_bench flip` compares two PNG files. The results are in [the status](docs/STATUS.md#pictures-in-detail).
 - **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
 
 ### Changed
@@ -47,10 +47,12 @@ The first version meant for others. If you used an earlier state of the reposito
 - `ccd` now means: this body also can't pass through *moving* bodies. Static ones hold every fast body, with or without `ccd`.
 - `cabal_physics.PhysicsConfig` lost `solver_iterations`, `position_iterations` and `cell_size`. `substeps` is what is left to set: more of them make chains and heavy stacks stiffer.
 - Navigation takes the rotation and offset of colliders into account.
-- Screenshots use metal/roughness shading with light from the sky, so all pixel hashes changed.
+- **Screenshots show light as it falls.** Shading uses metal and roughness, walls hold back the light of the sky, surfaces and glowing things light each other, and mirrors show what stands around them. Closed rooms without a lamp are black now. All pixel hashes changed. A picture of 1280 × 720 usually takes 1 to 1.7 times as long as before, and up to 2.7 times when it is full of metal or small pieces; one of 320 × 240 takes about 3 times as long. The numbers are in [the status](docs/STATUS.md#pictures-in-detail).
 
 ### Fixed
 
+- Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
+- `procedural_materials: false` had no effect on the software renderer.
 - Recordings contained no calls.
 - `sim.expect` with more inputs than a game has room for was refused in the middle of the run, and the ticks before that stayed. It is refused before the first tick now.
 - Fast bodies went through thin static walls unless they had `ccd`.
