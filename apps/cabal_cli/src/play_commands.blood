@@ -1,0 +1,840 @@
+namespace cabal_cli
+
+// `cabal play`: a game in a window, with a person at the keys and, on request, agents that call the same game
+// over HTTP. The loop belongs to the first thread, because a Mac allows windows only there; the HTTP server
+// has threads of its own, and both take turns with the engine (`cabal_host.SharedEngine`).
+//
+// `cabal_play.PlaySession` decides what a picture shows and `cabal_metal` draws it; `play_sound.blood` lets it
+// sound. Here is only what connects them, and the measuring.
+
+/// Pictures on their way to the display while the next one is prepared. One more would make every key a
+/// picture later.
+priv const PICTURES_AHEAD: u64 = 2
+/// The window draws without the game when a call has the engine for longer than this.
+priv const PATIENCE_NS: u64 = 8_000_000
+priv const DEFAULT_BENCH_TICKS: u64 = 600
+priv const MAX_PRESSES: u64 = 64
+priv const MAX_PACE: u64 = 1000
+/// A recording is saved when no more than this many commands fit: one turn can bring many, from agents.
+priv const SPARE_COMMANDS: u64 = 5_000
+/// How long `--press NAME@FROM` holds it.
+priv const USUAL_PRESS_TICKS: u64 = 6
+priv const REPORT_FORMAT: str = "cabal.play_report"
+
+@derive(Copy, Eq, Show)
+priv enum PlayMode {
+    Window
+    /// Drawn, but nobody sees it.
+    Hidden
+    NoGpu
+}
+
+/// The options of `play`, checked.
+priv struct PlayPlan {
+    file: str
+    mode: PlayMode
+    width: u32
+    height: u32
+    ticks: Option<u64>
+    presses: Vec<cabal_play.Press>
+    /// Of the sound, from 0 to 1, or why there is none.
+    volume: f64
+    silent: Option<str>
+    /// A tick for every picture, and no waiting for a display.
+    fast: bool
+    /// Pictures per second by the clock, for a measurement without a display.
+    pace: Option<u64>
+    record: Option<str>
+    /// After so many commands the recording is saved, and the game goes on without one.
+    recording_holds: u64
+}
+
+priv fn wrong(move message: str) -> UsageError { UsageError.Usage { message: move message } }
+
+/// `west@30:90`, `west@30`, or `west` for the first ticks. Whether the game has such an input is only known when
+/// it is loaded.
+priv fn read_press(text: str) -> cabal_play.Press fails { UsageError } {
+    let bad = "--press needs NAME, NAME@FROM or NAME@FROM:TO, in ticks since the start, such as space@30:90; not '${text}'"
+    let parts: Vec<str> = []
+    for p in text.split("@") { parts.push(p.clone()) }
+    if parts.len() > 2 || parts[0] == "" { fail wrong(bad) }
+    let times: Vec<u64> = []
+    if parts.len() == 1 { times.push(0) } else {
+        for t in parts[1].split(":") {
+            let n: Option<u64> = try std.num.parse_u64(t)
+            times.push(n ?? { fail wrong(bad) })
+        }
+    }
+    if times.len() > 2 { fail wrong(bad) }
+    let to = if times.len() == 2 { times[1] } else { times[0].saturating_add(USUAL_PRESS_TICKS) }
+    if to <= times[0] { fail wrong("--press: ${parts[0]} must be let go after it goes down, not at tick ${to}") }
+    cabal_play.Press { name: parts[0].clone(), is_key: keys_to_press().contains(parts[0]), from: times[0], to }
+}
+
+priv fn keys_to_press() -> Vec<str> {
+    let known = cabal_runtime.control_names().held
+    for k in cabal_play.WINDOW_KEYS { known.push(k.clone()) }
+    known
+}
+
+/// What is wrong with a `--press` in this game, or nothing.
+priv fn unknown_press(presses: Vec<cabal_play.Press>, engine: cabal_runtime.Engine) -> Option<str> {
+    let inputs = cabal_runtime.inputs_read(engine)
+    for c in cabal_runtime.controls_in_force(engine) {
+        if !inputs.contains(c.input) { inputs.push(c.input.clone()) }
+    }
+    for p in presses {
+        if p.is_key || inputs.contains(p.name) { continue }
+        let has = if inputs.is_empty() { "none" } else { std.text.join(inputs, ", ") }
+        return .Some("--press: this game has no input '${p.name}', and no key is called that. Inputs: ${has}. Keys: ${std.text.join(keys_to_press(), ", ")}")
+    }
+    .None
+}
+
+priv fn play_plan(o: Options) -> PlayPlan fails { UsageError } {
+    if o.rest.len() != 1 {
+        fail wrong("usage: cabal play GAME.json [--project DIR] [--width N] [--height N] [--http PORT] [--record FILE.json]; cabal --help has the rest")
+    }
+    let side = cabal_metal.MAX_GPU_SIDE.to_u64()
+    let width = o.width ?? 1920
+    let height = o.height ?? 1080
+    if width == 0 || height == 0 || width > side || height > side {
+        fail wrong("--width and --height must be from 1 to ${side}")
+    }
+    if o.hidden && o.no_gpu { fail wrong("--hidden draws and --no-gpu doesn't; choose one") }
+    if o.hidden && o.bench.is_none() { fail wrong("--hidden is for measuring, nobody sees the pictures; add --bench OUT.json") }
+    if o.behind && (o.hidden || o.no_gpu) { fail wrong("--behind is for a window, and there is none with --hidden or --no-gpu") }
+    let without_display = o.bench.is_some() && (o.hidden || o.no_gpu)
+    if o.pace is .Some(n) {
+        if !without_display { fail wrong("--pace is for measuring without a display; add --bench OUT.json and --hidden or --no-gpu") }
+        if n == 0 || n > MAX_PACE { fail wrong("--pace must be from 1 to ${MAX_PACE} pictures per second") }
+    }
+    let ticks: Option<u64> = if o.bench.is_some() { Option.Some(o.ticks ?? DEFAULT_BENCH_TICKS) } else { o.ticks }
+    if ticks == .Some(0) { fail wrong("--ticks must be at least 1") }
+    if o.bench.is_some() && (ticks ?? 0) > cabal_play.MAX_BENCH_TICKS {
+        fail wrong("--bench measures at most ${cabal_play.MAX_BENCH_TICKS} ticks, not ${ticks ?? 0}")
+    }
+    let fast = without_display && o.pace.is_none()
+    if o.no_sound && o.volume.is_some() { fail wrong("--no-sound and --volume don't go together; --volume 0 mixes the sound without letting it out") }
+    if fast && (o.volume ?? 0) > 0 {
+        fail wrong("--volume: as fast as possible there is nothing to listen to; add --pace 60, or leave --volume out")
+    }
+    let silent: Option<str> = if o.no_sound { Option.Some("--no-sound") } else if fast { Option.Some("as fast as possible there is nothing to listen to; with --pace N there is") } else { .None }
+    if o.presses.len() > MAX_PRESSES { fail wrong("at most ${MAX_PRESSES} --press") }
+    let presses: Vec<cabal_play.Press> = []
+    for p in o.presses { presses.push(read_press(p)?) }
+    PlayPlan {
+        file: o.rest[0].clone()
+        mode: if o.no_gpu { PlayMode.NoGpu } else if o.hidden { PlayMode.Hidden } else { PlayMode.Window }
+        width: width.to_u32()
+        height: height.to_u32()
+        ticks
+        presses
+        volume: (o.volume ?? 100).to_f64() / 100.0
+        silent
+        fast
+        pace: o.pace
+        record: o.record.clone()
+        recording_holds: cabal_runtime.RECORDING_MAX_COMMANDS - SPARE_COMMANDS
+    }
+}
+
+/// How a play went.
+priv struct PlayEnd {
+    /// Why it ended, if nobody wanted that.
+    error: Option<str> = .None
+    pictures: u64 = 0
+    ticks: u64 = 0
+    seconds: f64 = 0.0
+    recorded: Option<Recorded> = .None
+    display_rate: u64 = 0
+    /// When the first picture was shown, on the clock of the screen.
+    first_shown_ns: Option<u64> = .None
+    last_shown_ns: u64 = 0
+    /// Pictures that came more than one and a half times later than the display could show them.
+    late: u64 = 0
+    /// Pictures that were sent and never shown.
+    unseen: u64 = 0
+    /// For the `--press` that waits for its picture: when the program saw it.
+    pressed_ns: Option<u64> = .None
+    /// The pictures that were the first to show a `--press`, and when the program saw it.
+    awaited: Vec<(u64, u64)> = []
+    press_to_picture_ms: Vec<f64> = []
+    slowest_tick_ns: u64 = 0
+    times: cabal_play.FrameTimes
+}
+
+priv fn PlayEnd.finished(mut end: PlayEnd, run: cabal_metal.GpuRun) {
+    // The first picture is frame 0. There may be more pictures than room for their times.
+    if run.frame < end.times.pictures { end.times.add(run.frame, .Gpu, run.gpu_ns) }
+}
+
+priv fn PlayEnd.shown(mut end: PlayEnd, seen: Vec<cabal_metal.ShownFrame>, picture_ns: u64) {
+    for s in seen {
+        for (frame, at) in end.awaited {
+            if frame == s.frame && s.at_ns > at { end.press_to_picture_ms.push((s.at_ns - at).to_f64() / 1_000_000.0) }
+        }
+        end.awaited.retain { a => a.0 != s.frame }
+        if s.at_ns == 0 {
+            end.unseen += 1
+            continue
+        }
+        if end.first_shown_ns.is_none() { end.first_shown_ns = .Some(s.at_ns) }
+        if end.last_shown_ns > 0 && picture_ns > 0 && s.at_ns.saturating_sub(end.last_shown_ns) * 2 > picture_ns * 3 { end.late += 1 }
+        end.last_shown_ns = s.at_ns
+    }
+}
+
+/// What happened in the window. Returns whether the person closed it.
+priv fn take_events(mut session: cabal_play.PlaySession, events: Vec<cabal_metal.ScreenEvent>) -> bool {
+    let closed = false
+    for e in events {
+        match e {
+            .KeyDown(code) => if cabal_metal.key_name(code) is .Some(name) { session.key_down(name) },
+            .KeyUp(code) => if cabal_metal.key_name(code) is .Some(name) { session.key_up(name) },
+            .ButtonDown(button) => if cabal_metal.button_name(button) is .Some(name) { session.key_down(name) },
+            .ButtonUp(button) => if cabal_metal.button_name(button) is .Some(name) { session.key_up(name) },
+            .MouseMoved { x, y } => session.mouse_moved(x.to_f64(), y.to_f64()),
+            .Scrolled(lines) => session.mouse_wheel(lines.to_f64()),
+            .Released => session.released(),
+            .Closed => { closed = true },
+        }
+    }
+    closed
+}
+
+/// The gamepad has a state and no events, so its buttons are compared with the picture before.
+priv fn take_pad(mut session: cabal_play.PlaySession, now: Option<cabal_metal.GamepadState>, mut held: Vec<str>) {
+    let state = now ?? cabal_metal.GamepadState { left: (0.0, 0.0), right: (0.0, 0.0), triggers: (0.0, 0.0), buttons: [0.0; 10] }
+    if now.is_none() && held.is_empty() { return }
+    for i in 0..cabal_metal.PAD_BUTTONS.len() {
+        let name = cabal_metal.PAD_BUTTONS[i]
+        let down = state.buttons[i] >= 0.5
+        if down && !held.contains(name) {
+            session.key_down(name)
+            held.push(name.clone())
+        } else if !down && held.contains(name) {
+            session.key_up(name)
+            held.retain { h => h != name }
+        }
+    }
+    for (name, position) in state.axes() { session.stick(name, position.to_f64()) }
+}
+
+/// What the window learns while it has the engine.
+priv struct Turn {
+    ticks: u64
+    began_ns: u64
+    simulation_ns: u64
+    preparing_ns: u64
+    options: cabal_render.SoftRenderOptions
+    title: str
+    /// Whether no tick can pass now, and whether any did, also those of agents.
+    stands: bool
+    ticked: bool
+    /// What there is to say about a recording that was full and is saved.
+    recorded: Option<Recorded>
+}
+
+/// A recording that ended before the game.
+priv struct Recorded {
+    text: str
+    saved: bool
+}
+
+/// Saves the recording when it is nearly full, so that it ends where the game is now and plays. One that
+/// overflows has an end that nothing leads to.
+priv fn save_when_full(mut host: cabal_host.Host, plan: PlayPlan) -> Option<Recorded> needs { std.sys.Fs } {
+    let .Some(path) = plan.record else { return .None }
+    let .Some((calls, _)) = cabal_runtime.recorded_calls(host.engine) else { return .None }
+    if calls < plan.recording_holds { return .None }
+    let tick = host.engine.world.tick
+    match (try host.end_recording(path)) {
+        .Ok(_) => Option.Some(Recorded { text: "${path}, up to tick ${tick}: more than ${calls} commands don't fit into a recording", saved: true }),
+        .Err(e) => Option.Some(Recorded { text: "the recording is full and isn't saved: ${e.message}", saved: false }),
+    }
+}
+
+/// Numbers for the title, made anew every second.
+priv struct LastSecond {
+    began_ns: u64
+    pictures: Vec<u64> = []
+    ticks: u64 = 0
+    numbers: cabal_play.WindowNumbers = cabal_play.WindowNumbers {}
+}
+
+priv fn ms_of(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
+
+priv fn LastSecond.add(mut l: LastSecond, now: u64, picture_ns: u64, ticks: u64) -> bool {
+    if l.pictures.len() < 1000 { l.pictures.push(picture_ns) }
+    l.ticks += ticks
+    if now - l.began_ns < 1_000_000_000 { return false }
+    l.pictures.sort()
+    l.numbers = cabal_play.WindowNumbers {
+        frame_ms: ms_of(l.pictures[l.pictures.len() / 2])
+        longest_ms: ms_of(l.pictures[l.pictures.len() - 1])
+        ticks: l.ticks
+    }
+    l.pictures.clear()
+    l.ticks = 0
+    l.began_ns = now
+    true
+}
+
+/// Puts what ticks said on the line. Returns whether there was any.
+priv fn send_sound(line: cabal_speakers.SoundLine, move said: Vec<cabal_sound.SoundBatch>) -> bool {
+    let any = !said.is_empty()
+    for batch in move said { line.send(move batch) }
+    any
+}
+
+/// Shows picture after picture until somebody closes the window, `watcher` sees ctrl-c, or the plan's ticks
+/// have passed. After an error of the graphics processor nothing is sent any more.
+priv fn play_pictures(
+    e: cabal_host.SharedEngine,
+    mut session: cabal_play.PlaySession,
+    mut gpu: cabal_metal.GpuRenderer,
+    mut screen: cabal_metal.GpuScreen,
+    plan: PlayPlan,
+    line: cabal_speakers.SoundLine,
+    watcher: std.sys.SignalWatcher,
+) -> PlayEnd needs { cabal_metal.MetalC, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let end = PlayEnd { times: cabal_play.FrameTimes.new(plan.ticks ?? 0) }
+    let name = stem_of(plan.file)
+    let start = cabal_metal.MetalC.now_ns()
+    let tick_ns = session.clock.tick_ns
+    let limit_ns = match plan.ticks {
+        // What should end by itself does, also when the ticks don't pass.
+        .Some(n) => n.saturating_mul(tick_ns).saturating_mul(10).saturating_add(60_000_000_000),
+        .None => 0xFFFF_FFFF_FFFF_FFFFu64,
+    }
+    let before = start
+    let idle_from = start
+    let unspent: u64 = 0
+    let tick_cost: u64 = 0
+    let still = Stillness { last_ns: start }
+    let pad: Vec<str> = []
+    let size = (plan.width, plan.height)
+    let options = cabal_render.SoftRenderOptions {}
+    let last = LastSecond { began_ns: start }
+    let title = name.clone()
+    let holds = false
+    let told = ""
+    end.display_rate = plan.pace ?? screen.display_rate()
+    let due = start
+    loop {
+        if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { break }
+        if plan.ticks is .Some(n) { if end.ticks >= n { break } }
+        if gpu.device.in_flight() >= PICTURES_AHEAD {
+            match (try gpu.device.finish()) {
+                .Ok(run) => end.finished(run),
+                .Err(e) => {
+                    end.error = .Some(e.message.clone())
+                    break
+                },
+            }
+        }
+        if plan.pace is .Some(n) {
+            for _ in 0..cabal_metal.MAX_NAPS {
+                let nap = cabal_metal.nap_ns(due.saturating_sub(cabal_metal.MetalC.now_ns())) / 1000
+                if nap == 0 { break }
+                cabal_metal.MetalC.sleep_us(nap.to_u32())
+            }
+            // A sleep that takes a little longer doesn't slow the beat, and a picture that came a whole step
+            // late isn't followed by two at once.
+            due = std.num.max(due + 1_000_000_000 / n, cabal_metal.MetalC.now_ns())
+        }
+        let free = screen.next()
+        size = free ?? size
+        // As late as possible, so that the picture shows what was pressed just now.
+        let now = cabal_metal.MetalC.now_ns()
+        if now - start > limit_ns {
+            end.error = .Some("${end.ticks} ticks passed in ${(now - start) / 1_000_000_000} seconds, too few to go on; the game is stopped, or this computer is too slow for it")
+            break
+        }
+        if take_events(mut session, screen.events()) { break }
+        take_pad(mut session, screen.gamepad(), mut pad)
+        if end.pressed_ns.is_none() && session.presses_next() { end.pressed_ns = .Some(now) }
+        if session.holds_mouse != holds {
+            holds = session.holds_mouse
+            screen.hold_mouse(holds)
+        }
+
+        let whole = now - before
+        before = now
+        unspent += if plan.fast { tick_ns } else { whole }
+        let picture_ns = if plan.fast { tick_ns } else if end.display_rate > 0 { 1_000_000_000 / end.display_rate } else { 0 }
+        let seconds = std.num.min(if plan.fast { tick_ns } else { whole }, 100_000_000).to_f64() / 1.0e9
+        // While a long call has the game, what plays goes on.
+        let turn = e.take_turn(PATIENCE_NS, { server =>
+            let a = cabal_metal.MetalC.now_ns()
+            // What agents stepped since the last turn is heard first, and recordings that are new are read.
+            let stepped = send_sound(line, server.host.take_live_sound())
+            let tick_began = a
+            let ticks = session.advance(mut server.host.engine, unspent, picture_ns, tick_cost) { engine =>
+                let _ = send_sound(line, cabal_runtime.take_live_sound(mut engine))
+                let tick_ended = cabal_metal.MetalC.now_ns()
+                end.slowest_tick_ns = std.num.max(end.slowest_tick_ns, tick_ended - tick_began)
+                tick_began = tick_ended
+            }
+            let b = cabal_metal.MetalC.now_ns()
+            session.prepare(mut server.host.engine, mut gpu.scene, size.0, size.1, seconds)
+            Turn {
+                ticks
+                began_ns: a
+                simulation_ns: b - a
+                preparing_ns: cabal_metal.MetalC.now_ns() - b
+                options: cabal_render.SoftRenderOptions { post: server.host.engine.post_fx }
+                title: session.title(server.host.engine, name, last.numbers)
+                stands: cabal_runtime.is_paused(server.host.engine) || cabal_runtime.held_by(server.host.engine).is_some()
+                ticked: ticks > 0 || stepped
+                recorded: if end.recorded.is_none() { save_when_full(mut server.host, plan) } else { .None }
+            }
+        })
+        let ticks: u64 = 0
+        let simulation: u64 = 0
+        let preparing: u64 = 0
+        let ready = now
+        if turn is .Some(t) {
+            unspent = 0
+            ticks = t.ticks
+            simulation = t.simulation_ns
+            preparing = t.preparing_ns
+            ready = t.began_ns
+            options = t.options
+            if still.begins(t.stands, t.ticked, now) { line.rest() }
+            if ticks > 0 { tick_cost = if tick_cost == 0 { simulation / ticks } else { (7 * tick_cost + simulation / ticks) / 8 } }
+            if t.recorded is .Some(r) {
+                std.sys.Stdio.eprintln(if r.saved { "cabal: recorded: ${r.text}. The game goes on" } else { "cabal: ${r.text}" })
+                end.recorded = .Some(r)
+            }
+            if t.title != title {
+                title = t.title.clone()
+                screen.title(title)
+            }
+        } else {
+            // A long call has the game. The free camera goes on, and the time counts when the call has ended.
+            session.look(size.0, size.1, seconds)
+            ready = cabal_metal.MetalC.now_ns()
+        }
+        end.ticks += ticks
+        if last.add(now, whole, ticks) { end.display_rate = plan.pace ?? screen.display_rate() }
+        if free.is_none() {
+            // Nobody can see the window. The game goes on, because agents may be in it.
+            cabal_metal.MetalC.sleep_us(8_000u32)
+            continue
+        }
+
+        let sending = cabal_metal.MetalC.now_ns()
+        match (try gpu.present(session.scene(), size.0, size.1, options)) {
+            .Ok(frame) => {
+                if end.pressed_ns is .Some(at) {
+                    if ticks > 0 && session.shows_last_tick() {
+                        end.awaited.push((frame, at))
+                        end.pressed_ns = .None
+                    }
+                }
+            },
+            .Err(e) => {
+                if !e.before_sending {
+                    end.error = .Some(e.message.clone())
+                    break
+                }
+                // The game asks for a picture that can't be. The window keeps the last one.
+                session.last_error = e.message.clone()
+                if told != e.message { std.sys.Stdio.eprintln("cabal: no picture: ${e.message}") }
+                told = e.message.clone()
+                cabal_metal.MetalC.sleep_us(8_000u32)
+                continue
+            },
+        }
+        let done = cabal_metal.MetalC.now_ns()
+        let waited = ready.saturating_sub(idle_from)
+        idle_from = done
+        end.pictures += 1
+        end.shown(screen.shown(), picture_ns_of(end.display_rate))
+        if end.times.is_full() {
+            if plan.ticks.is_some() { break }
+            continue
+        }
+        let place = end.times.begin()
+        end.times.add(place, .Simulation, simulation)
+        end.times.add(place, .Preparing, preparing)
+        end.times.add(place, .Sending, done - sending)
+        end.times.add(place, .Processor, simulation + preparing + (done - sending))
+        end.times.add(place, .Waiting, waited)
+        end.times.add(place, .Whole, whole)
+    }
+    end.seconds = (cabal_metal.MetalC.now_ns() - start).to_f64() / 1.0e9
+    while end.error.is_none() && gpu.device.in_flight() > 0 {
+        match (try gpu.device.finish()) {
+            .Ok(run) => end.finished(run),
+            .Err(e) => { end.error = .Some(e.message.clone()) },
+        }
+    }
+    end.shown(screen.shown(), picture_ns_of(end.display_rate))
+    end
+}
+
+priv fn picture_ns_of(display_rate: u64) -> u64 { if display_rate == 0 { 0 } else { 1_000_000_000 / display_rate } }
+
+/// `levels/cave.game.json` is called `cave`.
+priv fn stem_of(path: str) -> str {
+    let name = path.clone()
+    for part in path.split("/") { name = part.clone() }
+    for ending in [".json", ".game"] {
+        if name.ends_with(ending) && name.len() > ending.len() { name = name[0..name.len() - ending.len()].clone() }
+    }
+    name
+}
+
+/// Which keys do something in this game, for the terminal.
+priv fn keys_text(controls: Vec<cabal_runtime.GameControl>, flies: bool) -> str {
+    let lines: Vec<str> = []
+    let done: Set<str> = Set.new()
+    for c in controls {
+        if !done.insert(c.input.clone()) { continue }
+        let keys: Vec<str> = []
+        for other in controls {
+            if other.input == c.input { keys.push("${other.control}${if other.value < 0.0 { " (-)" } else { "" }}") }
+        }
+        lines.push("  ${c.input}: ${std.text.join(keys, ", ")}")
+    }
+    if flies { lines.push("  free camera: click and move the mouse, w a s d, q and e for down and up, shift is faster, the wheel sets the speed") }
+    lines.push("  window: escape lets go of the mouse, f1 numbers, f2 stop and go on, f3 free camera")
+    std.text.join(lines, "\n")
+}
+
+/// How a play went, the last line on stdout. `--bench` writes it into a file instead, with the parts of the
+/// pictures. Times are in milliseconds.
+@derive(std.Json)
+priv struct PlayReport {
+    format: str
+    version: u32
+    file: str
+    /// "window", "hidden" or "no-gpu".
+    mode: str
+    /// "display": each picture waits for the display. "clock": it waits for the clock, `display_rate` times a
+    /// second. "free": as fast as possible, with a tick for each picture.
+    pace: str
+    width: u32
+    height: u32
+    /// Pictures per second of the display, or 0.
+    display_rate: u64
+    device: str
+    ticks: u64
+    pictures: u64
+    seconds: f64
+    /// From the program's start until the first picture was on the display or, without one, finished.
+    first_picture_ms: f64
+    /// Ticks that began more than a tick too late, and the longest that one took, with what it says to the sound.
+    late_ticks: u64
+    slowest_tick_ms: f64
+    /// Time that the game fell behind the clock, because ticks or pictures took too long.
+    behind_ms: f64
+    late_pictures: u64
+    unseen_pictures: u64
+    /// Every `--press`: from the moment when the program could see the key to the first picture that shows it.
+    press_to_picture_ms: Vec<f64>
+    @std.Json(omit_empty)
+    parts: Option<cabal_play.AllParts>
+    /// The median time of the graphics processor in each tenth of the measurement.
+    @std.Json(omit_empty)
+    gpu_tenths: Option<Vec<f64>>
+    sound: PlayedSound
+    /// The tick and the hash of the game at the end. The same ticks and keys give the same hash in every mode.
+    end_tick: u64
+    end_hash: str
+    /// What `engine.status` says at the end.
+    game: std.json.Value
+}
+
+priv fn open_screen(plan: PlayPlan, behind: bool) -> cabal_metal.GpuScreen needs { cabal_metal.MetalC } fails { cabal_metal.GpuError } {
+    let options = cabal_metal.ScreenOptions { background: behind, sync: !plan.fast && plan.pace.is_none() }
+    match plan.mode {
+        .Hidden => cabal_metal.GpuScreen.open_hidden(plan.width, plan.height, options)?,
+        _ => cabal_metal.GpuScreen.open_window(plan.width, plan.height, stem_of(plan.file), options)?,
+    }
+}
+
+/// What draws the game, and where it is seen.
+priv fn open_pictures(plan: PlayPlan, behind: bool) -> (cabal_metal.GpuRenderer, cabal_metal.GpuScreen) needs { cabal_metal.MetalC } fails { cabal_metal.GpuError } {
+    let gpu = cabal_metal.GpuRenderer.open()?
+    match (try open_screen(plan, behind)) {
+        .Ok(screen) => (gpu, screen),
+        .Err(e) => {
+            cabal_metal.GpuRenderer.close(move gpu)
+            fail e
+        },
+    }
+}
+
+/// Loads the game, plays it and writes what was asked for. Where nothing can be drawn, it plays without a window.
+priv fn play_game(o: Options, plan: PlayPlan, output: cabal_speakers.SoundOutput, watcher: std.sys.SignalWatcher) -> u8 needs {
+    cabal_metal.MetalC,
+    cabal_render.Painter,
+    cabal_speakers.SpeakersC,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let begin = cabal_metal.MetalC.now_ns()
+    let .Some(host) = open_host(o.project ?? ".") else { return 1 }
+    if run_calls(mut host, [load_call(plan.file)]).is_none() { return 1 }
+    if unknown_press(plan.presses, host.engine) is .Some(why) { return usage_error("cabal: ${why}") }
+    if o.record.is_some() && run_calls(mut host, [("sim.start_recording", "{}")]).is_none() { return 1 }
+    match (try open_pictures(plan, o.behind)) {
+        .Ok((gpu, screen)) => play_loaded(o, plan, output, watcher, move host, move gpu, move screen, begin),
+        .Err(e) => {
+            if !e.cannot_here || plan.mode != .Window || o.bench.is_some() {
+                return failed("${e.message}\nWithout pictures it works: cabal play ${plan.file} --no-gpu, cabal run, and cabal screenshot, which draws on the processor")
+            }
+            std.sys.Stdio.eprintln("cabal: no window: ${e.message}. The game plays all the same, until ctrl-c")
+            let spent = cabal_metal.MetalC.now_ns() - begin
+            let unseen = PlayPlan { mode: .NoGpu, ..plan.clone() }
+            provide { cabal_metal.NoMetal([], .None) } {
+                match (try open_pictures(unseen, false)) {
+                    .Ok((gpu, screen)) => play_loaded(
+                        o, unseen, output, watcher, move host, move gpu, move screen,
+                        cabal_metal.MetalC.now_ns().saturating_sub(spent),
+                    ),
+                    .Err(e) => failed(e.message),
+                }
+            }
+        },
+    }
+}
+
+/// `begin_ns` is when the program began, on the clock of the screen.
+priv fn play_loaded(
+    o: Options,
+    plan: PlayPlan,
+    output: cabal_speakers.SoundOutput,
+    watcher: std.sys.SignalWatcher,
+    move host: cabal_host.Host,
+    move gpu: cabal_metal.GpuRenderer,
+    move screen: cabal_metal.GpuScreen,
+    begin_ns: u64,
+) -> u8 needs {
+    cabal_metal.MetalC,
+    cabal_render.Painter,
+    cabal_speakers.SpeakersC,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    defer { cabal_metal.GpuRenderer.close(move gpu) }
+    defer { screen.close(mut gpu.device) }
+    let session = cabal_play.PlaySession.new(mut host.engine)
+    session.presses = plan.presses.clone()
+    session.ends_after = plan.ticks
+    if plan.silent.is_none() { host.start_live_sound() }
+    std.sys.Stdio.eprintln("${stem_of(plan.file)}\n${keys_text(cabal_runtime.controls_in_force(host.engine), session.camera.is_on)}")
+    let e = match (try cabal_host.SharedEngine.new(move host)) {
+        .Ok(e) => e,
+        .Err(_) => return failed("the tool table can't be read"),
+    }
+    defer { cabal_host.SharedEngine.close(move e) }
+    let line = cabal_speakers.SoundLine.new()
+    defer { line.release() }
+
+    let played = if plan.silent is .Some(why) {
+        (play_with_agents(o, plan, e, mut session, mut gpu, mut screen, line, watcher), unspoken(why))
+    } else {
+        scope {
+            let speaking = fork { speak(line, output, plan.volume) }
+            let end = play_with_agents(o, plan, e, mut session, mut gpu, mut screen, line, watcher)
+            line.end()
+            (end, std.tasks.Task.join_ok(move speaking))
+        }
+    }
+    let (end, spoken) = move played
+    let .Some(end) = end else { return 1 }
+
+    let code: u8 = 0
+    if end.error is .Some(why) { code = failed(why) }
+    if end.recorded is .Some(r) {
+        if r.saved { say_recorded(r.text) } else { code = failed(r.text) }
+    } else if o.record is .Some(path) {
+        let saved = e.take_turn(10_000_000_000, { server =>
+            match (try server.host.end_recording(path)) {
+                .Ok(_) => "",
+                .Err(e) => e.message.clone(),
+            }
+        }) ?? "a call still has the game"
+        if saved == "" { say_recorded(path) } else { code = failed("the recording isn't saved: ${saved}") }
+    }
+    let first = end.first_shown_ns ?? begin_ns
+    let wrote = e.take_turn(10_000_000_000, { server =>
+        let status = (try server.host.call("engine.status", "{}")).ok() ?? "null"
+        let report = PlayReport {
+            format: REPORT_FORMAT.clone()
+            version: 1
+            file: plan.file.clone()
+            mode: match plan.mode { .Window => "window", .Hidden => "hidden", .NoGpu => "no-gpu" }
+            pace: if plan.fast { "free" } else if plan.pace.is_some() { "clock" } else { "display" }
+            width: plan.width
+            height: plan.height
+            display_rate: end.display_rate
+            device: gpu.device_name()
+            ticks: end.ticks
+            pictures: end.pictures
+            seconds: end.seconds
+            first_picture_ms: ms_of(first.saturating_sub(begin_ns))
+            late_ticks: session.clock.late
+            slowest_tick_ms: ms_of(end.slowest_tick_ns)
+            behind_ms: ms_of(session.clock.dropped_ns)
+            late_pictures: end.late
+            unseen_pictures: end.unseen
+            press_to_picture_ms: end.press_to_picture_ms.clone()
+            parts: if o.bench.is_some() { Option.Some(end.times.all()) } else { .None }
+            gpu_tenths: if o.bench.is_some() { Option.Some(end.times.tenths(.Gpu)) } else { .None }
+            sound: spoken.played()
+            end_tick: server.host.engine.world.tick
+            end_hash: cabal_runtime.game_hash(server.host.engine)
+            game: (try std.json.Value.parse(status)).ok() ?? std.json.Value.Null
+        }
+        let text = std.json.encode(report)
+        let .Some(path) = o.bench else { return (text, "") }
+        match (try server.host.write_report(path, REPORT_FORMAT, "${text}\n")) {
+            .Ok(_) => (bench_text(path, plan, end, report), ""),
+            .Err(e) => ("", "the measurement isn't saved: ${e.message}"),
+        }
+    }) ?? ("", "there is no report: a call still has the game")
+    if wrote.1 != "" { return failed(wrote.1) }
+    say(wrote.0, code)
+}
+
+/// Plays, with agents beside the person if `--http` says so. None if the port or the token can't be used.
+priv fn play_with_agents(
+    o: Options,
+    plan: PlayPlan,
+    e: cabal_host.SharedEngine,
+    mut session: cabal_play.PlaySession,
+    mut gpu: cabal_metal.GpuRenderer,
+    mut screen: cabal_metal.GpuScreen,
+    line: cabal_speakers.SoundLine,
+    watcher: std.sys.SignalWatcher,
+) -> Option<PlayEnd> needs {
+    cabal_metal.MetalC,
+    cabal_render.Painter,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let .Some(port) = o.http else { return .Some(play_pictures(e, mut session, mut gpu, mut screen, plan, line, watcher)) }
+    let .Some(token) = choose_token() else { return .None }
+    let .Some(server) = cabal_host.side_server(port) else { return .None }
+    defer { cabal_web.SideServer.close(move server) }
+    tell_addresses(port)
+    provide {
+        cabal_host.EngineDesk(port, move token, e.for_desk()), cabal_host.WindowFirst(e.for_turns()), cabal_host.EngineRoutes
+    } {
+        scope {
+            let serving = fork { server.run() }
+            let end = play_pictures(e, mut session, mut gpu, mut screen, plan, line, watcher)
+            server.stop()
+            std.tasks.Task.join_ok(move serving)
+            .Some(end)
+        }
+    }
+}
+
+priv fn say_recorded(path: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("recorded: ${path}") }
+
+priv fn two(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+
+/// The measurement in a few lines, for a person.
+priv fn bench_text(path: str, plan: PlayPlan, end: PlayEnd, report: PlayReport) -> str {
+    let how = if plan.fast { "as fast as possible, a tick for each picture" } else if plan.pace is .Some(n) { "${n} pictures per second by the clock" } else { "in step with a display of ${end.display_rate} pictures per second" }
+    let what = match plan.mode { .Window => "a window", .Hidden => "pictures that nobody sees", .NoGpu => "no pictures, only the processor's part of them" }
+    let lines: Vec<str> = ["${end.pictures} pictures, ${end.ticks} ticks in ${two(end.seconds)} s: ${what}, ${how}"]
+    let all = end.times.all()
+    lines.push("ms            best   median      99 %    worst   above 16.7")
+    for (name, p) in [("simulation", all.simulation), ("preparing", all.preparing), ("sending", all.sending), ("processor", all.processor), ("GPU", all.gpu), ("waiting", all.waiting), ("whole", all.whole)] {
+        lines.push("${left(name, 10)}${right(two(p.best), 8)}${right(two(p.median), 9)}${right(two(p.p99), 10)}${right(two(p.worst), 9)}${right("${p.above_16_7}", 13)}")
+    }
+    let sound = report.sound
+    lines.push("${report.late_ticks} ticks began late; the slowest took ${two(report.slowest_tick_ms)} ms")
+    lines.push(match sound.why_none {
+        .Some(why) => "no sound: ${why}",
+        .None => "sound: ${sound.ticks} ticks, ${sound.late} late, ${sound.underruns} gaps, ${sound.most_voices} voices at most",
+    })
+    lines.push("all numbers: ${path}")
+    std.text.join(lines, "\n")
+}
+
+priv fn left(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out = "${out} " }
+    out
+}
+
+priv fn right(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out = " ${out}" }
+    out
+}
+
+/// `main` provides a stand-in for Metal when the options say `--no-gpu`.
+priv fn run_play(o: Options, output: cabal_speakers.SoundOutput) -> u8 needs {
+    cabal_metal.MetalC,
+    cabal_render.Painter,
+    cabal_speakers.SpeakersC,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    match (try play_plan(o)) {
+        .Ok(plan) => run_plan(o, plan, output),
+        .Err(UsageError.Usage { message }) => usage_error("cabal: ${message}"),
+    }
+}
+
+fn run_plan(o: Options, plan: PlayPlan, output: cabal_speakers.SoundOutput) -> u8 needs {
+    cabal_metal.MetalC,
+    cabal_render.Painter,
+    cabal_speakers.SpeakersC,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    // Before any thread starts, so that every one of them leaves the signals to this one.
+    let watcher = match (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])) {
+        .Ok(w) => w,
+        .Err(_) => return failed("the system doesn't let the program watch for signals"),
+    }
+    let code = play_game(o, plan, output, watcher)
+    let _ = try std.sys.Signals.close(move watcher)
+    code
+}

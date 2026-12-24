@@ -1,0 +1,334 @@
+namespace cabal_play
+
+// What a window shows of a game: the places of things between the last two ticks. A picture shows the time
+// between them, so it is at most one tick behind the game, and things move evenly on every display.
+//
+// Nobody compares all things for each picture. The world says which transforms were written; only when things
+// came, went or changed otherwise is the whole scene taken again.
+
+/// Something that is shown, and where it was before the last tick and after it.
+@derive(Copy)
+priv struct Track {
+    before: Pose
+    after: Pose
+    /// Whether it is in `GameView.active`.
+    active: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ThingKind { Instance, Volume, Light }
+
+/// Things of one kind, in the order of the scene.
+priv struct Tracks {
+    kind: ThingKind
+    list: Vec<Track>
+    /// The place in `list` for each entity.
+    place: Map<u64, u64>
+}
+
+priv fn Tracks.new(kind: ThingKind) -> Tracks { Tracks { kind, list: [], place: Map.new() } }
+
+/// The number of a thing among all, so that `active` needs one list.
+@derive(Copy)
+priv struct Active {
+    kind: ThingKind
+    place: u64
+}
+
+pub struct GameView {
+    priv scene: cabal_render.SoftScene
+    priv instances: Tracks
+    priv volumes: Tracks
+    priv lights: Tracks
+    /// What has to be placed again for the next picture.
+    priv active: Vec<Active>
+    /// The game's camera, if it has one, and what it sees before the last tick and after it.
+    priv eye: Option<cabal_core.EntityId>
+    priv eye_before: cabal_render.SoftCamera
+    priv eye_after: cabal_render.SoftCamera
+    /// `Engine.changes` when the scene was last compared.
+    priv seen_changes: u64 = 0
+    /// Whether anything was taken from a game yet.
+    priv started: bool = false
+    /// Whether the scene has to go to the renderer as a whole.
+    priv is_new: bool = true
+    /// The voxels as the renderer has them.
+    priv seen_voxels: u64 = 0
+    /// How often the whole scene was taken, for tests and measurements.
+    pub taken: u64 = 0
+}
+
+pub fn GameView.new() -> GameView {
+    GameView {
+        scene: cabal_render.SoftScene {}
+        instances: Tracks.new(.Instance)
+        volumes: Tracks.new(.Volume)
+        lights: Tracks.new(.Light)
+        active: []
+        eye: .None
+        eye_before: cabal_render.SoftCamera {}
+        eye_after: cabal_render.SoftCamera {}
+    }
+}
+
+/// The camera of the game at a moment between the last two ticks, or `.None` when the game has none.
+pub fn GameView.camera(v: GameView, between: f64) -> Option<cabal_render.SoftCamera> {
+    if v.eye.is_none() { return .None }
+    .Some(cabal_render.SoftCamera {
+        position: mix_vec(v.eye_before.position, v.eye_after.position, between)
+        rotation: mix_turn(v.eye_before.rotation, v.eye_after.rotation, between)
+        fov_y_deg: v.eye_before.fov_y_deg + (v.eye_after.fov_y_deg - v.eye_before.fov_y_deg) * between
+        ..v.eye_after
+    })
+}
+
+/// The scene as `place` left it.
+pub fn GameView.scene(v: GameView) -> view cabal_render.SoftScene { v.scene }
+
+/// How many things move at the moment.
+pub fn GameView.moving(v: GameView) -> u64 { v.active.len() }
+
+/// Takes over what calls have changed since the last tick. They are seen at once, without a way in between.
+/// Costs nothing when there was no call, and then returns false.
+pub fn GameView.take_calls(mut v: GameView, mut engine: cabal_runtime.Engine) -> bool fails { jsonrpc.RpcError } {
+    if v.started && v.seen_changes == engine.changes { return false }
+    v.seen_changes = engine.changes
+    let _ = cabal_core.take_changes(mut engine.world)
+    v.take_scene(mut engine, false)?
+    true
+}
+
+/// Takes over a tick. Call it after each one that a picture could show, so after the last two before a picture.
+pub fn GameView.take_tick(mut v: GameView, mut engine: cabal_runtime.Engine) fails { jsonrpc.RpcError } {
+    let changes = cabal_core.take_changes(mut engine.world)
+    // The tick before is over: everything has arrived.
+    for a in v.active {
+        match a.kind {
+            .Instance => v.instances.list[a.place].before = v.instances.list[a.place].after,
+            .Volume => v.volumes.list[a.place].before = v.volumes.list[a.place].after,
+            .Light => v.lights.list[a.place].before = v.lights.list[a.place].after,
+        }
+    }
+    v.eye_before = v.eye_after.clone()
+    if changes.everything || !v.started {
+        return v.take_scene(mut engine, true)?
+    }
+    cabal_runtime.show_voxels(mut engine)?
+    if engine.meshes.voxels.edit != v.seen_voxels { v.is_new = true }
+    let left: Vec<cabal_core.EntityId> = changes.moved
+    let next: u64 = 0
+    while next < left.len() {
+        let id = left[next]
+        next += 1
+        // What hangs on something that moves, moves too.
+        if cabal_core.get_hierarchy(engine.world, id) is .Some(h) {
+            for child in h.children { left.push(child) }
+        }
+        v.take_entity(engine, id)
+    }
+}
+
+/// The new place of one entity after a tick.
+priv fn GameView.take_entity(mut v: GameView, engine: cabal_runtime.Engine, id: cabal_core.EntityId) {
+    let key = id.to_u64()
+    let instance = v.instances.place.lookup(key)
+    let volume = v.volumes.place.lookup(key)
+    let light = v.lights.place.lookup(key)
+    if v.eye == .Some(id) { v.take_eye(engine, id, true) }
+    if instance.is_none() && volume.is_none() && light.is_none() { return }
+    let t = cabal_core.compute_world_transform(engine.world, id)
+    let now = Pose {
+        position: cabal_render.Vec3r.new(t.position.x, t.position.y, t.position.z)
+        rotation: cabal_render.Quatr.new(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w)
+        scale: cabal_render.Vec3r.new(t.scale.x, t.scale.y, t.scale.z)
+    }
+    if instance is .Some(place) { move_track(mut v.instances, mut v.active, place, now) }
+    if volume is .Some(place) { move_track(mut v.volumes, mut v.active, place, now) }
+    if light is .Some(place) { move_track(mut v.lights, mut v.active, place, now) }
+}
+
+priv fn move_track(mut tracks: Tracks, mut active: Vec<Active>, place: u64, now: Pose) {
+    let t = tracks.list[place]
+    if t.after == now { return }
+    t.before = if is_jump(t.after.position, now.position) { now } else { t.after }
+    t.after = now
+    if !t.active { active.push(Active { kind: tracks.kind, place }) }
+    t.active = true
+    tracks.list[place] = t
+}
+
+/// Takes the whole scene. What was there before keeps its way when it comes from a tick; what a call has moved
+/// is at its new place at once.
+priv fn GameView.take_scene(mut v: GameView, mut engine: cabal_runtime.Engine, ticked: bool) fails { jsonrpc.RpcError } {
+    cabal_runtime.show_voxels(mut engine)?
+    let seen = cabal_runtime.extract_render_scene(engine, 0, 0)
+    let scene = cabal_render.SoftScene.from_render_scene(seen, engine.meshes)
+    v.active.clear()
+    let instances: Vec<(u64, Pose)> = Vec.with_capacity(scene.instances.len())
+    for i in 0..scene.instances.len() {
+        let x: view cabal_render.SoftInstance = scene.instances[i]
+        instances.push((x.entity_id, Pose { position: x.position, rotation: x.rotation, scale: x.scale }))
+    }
+    let volumes: Vec<(u64, Pose)> = Vec.with_capacity(scene.volumes.len())
+    for x in scene.volumes { volumes.push((x.entity_id, Pose { position: x.position, rotation: x.rotation })) }
+    let lights: Vec<(u64, Pose)> = []
+    for x in seen.lights {
+        let t = cabal_core.compute_world_transform(engine.world, cabal_core.EntityId.from_u64(x.entity_id))
+        lights.push((x.entity_id, Pose { position: x.position, rotation: cabal_render.Quatr.new(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w) }))
+    }
+    renew_tracks(mut v.instances, mut v.active, instances, ticked)
+    renew_tracks(mut v.volumes, mut v.active, volumes, ticked)
+    renew_tracks(mut v.lights, mut v.active, lights, ticked)
+    v.scene = scene
+    v.is_new = true
+    v.started = true
+    v.taken += 1
+    let eye = cabal_runtime.active_camera(engine)
+    let same = v.eye == eye
+    v.eye = eye
+    if eye is .Some(id) { v.take_eye(engine, id, ticked && same) }
+}
+
+priv fn renew_tracks(mut tracks: Tracks, mut active: Vec<Active>, things: [(u64, Pose)], ticked: bool) {
+    let list: Vec<Track> = Vec.with_capacity(things.len())
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..things.len() {
+        let (entity, now) = things[i]
+        let t = Track { before: now, after: now }
+        if tracks.place.lookup(entity) is .Some(old) {
+            let was = tracks.list[old]
+            if was.after == now {
+                t.before = was.before
+            } else if ticked && !is_jump(was.after.position, now.position) {
+                t.before = was.after
+            }
+        }
+        if t.before != t.after {
+            t.active = true
+            active.push(Active { kind: tracks.kind, place: i })
+        }
+        list.push(t)
+        let _ = place.insert(entity, i)
+    }
+    tracks.list = list
+    tracks.place = place
+}
+
+/// A camera that is turned or moved far within a tick was cut, not swung.
+priv fn GameView.take_eye(mut v: GameView, engine: cabal_runtime.Engine, id: cabal_core.EntityId, moves: bool) {
+    let .Some(now) = cabal_runtime.camera_of(engine, id) else { return }
+    let a = v.eye_after.rotation
+    let b = now.rotation
+    let turned = std.f64.abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w)
+    // The cosine of half of 30 degrees.
+    let cut = !moves || is_jump(v.eye_after.position, now.position) || turned < 0.966
+    if v.eye_after == now && !moves { return }
+    v.eye_before = if cut { now } else { v.eye_after }
+    v.eye_after = now
+}
+
+/// Brings the renderer to a moment between the last two ticks: 0 is the one before the last, 1 the last.
+pub fn GameView.place(mut v: GameView, mut gpu: cabal_render.GpuScene, library: cabal_render.MeshLibrary, between: f64) {
+    let left: Vec<Active> = []
+    let all = v.is_new
+    for a in v.active {
+        let t = match a.kind {
+            .Instance => v.instances.list[a.place],
+            .Volume => v.volumes.list[a.place],
+            .Light => v.lights.list[a.place],
+        }
+        let arrived = t.before == t.after
+        let now = if arrived { t.after } else { Pose.between(t.before, t.after, between) }
+        match a.kind {
+            .Instance => {
+                v.scene.instances[a.place].position = now.position
+                v.scene.instances[a.place].rotation = now.rotation
+                v.scene.instances[a.place].scale = now.scale
+                if !all { let _ = gpu.move_instance(a.place, v.scene.instances[a.place], library) }
+                if arrived { v.instances.list[a.place].active = false }
+            },
+            .Volume => {
+                v.scene.volumes[a.place].position = now.position
+                v.scene.volumes[a.place].rotation = now.rotation
+                if !all && !gpu.move_volume(a.place, v.scene.volumes[a.place], library) { v.is_new = true }
+                if arrived { v.volumes.list[a.place].active = false }
+            },
+            .Light => {
+                v.scene.lights[a.place].position = now.position
+                v.scene.lights[a.place].direction = now.rotation.rotate(cabal_render.Vec3r.new(0.0, -1.0, 0.0))
+                if arrived { v.lights.list[a.place].active = false }
+            },
+        }
+        if !arrived { left.push(a) }
+    }
+    v.active = left
+    if v.is_new {
+        gpu.show(v.scene, library, true)
+        v.is_new = false
+        v.seen_voxels = library.voxels.edit
+    }
+}
+
+/// Whether one of these entities is still shown.
+fn GameView.shows_any(v: GameView, entities: [u64]) -> bool {
+    for id in entities {
+        if v.instances.place.contains(id) || v.volumes.place.contains(id) { return true }
+    }
+    false
+}
+
+/// Every entity that is shown.
+fn GameView.entities(v: GameView) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in v.scene.instances { out.push(x.entity_id) }
+    for x in v.scene.volumes { out.push(x.entity_id) }
+    out
+}
+
+/// From where the next picture is seen.
+fn GameView.look_from(mut v: GameView, move camera: cabal_render.SoftCamera) { v.scene.camera = camera }
+
+/// Tells that a picture wasn't sent, so that the next one brings everything.
+pub fn GameView.send_all(mut v: GameView) { v.is_new = true }
+
+/// The box around everything that is shown, as its lowest and highest corner.
+pub fn GameView.bounds(v: GameView, library: cabal_render.MeshLibrary) -> Option<(cabal_render.Vec3r, cabal_render.Vec3r)> {
+    let low = cabal_render.Vec3r.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let high = low.scale(-1.0)
+    for x in v.scene.volumes {
+        if !x.visible { continue }
+        let .Some(k) = library.voxels.volume_index(x.volume) else { continue }
+        let g: view cabal_voxel.VolumeGeometry = library.voxels.volumes[k]
+        if g.high[0] == 0 { continue }
+        let size = g.spec.voxel_mm.to_f64() * 0.001
+        let a = cabal_render.Vec3r.new(g.low[0].to_f64(), g.low[1].to_f64(), g.low[2].to_f64()).scale(size)
+        let b = cabal_render.Vec3r.new(g.high[0].to_f64(), g.high[1].to_f64(), g.high[2].to_f64()).scale(size)
+        widen(mut low, mut high, a, b, x.position, x.rotation)
+    }
+    for x in v.scene.instances {
+        if !x.visible { continue }
+        let half = cabal_render.Vec3r.new(x.half_extents.x * x.scale.x, x.half_extents.y * x.scale.y, x.half_extents.z * x.scale.z)
+        widen(mut low, mut high, half.scale(-1.0), half, x.position, x.rotation)
+    }
+    if low.x <= high.x && low.y <= high.y && low.z <= high.z { .Some((low, high)) } else { .None }
+}
+
+/// Makes the box from `low` to `high` large enough for another one that is placed and turned.
+priv fn widen(
+    mut low: cabal_render.Vec3r,
+    mut high: cabal_render.Vec3r,
+    a: cabal_render.Vec3r,
+    b: cabal_render.Vec3r,
+    position: cabal_render.Vec3r,
+    rotation: cabal_render.Quatr,
+) {
+    for k in 0..8u64 {
+        let corner = cabal_render.Vec3r.new(
+            if k % 2 == 0 { a.x } else { b.x }, if k / 2 % 2 == 0 { a.y } else { b.y }, if k / 4 == 0 { a.z } else { b.z }
+        )
+        let p = rotation.rotate(corner).add(position)
+        if !std.f64.is_finite(p.x + p.y + p.z) { return }
+        low = cabal_render.Vec3r.new(std.num.min(low.x, p.x), std.num.min(low.y, p.y), std.num.min(low.z, p.z))
+        high = cabal_render.Vec3r.new(std.num.max(high.x, p.x), std.num.max(high.y, p.y), std.num.max(high.z, p.z))
+    }
+}

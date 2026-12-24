@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 154 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 158 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -113,7 +113,7 @@ Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engi
 | --- | --- | --- |
 | Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
 | Rewind (`sim.keep_states`, `sim.rewind`) | the whole engine state at every nth tick of the last 900, up to 256 MB | going back and playing on from there |
-| Scene (`scene.save`) | entities, rules, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
+| Scene (`scene.save`) | entities, rules, controls, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
 | Recording (`sim.start_recording`) | a start state and every accepted call, with the hashes of the world and of physics after each `sim.step`, `sim.expect` and `sim.rewind` | bug reports, regression tests |
 
 Agents and leases aren't rolled back with a transaction or a rewind: they describe who is working, not the game. Events are: their numbers are used again, so an agent that follows `sim.events` goes on from the `last_event_seq` in the answer.
@@ -157,7 +157,25 @@ Walls hold back the light of the sky, and surfaces light each other. Everything 
 
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
-A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. Only `cabal screenshot --gpu-experimental` uses it so far; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
+A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. `cabal play` and `cabal screenshot --gpu-experimental` use it; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
+
+## Playing in a window
+
+`cabal play` connects five parts, and only two of them know that there is a window:
+
+| Part | What it does |
+| --- | --- |
+| `cabal_host.SharedEngine` | the engine behind a lock. The window takes it for its ticks, HTTP calls take it between them. Whoever plays goes first: a client that calls without a pause delays a picture by one call at most |
+| `cabal_play` | what a person's game needs and a test can check: how many ticks are due (`TickClock`), controls to inputs (`PlayerInput`), the free camera, and what moves between two ticks (`GameView`) |
+| `cabal_metal` | `GpuDevice` with up to three frames on their way, `GpuScreen` with the window, its events and the display |
+| `cabal_speakers` | a thread of its own that mixes what the ticks said (`SoundLine`), for the sound card or a stand-in with a clock |
+| `play_commands.blood` and `play_sound.blood` in the command line | the loop, the measuring, and what is written at the end |
+
+- **The simulation doesn't notice.** Whatever a person does becomes `sim.set_input` before a tick, the same call that an agent makes, so recordings, undo and hashes need nothing new. The free camera isn't part of the world.
+- **When the computer can't keep up, the game gets slower.** At most four ticks run between two pictures, and the time that is left over is dropped.
+- **A picture lies between the last two ticks,** and on a display with 60 pictures a second it shows the last one as it is. Jumps aren't smoothed: what a call moved, what is new, and everything after a rewind is at its new place at once.
+- **What moved is known from the tick.** Nobody compares all instances for a picture.
+- **Sound never holds a tick.** After each one the loop puts what it said on the line and goes on, also for ticks that an agent stepped. When no tick has passed for a tenth of a second because the game stands still, the sound fades out where it is, and the next tick lets it go on from there.
 
 ## Voxels
 

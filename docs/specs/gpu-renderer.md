@@ -1,6 +1,6 @@
 # Spec: GPU renderer and player
 
-**Status:** stages 1 and 2 are done on a Mac, behind `cabal screenshot --gpu-experimental`, and buildings of voxels are drawn. Stage 3 is next. **Why:** no Cabal game can be played at 60 frames per second with the engine's own drawing.
+**Status:** stages 1 and 2 are done on a Mac, behind `cabal screenshot --gpu-experimental`, and buildings of voxels are drawn. Stage 3, the window, is written and tested without a display; [what has to be measured](#what-is-open) before it counts as done is listed. **Why:** no Cabal game can be played at 60 frames per second with the engine's own drawing.
 
 ## Decisions
 
@@ -13,7 +13,7 @@
 
 1. **Offscreen on Metal.** Instanced opaque meshes, depth, metal/roughness shading, sky light, up to 32 lights, tone mapping. *Done.*
 2. **Shadows and anti-aliasing.** 4× multisampling and [shadow maps](#shadows). *Done.*
-3. **The player** (below).
+3. **[The player](#the-player).** *Written, not yet seen on a display.*
 4. **Textures and transparency,** together with [models](models-and-animation.md).
 5. **Linux and browsers** through WebGPU. The shaders move to one source at that point.
 
@@ -23,7 +23,10 @@
 
 `plan_frame_list` (`frame_plan.blood`) refuses a list that can't be right and says which pass has to change: something is read that nobody wrote, an index or a size is out of range, a pass reads what it writes, a limit is passed. From a list that is right it works out who has to wait for whom, and which textures of the frame can share memory. `FrameRecorder` runs a list without a GPU and keeps what the buffers would hold. CI tests with it, and `render.plan` tells any agent what the frame of its game would be.
 
-`GpuDevice` (`cabal_metal`) runs a checked list and waits for it. It compares the slots of each pipeline with what the compiled shader really uses, keeps the time of each pass, and gives up after 10 seconds. Only one program at a time gets the GPU: the next one waits up to 15 seconds and then says so.
+`GpuDevice` (`cabal_metal`) runs a checked list. It compares the slots of each pipeline with what the compiled shader really uses and keeps the time of each pass. `run` waits for the frame. `send` hands it over and goes on, with up to three frames on their way; each has its own copy of what is uploaded, and `finish` waits for the oldest. A buffer or texture that is no longer needed stays until the last frame that uses it has ended.
+
+- **A frame that fails or takes longer than 5 seconds ends the use of the GPU** in this program. Every later call answers with the same error, and nothing is tried again.
+- **Only one Cabal program at a time gets the GPU.** The next one says after a second that it waits and gives up after eight. The lock is a file that the system frees when its owner ends, however it ends (`turn.c`).
 
 ## Tables that stay
 
@@ -73,7 +76,23 @@ Not measured: a level larger than the mill, the search for the right volume amon
 
 ## The player
 
-`cabal play GAME.json [--project DIR]` opens a window. The simulation runs at 60 ticks per second and drawing interpolates between ticks. Keys and gamepads set the game's named inputs through a mapping in the game file. `--record FILE` writes the session as a recording, so a person's bug report can be replayed by an agent.
+`cabal play GAME.json [--project DIR]` opens a window. [The architecture](../ARCHITECTURE.md#playing-in-a-window) says how its parts fit.
+
+- **Time.** The simulation runs at 60 ticks per second, whatever the display does. Pictures lie between the last two ticks. A computer that can't keep up gets a slower game: at most four ticks between two pictures, fewer when ticks are expensive.
+- **Input.** `controls` in the game file maps keys, mouse and gamepad to inputs: `{"input": "move_x", "control": "d", "value": 1}`. `sim.set_controls` sets it, refuses unknown names with a list of the right ones, and `sim.list_controls` tells what is in force. Keys mean places on the keyboard, not letters. A game without a mapping gets one from the names of its inputs, and the keys 1 to 9 for names that nobody knows.
+- **Agents.** `--http PORT` serves the same API as `serve --http`, with the same token and the same rules about who may write. Calls run between ticks. A long one holds the game but not the window, where the free camera still moves. While a transaction is open the game stands still, for at most 10 seconds.
+- **Recording.** `--record FILE` writes a file that `cabal replay` plays to the same hash. Before it has more commands than fit, it is saved and the game goes on without it.
+- **The window.** At most two pictures are on their way to the display, because each one more would show a key later. A hidden window draws nothing, a new size or another display counts from the next picture, and after the computer slept the game goes on where it was. After a failed frame the window closes with a message. A computer without Metal 4 or without a display plays without a window and says so.
+- **Measuring.** `--bench OUT.json` writes the best, median, 99th percentile and worst time of each part of a picture. `--hidden` draws to a layer that isn't on any display, `--no-gpu` draws nothing, and `--pace N` takes N pictures a second by the clock instead of as many as possible. Those two are silent unless `--pace` is given. `--press NAME@FROM:TO` holds a key or an input inside the program, never in the system, from the same tick on at every pace.
+
+### What is open
+
+None of this is measured, because a test ran out of time on 2026-12-24 and the rule is to stop then. `scripts/gpu_runs.py` has the runs in their order; see [Checks](#checks).
+
+- The window on a display: that it opens, takes keys, mouse and gamepad, and gets through a new size, another display and sleep.
+- The times of the mill at 1920 × 1080, standing and collapsing, and the time from a key to its picture.
+- Whether the slow state appears at 60 and at 120 pictures per second. It decides whether the mill takes 0.7 or 3 ms.
+- An hour of drawing without growing memory. Without drawing it doesn't grow.
 
 ## Shadows
 
@@ -98,7 +117,7 @@ So this renderer doesn't use the ray-tracing hardware. Whoever tries it again sh
 
 ## Checks
 
-`CABAL_GPU=1 blood test pkg/cabal_metal` runs those that need a GPU on a Mac. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-24 on an M4 Max with macOS 27.3:
+`CABAL_GPU=1 blood test pkg/cabal_metal --release` runs those that need a GPU on a Mac; without `--release` the processor copies the pictures so slowly that tests run out of time. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-24 on an M4 Max with macOS 27.3:
 
 | Check | Result |
 | --- | --- |
@@ -112,5 +131,9 @@ So this renderer doesn't use the ray-tracing hardware. Whoever tries it again sh
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
 
 **The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. A window that draws all the time has to be measured by itself.
+
+**The run that was stopped:** on 2026-12-24 the test with 100,000 instances didn't end within 20 seconds. It had been built without `--release`, where the processor needs 1.7 s for each copy of a picture; the same test without a GPU runs out of time too. The system log has no GPU error from that time. The test is now three, one for each number of instances, and each prints how long it waited, calculated and drew, and gives up by itself.
+
+`scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. It has only run with `--pretend`, which uses no GPU.
 
 After a change to the shaders or the driver, first run the test "a small picture" with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. In macOS 27.3 the second of these stops a program whose textures get other sizes from one frame to the next, with `unrecognized selector … enumerateBufferIndices`; `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` avoids it and keeps the other checks.

@@ -4,7 +4,7 @@ A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Ti
 
 ```sh
 build/cabal_cli test --project examples/mill
-build/cabal_cli play mill.game.json --press west@30 --ticks 960 --project examples/mill    # on a Mac: listen to it
+build/cabal_cli play mill.game.json --press west@30 --ticks 960 --project examples/mill    # with --no-gpu you only listen
 python3 examples/mill/build.py build/cabal_cli     # builds the game again and draws the mill before and after
 python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json --building Mill --input west --ticks 200
 ```
