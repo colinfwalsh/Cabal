@@ -1,0 +1,269 @@
+namespace cabal_physics_scenes
+
+// How much of the world does a late input change? Two players walk among 1,000 boxes and shoot at them. One
+// input of 8 ticks ago turns out to have been different, the ticks since then are computed again, and the
+// bodies whose state is no longer the same are counted. Rollback could skip all the others.
+
+pub const REWIND_BOXES: u64 = 1000
+priv const PLAYERS: [u64; 2] = [2001, 2002]
+/// Ticks before the first trial, for piles to come to rest.
+priv const REWIND_SETTLE: u64 = 300
+priv const TICKS_BETWEEN_TRIALS: u64 = 20
+
+@derive(Copy, Eq)
+pub enum RewindScene {
+    /// 250 stacks of 4 boxes, 5 m apart.
+    SpreadOut
+    /// 4 heaps of 250.
+    FourPiles
+    /// One heap of 1,000.
+    OnePile
+}
+
+/// What one player does in one tick.
+@derive(Copy, Eq)
+struct PlayerInput {
+    way: cabal_physics.Vec3f
+    shoots: bool
+}
+
+/// Counts of the bodies that came out different, over all trials of one kind.
+@derive(Eq, std.Json)
+pub struct RewindResult {
+    pub scene: str
+    pub change: str
+    pub bodies: u64
+    pub trials: u64
+    /// Trials in which nothing but the player who gave the input came out different, or nothing at all.
+    pub player_only: u64
+    pub median: u64
+    pub ninth_decile: u64
+    pub largest: u64
+    /// Trials in which less than 20 % of the bodies came out different, the plan's limit for its first bet.
+    pub below_fifth: u64
+    /// Awake bodies at the end of a trial, in the middle one of all trials.
+    pub awake_median: u64
+}
+
+pub fn rewind_scene(kind: RewindScene) -> Scene {
+    let s = Scene.new(true)
+    s.bodies.push(ground(0.6))
+    let dice = Dice.new(11)
+    match kind {
+        .SpreadOut => {
+            for i in 0..REWIND_BOXES {
+                let place = i / 4
+                let at = cabal_physics.Vec3f.new(
+                    ((place % 16).to_f64() - 7.5) * 5.0,
+                    0.4 + (i % 4).to_f64() * 0.8,
+                    ((place / 16).to_f64() - 7.5) * 5.0,
+                )
+                s.bodies.push(rewind_box(i + 2, at, 0.0))
+            }
+        },
+        .FourPiles => {
+            for i in 0u64..4 {
+                let x: f64 = if i % 2 == 0 { -10.0 } else { 10.0 }
+                let z: f64 = if i < 2 { -10.0 } else { 10.0 }
+                add_heap(mut s, 250, 5, cabal_physics.Vec3f.new(x, 0.0, z), mut dice)
+            }
+        },
+        .OnePile => add_heap(mut s, REWIND_BOXES, 10, cabal_physics.Vec3f.ZERO, mut dice),
+    }
+    for p in 0..PLAYERS.len() {
+        s.bodies.push(cabal_physics.BodyDesc {
+            entity_id: PLAYERS[p],
+            position: cabal_physics.Vec3f.new(2.5 - 5.0 * p.to_f64(), 0.9, if kind is .OnePile { 12.0 } else { 0.0 }),
+            mass: 80.0,
+            friction: 0.2,
+            fixed_rotation: true,
+            shape: .Capsule { radius: 0.4, half_height: 0.5 },
+        })
+    }
+    s
+}
+
+priv fn rewind_box(id: u64, at: cabal_physics.Vec3f, turn: f64) -> cabal_physics.BodyDesc {
+    cabal_physics.BodyDesc {
+        entity_id: id,
+        position: at,
+        rotation: cabal_physics.Quatf.from_axis_angle(cabal_physics.Vec3f.new(0.6, 0.8, 0.0), turn),
+        mass: 50.0,
+        friction: 0.6,
+        shape: .Box { half_extents: cabal_physics.Vec3f.splat(0.4) },
+    }
+}
+
+/// One heap of boxes on the ground.
+pub fn heap(count: u64, side: u64, allow_sleep: bool) -> Scene {
+    let s = Scene.new(allow_sleep)
+    s.bodies.push(ground(0.6))
+    let dice = Dice.new(11)
+    add_heap(mut s, count, side, cabal_physics.Vec3f.ZERO, mut dice)
+    s
+}
+
+/// Boxes above each other in a square of `side` times `side`, turned at random, that fall into a heap.
+priv fn add_heap(mut s: Scene, count: u64, side: u64, centre: cabal_physics.Vec3f, mut dice: Dice) {
+    let half_width = 0.5 * (side - 1).to_f64()
+    for i in 0..count {
+        let at = cabal_physics.Vec3f.new(
+            ((i % side).to_f64() - half_width) * 1.0,
+            0.8 + (i / (side * side)).to_f64() * 1.2,
+            ((i / side % side).to_f64() - half_width) * 1.0,
+        )
+        let id = s.bodies.len() + 1
+        s.bodies.push(rewind_box(id, centre.add(at), dice.between(0.0, 3.0)))
+    }
+}
+
+/// Players walk at 5 m/s and hit what is in front of them within 30 m with 400 N s.
+priv fn apply_input(mut pw: cabal_physics.PhysicsWorld, player: u64, input: PlayerInput) {
+    let .Some(b) = pw.get_body(player) else { return }
+    let velocity = input.way.scale(5.0)
+    velocity.y = b.velocity.y
+    let _ = pw.set_velocity(player, velocity)
+    if input.shoots {
+        // The ray starts outside the player's own capsule.
+        let from = b.position.add(input.way.scale(0.5))
+        if pw.raycast(from, input.way, 30.0) is .Some(hit) {
+            let _ = pw.apply_impulse_at(hit.entity_id, input.way.scale(400.0), hit.point)
+        }
+    }
+}
+
+/// A player walks towards some box for a while, then towards another one.
+priv fn next_input(pw: cabal_physics.PhysicsWorld, player: u64, before: PlayerInput, mut dice: Dice) -> PlayerInput {
+    let input = before
+    if before.way.length() < 0.5 || dice.next() < 0.03 {
+        let target = 2 + (dice.next() * REWIND_BOXES.to_f64()).to_u64()
+        if (pw.get_body(player) is .Some(me)) && (pw.get_body(target) is .Some(box)) {
+            let way = box.position.sub(me.position)
+            way.y = 0.0
+            input.way = way.normalize_or_zero()
+        }
+    }
+    input.shoots = dice.next() < 0.1
+    input
+}
+
+priv fn play(mut pw: cabal_physics.PhysicsWorld, inputs: Vec<[PlayerInput; 2]>) {
+    for t in 0..inputs.len() {
+        for p in 0..PLAYERS.len() {
+            apply_input(mut pw, PLAYERS[p], inputs[t][p])
+        }
+        let _ = pw.step(TICK)
+    }
+}
+
+/// Dynamic bodies whose state isn't the same bit for bit.
+pub fn different_bodies(a: cabal_physics.PhysicsWorld, b: cabal_physics.PhysicsWorld) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.bodies.len() {
+        if is_dynamic(a.bodies[i]) && a.bodies[i] != b.bodies[i] {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Plays one session and tries both kinds of late input in every trial.
+pub fn measure_rewind(kind: RewindScene, trials: u64) -> Vec<RewindResult> {
+    let pw = rewind_scene(kind).world()
+    run_ticks(mut pw, REWIND_SETTLE)
+    let dice = Dice.new(23)
+    let still = PlayerInput { way: cabal_physics.Vec3f.ZERO, shoots: false }
+    let last = [still, still]
+    let other_way = Trials {}
+    let other_shot = Trials {}
+    for trial in 0..trials {
+        let before = pw.clone()
+        let as_seen = pw.clone()
+        let inputs: Vec<[PlayerInput; 2]> = []
+        for t in 0..TICKS_BETWEEN_TRIALS {
+            for p in 0..PLAYERS.len() {
+                last[p] = next_input(pw, PLAYERS[p], last[p], mut dice)
+            }
+            play(mut pw, [last])
+            // The first ticks since the last trial are the ones that a late input changes.
+            if t < REWIND_TICKS {
+                inputs.push(last)
+            }
+            if t + 1 == REWIND_TICKS {
+                as_seen = pw.clone()
+            }
+        }
+        let p = trial % 2
+        let given = inputs[0][p]
+        // A quarter turn.
+        let turned = PlayerInput { way: cabal_physics.Vec3f.new(-given.way.z, 0.0, given.way.x), shoots: given.shoots }
+        other_way.try_input(before, as_seen, inputs, p, turned)
+        other_shot.try_input(before, as_seen, inputs, p, PlayerInput { way: given.way, shoots: !given.shoots })
+    }
+    [other_way.result(kind, "walked another way"), other_shot.result(kind, "one shot more or less")]
+}
+
+/// What came out of the trials with one kind of late input.
+struct Trials {
+    different: Vec<u64> = []
+    awake: Vec<u64> = []
+}
+
+/// Computes the ticks since `before` again with `late` as the first input of player `p`, and compares.
+fn Trials.try_input(
+    mut t: Trials,
+    before: cabal_physics.PhysicsWorld,
+    as_seen: cabal_physics.PhysicsWorld,
+    inputs: Vec<[PlayerInput; 2]>,
+    p: u64,
+    late: PlayerInput,
+) {
+    let corrected_inputs = inputs.clone()
+    corrected_inputs[0][p] = late
+    let corrected = before.clone()
+    play(mut corrected, corrected_inputs)
+    t.different.push(different_bodies(as_seen, corrected))
+    t.awake.push(awake_count(corrected))
+}
+
+fn Trials.result(t: Trials, kind: RewindScene, change: str) -> RewindResult {
+    let counts = t.different.clone()
+    let awake = t.awake.clone()
+    counts.sort()
+    awake.sort()
+    let trials = counts.len()
+    let bodies = REWIND_BOXES + PLAYERS.len()
+    let player_only: u64 = 0
+    let below_fifth: u64 = 0
+    for c in counts {
+        if c <= 1 {
+            player_only += 1
+        }
+        if c * 5 < bodies {
+            below_fifth += 1
+        }
+    }
+    RewindResult {
+        scene: match kind {
+            .SpreadOut => "250 stacks of 4 boxes, 5 m apart",
+            .FourPiles => "4 heaps of 250 boxes",
+            .OnePile => "one heap of 1,000 boxes",
+        },
+        change: change.clone(),
+        bodies,
+        trials,
+        player_only,
+        median: counts[trials / 2],
+        ninth_decile: counts[trials * 9 / 10],
+        largest: counts[trials - 1],
+        below_fifth,
+        awake_median: awake[trials / 2],
+    }
+}
+
+pub fn all_rewinds(trials: u64) -> Vec<RewindResult> {
+    let out = measure_rewind(.SpreadOut, trials)
+    out.append_move(measure_rewind(.FourPiles, trials))
+    out.append_move(measure_rewind(.OnePile, trials))
+    out
+}
