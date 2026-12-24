@@ -20,6 +20,7 @@ uint64_t cabal_metal_gpu_open(const uint8_t *s, size_t n) { (void)s; (void)n; re
 void cabal_metal_gpu_close(void) {}
 uint64_t cabal_metal_gpu_error(uint8_t *out, size_t out_len) { return put(out, out_len); }
 uint64_t cabal_metal_gpu_name(uint8_t *out, size_t out_len) { (void)out; (void)out_len; return 0; }
+uint64_t cabal_metal_gpu_waited_ns(void) { return 0; }
 uint64_t cabal_metal_gpu_send(const uint32_t *w, size_t wn, const uint32_t *s, size_t sn) { (void)w; (void)wn; (void)s; (void)sn; return 1; }
 uint64_t cabal_metal_gpu_finish(void) { return 1; }
 uint64_t cabal_metal_gpu_read_bytes(uint64_t from, uint8_t *out, size_t n) { (void)from; (void)out; (void)n; return 1; }

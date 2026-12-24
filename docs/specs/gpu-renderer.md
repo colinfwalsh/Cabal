@@ -98,7 +98,7 @@ So this renderer doesn't use the ray-tracing hardware. Whoever tries it again sh
 
 ## Checks
 
-`CABAL_GPU=1 blood test pkg/cabal_metal` runs those that need a GPU on a Mac. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-24 on an M4 Max with macOS 27.3:
+`CABAL_GPU=1 blood test pkg/cabal_metal --release` runs those that need a GPU on a Mac; without `--release` the processor copies the pictures so slowly that tests run out of time. Without the variable no test uses the GPU, and CI doesn't. Results of 2026-12-24 on an M4 Max with macOS 27.3:
 
 | Check | Result |
 | --- | --- |

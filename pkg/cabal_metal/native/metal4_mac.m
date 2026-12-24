@@ -6,15 +6,14 @@
 // keep a mistake in either file from reaching the GPU, and say "word stream" when they find one.
 #include "cabal_metal.h"
 #include "metal_mac.h"
+#include "turn.h"
 
 #if CABAL_METAL4
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <string.h>
-#include <sys/file.h>
 #include <unistd.h>
 
 // `cabal_metal_gpu_open` asks for macOS 26 before anything else here can run.
@@ -188,28 +187,20 @@ uint64_t cabal_metal_gpu_name(uint8_t *out, size_t out_len) {
     return gpu ? putText(gpu->device.name, out, out_len) : 0;
 }
 
-// One program at a time: tests run side by side, and two heavy programs on one GPU slow each other and
-// everything else on the Mac. The system gives the lock back when a program ends, however it ends.
+// One program at a time has the GPU, see `turn.c`.
 static int turn = -1;
+static uint64_t waited = 0;
+
+uint64_t cabal_metal_gpu_waited_ns(void) { return waited; }
 
 static uint64_t takeTurn(void) {
     char path[PATH_MAX];
     size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof path);
     if (n == 0 || n > sizeof path || strlcat(path, "cabal-gpu.lock", sizeof path) >= sizeof path) return failWith(@"the system names no folder for temporary files, where the lock for the GPU belongs");
-    int file = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (file < 0) return failWith([NSString stringWithFormat:@"the lock for the GPU, %s, can't be opened: %s", path, strerror(errno)]);
-    for (uint32_t i = 0; i < TURN_SECONDS * 100; i++) {
-        if (flock(file, LOCK_EX | LOCK_NB) == 0) {
-            turn = file;
-            return 0;
-        }
-        if (errno != EWOULDBLOCK && errno != EINTR) break;
-        // Whoever looks at a slow start or a test that ran out of time has to see that it was this.
-        if (i == 100) fputs("cabal: another Cabal program uses the GPU; waiting for it to end\n", stderr);
-        usleep(10000);
-    }
-    close(file);
-    return failWith([NSString stringWithFormat:@"another Cabal program has had the GPU for %d seconds; wait until it has ended (it holds %s)", TURN_SECONDS, path]);
+    turn = cabal_turn_take(path, TURN_SECONDS, &waited);
+    if (turn >= 0) return 0;
+    if (errno == EWOULDBLOCK || errno == EINTR) return failWith([NSString stringWithFormat:@"another Cabal program has had the GPU for %d seconds; wait until it has ended (it holds %s)", TURN_SECONDS, path]);
+    return failWith([NSString stringWithFormat:@"the lock for the GPU, %s, can't be taken: %s", path, strerror(errno)]);
 }
 
 static void endTurn(void) {

@@ -369,6 +369,55 @@ class APersonAndAgents(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
 
+class OneProgramHasTheGpu(unittest.TestCase):
+    """The lock of `pkg/cabal_metal/native/turn.c`, with real programs and without a GPU."""
+    OWNER = """
+#include "turn.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int n, char **a) {
+    uint64_t waited;
+    int turn = cabal_turn_take(a[1], (uint32_t)atoi(a[2]), &waited);
+    printf("%s %llu\\n", turn < 0 ? "refused" : "mine", (unsigned long long)(waited / 1000000));
+    fflush(stdout);
+    if (turn >= 0) sleep(20);
+    return 0;
+}
+"""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder)
+        native = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pkg", "cabal_metal", "native")
+        self.program = os.path.join(self.folder, "owner")
+        with open(self.program + ".c", "w") as f:
+            f.write(self.OWNER)
+        subprocess.run(["cc", "-Wall", "-I", native, self.program + ".c", os.path.join(native, "turn.c"),
+                        "-o", self.program], check=True, timeout=60)
+
+    def start(self, seconds):
+        p = subprocess.Popen([self.program, os.path.join(self.folder, "lock"), str(seconds)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        return p
+
+    @unittest.skipIf(shutil.which("cc") is None, "needs a C compiler")
+    def test_a_killed_owner_frees_it_for_the_one_that_waits(self):
+        owner = self.start(1)
+        self.assertEqual(owner.stdout.readline().split()[0], "mine")
+        impatient = self.start(0)
+        self.assertEqual(impatient.stdout.readline().split()[0], "refused")
+        patient = self.start(10)
+        self.assertIn("waiting for it to end", patient.stderr.readline())
+        owner.kill()
+        answer, waited_ms = patient.stdout.readline().split()
+        self.assertEqual(answer, "mine")
+        self.assertGreaterEqual(int(waited_ms), 1000)
+        self.assertLess(int(waited_ms), 5000)
+
+
 class PlayingWithoutAWindow(unittest.TestCase):
     @unittest.skipIf(sys.platform == "darwin", "a Mac may have what a window needs")
     def test_a_computer_without_metal_says_what_works_there(self):

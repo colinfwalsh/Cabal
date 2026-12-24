@@ -26,6 +26,8 @@ void cabal_metal_gpu_close(void);
 // Copies text into `out` and returns its length.
 uint64_t cabal_metal_gpu_error(uint8_t *out, size_t out_len);
 uint64_t cabal_metal_gpu_name(uint8_t *out, size_t out_len);
+// How long the last `gpu_open` waited for another program that had the GPU.
+uint64_t cabal_metal_gpu_waited_ns(void);
 // Hands a frame over and doesn't wait for it. At most three are on their way at once.
 uint64_t cabal_metal_gpu_send(const uint32_t *words, size_t words_len, const uint32_t *staging, size_t staging_len);
 // Waits for the oldest frame on its way. After an error of the GPU every further call fails.
