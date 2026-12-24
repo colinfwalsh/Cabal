@@ -6,19 +6,20 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 154 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 158 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | drawing games in a window with the GPU (there is an [experimental GPU renderer](specs/gpu-renderer.md) for screenshots on Macs, without the bounced light and the mirrors), textures, transparency, anti-aliasing |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, textures, transparency, anti-aliasing |
 | Models | `.glb` geometry and material factors | skins, animation, textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
 | Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
+| Input | keys, mouse and gamepad set a game's inputs, by a mapping in the game file | touch, more than one gamepad, changing the keys while playing |
 | Interface in the game | nothing | text, images, layout, input focus |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, land on each other and come to rest; characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them | pieces that break when they land, which `cabal_voxel` can do (`strike`) but nothing calls yet, fragments that fly, a drawing on the GPU |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest; characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them | fragments that fly, a drawing on the GPU |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -27,9 +28,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1099 unit and property tests | every package |
+| 1186 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 395 answers of one session, compared to the last bit in CI on macOS arm64, Linux arm64 and Linux x86-64. The 22 about sound have only run on macOS arm64 so far |
+| `check_determinism.py` | 395 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -52,7 +53,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
 | Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
 | Sound, 1,024 sources, 256 hits, 32 breaks and 32 sliding bodies in every tick | 1.3 ms, also at worst *** |
-| `audio.listen` instead of `sim.step`, 1,000 boxes landing, and the mill example collapsing | 0.03 to 0.05 and 0.1 to 0.2 ms more per tick, and 4 ms once per call *** |
+| `audio.listen` instead of `sim.step`, 1,000 boxes landing, and the mill example collapsing | 0.03 to 0.05 and 0.2 to 0.3 ms more per tick, and 4 ms once per call *** |
 | Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 13 ms, 4 ms with 8 threads |
 | Picture 1280 × 720, same scene | 70 ms, 11 ms with 8 threads |
 | Calls over HTTP, 8 agents | about 13,000 per second |
@@ -64,13 +65,13 @@ Measured on a 14-core Apple silicon Mac, release build, one thread.
 | Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.2 to 0.3 ms while it collapses, 1.2 ms at worst, 2 ms in the first call after it was built * |
 | 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.8 ms, nothing below 1 m/s * |
 | The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.8 ms at worst * |
-| The mill collapsing in the running engine, per tick, one and ten at once | 1.3 and 1.8 ms, 2.6 and 15 ms at worst; it takes 13 and 105 s of play until the last joint holds * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 3.1 and 4.0 ms, 11 and 15 ms at worst; it takes 20 and 88 s of play until the last joint holds * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
-| `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 1.0 ms * |
+| `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 0.8 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | in the west 2.4 ms, 14 ms at worst, for 15.5 s; in the east 2.0 ms, 5.7 ms at worst, for 19.3 s ** |
-| The same with a state stored for `sim.rewind` at every tick | 0.1 to 0.2 ms more, and 1.7 MB each ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | in the west 2.4 ms, 13 ms at worst, for 32 s; in the east 4.0 ms, 14 ms at worst, for 20 s ** |
+| The same with a state stored for `sim.rewind` at every tick | 0.1 to 0.3 ms more, and 1.3 to 1.4 MB each ** |
 | `sim.rewind` into the middle of it | 0.4 ms ** |
 | The mill standing, per tick | 0.02 ms, 3.8 ms once, when its loads are calculated for the first time ** |
 
@@ -82,7 +83,27 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 
 \*\*\* The first four rows `cabal_sound_bench`, best and median of 5 runs. "At worst" is the slowest tick when each counts with its best run, because other programs interrupted some (load 10 to 15 on 14 cores); with the interruptions the last of the four took 1.4 ms, and 2 to 4 ms at a load of 20. The row about `audio.listen` is measured from outside, best of 3 to 5 runs, at a load of 16.
 
-A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The renderer doesn't fit play at all, and isn't meant to.
+A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes about a third of that, and a breaking wall of 10,000 bricks all of it. The software renderer doesn't fit play at all, and isn't meant to.
+
+### A game in a window
+
+`cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
+
+**No window has been opened on a display yet.** A test program ran out of time on 2026-12-24, and [the rules for the GPU](specs/gpu-renderer.md#checks) then allow no more runs until a person has looked. The cause was a build without `--release`, not the GPU.
+
+| Goal | Result |
+| --- | --- |
+| The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | not measured |
+| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The simulation alone takes 2.5 ms, and 6.8 ms and more in the slowest 1% of the ticks |
+| From a key to the picture in at most 3 pictures | not measured |
+| First picture of the mill in under 1 s | not measured. Loading and the processor's part take 64 to 150 ms, without the GPU's pipelines |
+| Memory doesn't grow in 60 minutes of play | holds without drawing: the mill 67 to 72 MB, `orb_run` 59 to 61 MB. With drawing not measured |
+| Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not measured |
+
+Measured on an M4 Max without the GPU, 900 ticks with the charges in the west, the middle of five runs, at a load of 13; one of the five had 16 ticks above 16.7 ms. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
+
+Sound costs a tick nothing that can be measured. The mill coming down at 60 ticks a second, 480 ticks, five runs each in turn, the middle run: with sound (muted) the slowest 1% of the ticks took 6.2 ms and more, without it 5.9 ms. No tick began late with sound, no sample was missing, and the state at the end was the same.
+
 
 ## Physics in detail
 
@@ -255,6 +276,8 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
+- Rubble can take long to come to rest. A wall that rocks on a narrow foot gains a little energy with each swing, and a jammed heap can tremble for more than a minute. When a collapse rests depends on the tick in which it began: 14 to 33 s in 35 of 36 runs of [the mill](../examples/mill/README.md).
+- What a loose piece carries never breaks it, however long it sticks out. Only blows do.
 - An explosion has no bang of its own. What it breaks is heard, and a rule adds the bang with `play_sound`, as in [the powder house](../examples/powder_house/README.md).
 - `audio.listen` doesn't hear a `voxel.explode` that a call makes between two ticks. One that a rule makes is heard.
 - A recording that is replaced while `cabal play` runs is heard after a restart.

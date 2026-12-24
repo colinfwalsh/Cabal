@@ -4,7 +4,7 @@ A brick house with a barrel in front of its wall. Light it, and it blows a hole 
 
 ```sh
 build/cabal_cli test --project examples/powder_house
-build/cabal_cli play powder_house.game.json --ticks 180 --press light@30 --project examples/powder_house   # listen to it
+build/cabal_cli play powder_house.game.json --ticks 180 --press light@30 --project examples/powder_house   # with --no-gpu you only listen
 python3 examples/powder_house/build.py build/cabal_cli     # builds the game again and draws a floor plan of the ruin
 python3 examples/powder_house/build.py build/cabal_cli build   # also writes pictures: build/whole.png and build/ruin.png
 ```

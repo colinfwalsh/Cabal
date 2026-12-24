@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 154 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 158 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -53,8 +53,9 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 4. Physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities.
 5. Rules for touches run.
 6. Particles move.
-7. Rules for topics run, and with them whatever was raised during the tick.
-8. Sounds that are over end, and if somebody listens, the mixer is told what sounds in this tick.
+7. Rubble that bears too much is crushed. While a collapse is on, blows break what they hit, and the loads of buildings are calculated. If too many pieces move after that, the lightest turn to dust.
+8. Rules for topics run, and with them whatever was raised during the tick.
+9. Sounds that are over end, and if somebody listens, the mixer is told what sounds in this tick.
 
 A game is data: entities with components, plus rules of the form *on this trigger, when these checks hold, do these actions*. `engine.describe` lists the triggers, checks and actions. Games that need code can use the packages from Blood, as `cabal_arena` does.
 
@@ -118,7 +119,7 @@ Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engi
 | --- | --- | --- |
 | Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
 | Rewind (`sim.keep_states`, `sim.rewind`) | the whole engine state at every nth tick of the last 900, up to 256 MB | going back and playing on from there |
-| Scene (`scene.save`) | entities, rules, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
+| Scene (`scene.save`) | entities, rules, controls, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
 | Recording (`sim.start_recording`) | a start state and every accepted call, with the hashes of the world and of physics after each `sim.step`, `sim.expect` and `sim.rewind` | bug reports, regression tests |
 
 Agents and leases aren't rolled back with a transaction or a rewind: they describe who is working, not the game. Events are: their numbers are used again, so an agent that follows `sim.events` goes on from the `last_event_seq` in the answer.
@@ -162,7 +163,25 @@ Walls hold back the light of the sky, and surfaces light each other. Everything 
 
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
-A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. Only `cabal screenshot --gpu-experimental` uses it so far; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
+A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. `cabal play` and `cabal screenshot --gpu-experimental` use it; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
+
+## Playing in a window
+
+`cabal play` connects five parts, and only two of them know that there is a window:
+
+| Part | What it does |
+| --- | --- |
+| `cabal_host.SharedEngine` | the engine behind a lock. The window takes it for its ticks, HTTP calls take it between them. Whoever plays goes first: a client that calls without a pause delays a picture by one call at most |
+| `cabal_play` | what a person's game needs and a test can check: how many ticks are due (`TickClock`), controls to inputs (`PlayerInput`), the free camera, and what moves between two ticks (`GameView`) |
+| `cabal_metal` | `GpuDevice` with up to three frames on their way, `GpuScreen` with the window, its events and the display |
+| `cabal_speakers` | a thread of its own that mixes what the ticks said (`SoundLine`), for the sound card or a stand-in with a clock |
+| `play_commands.blood` and `play_sound.blood` in the command line | the loop, the measuring, and what is written at the end |
+
+- **The simulation doesn't notice.** Whatever a person does becomes `sim.set_input` before a tick, the same call that an agent makes, so recordings, undo and hashes need nothing new. The free camera isn't part of the world.
+- **When the computer can't keep up, the game gets slower.** At most four ticks run between two pictures, and the time that is left over is dropped.
+- **A picture lies between the last two ticks,** and on a display with 60 pictures a second it shows the last one as it is. Jumps aren't smoothed: what a call moved, what is new, and everything after a rewind is at its new place at once.
+- **What moved is known from the tick.** Nobody compares all instances for a picture.
+- **Sound never holds a tick.** After each one the loop puts what it said on the line and goes on, also for ticks that an agent stepped. When no tick has passed for a tenth of a second because the game stands still, the sound fades out where it is, and the next tick lets it go on from there.
 
 ## Voxels
 
@@ -209,7 +228,7 @@ How captured states hold marks is described under [Undo, save, record](#undo-sav
 
 **Coming down.** What comes loose from a volume that something holds falls as floors, walls and columns, not as a box with rooms in it (`joints.blood`). It divides where a material with `bond_percent` 0 touches another one, on any side, and at joints that are worn to three quarters. Lumps beyond `max_pieces`, and lumps below 512 voxels that something holds at the side, go with the largest one that they touch. So do lumps below `min_voxels` that are held at the side or have nothing above them. The others become fragments, such as the end of a column under a floor that falls. What nothing held before, such as a chair, stays whole.
 
-**Blows.** `strike` takes what physics measured on one volume in one tick: up to 1,024 blows, each with a voxel, an impulse into the volume along its axes in sixteenths of a newton second, and the speed at which the bodies met in mm/s. The engine doesn't call it yet.
+**Blows.** `strike` takes what physics measured on one volume in one tick: up to 1,024 blows, each with a voxel, an impulse into the volume along its axes in sixteenths of a newton second, and the speed at which the bodies met in mm/s. *What falls breaks* below says how the engine uses it.
 
 - A blow has the energy impulse × speed / 2. A quarter crushes the place that was hit, to dust, lumps and damage. The rest wears the joints around it in a volume that something holds. A volume that nothing holds cracks where its own inertia bends it most, up to 16 parts per call: a concrete slab that lands flat breaks in the middle, one that lands upright only at its foot, and a wall breaks across the pillar that it hits (`cracks.blood`).
 - `toughness_of` a material follows from its strength and hardness: glass breaks from a brick that falls 1 m, brick into lumps, timber and steel hardly at all. If a material has no strengths given, its hardness alone counts.
@@ -238,14 +257,17 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - Lumps that an explosion throws become entities in the same way (`settle_split`).
 - `set_piece_body` gives a piece its body, with the motion of what it came off. From the next tick on it falls.
 - What lies on a building weighs on it (`voxel_weights.blood`): once in 8 ticks each volume that stands is told how hard bodies push it down, and is calculated again if that differs by more than 1,000 N and a twentieth. A body doesn't count in the tick in which it lands, and neither does what presses on soil. Volumes that stand on one another don't feel each other's weight.
-- Rubble stays little enough to move (`voxel_rubble.blood`): when more than `MAX_VOXEL_MOVING_PIECES` pieces move at once, the lightest of them turn to dust, and so does a piece that something pushes with more than 300 times its own weight, or that falls faster than 40 m/s with nothing fixed below it.
+- Rubble stays little enough to move (`voxel_rubble.blood`): when more than `MAX_VOXEL_MOVING_PIECES` pieces move at once, the lightest of them turn to dust, and so does a piece that something pushes with more than 300 times its own weight, or that falls faster than 40 m/s with nothing fixed below it. Before a step the pieces are counted after physics has heard of all changes, because some of these wake pieces.
+- **What falls breaks** (`voxel_blows.blood`). While the collapse is on, the tick hands the blows of its physics step to `strike`, right after the step: once for each volume that was hit, those with the strongest blow first, up to `MAX_VOXEL_STRIKES_PER_TICK`. Pieces that come off are entities before the loads are calculated, and what stands and was hit is calculated again. A part that the blow reached goes on with the speed after the step, any other with the speed from before it. If there is no room for the pieces, the volume stays whole, and `sim.events` says so once.
+- While `MAX_VOXEL_MOVING_PIECES_TO_BREAK` pieces move faster than 0.1 m/s, half of what may move at once, blows break nothing anywhere in the world. Otherwise each landing in a large collapse would make pieces that turn to dust at once. Slower ones don't count, because one piece that slides keeps a whole heap awake.
+- What `voxel.create` makes counts as held by the ground unless the call says `"grounded": false`. What is held wears and loses dust when it is hit, but doesn't crack into pieces by the blow itself.
 - Weight pulls along the volume's own downward axis. Turning the entity or `physics.set_gravity` changes nothing about that of the volume itself.
 
 **Volumes and entities.** A volume belongs to exactly one entity, through the component `voxel_volume`. The entity's position is the low corner of the volume, and its rotation turns the volume about that corner. Moving, turning, removing or despawning it needs a lease on all the room that the volume takes up. Despawning removes the volume. Refused, with the reason: a scale other than 1, also from a parent; setting the component by hand; a volume in a prefab.
 
 **Recipes.** `voxel.create` and `voxel.edit` take a building as data (`recipe.blood`): steps that fill, carve, paint and fix, repetition with an offset, and modules with parameters. A length is a number or a sum such as `"side / 2 - wall"`. The whole recipe is worked out before the first voxel changes, and an error names the step. The description of `voxel.create` contains an example, and [the powder house](../examples/powder_house/README.md) is a larger one. `voxel.create` takes places in the volume, in metres from its low corner; `voxel.edit` can also take them in the world. `voxel.explode` and `voxel.raycast` work in the world and go through every volume in reach. Material between the centre and a voxel shields it, but only inside its own volume. An agent needs a lease for the ball of an explosion and also for the room of what falls off outside it.
 
-**Rules** have an action `explode`. Every explosion that takes something off an entity raises the topic `voxels_broke`, with the material that lost most and the number of voxels, pieces included, and then `voxels_loose` if anything came off.
+**Rules** have an action `explode`. Every explosion and every blow that takes something off an entity raises the topic `voxels_broke`, with the material that lost most and the number of voxels, pieces included, and then `voxels_loose` if anything came off.
 
 **Files.** A volume that is what its recipe makes, without a worn joint, is saved as the recipe and its hash. Loading builds it again and refuses the file if the hash differs, which means that another version of the engine reads the recipe differently. A calculation of loads under way, or that the volume stands, is in a section of its own and doesn't change that. Every other volume is saved in full: distinct bricks once and the wear of joints, packed with LZ4 and written as base64 (`save.blood`). The data has a version and named sections, so more can join. Over 64 KB of packed voxels `scene.save` leaves them out and says how many bytes that was, unless `voxels` is true; `project.save_game` always writes them.
 
@@ -256,9 +278,9 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - Contacts come only from faces with no voxel in front of them, also across the borders of bricks and chunks. So nothing catches on an edge inside a floor or a wall. A pair of bodies has at most 16 points, and at most 4 with the same normal.
 - Physics finds out by itself what has changed: every step compares the hash of a volume with the one it saw last. A sleeping body wakes if the voxel under one of its contacts has gone, or if new voxels cover it, and what lies elsewhere sleeps on.
 - A moving body gets its new mass and centre in the same way, also while it sleeps. What is left of it goes on as it moved, and wear alone wakes nobody.
-- When a body breaks: `shatter`, `split_loose` or `load_step` changes the voxels, `piece_desc` describes a body for each new piece, with the speed that this part of the old body had, and `upsert_voxel_body` adds it. Then the old body is removed if nothing is left of its volume. All of this comes before the next step.
+- When a body breaks: `shatter`, `split_loose` or `load_step` changes the voxels, `piece_desc` describes a body for each new piece, with the speed that this part of the old body has (`piece_desc_before`: had before the last step), and `upsert_voxel_body` adds it. Then the old body is removed if nothing is left of its volume. All of this comes before the next step.
 - Pieces that touch exactly, as after a break, don't push each other apart.
-- `pushes_on` lists the forces on a volume with their places, from sleeping bodies too, for the calculation of its loads. Blows are in `StepReport.contacts`.
+- `pushes_on` lists the forces on a volume with their places, from sleeping bodies too, for the calculation of its loads. `StepReport.blows` lists the points at which a volume and another body met at 1 m/s or more, with impulse and speed, the strongest 4,096 first, and `StepReport.struck` how these bodies moved before (`blows.blood`). A step in which nothing lands spends nothing on that.
 - `upsert_voxel_body` refuses a volume that doesn't exist, and for a moving body also one that is empty or too large to weigh. If one goes away later, the step doesn't fail: the body touches nothing and is named in `StepReport.lost`.
 
 `apps/cabal_voxel_bench` measures the library in a house and a mill, draws holes and a collapse as text with `pictures`, times 256 blows with `blows` and the whole collapse of the mill with landing with `fall`, which `landing` draws, and measures what voxels cost in the running engine with `engine`, and while buildings collapse with `falling`. Pieces fall and land there by a small stand-in for physics. `game FILE INPUT` plays a game file until all is at rest and times every tick, the states stored for a rewind, and the way back into the middle.
@@ -270,7 +292,7 @@ The simulation decides what sounds, and a mixer plays it. Nothing comes back fro
 ### What the game says
 
 - **Sounds that somebody starts** are state: `audio_source` on an entity, `audio.play`, and the rule actions `play_sound` and `stop_sound`. The state holds the clip, the start tick, the place, group, priority and fade (`game_sound.blood`). Undo, rewinding, saved games, recordings and the world hash know them.
-- **Hits, slides and breaks** follow from what happens in a tick and need no state (`sound_ears.blood`, `sound_breaks.blood`). A hit comes from the contacts of physics with their closing speed; a break from what an explosion, a collapse or crushed rubble takes out of a volume. The material is that of the voxels, or the entity's data `sound_material`.
+- **Hits, slides and breaks** follow from what happens in a tick and need no state (`sound_ears.blood`, `sound_breaks.blood`). A hit comes from the contacts of physics with their closing speed; a break from what an explosion, a collapse, a blow or crushed rubble takes out of a volume. A body that comes apart as it lands is heard as a hit only with the share that stays whole and was stopped, because its pieces fly on and hit by themselves. The material is that of the voxels, or the entity's data `sound_material`.
 - **Nobody listens** most of the time. Then no contact is looked at and no sample is made.
 
 ### Who listens

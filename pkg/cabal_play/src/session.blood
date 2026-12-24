@@ -1,0 +1,326 @@
+namespace cabal_play
+
+// A person's game while it runs: what `cabal play` does between two pictures, without a window. The window tells
+// what the person did (`key_down`, `mouse_moved` …), then calls `advance`, `prepare` and draws `scene`.
+//
+// Nothing here ends the game. What a game or a call did wrong is kept in `last_error`, and the game goes on.
+
+/// Keys that belong to the window. A game can't use them: `cabal_runtime.control_names` doesn't have them.
+/// Escape lets go of the mouse, F1 shows numbers in the title, F2 stops and continues, F3 is the free camera.
+pub const WINDOW_KEYS: [str; 4] = ["escape", "f1", "f2", "f3"]
+
+/// Something that the program holds by itself, for tests and measurements: from the tick `from` on until the
+/// tick `to`, counted from the first one that the session lets pass.
+@derive(Eq, Show)
+pub struct Press {
+    /// A key or button if `is_key`, otherwise an input of the game, which is 1 then.
+    pub name: str
+    pub is_key: bool
+    pub from: u64
+    pub to: u64
+    /// The session's own note.
+    pub is_down: bool = false
+}
+
+pub struct PlaySession {
+    pub clock: TickClock
+    pub input: PlayerInput
+    pub view: GameView
+    /// The camera that the person flies. While it is on, `FLYING_CONTROLS` don't reach the game.
+    pub camera: FreeCamera
+    /// Whether the person has moved the free camera. Until then the picture is the game's own.
+    pub flown: bool = false
+    /// Whether the window should hold the mouse, so that it turns the view instead of leaving the window.
+    pub holds_mouse: bool = false
+    /// Whether the title shows numbers.
+    pub shows_numbers: bool = false
+    /// What went wrong last.
+    pub last_error: str = ""
+    pub presses: Vec<Press> = []
+    /// Ticks since the session began.
+    pub passed: u64 = 0
+    /// The session ends after so many ticks. A picture that would bring more brings only these.
+    pub ends_after: Option<u64> = .None
+    /// The mapping in force, and `Engine.changes` when it was read.
+    priv controls: Vec<cabal_runtime.GameControl>
+    priv controls_seen: Option<u64>
+    /// The box that the overview shows, and what was in it.
+    priv box: Option<(cabal_render.Vec3r, cabal_render.Vec3r)>
+    priv box_entities: Vec<u64>
+    /// `Engine.games` when that was made.
+    priv game: Option<u64> = .None
+    /// The last tick that this session knows.
+    priv last_tick: u64
+    /// Where the picture is between the last two ticks.
+    priv between: f64 = 1.0
+    priv wants_pause: bool = false
+    /// Movement of the mouse, in points to the right and down, that the free camera hasn't followed yet.
+    priv turned_right: f64 = 0.0
+    priv turned_down: f64 = 0.0
+}
+
+/// Starts to play the game that `engine` has. From now on only `advance` lets ticks pass.
+pub fn PlaySession.new(mut engine: cabal_runtime.Engine) -> PlaySession {
+    cabal_runtime.start_playing(mut engine)
+    let s = PlaySession {
+        clock: TickClock.new(tick_ns(engine))
+        input: PlayerInput.new()
+        view: GameView.new()
+        camera: FreeCamera {}
+        controls: []
+        controls_seen: .None
+        box: .None
+        box_entities: []
+        last_tick: engine.world.tick
+    }
+    s.take_calls(mut engine)
+    s
+}
+
+priv fn tick_ns(engine: cabal_runtime.Engine) -> u64 {
+    std.f64.round(engine.fixed_dt * 1.0e9).to_u64()
+}
+
+/// Whether a control sets an input of the game.
+priv fn PlaySession.uses(s: PlaySession, control: str) -> bool {
+    for c in s.controls { if c.control == control { return true } }
+    false
+}
+
+/// Looks at what calls have changed since the last tick.
+priv fn PlaySession.take_calls(mut s: PlaySession, mut engine: cabal_runtime.Engine) {
+    if s.controls_seen != .Some(engine.changes) {
+        s.controls = cabal_runtime.controls_in_force(engine)
+        s.controls_seen = .Some(engine.changes)
+    }
+    let took = s.view.take_calls(mut engine) catch { e => { s.note(e); false } }
+    if engine.world.tick < s.last_tick { s.input.tell_again() }
+    s.last_tick = engine.world.tick
+    if !took { return }
+    let other = s.game != .Some(engine.games) || !s.view.shows_any(s.box_entities.view_of())
+    s.game = .Some(engine.games)
+    if other {
+        // Another game, or the first one: a game that nobody walks through is flown through.
+        s.camera.is_on = !(s.uses("w") || s.uses("a") || s.uses("s") || s.uses("d"))
+        s.flown = false
+    }
+    let box = s.view.bounds(engine.meshes)
+    if other || grown(s.box, box) {
+        s.box = box
+        s.box_entities = s.view.entities()
+    }
+}
+
+/// Whether a box is so much larger than the one before that the overview has to move back.
+priv fn grown(
+    before: Option<(cabal_render.Vec3r, cabal_render.Vec3r)>,
+    now: Option<(cabal_render.Vec3r, cabal_render.Vec3r)>,
+) -> bool {
+    let .Some((low, high)) = now else { return false }
+    let .Some((was_low, was_high)) = before else { return true }
+    high.sub(low).length() > 1.5 * was_high.sub(was_low).length()
+}
+
+priv fn PlaySession.note(mut s: PlaySession, e: jsonrpc.RpcError) { s.last_error = e.message.clone() }
+
+/// Whether something that the program holds goes down with the next tick.
+pub fn PlaySession.presses_next(s: PlaySession) -> bool {
+    s.presses.any { p => !p.is_down && p.from <= s.passed && p.to > s.passed }
+}
+
+/// Before each tick, so that the same ones see the same, however many pass between two pictures.
+priv fn PlaySession.press(mut s: PlaySession, mut engine: cabal_runtime.Engine) {
+    for down in [false, true] {
+        for i in 0..s.presses.len() {
+            let wanted = s.presses[i].from <= s.passed && s.presses[i].to > s.passed
+            if wanted != down || s.presses[i].is_down == down { continue }
+            s.presses[i].is_down = down
+            let name = s.presses[i].name.clone()
+            if !s.presses[i].is_key {
+                cabal_runtime.play_input(mut engine, name, if down { 1.0 } else { 0.0 }) catch { e => s.note(e) }
+            } else if down {
+                s.key_down(name)
+            } else {
+                s.key_up(name)
+            }
+        }
+    }
+}
+
+/// Lets time pass since the last picture, and with it the ticks that are due. Returns how many passed.
+/// `picture_ns` is how long the display shows a picture (0: unknown), `tick_cost_ns` how long a tick took lately.
+/// `after_tick` runs after each one, before the next begins.
+pub fn PlaySession.advance(
+    mut s: PlaySession,
+    mut engine: cabal_runtime.Engine,
+    elapsed_ns: u64,
+    picture_ns: u64,
+    tick_cost_ns: u64,
+    after_tick: |mut cabal_runtime.Engine|,
+) -> u64 needs { cabal_physics.Hands } {
+    if s.wants_pause {
+        cabal_runtime.set_paused(mut engine, !cabal_runtime.is_paused(engine))
+        s.wants_pause = false
+    }
+    if cabal_runtime.is_paused(engine) {
+        s.take_calls(mut engine)
+        s.input.tick_passed()
+        return 0
+    }
+    let left = match s.ends_after { .Some(n) => n.saturating_sub(s.passed), .None => u64.MAX }
+    let due = std.num.min(s.clock.advance(elapsed_ns, picture_ns, tick_cost_ns), left)
+    let passed = s.tick(mut engine, due, after_tick)
+    // While somebody holds the game up, things stay where they are.
+    if passed == due { s.between = s.clock.between() }
+    passed
+}
+
+/// Lets `ticks` ticks pass with what the person holds. None pass while the game is paused or held up.
+pub fn PlaySession.tick(mut s: PlaySession, mut engine: cabal_runtime.Engine, ticks: u64, after_tick: |mut cabal_runtime.Engine|) -> u64 needs { cabal_physics.Hands } {
+    s.take_calls(mut engine)
+    if cabal_runtime.is_paused(engine) { return 0 }
+    if cabal_runtime.held_by(engine) is .Some(_) {
+        // It counts how long.
+        let passed = cabal_runtime.play_ticks(mut engine, ticks)
+        s.passed += passed
+        if passed > 0 { after_tick(mut engine) }
+        return passed
+    }
+    for k in 0..ticks {
+        s.press(mut engine)
+        let taken: [str] = if s.camera.is_on { FLYING_CONTROLS } else { [] }
+        for (name, value) in s.input.wanted(s.controls.view_of(), taken) {
+            cabal_runtime.play_input(mut engine, name, value) catch { e => s.note(e) }
+        }
+        let _ = cabal_runtime.play_ticks(mut engine, 1)
+        s.passed += 1
+        after_tick(mut engine)
+        s.input.tick_passed()
+        // A picture is between the last two.
+        if k + 2 >= ticks { s.view.take_tick(mut engine) catch { e => s.note(e) } }
+    }
+    s.last_tick = engine.world.tick
+    ticks
+}
+
+/// Brings the renderer to this moment. `seconds` have passed for the free camera since the last picture.
+pub fn PlaySession.prepare(
+    mut s: PlaySession,
+    mut engine: cabal_runtime.Engine,
+    mut gpu: cabal_render.GpuScene,
+    width: u32,
+    height: u32,
+    seconds: f64,
+) {
+    s.view.place(mut gpu, engine.meshes, s.between)
+    s.look(width, height, seconds)
+    let c: view cabal_render.SoftCamera = s.view.scene().camera
+    let held = s.input.held_controls()
+    cabal_runtime.tell_player(mut engine, c, held)
+}
+
+/// Moves the camera, also when the game itself can't be asked because a long call has it.
+pub fn PlaySession.look(mut s: PlaySession, width: u32, height: u32, seconds: f64) {
+    if s.camera.is_on {
+        if !s.flown && (is_flying(s.input) || s.turned_right != 0.0 || s.turned_down != 0.0) {
+            s.camera.take_over(s.own_camera(width, height))
+            s.flown = true
+        }
+        if s.flown {
+            s.camera.turn(s.turned_right, s.turned_down)
+            s.camera.fly(s.input, seconds)
+        }
+    }
+    s.turned_right = 0.0
+    s.turned_down = 0.0
+    let camera = if s.camera.is_on && s.flown { s.camera.camera() } else { s.own_camera(width, height) }
+    s.view.look_from(move camera)
+}
+
+/// What the game shows by itself: through its camera, or everything if it has none.
+priv fn PlaySession.own_camera(s: PlaySession, width: u32, height: u32) -> cabal_render.SoftCamera {
+    if s.view.camera(s.between) is .Some(c) { return c }
+    if s.box is .Some((low, high)) { return overview(low, high, width, height) }
+    FreeCamera {}.camera()
+}
+
+/// What the next picture shows.
+pub fn PlaySession.scene(s: PlaySession) -> view cabal_render.SoftScene { s.view.scene() }
+
+/// Whether the next picture shows anything of what the last tick did.
+pub fn PlaySession.shows_last_tick(s: PlaySession) -> bool { s.between > 0.0 }
+
+/// Whether moving the mouse does something in this game.
+pub fn PlaySession.wants_mouse(s: PlaySession) -> bool {
+    s.camera.is_on || s.uses("mouse_x") || s.uses("mouse_y")
+}
+
+/// A key or button went down. Names are those of `cabal_runtime.control_names`, and `WINDOW_KEYS`.
+pub fn PlaySession.key_down(mut s: PlaySession, name: str) {
+    match name {
+        "escape" => { s.holds_mouse = false },
+        "f1" => { s.shows_numbers = !s.shows_numbers },
+        "f2" => { s.wants_pause = !s.wants_pause },
+        "f3" => {
+            s.camera.is_on = !s.camera.is_on
+            s.flown = false
+        },
+        // The first click only takes the mouse.
+        "mouse_left" if !s.holds_mouse && s.wants_mouse() => { s.holds_mouse = true },
+        _ => s.input.down(name),
+    }
+}
+
+pub fn PlaySession.key_up(mut s: PlaySession, name: str) { s.input.up(name) }
+
+/// The mouse moved by so many points to the right and down.
+pub fn PlaySession.mouse_moved(mut s: PlaySession, right: f64, down: f64) {
+    if !s.holds_mouse { return }
+    if s.camera.is_on {
+        s.turned_right += right
+        s.turned_down += down
+    } else {
+        s.input.moved_by("mouse_x", right)
+        s.input.moved_by("mouse_y", down)
+    }
+}
+
+pub fn PlaySession.mouse_wheel(mut s: PlaySession, lines: f64) {
+    if s.camera.is_on { s.camera.change_speed(lines) } else { s.input.moved_by("mouse_wheel", lines) }
+}
+
+/// Where a stick or trigger of the gamepad is.
+pub fn PlaySession.stick(mut s: PlaySession, name: str, position: f64) { s.input.set_axis(name, position) }
+
+/// The window is no longer in front: keys that are let go now won't be told.
+pub fn PlaySession.released(mut s: PlaySession) {
+    s.input.release()
+    s.holds_mouse = false
+}
+
+/// What the title shows when somebody wants numbers.
+@derive(Copy)
+pub struct WindowNumbers {
+    /// From picture to picture, in milliseconds: the usual and the longest of the last ones.
+    pub frame_ms: f64 = 0.0
+    pub longest_ms: f64 = 0.0
+    /// Ticks that passed in the last second.
+    pub ticks: u64 = 0
+}
+
+/// The text of the title bar: the game, what holds it up, and with F1 numbers and the last error.
+pub fn PlaySession.title(s: PlaySession, engine: cabal_runtime.Engine, name: str, numbers: WindowNumbers) -> str {
+    let out = name.clone()
+    if cabal_runtime.is_paused(engine) {
+        out = "${out} - stopped, F2 goes on"
+    } else if cabal_runtime.held_by(engine) is .Some(who) {
+        let who = if who == "" { "an agent" } else { who }
+        out = "${out} - waits until $who has finished a transaction"
+    }
+    if !s.shows_numbers { return out }
+    let frame = std.text.fmt_f64_fixed(numbers.frame_ms, 1)
+    let longest = std.text.fmt_f64_fixed(numbers.longest_ms, 1)
+    out = "${out} | $frame ms, longest $longest ms, ${numbers.ticks} ticks/s"
+    if s.last_error != "" { out = "${out} | ${s.last_error}" }
+    out
+}

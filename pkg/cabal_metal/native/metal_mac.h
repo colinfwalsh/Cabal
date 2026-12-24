@@ -12,7 +12,15 @@
 #if CABAL_METAL4
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-// What `window_mac.m` needs of `metal4_mac.m`: the open GPU (nil for none), and to say why a call failed.
+#import <QuartzCore/CAMetalLayer.h>
+// What `window_mac.m` needs of `metal4_mac.m`: the open GPU (nil for none), to say why a call failed, and
+// that frames may draw into the pictures of a layer.
 id<MTLDevice> cabal_metal_opened(void);
 uint64_t cabal_metal_failed(NSString *why);
+uint64_t cabal_metal_cannot(NSString *why);
+void cabal_metal_use_layer(CAMetalLayer *layer, BOOL use);
+// What `metal4_mac.m` needs of `window_mac.m`: the picture that `screen_next` took (nil for none), and to
+// show it when frame number `frame` has drawn it.
+id<CAMetalDrawable> cabal_metal_drawable(void);
+void cabal_metal_present(uint64_t frame);
 #endif

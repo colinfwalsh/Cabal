@@ -1,22 +1,22 @@
 # Mill
 
-A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Timber floors lie on sixteen iron columns in each of its four storeys. Charges are strapped to the columns of the ground floor. Press `west` or `east`, and eight of them go off one after the other: the mill gives way on that side, and what comes off falls onto the yard. Rewind, and it stands again. A reinforced copy survives `west` with holes in it.
+A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Timber floors lie on sixteen iron columns in each of its four storeys. Charges are strapped to the columns of the ground floor. Press `west` or `east`, and eight of them go off one after the other: the mill gives way on that side, and what comes off falls onto the yard and breaks there. Rewind, and it stands again. A reinforced copy survives `west` with holes in it.
 
 ```sh
 build/cabal_cli test --project examples/mill
-build/cabal_cli play mill.game.json --press west@30 --ticks 960 --project examples/mill    # on a Mac: listen to it
+build/cabal_cli play mill.game.json --press west@30 --ticks 960 --project examples/mill    # with --no-gpu you only listen
 python3 examples/mill/build.py build/cabal_cli     # builds the game again and draws the mill before and after
 python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json --building Mill --input west --ticks 200
 ```
 
 The mill holds 980,808 voxels of 10 cm and weighs 1,497 t. It carries itself with a reserve of 140 %: the joint with the most load, a timber beam, carries 41.5 % of what it could.
 
-What you see today: every part that has lost its hold is a body of its own. It falls, lands on the yard or on other rubble, and lies still after 16 seconds (`west`) or 19 (`east`).
+What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 35 of 36 tries it lay still after 14 to 33 seconds, half of them within 27, and in one it still trembled after 50. The same tick always gives the same collapse.
 
-- `west`: the tower sinks into the building, and the corner below the clock breaks open and slides out onto the yard. The walls on the far side stay up.
-- `east`: the tower falls through the floors, and a gap opens in the wall. The other walls have come off the ground floor too, but as large pieces that stand on one another like blocks without mortar.
-- Nothing breaks when it lands yet, so floors and walls come down whole and lean on each other.
-- What you hear are the craters in the yard, the timber and iron that break, and what lands. The charges have no bang of their own.
+- `west`: the tower tilts, sinks into the building and tears it apart, and half of the mill ends as a heap of brick, timber and iron on the yard, with a clock face in it. On one side three or four storeys of wall often stay up.
+- `east`: for some seconds the mill looks almost whole from outside. Then the tower falls through the floors and takes most of a wall with it. The other walls have come off the ground floor too, but as large pieces that stand on one another like blocks without mortar.
+- A loose piece breaks from a blow, not from what it carries. So a strip of roof can stick out over the gap, and thin plates of timber stand on edge.
+- What you hear are the craters in the yard, what breaks, and what lands. The charges have no bang of their own.
 
 At most 256 pieces move at once. When more come off, the smallest turn to dust, as does a piece that is far too light for what lies on it.
 

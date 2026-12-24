@@ -1,0 +1,143 @@
+namespace cabal_runtime
+
+// A game that runs by itself, as `cabal play` lets it: ticks pass with time instead of with `sim.step`. A tick
+// is the same tick either way, so the same inputs at the same ticks give the same game. The difference is that
+// nobody asks for a hash after each, and that a recording takes ticks in a row together.
+
+/// How long an open transaction can hold the game up. After that it goes on, so that an agent that has
+/// forgotten its transaction doesn't stop a person's game for good.
+pub const MAX_TICKS_HELD_BY_TRANSACTION: u64 = 600
+
+/// The clock of a game that runs by itself.
+@derive(Copy, Eq, Show)
+pub struct GameClock {
+    pub paused: bool = false
+    /// Ticks that an open transaction has held up so far.
+    pub held: u64 = 0
+}
+
+/// What `sim.pause` answers.
+@derive(Eq, Show, std.Json)
+pub struct ClockState {
+    pub paused: bool
+    pub tick: u64
+}
+
+/// From now on the game runs by itself: somebody calls `play_ticks` as time passes.
+pub fn start_playing(mut engine: Engine) {
+    engine.clock = .Some(GameClock {})
+}
+
+pub fn is_paused(engine: Engine) -> bool {
+    if engine.clock is .Some(c) { c.paused } else { false }
+}
+
+/// Who holds the game up with an open transaction, if somebody does. An empty name is a transaction that was
+/// begun without one.
+pub fn held_by(engine: Engine) -> Option<str> {
+    let .Some(clock) = engine.clock else { return .None }
+    if clock.held >= MAX_TICKS_HELD_BY_TRANSACTION { return .None }
+    match engine.active_tx {
+        .Some(tx) => .Some(tx.agent.clone()),
+        .None => .None,
+    }
+}
+
+priv fn clock_of(engine: Engine) -> GameClock fails { jsonrpc.RpcError } {
+    match engine.clock {
+        .Some(c) => c,
+        .None => fail jsonrpc.RpcError.new(-32012i32, "not_playing: nobody plays this game, so it moves only with sim.step. It runs by itself in the window that `cabal play GAME.json --http PORT` opens"),
+    }
+}
+
+/// `sim.pause`.
+fn pause(mut engine: Engine, paused: bool) -> ClockState fails { jsonrpc.RpcError } {
+    engine.clock = .Some(GameClock { paused, ..clock_of(engine)? })
+    ClockState { paused, tick: engine.world.tick }
+}
+
+/// The view of the person who plays, and the keys they hold.
+@derive(Eq)
+struct SeenByPlayer {
+    from: ViewFrom
+    held: Vec<str>
+}
+
+/// What `sim.player` answers.
+@derive(Eq, std.Json)
+struct PlayerState {
+    pub paused: bool
+    pub tick: u64
+    /// The view in the window, as `render.screenshot` takes it. Nothing before the first picture.
+    pub from: Option<ViewFrom>
+    /// Keys, buttons and sticks that are not at rest.
+    pub held: Vec<str>
+}
+
+/// Notes what the person who plays sees and holds, so that an agent can look at the same thing. It isn't part
+/// of the game: no hash, no file and no rule knows it.
+pub fn tell_player(mut engine: Engine, camera: cabal_render.SoftCamera, move held: Vec<str>) {
+    let ahead = camera.position.add(camera.rotation.rotate(cabal_render.Vec3r.new(0.0, 0.0, -1.0)))
+    let up = camera.rotation.rotate(cabal_render.Vec3r.new(0.0, 1.0, 0.0))
+    engine.player = .Some(SeenByPlayer {
+        from: ViewFrom {
+            position: cabal_core.Vec3Data { x: camera.position.x, y: camera.position.y, z: camera.position.z }
+            target: cabal_core.Vec3Data { x: ahead.x, y: ahead.y, z: ahead.z }
+            up: cabal_core.Vec3Data { x: up.x, y: up.y, z: up.z }
+            fov_deg: camera.fov_y_deg
+        }
+        held
+    })
+}
+
+/// `sim.player`.
+fn player_state(engine: Engine) -> PlayerState fails { jsonrpc.RpcError } {
+    let clock = clock_of(engine)?
+    let seen: view Option<SeenByPlayer> = engine.player
+    match seen {
+        .Some(s) => PlayerState { paused: clock.paused, tick: engine.world.tick, from: .Some(s.from), held: s.held.clone() },
+        .None => PlayerState { paused: clock.paused, tick: engine.world.tick, from: .None, held: [] },
+    }
+}
+
+/// Stops or continues the game for the person who plays it.
+pub fn set_paused(mut engine: Engine, paused: bool) {
+    if engine.clock is .Some(c) { engine.clock = .Some(GameClock { paused, ..c }) }
+}
+
+/// Lets `ticks` ticks pass and returns how many did: none while the game is paused, or while somebody has a
+/// transaction open, whose rollback would otherwise take back what others did meanwhile.
+pub fn play_ticks(mut engine: Engine, ticks: u64) -> u64 needs { cabal_physics.Hands } {
+    let .Some(clock) = engine.clock else { return 0 }
+    if clock.paused || ticks == 0 { return 0 }
+    if engine.active_tx is .Some(_) {
+        if clock.held < MAX_TICKS_HELD_BY_TRANSACTION {
+            engine.clock = .Some(GameClock { held: clock.held + ticks, ..clock })
+            return 0
+        }
+    } else if clock.held > 0 {
+        engine.clock = .Some(GameClock { held: 0, ..clock })
+    }
+    let _ = run_ticks(mut engine, ticks)
+    record_ticks(mut engine, ticks)
+    ticks
+}
+
+/// Sets an input for the person who plays, as `sim.set_input` does for an agent. An input that already has the
+/// value is left alone.
+pub fn play_input(mut engine: Engine, name: str, value: f64) fails { jsonrpc.RpcError } {
+    if engine.game.inputs.lookup(name) is .Some(now) && now == value { return }
+    if !std.f64.is_finite(value) {
+        fail jsonrpc.RpcError.invalid_params("the input ${name} must be a finite number")
+    }
+    set_input(mut engine, name, value)?
+    if engine.recording is .None { return }
+    let number: Option<std.json.Value> = try std.json.Value.parse(std.json.encode(value))
+    if number is .Some(number) {
+        let given = std.json.object()
+        given.push("name", std.json.Value.Str { value: name.clone() })
+        given.push("value", number)
+        let tick = engine.world.tick
+        record_call(mut engine, "sim.set_input", given.finish(), tick)
+    }
+}

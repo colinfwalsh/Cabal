@@ -159,3 +159,105 @@ pub fn serve_app(port: u16, label: str, title: str, max_body: u64 = 1_048_576) -
         },
     }
 }
+
+/// A server that another thread runs, beside whatever the program itself does. A window needs that: the system
+/// lets only the first thread of a program have one.
+///
+///     let .Some(s) = cabal_web.SideServer.bind(port, "cabal") else { return 1 }
+///     defer { cabal_web.SideServer.close(move s) }
+///     scope {
+///         let serving = fork { s.run() }
+///         show_pictures()
+///         s.stop()
+///         std.tasks.Task.join_ok(move serving)
+///     }
+pub struct SideServer {
+    /// A thread can't be started with the server in its hands, so the server goes to it on this way.
+    way: std.sync.Channel<http.BoundServer>
+    handle: http.ServerHandle
+    label: str
+}
+
+/// Takes `127.0.0.1:port`. `.None`, after a message, when another program has it. Clients that call before
+/// `run` wait. Whoever uses this watches for signals itself, from before the first thread starts.
+pub fn SideServer.bind(port: u16, label: str, max_body: u64 = 1_048_576) -> Option<SideServer> needs { std.sys.Net, std.sys.Stdio } {
+    try {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, drain_ms: DRAIN_MS, config: http.Config { max_body } })?
+        let way = std.sync.Channel.unbounded<http.BoundServer>()
+        match way.send(move server) {
+            .Ok(_) => {},
+            .Err(std.sync.SendError.Full { item }) => item.close(),
+            .Err(std.sync.SendError.Closed { item }) => item.close(),
+        }
+        .Some(SideServer { way: move way, handle: move handle, label: label.clone() })
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${label}: cannot serve on 127.0.0.1:${port}; another program may use this port")
+            .None
+        },
+    }
+}
+
+/// Serves the provided app until `stop`. A request that still runs then is waited for.
+pub fn SideServer.run(s: SideServer) needs {
+    http.App,
+    WebDesk,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    provide { http.SseHub.None, WebExchange, WebWorker } {
+        let config = http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: MAX_GAME_REQUESTS },
+            workers: 1u64,
+        }
+        let pool = try {
+            http.WorkerPool.new(config)?
+        } catch {
+            http.WorkerLimitExceeded { .. } => {
+                std.sys.Stdio.eprintln("${s.label}: cannot start the game worker; nobody can call")
+                return
+            },
+        }
+        defer pool.release()
+        scope {
+            let worker = fork { pool.run() }
+            provide { http.PipeLane.None, http.Ticker.None, http.WorkerLane.FromPool(pool) } { run_beside(s.way, s.label) }
+            pool.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+/// Tells `run` to end.
+pub fn SideServer.stop(s: SideServer) { s.handle.shutdown() }
+
+/// Frees the port, also when `run` was never called.
+pub fn SideServer.close(move s: SideServer) needs { std.sys.Net } {
+    let SideServer { way, handle, .. } = move s
+    std.sync.Channel.close_drain(move way) { move server => server.close() }
+    handle.release()
+}
+
+priv fn run_beside(way: std.sync.Channel<http.BoundServer>, label: str) needs {
+    http.Exchange,
+    http.PipeLane,
+    http.SseHub,
+    http.Ticker,
+    http.WorkerLane,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    // Closed without a server: it was never started, so there is nothing to serve.
+    let .Ok(server) = try way.recv() else { return }
+    try {
+        server.run()?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("${label}: I/O error while serving; nobody can call any more"),
+        conflict => std.sys.Stdio.eprintln("${label}: conflicting routes: ${conflict}"),
+    }
+}
