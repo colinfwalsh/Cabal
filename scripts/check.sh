@@ -75,7 +75,12 @@ shaders() { scripts/check_shaders.sh "$OUT/cabal_bench"; }
 # The second one compares the shader of the interface with the software renderer, without a GPU.
 smoke() { need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench"; }
 
-same() { need_cli && python3 scripts/check_determinism.py "$OUT/cabal_cli"; }
+# The number of threads must not change a bit.
+same() {
+  need_cli
+  python3 scripts/check_determinism.py "$OUT/cabal_cli" --threads 1
+  python3 scripts/check_determinism.py "$OUT/cabal_cli" --threads 8
+}
 
 fuzz() {
   need_cli && python3 scripts/fuzz_engine.py "$OUT/cabal_cli" --out "$OUT/fuzz" --workers "${JOBS:-4}" \

@@ -24,9 +24,9 @@ To look at the house, call `render.screenshot`; `PICTURE` in `build.py` is a goo
 | --- | --- | --- |
 | `light` | the first time that the input `light` is pressed | sets the `lit` of the barrel outside and starts the hissing there |
 | `burn` | every tick, for each barrel that is lit | takes one from its `fuse` |
-| `bang` | every tick, for each barrel whose `fuse` is used up | ends its hissing, plays a low `drum`, explodes it and removes it |
+| `bang` | every tick, for each barrel whose `fuse` is used up | ends its hissing, explodes it and removes it |
 | `spread` | when an explosion broke voxels, topic `voxels_broke` | lights every barrel that is left, which hisses too |
 
 ## What you hear
 
-The fuses and the bang are recordings that rules play. The wall needs no rule: the engine computes that sound from what broke, its material and how much of it. Without a loudspeaker, `audio.listen` lists every sound with its loudness and direction, and `project.listen` saves a WAV file. The entity `Eyes` has the camera, and whoever has the camera listens.
+The fuses are a recording that rules play. The bang and the wall need no rule: the engine computes the bang from the size of the explosion, and the wall from its material and how much of it broke. Without a loudspeaker, `audio.listen` lists every sound with its loudness and direction, and `project.listen` saves a WAV file. The entity `Eyes` has the camera, and whoever has the camera listens.

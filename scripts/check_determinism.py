@@ -2,12 +2,14 @@
 """Checks that this machine computes exactly the same game as every other one.
 
     scripts/check_determinism.py build/cabal_cli            compare with the stored answers
+    scripts/check_determinism.py build/cabal_cli --threads 8    the same with 8 threads for physics and pictures
     scripts/check_determinism.py build/cabal_cli --write    store new answers after an intended change
 
 It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles, terrain,
 inverse kinematics, the renderer, buildings of voxels, pictures of them, sounds and interfaces. Numbers are printed with all
 their digits, so equal text means equal bits. The stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -400,11 +402,11 @@ def interface_session():
     ]
 
 
-def play(binary):
+def play(binary, threads):
     calls = session()
     lines = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n"
                     for i, (m, p) in enumerate(calls))
-    done = subprocess.run([binary, "serve"], input=lines, capture_output=True, text=True, timeout=120)
+    done = subprocess.run([binary, "serve", *(["--threads", str(threads)] if threads else [])], input=lines, capture_output=True, text=True, timeout=120)
     answers = [json.loads(line) for line in done.stdout.splitlines()]
     if len(answers) != len(calls):
         sys.exit(f"the engine answered {len(answers)} of {len(calls)} calls\n{done.stderr[-2000:]}")
@@ -430,11 +432,14 @@ def without_sizes(method, result):
 
 
 def main():
-    if len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["--write"]):
-        sys.exit(__doc__)
-    found = play(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary")
+    parser.add_argument("--threads", type=int, help="how many threads work on physics and pictures")
+    parser.add_argument("--write", action="store_true")
+    given = parser.parse_args()
+    found = play(given.binary, given.threads)
     digests = [[method, hashlib.sha256(text.encode()).hexdigest()[:16]] for method, text in found]
-    if sys.argv[2:]:
+    if given.write:
         os.makedirs(os.path.dirname(GOLDEN), exist_ok=True)
         with open(GOLDEN, "w") as out:
             out.write("[\n" + ",\n".join(json.dumps(d) for d in digests) + "\n]\n")
@@ -450,7 +455,8 @@ def main():
     if wrong:
         kinds = sorted({found[i][0] for i in wrong})
         sys.exit(f"{len(wrong)} of {len(golden)} answers differ from the stored ones: {', '.join(kinds)}")
-    print(f"all {len(golden)} answers are the same, bit for bit")
+    how = f" with --threads {given.threads}" if given.threads else ""
+    print(f"all {len(golden)} answers are the same, bit for bit{how}")
 
 
 if __name__ == "__main__":

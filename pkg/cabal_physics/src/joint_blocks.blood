@@ -1,0 +1,281 @@
+// Ball joints, solved four at a time.
+//
+// Joints of one color push different bodies, so four of them can be solved in one go, with the same bits as one
+// after another. The calculations are those of `joint_solver.blood`, in the same order. Joints that also hold a
+// direction, or have limits or a motor, and those that found no color, stay there.
+//
+// As there, the order of the work and the soft constraints follow Box3D (https://github.com/erincatto/box3d),
+// Copyright (c) 2026 Erin Catto, MIT License. THIRD_PARTY_NOTICES.md has the full text.
+namespace cabal_physics
+
+/// Four ball joints whose bodies are all different, apart from those that can't be pushed.
+@derive(Copy)
+struct JointBlock {
+    /// Places of the bodies in the list that the passes get.
+    a: [u32; 4]
+    b: [u32; 4]
+    /// The joints in `PhysicsWorld.joints`.
+    index: [u32; 4]
+    /// Which bodies can be pushed: bits 0 to 3 for A, bits 4 to 7 for B.
+    pushes: u32
+    /// How often each joint is relaxed in each part of the step, and the most of these.
+    rounds: [u32; 4]
+    most_rounds: u32
+    inv_ma: simd<f32, 4>
+    inv_mb: simd<f32, 4>
+    inertia_a: WideSym
+    inertia_b: WideSym
+    /// As in [[JointWork]].
+    ra: Wide3
+    rb: Wide3
+    gap: Wide3
+    pull: Wide3
+    arm_a: Wide3
+    arm_b: Wide3
+    apart: Wide3
+    give: WideSym
+}
+
+/// Moves ball joints from `joints` to `blocks`, as long as there are four.
+priv fn pack_joints(mut joints: Vec<JointWork>, mut blocks: Vec<JointBlock>, bodies: [HotBody]) {
+    let balls: u64 = 0
+    for j in joints {
+        if j.extra == NONE {
+            balls += 1
+        }
+    }
+    let to_pack = balls / 4 * 4
+    if to_pack == 0 {
+        return
+    }
+    let four = [joints[0]; 4]
+    let found: u64 = 0
+    let kept: u64 = 0
+    for i in 0..joints.len() {
+        let j = joints[i]
+        if j.extra != NONE || to_pack == 0 {
+            joints[kept] = j
+            kept += 1
+            continue
+        }
+        four[found] = j
+        found += 1
+        to_pack -= 1
+        if found == 4 {
+            blocks.push(JointBlock.of(four, bodies))
+            found = 0
+        }
+    }
+    joints.truncate(kept)
+}
+
+priv fn JointBlock.of(j: [JointWork; 4], bodies: [HotBody]) -> JointBlock {
+    let pushes: u32 = 0
+    let (inv_ma, inv_mb) = ([0.0f32; 4], [0.0f32; 4])
+    for l in 0..4u64 {
+        inv_ma[l] = bodies[j[l].a.to_u64()].inv_m
+        inv_mb[l] = bodies[j[l].b.to_u64()].inv_m
+        pushes |= (if inv_ma[l] > 0.0 { 1u32 } else { 0u32 }) << l.to_u32()
+        pushes |= (if inv_mb[l] > 0.0 { 16u32 } else { 0u32 }) << l.to_u32()
+    }
+    JointBlock {
+        a: [j[0].a, j[1].a, j[2].a, j[3].a],
+        b: [j[0].b, j[1].b, j[2].b, j[3].b],
+        index: [j[0].index, j[1].index, j[2].index, j[3].index],
+        pushes,
+        rounds: [j[0].rounds, j[1].rounds, j[2].rounds, j[3].rounds],
+        most_rounds: RELAX_ROUNDS,
+        inv_ma: std.simd.f32x4.from_array(inv_ma),
+        inv_mb: std.simd.f32x4.from_array(inv_mb),
+        inertia_a: WideSym.of(j[0].inertia_a, j[1].inertia_a, j[2].inertia_a, j[3].inertia_a),
+        inertia_b: WideSym.of(j[0].inertia_b, j[1].inertia_b, j[2].inertia_b, j[3].inertia_b),
+        ra: Wide3.of(j[0].ra, j[1].ra, j[2].ra, j[3].ra),
+        rb: Wide3.of(j[0].rb, j[1].rb, j[2].rb, j[3].rb),
+        gap: Wide3.of(j[0].gap, j[1].gap, j[2].gap, j[3].gap),
+        pull: Wide3.of(j[0].pull, j[1].pull, j[2].pull, j[3].pull),
+        arm_a: Wide3.of(j[0].arm_a, j[1].arm_a, j[2].arm_a, j[3].arm_a),
+        arm_b: Wide3.of(j[0].arm_b, j[1].arm_b, j[2].arm_b, j[3].arm_b),
+        apart: Wide3.of(j[0].apart, j[1].apart, j[2].apart, j[3].apart),
+        give: WideSym.of(j[0].give, j[1].give, j[2].give, j[3].give),
+    }
+}
+
+/// Finds out where the anchors are, after bodies have moved.
+fn place_joint_blocks<S: BodyStore>(mut blocks: [JointBlock], store: S, bodies: [HotBody]) {
+    for i in 0..blocks.len() {
+        place_joint_block(mut blocks[i], store, bodies)
+    }
+}
+
+@inline(never)
+priv fn place_joint_block<S: BodyStore>(mut j: JointBlock, store: S, bodies: [HotBody]) {
+    let (a, b) = (store.pose(bodies, j.a), store.pose(bodies, j.b))
+    let shift_a = WideTurn { v: a.dq, w: a.dq_w }.shift(j.ra)
+    let shift_b = WideTurn { v: b.dq, w: b.dq_w }.shift(j.rb)
+    let (arm_a, arm_b) = (j.ra.add(shift_a), j.rb.add(shift_b))
+    j.arm_a = arm_a
+    j.arm_b = arm_b
+    j.apart = j.gap.add(b.dp.sub(a.dp)).add(shift_b.sub(shift_a))
+    j.give = WideSym.at_point(j.inertia_a, j.inv_ma, arm_a).add(WideSym.at_point(j.inertia_b, j.inv_mb, arm_b))
+}
+
+/// Pushes B with `p` at its anchor, and A the other way, in the lanes of `pushes`.
+@inline(always)
+priv fn pull_block<S: BodyStore>(
+    j: JointBlock,
+    store: S,
+    mut bodies: [HotBody],
+    a: WideMotion,
+    b: WideMotion,
+    p: Wide3,
+    pushes: u32,
+) {
+    let after_a = WideMotion {
+        v: a.v.sub(p.scale(j.inv_ma)),
+        w: a.w.sub(j.inertia_a.mul(j.arm_a.cross(p))),
+    }
+    let after_b = WideMotion {
+        v: b.v.add(p.scale(j.inv_mb)),
+        w: b.w.add(j.inertia_b.mul(j.arm_b.cross(p))),
+    }
+    store.put_motion(mut bodies, j.a, pushes, after_a)
+    store.put_motion(mut bodies, j.b, pushes >> 4, after_b)
+}
+
+/// Applies the impulses that held the joints in the part before.
+fn warm_start_joint_blocks<S: BodyStore>(blocks: [JointBlock], store: S, mut bodies: [HotBody]) {
+    for i in 0..blocks.len() {
+        warm_start_joint_block(blocks[i], store, mut bodies)
+    }
+}
+
+@inline(never)
+priv fn warm_start_joint_block<S: BodyStore>(j: JointBlock, store: S, mut bodies: [HotBody]) {
+    let (a, b) = (store.motion(bodies, j.a), store.motion(bodies, j.b))
+    pull_block(j, store, mut bodies, a, b, j.pull, j.pushes)
+}
+
+/// Pulls joined bodies into place, like a stiff spring.
+fn push_joint_blocks<S: BodyStore>(mut blocks: [JointBlock], store: S, mut bodies: [HotBody], soft: Softness) {
+    for i in 0..blocks.len() {
+        hold_points(mut blocks[i], store, mut bodies, soft, 0xff)
+    }
+}
+
+/// Corrects only the velocities of joined bodies.
+fn relax_joint_blocks<S: BodyStore>(mut blocks: [JointBlock], store: S, mut bodies: [HotBody], round: u32) {
+    for i in 0..blocks.len() {
+        if round >= blocks[i].most_rounds {
+            continue
+        }
+        let active: u32 = 0
+        for l in 0..4u64 {
+            active |= (if round < blocks[i].rounds[l] { 0x11u32 } else { 0u32 }) << l.to_u32()
+        }
+        hold_points(mut blocks[i], store, mut bodies, RIGID, active)
+    }
+}
+
+/// Keeps the anchors of the joints in `active` together, which has the same bits as `JointBlock.pushes`.
+@inline(never)
+priv fn hold_points<S: BodyStore>(mut j: JointBlock, store: S, mut bodies: [HotBody], soft: Softness, active: u32) {
+    let (a, b) = (store.motion(bodies, j.a), store.motion(bodies, j.b))
+    let slip = b.v.add(b.w.cross(j.arm_b)).sub(a.v.add(a.w.cross(j.arm_a)))
+    let error = if soft.rate > 0.0 {
+        slip.add(j.apart.scale(wide(soft.rate)))
+    } else {
+        let zero = wide(0.0f32)
+        slip.add(Wide3 { x: zero, y: zero, z: zero })
+    }
+    let old = j.pull
+    let p = j.give.solve(error).scale(wide(-soft.share)).sub(old.scale(wide(soft.ease)))
+    let next = old.add(p)
+    pull_block(j, store, mut bodies, a, b, p, j.pushes & active)
+    j.pull = if active == 0xff { next } else { chosen(active, next, old) }
+}
+
+/// `yes` in the lanes that are set in `lanes`, `no` in the others.
+priv fn chosen(lanes: u32, yes: Wide3, no: Wide3) -> Wide3 {
+    let zero = wide(0.0f32)
+    let is_set = wide_of(
+        (lanes & 1).to_f32(),
+        (lanes >> 1 & 1).to_f32(),
+        (lanes >> 2 & 1).to_f32(),
+        (lanes >> 3 & 1).to_f32(),
+    )
+    Wide3 {
+        x: std.simd.f32x4.select(is_set > zero, yes.x, no.x),
+        y: std.simd.f32x4.select(is_set > zero, yes.y, no.y),
+        z: std.simd.f32x4.select(is_set > zero, yes.z, no.z),
+    }
+}
+
+@inline(always)
+fn WideSym.add(a: WideSym, b: WideSym) -> WideSym {
+    WideSym {
+        xx: a.xx + b.xx,
+        xy: a.xy + b.xy,
+        xz: a.xz + b.xz,
+        yy: a.yy + b.yy,
+        yz: a.yz + b.yz,
+        zz: a.zz + b.zz,
+    }
+}
+
+/// As [[Sym3.at_point]].
+@inline(always)
+fn WideSym.at_point(inv_i: WideSym, inv_m: simd<f32, 4>, r: Wide3) -> WideSym {
+    let zero = wide(0.0f32)
+    let cx = inv_i.mul(Wide3 { x: zero, y: r.z, z: -r.y })
+    let cy = inv_i.mul(Wide3 { x: -r.z, y: zero, z: r.x })
+    let cz = inv_i.mul(Wide3 { x: r.y, y: -r.x, z: zero })
+    WideSym {
+        xx: inv_m + r.z * cx.y - r.y * cx.z,
+        xy: r.z * cy.y - r.y * cy.z,
+        xz: r.z * cz.y - r.y * cz.z,
+        yy: inv_m + r.x * cy.z - r.z * cy.x,
+        yz: r.x * cz.z - r.z * cz.x,
+        zz: inv_m + r.y * cz.x - r.x * cz.y,
+    }
+}
+
+/// As [[Sym3.solve]].
+@inline(always)
+fn WideSym.solve(m: WideSym, b: Wide3) -> Wide3 {
+    let c0 = Wide3 { x: m.xx, y: m.xy, z: m.xz }
+    let c1 = Wide3 { x: m.xy, y: m.yy, z: m.yz }
+    let c2 = Wide3 { x: m.xz, y: m.yz, z: m.zz }
+    let c12 = c1.cross(c2)
+    let det = c0.dot(c12)
+    let most = m.xx + m.yy + m.zz
+    let least = wide(1.0e-5f32) * most * most * most
+    let one = wide(1.0f32)
+    let is_even = std.simd.f32x4.select(det > least, one, wide(0.0f32))
+    let inv = one / std.simd.f32x4.select(det > least, det, one)
+    let x = Wide3 { x: b.dot(c12) * inv, y: c0.dot(b.cross(c2)) * inv, z: c0.dot(c1.cross(b)) * inv }
+    if std.simd.f32x4.reduce_min(is_even) > 0.0 { x } else { solve_uneven_lanes(m, b, x, is_even) }
+}
+
+/// Lanes with a matrix that hardly gives way in some direction are solved one by one.
+@inline(never)
+priv fn solve_uneven_lanes(m: WideSym, b: Wide3, x: Wide3, is_even: simd<f32, 4>) -> Wide3 {
+    let (xx, xy, xz) = (m.xx.to_array(), m.xy.to_array(), m.xz.to_array())
+    let (yy, yz, zz) = (m.yy.to_array(), m.yz.to_array(), m.zz.to_array())
+    let (bx, by, bz) = (b.x.to_array(), b.y.to_array(), b.z.to_array())
+    let (ax, ay, az) = (x.x.to_array(), x.y.to_array(), x.z.to_array())
+    let even = is_even.to_array()
+    for l in 0..4u64 {
+        if even[l] == 0.0 {
+            let one = Sym3 { xx: xx[l], xy: xy[l], xz: xz[l], yy: yy[l], yz: yz[l], zz: zz[l] }
+            let answer = one.solve(V3 { x: bx[l], y: by[l], z: bz[l] })
+            ax[l] = answer.x
+            ay[l] = answer.y
+            az[l] = answer.z
+        }
+    }
+    Wide3 {
+        x: std.simd.f32x4.from_array(ax),
+        y: std.simd.f32x4.from_array(ay),
+        z: std.simd.f32x4.from_array(az),
+    }
+}

@@ -1,29 +1,30 @@
 // Sorts contacts and joints into colors and lays the contacts out in blocks of four.
 //
 // Within a color no body is pushed twice, so its blocks can be solved in any order, on any number of threads.
-// What finds no free color goes to a last group that is solved one by one. The colors depend only on the order
-// of joints and contacts, which follows from the state of the world.
+// What finds no free color goes to a last group that is solved in its order, contacts in layers of those that don't
+// touch each other. The colors depend only on the order of joints and contacts, which follows from the state of the
+// world.
 //
 // Colors that are kept for bodies that hold still, and the last group, follow Box3D
 // (https://github.com/erincatto/box3d, constraint_graph.c), Copyright (c) 2026 Erin Catto, MIT License.
 // THIRD_PARTY_NOTICES.md has the full text.
 namespace cabal_physics
 
-/// The 24 colors, one bit each.
-priv const ANY_COLOR: u32 = 0xff_ffff
-/// Pairs of two bodies that can be pushed use only the first 20. The rest is left for contacts with the ground and
+/// The 32 colors, one bit each.
+priv const ANY_COLOR: u32 = 0xffff_ffff
+/// Pairs of two bodies that can be pushed use only the first 28. The rest is left for contacts with the ground and
 /// other bodies that hold still, which are solved last and so have the last word.
-priv const SHARED_COLOR: u32 = 0xf_ffff
+priv const SHARED_COLOR: u32 = 0xfff_ffff
 /// Groups: first what found no color, then the colors.
-const GROUPS: u64 = 25
+const GROUPS: u64 = 33
 
 /// Where each group begins in a list, and where the last one ends.
 @derive(Copy)
 struct GroupBounds {
-    at: [u32; 26]
+    at: [u32; 34]
 }
 
-const GroupBounds.EMPTY: GroupBounds = GroupBounds { at: [0u32; 26] }
+const GroupBounds.EMPTY: GroupBounds = GroupBounds { at: [0u32; 34] }
 
 @inline(always)
 fn GroupBounds.first(g: GroupBounds, group: u64) -> u64 {
@@ -75,8 +76,8 @@ priv fn place_of(s: Scratch, slot: u64, still: u32) -> u32 {
 priv fn sort_contacts(pw: PhysicsWorld, s: Scratch, mut z: Solver) {
     let still = s.active.len().to_u32()
     // For each group, contacts with four points come first.
-    let sizes = [0u32; 100]
-    z.groups.clear()
+    let sizes = [0u32; 132]
+    z.buckets.clear()
     for c in 0..pw.contacts.len() {
         let a = place_of(s, first_of(s.ends[c]), still).to_u64()
         let b = place_of(s, second_of(s.ends[c]), still).to_u64()
@@ -85,86 +86,96 @@ priv fn sort_contacts(pw: PhysicsWorld, s: Scratch, mut z: Solver) {
         let group = take_group(mut z.bodies, a, b)
         let bucket = group * 4 + (4 - pw.contacts[c].count)
         sizes[bucket.to_u64()] += 1
-        z.groups.push(bucket.to_u8())
+        z.buckets.push(bucket.to_u8())
     }
-    let next = [0u32; 100]
-    let sum: u32 = 0
-    for k in 0..100u64 {
+    z.setup.contact_order.clear()
+    z.layers.clear()
+    let colorless = sizes[0] + sizes[1] + sizes[2] + sizes[3]
+    if colorless > 0 {
+        sort_layers(s, mut z, [0, sizes[0], sizes[0] + sizes[1], colorless - sizes[3]], colorless)
+    }
+    let next = [0u32; 132]
+    let sum = z.setup.contact_order.len().to_u32()
+    for k in 4..132u64 {
         next[k] = sum
         if k % 4 == 0 {
-            z.contact_groups.at[k / 4] = sum
+            z.setup.contact_groups.at[k / 4] = sum
         }
         sum += sizes[k]
     }
-    z.contact_groups.at[GROUPS] = sum
-    z.order.clear()
-    for _c in 0..pw.contacts.len() {
-        z.order.push(0)
+    z.setup.contact_groups.at[GROUPS] = sum
+    for _c in z.setup.contact_order.len()..sum.to_u64() {
+        z.setup.contact_order.push(NONE)
     }
     for c in 0..pw.contacts.len() {
-        let bucket = z.groups[c].to_u64()
-        z.order[next[bucket].to_u64()] = c.to_u32()
-        next[bucket] += 1
+        let bucket = z.buckets[c].to_u64()
+        if bucket >= 4 {
+            z.setup.contact_order[next[bucket].to_u64()] = c.to_u32()
+            next[bucket] += 1
+        }
     }
 }
 
-/// Lays the sorted contacts out in blocks.
-priv fn build_blocks(pw: PhysicsWorld, s: Scratch, mut z: Solver, h: f64, warm: f32) {
-    z.blocks.clear()
-    z.points.clear()
-    z.stirred.clear()
+/// Contacts that found no color have to be solved in their order, but one has to wait only for earlier ones that
+/// push one of its bodies. Those that wait for equally many others make a layer: no body is pushed twice in it, so
+/// it can be solved like a color, with the same bits as one by one. Each layer begins a new block of four, so the
+/// list gets gaps.
+///
+/// `next` says where contacts with four, three, two and one points begin among these `count` contacts.
+priv fn sort_layers(s: Scratch, mut z: Solver, next: [u32; 4], count: u32) {
+    let still = s.active.len().to_u32()
+    let places = next
+    let late: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for _i in 0..count {
+        late.push(0)
+    }
+    for c in 0..z.buckets.len() {
+        let bucket = z.buckets[c].to_u64()
+        if bucket < 4 {
+            late[places[bucket].to_u64()] = c.to_u32()
+            places[bucket] += 1
+        }
+    }
+    // For each body, the layer after the last one that pushes it.
+    let free: Vec<u32> = Vec.with_capacity(z.bodies.len())
     for _i in 0..z.bodies.len() {
-        z.stirred.push(0.0)
+        free.push(0)
     }
-    let hertz = CONTACT_SWINGS / h
-    // What gravity adds in one part of the step must not bounce, or nothing would come to rest.
-    let slow = (pw.config.gravity.length() * h * 1.5).to_f32()
-    let softness = [
-        soften(hertz, CONTACT_DAMPING, h),
-        // The ground does not give way, so a contact with it can be harder.
-        soften(2.0 * hertz, 0.5 * CONTACT_DAMPING, h),
-    ]
-    for g in 0..GROUPS {
-        z.block_groups.at[g] = z.blocks.len().to_u32()
-        let width: u64 = if g == 0 { 1 } else { 4 }
-        let i = z.contact_groups.first(g)
-        let end = z.contact_groups.end(g)
-        while i < end {
-            let lanes = [NONE, NONE, NONE, NONE]
-            for l in 0..min_u64(width, end - i) {
-                lanes[l] = z.order[i + l]
-            }
-            add_block(pw, s, mut z, lanes, softness, warm, slow)
-            i += width
+    let layer_of: Vec<u32> = Vec.with_capacity(late.len())
+    for c in late {
+        let a = place_of(s, first_of(s.ends[c.to_u64()]), still).to_u64()
+        let b = place_of(s, second_of(s.ends[c.to_u64()]), still).to_u64()
+        let push_a = z.bodies[a].inv_m > 0.0
+        let push_b = z.bodies[b].inv_m > 0.0
+        let layer = std.num.max(if push_a { free[a] } else { 0u32 }, if push_b { free[b] } else { 0u32 })
+        if push_a {
+            free[a] = layer + 1
         }
-    }
-    z.block_groups.at[GROUPS] = z.blocks.len().to_u32()
-    count_rounds(mut z)
-}
-
-/// Contacts and joints of a body that is pushed out of another one are relaxed more often: they carry this
-/// push on. So are the contacts of a body of voxels that is coming to rest.
-priv fn count_rounds(mut z: Solver) {
-    z.rounds = RELAX_ROUNDS
-    for c in mut z.blocks {
-        for l in 0..4u64 {
-            let (a, b) = (c.a[l].to_u64(), c.b[l].to_u64())
-            let rounds = rounds_for(max_f32(z.stirred[a], z.stirred[b]))
-            if ((z.bodies[a].flags | z.bodies[b].flags) & IS_CALMING) != 0 {
-                rounds = std.num.max(rounds, CALMING_ROUNDS)
-            }
-            c.rounds[l] = rounds
-            if rounds > c.most_rounds {
-                c.most_rounds = rounds
-            }
+        if push_b {
+            free[b] = layer + 1
         }
-        if c.most_rounds > z.rounds {
-            z.rounds = c.most_rounds
+        layer_of.push(layer)
+        if layer.to_u64() == z.layers.len() {
+            z.layers.push(0)
         }
+        z.layers[layer.to_u64()] += 1
     }
-    for j in mut z.joints {
-        j.rounds = rounds_for(max_f32(z.stirred[j.a.to_u64()], z.stirred[j.b.to_u64()]))
+    let sum: u32 = 0
+    for i in 0..z.layers.len() {
+        let size = z.layers[i]
+        z.layers[i] = sum
+        sum += (size + 3) / 4 * 4
     }
+    for _i in 0..sum {
+        z.setup.contact_order.push(NONE)
+    }
+    let ends = z.layers.clone()
+    for i in 0..late.len() {
+        let layer = layer_of[i].to_u64()
+        z.setup.contact_order[ends[layer].to_u64()] = late[i]
+        ends[layer] += 1
+    }
+    z.layers.push(sum)
 }
 
 priv fn min_u64(a: u64, b: u64) -> u64 {
@@ -172,16 +183,7 @@ priv fn min_u64(a: u64, b: u64) -> u64 {
 }
 
 /// Everything about four contacts that stays the same during the step.
-/// Contacts that close at less than `slow` don't bounce.
-priv fn add_block(
-    pw: PhysicsWorld,
-    s: Scratch,
-    mut z: Solver,
-    lanes: [u32; 4],
-    softness: [Softness; 2],
-    warm: f32,
-    slow: f32,
-) {
+priv fn add_block(pw: PhysicsWorld, s: Scratch, bodies: [HotBody], setup: Setup, mut c: Chunk, lanes: [u32; 4]) {
     let still = s.active.len().to_u32()
     let a = [still, still, still, still]
     let b = [still, still, still, still]
@@ -191,30 +193,32 @@ priv fn add_block(
     let slot_b = [0u64; 4]
     let counts = [0u32; 4]
     let offset = [V3 {}; 4]
-    let soft = [softness[0]; 4]
+    let soft = [setup.contact_soft[0]; 4]
     let pushes: u32 = 0
     let count: u32 = 0
     for l in 0..4u64 {
         let used = lanes[l] != NONE
-        let c = (if used { lanes[l] } else { lanes[0] }).to_u64()
-        from[l] = c
-        slot_a[l] = first_of(s.ends[c])
-        slot_b[l] = second_of(s.ends[c])
+        let at = (if used { lanes[l] } else { lanes[0] }).to_u64()
+        from[l] = at
+        slot_a[l] = first_of(s.ends[at])
+        slot_b[l] = second_of(s.ends[at])
         if !used {
             continue
         }
         a[l] = place_of(s, slot_a[l], still)
         b[l] = place_of(s, slot_b[l], still)
-        counts[l] = pw.contacts[c].count
+        counts[l] = pw.contacts[at].count
         if counts[l] > count {
             count = counts[l]
         }
-        let push_a = z.bodies[a[l].to_u64()].inv_m > 0.0
-        let push_b = z.bodies[b[l].to_u64()].inv_m > 0.0
+        let flags = bodies[a[l].to_u64()].flags | bodies[b[l].to_u64()].flags
+        c.is_calming = c.is_calming || (flags & IS_CALMING) != 0
+        let push_a = bodies[a[l].to_u64()].inv_m > 0.0
+        let push_b = bodies[b[l].to_u64()].inv_m > 0.0
         pushes |= (if push_a { 1u32 } else { 0u32 }) << l.to_u32()
         pushes |= (if push_b { 16u32 } else { 0u32 }) << l.to_u32()
         if !(push_a && push_b) {
-            soft[l] = softness[1]
+            soft[l] = setup.contact_soft[1]
         }
         // A plane has no centre: its contacts are given from the centre of the other body.
         if ((s.proxies[slot_a[l]].flags | s.proxies[slot_b[l]].flags) & IS_PLANE) == 0 {
@@ -348,14 +352,14 @@ priv fn add_block(
 
     let (m0, m1, m2, m3) = (a[0].to_u64(), a[1].to_u64(), a[2].to_u64(), a[3].to_u64())
     let (n0, n1, n2, n3) = (b[0].to_u64(), b[1].to_u64(), b[2].to_u64(), b[3].to_u64())
-    let inv_ma = wide_of(z.bodies[m0].inv_m, z.bodies[m1].inv_m, z.bodies[m2].inv_m, z.bodies[m3].inv_m)
-    let inv_mb = wide_of(z.bodies[n0].inv_m, z.bodies[n1].inv_m, z.bodies[n2].inv_m, z.bodies[n3].inv_m)
-    let inertia_a = WideSym.of(z.inertia[m0], z.inertia[m1], z.inertia[m2], z.inertia[m3])
-    let inertia_b = WideSym.of(z.inertia[n0], z.inertia[n1], z.inertia[n2], z.inertia[n3])
+    let inv_ma = wide_of(bodies[m0].inv_m, bodies[m1].inv_m, bodies[m2].inv_m, bodies[m3].inv_m)
+    let inv_mb = wide_of(bodies[n0].inv_m, bodies[n1].inv_m, bodies[n2].inv_m, bodies[n3].inv_m)
+    let inertia_a = WideSym.of(setup.inertia[m0], setup.inertia[m1], setup.inertia[m2], setup.inertia[m3])
+    let inertia_b = WideSym.of(setup.inertia[n0], setup.inertia[n1], setup.inertia[n2], setup.inertia[n3])
     let inv_m = inv_ma + inv_mb
-    let (at_a, at_b) = (motion_of(z.bodies, a), motion_of(z.bodies, b))
-    let first = z.points.len().to_u32()
-    let ratio = wide(warm)
+    let (at_a, at_b) = (Listed {}.motion(bodies, a), Listed {}.motion(bodies, b))
+    let first = c.points.len().to_u32()
+    let ratio = wide(setup.warm)
     let fastest = zero
     let speeds = [zero; 4]
     let excess = zero
@@ -366,7 +370,7 @@ priv fn add_block(
         let (ta, tb) = (arms_a[k].cross(normal), arms_b[k].cross(normal))
         let (sa, sb) = (inertia_a.mul(ta), inertia_b.mul(tb))
         let speed = at_b.v.sub(at_a.v).dot(normal) + tb.dot(at_b.w) - ta.dot(at_a.w)
-        let approach = std.simd.f32x4.select(speed < wide(-slow), speed * there[k], zero)
+        let approach = std.simd.f32x4.select(speed < wide(-setup.slow), speed * there[k], zero)
         fastest = wide_max(fastest, zero - approach * restitution)
         speeds[k] = speed
         let away = arms_a[k].sub(mean_a)
@@ -381,7 +385,7 @@ priv fn add_block(
         // What the spring does beyond holding the load that it held before.
         let push = wide_min(zero - share * rate * gaps[k], wide(MAX_PUSH_SPEED))
         excess = wide_max(excess, push - ease * impulse * one_by_mass)
-        z.points.push(BlockPoint {
+        c.points.push(BlockPoint {
             turn_a: ta,
             turn_b: tb,
             spin_a: sa,
@@ -389,6 +393,7 @@ priv fn add_block(
             along_a: arms_a[k].dot(normal),
             along_b: arms_b[k].dot(normal),
             gap: gaps[k],
+            now: gaps[k],
             mass: wide_inverse(one_by_mass) * there[k],
             approach,
             lever: std.simd.f32x4.sqrt(wide_max(away.dot(away) - up * up, zero)),
@@ -413,17 +418,18 @@ priv fn add_block(
     if std.simd.f32x4.reduce_max(excess) > 0.0 {
         let speeds = excess.to_array()
         for l in 0..4u64 {
-            if (pushes >> l.to_u32() & 1) != 0 {
-                z.stirred[a[l].to_u64()] = max_f32(z.stirred[a[l].to_u64()], speeds[l])
+            if (pushes >> l.to_u32() & 1) != 0 && speeds[l] > 0.0 {
+                c.stirs.push(Stir { body: a[l], speed: speeds[l] })
             }
-            if (pushes >> l.to_u32() & 16) != 0 {
-                z.stirred[b[l].to_u64()] = max_f32(z.stirred[b[l].to_u64()], speeds[l])
+            if (pushes >> l.to_u32() & 16) != 0 && speeds[l] > 0.0 {
+                c.stirs.push(Stir { body: b[l], speed: speeds[l] })
             }
         }
     }
     let bounces = std.simd.f32x4.reduce_max(fastest) > 0.0
-    let alone = if bounces { energy_alone(z.points, first.to_u64(), count.to_u64(), inv_m, speeds) } else { zero }
-    z.blocks.push(ContactBlock {
+    let alone = if bounces { energy_alone(c.points, first.to_u64(), count.to_u64(), inv_m, speeds) } else { zero }
+    c.bounces = c.bounces || bounces
+    c.blocks.push(ContactBlock {
         a,
         b,
         contact: lanes,

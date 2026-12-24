@@ -52,7 +52,7 @@ claude mcp add --transport http cabal http://127.0.0.1:7777/mcp \
 
 Set `CABAL_TOKEN` (16 characters or more) to choose the token yourself. The server listens on this computer only.
 
-Pictures are drawn by several threads, half of what the computer runs at once and at most 8. `--threads 1` leaves the other cores alone, for example when many servers run side by side. The picture is the same for every number, and the simulation always has one thread.
+Physics and pictures use several threads, half of what the computer runs at once and at most 8. `--threads 1` leaves the other cores alone, for example when many servers run side by side. The game and its pictures are the same to the last bit for every number.
 
 Any other program can speak JSON-RPC 2.0, one message per line:
 
@@ -102,8 +102,9 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 | Package | What it holds |
 | --- | --- |
 | `pkg/cabal_core` | entities, components, hierarchy, prefabs, scene files, state hashes |
-| `pkg/cabal_crew` | work on several CPU cores with the same result for every number of threads; only pictures use it so far |
+| `pkg/cabal_crew` | work on several CPU cores with the same result for every number of threads |
 | `pkg/cabal_physics` | rigid bodies, joints, continuous collision, sleeping, queries |
+| `pkg/cabal_hands` | physics on several CPU cores, with the same bits for every number of threads |
 | `pkg/cabal_physics_scenes` | scenes that measure how fast and how correct the physics is |
 | `pkg/cabal_render` | software renderer, materials, `.glb` meshes, frame graph, level-of-detail planning, and what judges pictures: a path tracer and the FLIP comparison |
 | `pkg/cabal_render_scenes` | scenes that show how fast a renderer is and how far from correct light |

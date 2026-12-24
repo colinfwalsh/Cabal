@@ -1,0 +1,233 @@
+namespace cabal_render
+
+// Finds the last block of a compressed stream and where the stream ends.
+//
+// The compressor of the standard library always finishes its stream: it marks the last block and pads the last
+// byte. To continue a stream, both places must be known, and only walking over all its symbols tells them. The walk
+// skips the symbols without undoing them.
+
+/// Something in the stream isn't as the format demands.
+@derive(Eq, Show)
+priv enum StreamError { Broken { bit: u64 } }
+
+/// Places in a zlib stream, in bits from its start.
+@derive(Copy, Eq, Show)
+priv struct StreamEnd {
+    /// The bit that marks the last block.
+    last_block: u64
+    /// The first bit after the last block.
+    end: u64
+}
+
+/// Codes up to this length are looked up in one step.
+priv const SHORT_BITS: u64 = 10
+priv const SHORT_CODES: u64 = 1024
+
+/// The order in which a block names the lengths of the codes for lengths.
+priv const LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// A Huffman code.
+priv struct SkipCode {
+    /// For the next [[SHORT_BITS]] bits: the length of the code there, or 0 if it's longer; and its symbol.
+    short_len: [u8; 1024]
+    short_symbol: [u16; 1024]
+    /// How many codes have each length, and all symbols in the order of their codes.
+    counts: [u16; 16]
+    symbols: [u16; 288]
+}
+
+priv fn SkipCode.new() -> SkipCode {
+    SkipCode { short_len: [0u8; 1024], short_symbol: [0u16; 1024], counts: [0u16; 16], symbols: [0u16; 288] }
+}
+
+/// Builds the code whose symbol `i` has `lengths[i]` bits.
+priv fn SkipCode.build(mut c: SkipCode, lengths: [u8]) {
+    for i in 0..16u64 { c.counts[i] = 0 }
+    for i in 0..SHORT_CODES { c.short_len[i] = 0 }
+    for len in lengths { c.counts[len.to_u64()] += 1 }
+    c.counts[0] = 0
+    let next_code = [0u32; 16]
+    let next_place = [0u64; 16]
+    for len in 1..16u64 {
+        next_code[len] = (next_code[len - 1] + c.counts[len - 1].to_u32()) << 1
+        next_place[len] = next_place[len - 1] + c.counts[len - 1].to_u64()
+    }
+    for symbol in 0..lengths.len() {
+        let len = lengths[symbol].to_u64()
+        if len == 0u64 { continue }
+        c.symbols[next_place[len]] = symbol.to_u16()
+        next_place[len] += 1
+        let code = next_code[len]
+        next_code[len] += 1
+        if len > SHORT_BITS { continue }
+        let at = std.compress.deflate.reverse_bits(code, len).to_u64()
+        let step = 1u64 << len.to_u32()
+        while at < SHORT_CODES {
+            c.short_len[at] = len.to_u8()
+            c.short_symbol[at] = symbol.to_u16()
+            at += step
+        }
+    }
+}
+
+/// The length and the symbol of the code that `bits` starts with, or a length of 0 if there's none.
+priv fn SkipCode.find_long(c: SkipCode, bits: u64) -> (u64, u64) {
+    let code: u64 = 0
+    let first: u64 = 0
+    let place: u64 = 0
+    for len in 1..16u64 {
+        code = code | ((bits >> (len - 1).to_u32()) & 1u64)
+        let count = c.counts[len].to_u64()
+        if code < first + count { return (len, c.symbols[place + code - first].to_u64()) }
+        place += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    (0, 0)
+}
+
+priv fn SkipCode.find(c: SkipCode, bits: u64) -> (u64, u64) {
+    let at = bits & (SHORT_CODES - 1)
+    let len = c.short_len[at].to_u64()
+    if len > 0u64 { return (len, c.short_symbol[at].to_u64()) }
+    c.find_long(bits)
+}
+
+/// At least 57 bits from bit `at` on. Past the end come zeros.
+priv fn bits_at(stream: [u8], at: u64) -> u64 {
+    let byte = at / 8
+    let word: u64 = 0
+    if byte + 8 <= stream.len() {
+        word = std.bytes.load_u64_le(stream, byte)
+    } else {
+        for i in 0..8u64 {
+            if byte + i < stream.len() { word = word | (stream[byte + i].to_u64() << (i * 8).to_u32()) }
+        }
+    }
+    word >> (at % 8).to_u32()
+}
+
+/// Walks over the zlib stream `stream`, which ends with 4 bytes of checksum.
+priv fn find_stream_end(stream: [u8]) -> StreamEnd fails { StreamError } {
+    if stream.len() < 7u64 { fail StreamError.Broken { bit: 0 } }
+    let limit = (stream.len() - 4) * 8
+    let literals = SkipCode.new()
+    let distances = SkipCode.new()
+    let at: u64 = 16
+    while true {
+        let block = at
+        let head = bits_at(stream, at)
+        let kind = (head >> 1) & 3u64
+        at += 3
+        if kind == 0u64 {
+            let start = (at + 7) / 8
+            at = (start + 4 + (bits_at(stream, start * 8) & 0xffffu64)) * 8
+        } else {
+            if kind == 1u64 {
+                fixed_codes(mut literals, mut distances)
+            } else if kind == 2u64 {
+                at = read_codes(stream, at, limit, mut literals, mut distances)?
+            } else {
+                fail StreamError.Broken { bit: block }
+            }
+            at = skip_symbols(stream, at, limit, literals, distances)?
+        }
+        if at > limit { fail StreamError.Broken { bit: block } }
+        if (head & 1u64) == 1u64 { return StreamEnd { last_block: block, end: at } }
+    }
+    fail StreamError.Broken { bit: at }
+}
+
+/// The codes that the format sets for a block which brings none.
+priv fn fixed_codes(mut literals: SkipCode, mut distances: SkipCode) {
+    let lengths = [8u8; 288]
+    for i in 144..256u64 { lengths[i] = 9 }
+    for i in 256..280u64 { lengths[i] = 7 }
+    literals.build(lengths)
+    distances.build([5u8; 30])
+}
+
+/// Reads the codes at the start of a block. Returns where its symbols begin.
+priv fn read_codes(stream: [u8], start: u64, limit: u64, mut literals: SkipCode, mut distances: SkipCode) -> u64 fails { StreamError } {
+    let head = bits_at(stream, start)
+    let literal_count = (head & 31u64) + 257
+    let distance_count = ((head >> 5) & 31u64) + 1
+    let length_count = ((head >> 10) & 15u64) + 4
+    let at = start + 14
+    let order_lengths = [0u8; 19]
+    for i in 0..length_count {
+        order_lengths[LENGTH_ORDER[i].to_u64()] = (bits_at(stream, at) & 7u64).to_u8()
+        at += 3
+    }
+    // This code is only needed here, so it may use the place of the distances.
+    distances.build(order_lengths)
+    let lengths = [0u8; 320]
+    let count = literal_count + distance_count
+    let done: u64 = 0
+    while done < count {
+        let bits = bits_at(stream, at)
+        let (len, symbol) = distances.find(bits)
+        if len == 0u64 || at > limit { fail StreamError.Broken { bit: at } }
+        let extra = bits >> len.to_u32()
+        at += len
+        if symbol < 16u64 {
+            lengths[done] = symbol.to_u8()
+            done += 1
+            continue
+        }
+        let value: u8 = 0
+        let times: u64 = 0
+        if symbol == 16u64 {
+            if done == 0u64 { fail StreamError.Broken { bit: at } }
+            value = lengths[done - 1]
+            times = 3 + (extra & 3u64)
+            at += 2
+        } else if symbol == 17u64 {
+            times = 3 + (extra & 7u64)
+            at += 3
+        } else {
+            times = 11 + (extra & 127u64)
+            at += 7
+        }
+        if done + times > count { fail StreamError.Broken { bit: at } }
+        for i in done..done + times { lengths[i] = value }
+        done += times
+    }
+    literals.build(lengths[0..std.num.min(literal_count, 288u64)])
+    distances.build(lengths[literal_count..count])
+    at
+}
+
+/// Skips the symbols of a block. Returns the first bit after its end mark.
+priv fn skip_symbols(stream: [u8], start: u64, limit: u64, literals: SkipCode, distances: SkipCode) -> u64 fails { StreamError } {
+    let at = start
+    while at <= limit {
+        let bits = bits_at(stream, at)
+        let left: u64 = 57
+        let (len, symbol) = literals.find(bits)
+        // Bytes that aren't copies mostly come in rows, and one word holds several of them.
+        while symbol < 256u64 && len > 0u64 {
+            at += len
+            left -= len
+            if left < 15u64 { break }
+            bits = bits >> len.to_u32()
+            let next = literals.find(bits)
+            len = next.0
+            symbol = next.1
+        }
+        if len == 0u64 { fail StreamError.Broken { bit: at } }
+        if symbol < 256u64 { continue }
+        at += len
+        if symbol == 256u64 { return at }
+        at += length_extra(symbol)
+        let (distance_len, distance) = distances.find(bits_at(stream, at))
+        if distance_len == 0u64 { fail StreamError.Broken { bit: at } }
+        at += distance_len + (if distance < 4u64 { 0u64 } else { distance / 2 - 1 })
+    }
+    fail StreamError.Broken { bit: at }
+}
+
+/// Bits that follow the symbol of a copy and tell its exact length.
+priv fn length_extra(symbol: u64) -> u64 {
+    if symbol < 265u64 || symbol >= 285u64 { 0 } else { (symbol - 261) / 4 }
+}

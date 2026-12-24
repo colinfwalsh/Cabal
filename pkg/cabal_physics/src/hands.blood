@@ -1,0 +1,190 @@
+// The solver, for several threads.
+//
+// This package has no threads. It says which blocks of work there are and does any of them when asked; who calls
+// it, and from how many threads, is up to the `Hands` at hand. `cabal_hands` has some with threads.
+namespace cabal_physics
+
+/// Bodies in one block of work.
+priv const BLOCK_BODIES: u64 = 128
+
+/// What the threads that solve a step share. Everything that they change is in atomic words or in the chunks,
+/// of which each belongs to one thread at a time.
+pub struct SolveJob {
+    setup: Setup = Setup {}
+    stages: Vec<Stage> = []
+    spans: Vec<Span> = []
+    order: Vec<u32> = []
+    /// The bodies while the chunks are built.
+    bodies: Vec<HotBody> = []
+    /// The bodies while the step is solved.
+    moving: Vec<SharedBody> = []
+}
+
+/// Memory that each thread has for itself.
+pub struct SolveRoom {
+    bodies: Vec<HotBody>
+}
+
+pub fn SolveRoom.new() -> SolveRoom {
+    let bodies: Vec<HotBody> = Vec.with_capacity(BLOCK_BODIES)
+    for _i in 0..BLOCK_BODIES {
+        bodies.push(HotBody {})
+    }
+    SolveRoom { bodies }
+}
+
+/// Spans come one after another: nothing of the next one may begin before all blocks of this one are done.
+pub fn SolveJob.spans(job: SolveJob) -> u64 { job.spans.len() }
+
+/// The blocks of a span may be done in any order and at the same time. Each block has to go through all
+/// [[stages]] of the span, one after another.
+pub fn SolveJob.blocks(job: SolveJob, span: u64) -> u64 {
+    if !job.spans[span].is_shared {
+        return 1
+    }
+    let s = job.stages[job.spans[span].first]
+    if s.first == s.end {
+        return (job.setup.drives.len() + BLOCK_BODIES - 1) / BLOCK_BODIES
+    }
+    s.end - s.first
+}
+
+/// The range of the stages of a span.
+pub fn SolveJob.stages(job: SolveJob, span: u64) -> (u64, u64) { (job.spans[span].first, job.spans[span].end) }
+
+/// The range of what a block does in a stage. [[chunk]] says which chunk each number means. They are done one after
+/// another, with `run_chunk`.
+pub fn SolveJob.turns(job: SolveJob, span: u64, stage: u64, block: u64) -> (u64, u64) {
+    let s = job.stages[stage]
+    if !job.spans[span].is_shared || s.first == s.end {
+        return (s.first, s.end)
+    }
+    (s.first + block, s.first + block + 1)
+}
+
+pub fn SolveJob.chunk(job: SolveJob, turn: u64) -> u64 { job.order[turn].to_u64() }
+
+/// The part of a block that needs no chunk.
+pub fn SolveJob.run_block(job: SolveJob, stage: u64, block: u64, mut room: SolveRoom) {
+    let chore = job.stages[stage].chore
+    if chore != .Force && chore != .Move {
+        return
+    }
+    let first = block * BLOCK_BODIES
+    let end = min_u64(first + BLOCK_BODIES, job.setup.drives.len())
+    let count = end - first
+    fetch_range(job.moving, first, mut room.bodies[..count])
+    if chore == .Force {
+        apply_forces(mut room.bodies[..count], job.setup.drives[first..end])
+    } else {
+        move_bodies(mut room.bodies[..count], job.setup.h.to_f32())
+    }
+    put_range(job.moving, first, room.bodies[..count])
+}
+
+pub fn SolveJob.run_chunk(
+    job: SolveJob,
+    pw: PhysicsWorld,
+    s: Scratch,
+    stage: u64,
+    mut chunk: Chunk,
+    mut room: SolveRoom,
+) {
+    let chore = job.stages[stage].chore
+    if chore == .Build {
+        build_chunk(pw, s, job.bodies, job.setup, mut chunk)
+        return
+    }
+    let store = Shared { list: job.moving[..] }
+    if chore == .Finish {
+        let outcomes = std.mem.replace(mut chunk.outcomes, [])
+        finish_chunk(pw.contacts, chunk, mut outcomes)
+        chunk.outcomes = move outcomes
+        return
+    }
+    do_chore(chore, job.setup, mut chunk, store, mut room.bodies[..0])
+}
+
+/// How the work of a step is done: by one thread, or by several at the same time. The results are the same, to
+/// the last bit. This package has the hands that work alone; `cabal_hands` has some with several threads. It is
+/// shareable because a web server may let a worker task run the game.
+pub shareable service Hands default Hands.Alone {
+    /// Whether others help with work that takes one thread about `nanos` nanoseconds. If not, it is done in a
+    /// shorter way.
+    fn can_help(nanos: u64) -> bool;
+    /// Does all stages of `job` with `chunks`.
+    fn solve(job: SolveJob, pw: PhysicsWorld, s: Scratch, mut chunks: Vec<Chunk>);
+    /// Calls `Part.run` for the first `count` of `parts`, with the other values as they are.
+    fn share(
+        errand: Errand,
+        pw: PhysicsWorld,
+        voxels: cabal_voxel.VoxelWorld,
+        s: Scratch,
+        dt: f64,
+        count: u64,
+        mut parts: Vec<Part>,
+    );
+    /// Calls `TouchJob.run` for the first `count` of `parts`.
+    fn touch(job: TouchJob, voxels: cabal_voxel.VoxelWorld, count: u64, mut parts: Vec<TouchPart>);
+}
+
+pub layer Hands.Alone: Hands {
+    fn can_help(_nanos: u64) -> bool { false }
+    fn solve(job: SolveJob, pw: PhysicsWorld, s: Scratch, mut chunks: Vec<Chunk>) { job.run_alone(pw, s, mut chunks) }
+    fn share(
+        errand: Errand,
+        pw: PhysicsWorld,
+        voxels: cabal_voxel.VoxelWorld,
+        s: Scratch,
+        dt: f64,
+        count: u64,
+        mut parts: Vec<Part>,
+    ) {
+        share_alone(errand, pw, voxels, s, dt, count, mut parts)
+    }
+    fn touch(job: TouchJob, voxels: cabal_voxel.VoxelWorld, count: u64, mut parts: Vec<TouchPart>) {
+        touch_alone(job, voxels, count, mut parts)
+    }
+}
+
+/// All parts on this thread.
+pub fn share_alone(
+    errand: Errand,
+    pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    s: Scratch,
+    dt: f64,
+    count: u64,
+    mut parts: Vec<Part>,
+) {
+    let room = PartRoom.new()
+    for i in 0..count {
+        Part.run(mut parts[i], errand, pw, voxels, s, dt, mut room)
+    }
+}
+
+/// All stages on this thread.
+pub fn SolveJob.run_alone(job: SolveJob, pw: PhysicsWorld, s: Scratch, mut chunks: Vec<Chunk>) {
+    let room = SolveRoom.new()
+    for span in 0..job.spans() {
+        for block in 0..job.blocks(span) {
+            let (stage, last) = job.stages(span)
+            while stage < last {
+                job.run_block(stage, block, mut room)
+                let (first, end) = job.turns(span, stage, block)
+                for i in first..end {
+                    job.run_chunk(pw, s, stage, mut chunks[job.chunk(i)], mut room)
+                }
+                stage += 1
+            }
+        }
+    }
+}
+
+/// All parts on this thread.
+pub fn touch_alone(job: TouchJob, voxels: cabal_voxel.VoxelWorld, count: u64, mut parts: Vec<TouchPart>) {
+    let room = PartRoom.new()
+    for i in 0..count {
+        job.run(voxels, i, mut parts[i], mut room)
+    }
+}
