@@ -103,7 +103,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - A ball with restitution 1 rose above the height it was dropped from.
 - Tall stacks of boxes leaned to one side.
 - A body that fell asleep on another one went on pushing it, for `pushes_on`, after it had been woken or removed.
-- Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest, or trembled where they touched the ground between their corners.
+- Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest, or trembled where they touched the ground between their corners. A piece that something touches from two sides that face nearly the same way trembled as well, because only the deeper side was held; that changed 31 stored answers, all of a collapse.
 - `voxel.check` and the collapse called buildings overloaded that stand: the search for the way in which a building carries its loads found it and then lost it again, or put too much on one joint although others could spare it that. All 162 simple rooms of the tests get the right verdict now, before it was 149. Of 2,000 random buildings, 22 that fell stand now, and none the other way.
 - Loose pieces carried any load while 128 pieces moved. That is right for blows, but it stopped large collapses halfway for seconds.
 - After a game was loaded, joints between equal parts of a building were missing when its loads were calculated.
