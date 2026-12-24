@@ -26,7 +26,7 @@ STEPS=("$@")
 [ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build smoke same fuzz)
 
 # The Mac apps link against AppKit and Metal.
-APPS=(cabal_cli cabal_bench cabal_voxel_bench cabal_sound_bench cabal_demo_web cabal_cowboy_web)
+APPS=(cabal_cli cabal_bench cabal_voxel_bench cabal_sound_bench cabal_ui_bench cabal_demo_web cabal_cowboy_web)
 [ "$(uname -s)" = Darwin ] && APPS+=(cabal_studio cabal_demo_mac cabal_cowboy_mac)
 
 # On a new machine the packages in package.lock aren't there yet.

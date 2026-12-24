@@ -123,7 +123,7 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 | `pkg/cabal_runtime` | the engine: game rules, transactions, recordings and the JSON-RPC methods |
 | `pkg/cabal_host`, `pkg/cabal_web` | project files, test runner, MCP, HTTP and its guards |
 | `pkg/cabal_arena`, `pkg/cabal_cowboy` | the logic of the two demo games |
-| `apps/` | `cabal_cli`, the macOS editor `cabal_studio`, Mac and web versions of the demos, and the benchmarks `cabal_bench` (physics and pictures), `cabal_voxel_bench` and `cabal_sound_bench` |
+| `apps/` | `cabal_cli`, the macOS editor `cabal_studio`, Mac and web versions of the demos, and the benchmarks `cabal_bench` (physics and pictures), `cabal_voxel_bench`, `cabal_sound_bench` and `cabal_ui_bench` |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how they fit together.
 
