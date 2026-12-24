@@ -90,6 +90,25 @@ class McpOverStdio(unittest.TestCase):
             self.assertEqual([answers[n]["isError"] for n in (1, 2, 3, 4)], [False, False, False, True], answers)
             self.assertTrue(os.path.exists(os.path.join(folder, "ball.game.json")))
 
+    def test_an_agent_goes_back_and_plays_on(self):
+        calls = [("spawn_entities", {"entities": [FLOOR, BALL]})]
+        calls += [("call_engine", {"method": method, "params": params}) for method, params in (
+            ("sim.start_recording", {}), ("sim.keep_states", {"every": 30}), ("sim.step", {"ticks": 60}),
+            ("sim.step", {"ticks": 40}), ("sim.rewind", {"tick": 45}), ("sim.rewind", {"tick": 60}),
+            ("sim.step", {"ticks": 40}), ("sim.stop_recording", {}))]
+        lines = "".join(json.dumps(tool_call(i, *call)) + "\n" for i, call in enumerate(calls))
+        answers = {a["id"]: a["result"] for a in map(json.loads, cabal("mcp", stdin=lines).stdout.splitlines())}
+        self.assertEqual([i for i in answers if answers[i]["isError"]], [5], answers)
+        self.assertIn("30 and 60", json.dumps(answers[5]))
+        result = {i: json.loads(answers[i]["content"][0]["text"]) for i in (3, 4, 6, 7, 8)}
+        self.assertEqual(result[6]["world_hash"], result[3]["world_hash"])
+        self.assertEqual(result[7], result[4])
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "back.json"), "w") as file:
+                json.dump(result[8], file)
+            done = cabal("replay", "--project", folder, "back.json")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
 
 class Client:
     def __init__(self, port, token, agent=None):

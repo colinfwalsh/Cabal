@@ -49,6 +49,6 @@ So this renderer traces no rays. Whoever tries it again should do so on a Mac th
 | Check | Result |
 | --- | --- |
 | On ten test scenes the mean difference to the software picture is below 4%, and the entity ids agree on 99% of the pixels | at most 1.3% (textured walls; the others are below 0.3%), and all ids agree |
-| 1,000 objects with 96,000 triangles at 1920 × 1080 take less than 8 ms of GPU time | 1.4 to 4.0 ms with 1.1 million triangles, depending on the GPU's clock and on what other programs draw. Reading the picture back and preparing it take another 10 ms, which a window won't need in full |
+| 1,000 objects with at least 96,000 triangles at 1920 × 1080 take less than 8 ms of GPU time | 1.4 to 4.0 ms. The test's scene has 1.1 million triangles, more than the check asks for. The time depends on the GPU's clock and on what other programs draw. Reading the picture back and preparing it take another 10 ms, which a window won't need in full |
 | A machine without a GPU answers with a clear error | written for Linux, not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |

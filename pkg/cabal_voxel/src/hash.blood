@@ -1,0 +1,184 @@
+namespace cabal_voxel
+
+// The hash of a world is a tree of sums. A brick is hashed by its 512 voxels alone. A chunk adds up its
+// bricks, each mixed with its place; a volume adds up its chunks the same way. So an edit subtracts what
+// a brick was and adds what it is, and equal chunks in two places are hashed once. Air adds nothing,
+// which is why the hash can't tell a chunk that was emptied from one that never held anything.
+//
+// It is made for finding differences, not for keeping out somebody who builds collisions on purpose.
+
+/// Goes in front of every hash. Give it a new number when the same world gets a different hash.
+pub const VOXEL_HASH_VERSION: str = "vox1"
+
+@derive(Copy, Eq)
+struct Hash128 {
+    a: u64
+    b: u64
+}
+
+const Hash128.ZERO: Hash128 = Hash128 { a: 0, b: 0 }
+
+priv const K1: u64 = 0xa0761d6478bd642f
+priv const K2: u64 = 0xe7037ed1a0b428db
+priv const K3: u64 = 0x8ebc6af09c88c6e3
+priv const K4: u64 = 0x589965cc75374cc3
+
+fn Hash128.plus(x: Hash128, y: Hash128) -> Hash128 {
+    Hash128 { a: x.a.wrapping_add(y.a), b: x.b.wrapping_add(y.b) }
+}
+
+fn Hash128.minus(x: Hash128, y: Hash128) -> Hash128 {
+    Hash128 { a: x.a.wrapping_sub(y.a), b: x.b.wrapping_sub(y.b) }
+}
+
+/// Both halves of the product, folded together.
+@inline
+priv fn fold(x: u64, y: u64) -> u64 {
+    x.wrapping_mul(y) ^ x.mul_hi(y)
+}
+
+/// Takes in one word.
+fn Hash128.with(h: Hash128, word: u64) -> Hash128 {
+    Hash128 { a: fold(h.a ^ word, K2 ^ h.b), b: fold(h.b ^ K3, word ^ K4).wrapping_add(h.a) }
+}
+
+/// What a part adds to the sum of the whole. Nothing adds nothing.
+fn Hash128.placed(h: Hash128, place: u64) -> Hash128 {
+    if h == Hash128.ZERO {
+        return h
+    }
+    let p = (place + 1).wrapping_mul(K1)
+    let a = fold(h.a ^ p, h.b ^ K2)
+    let b = fold(h.b ^ p, h.a ^ K3)
+    Hash128 { a: fold(a ^ K4, b ^ K1), b: fold(b ^ K2, a ^ K3) }
+}
+
+/// Hash of 512 bytes, eight to a word.
+priv fn hash_plane(plane: [u64; 64], seed: u64) -> Hash128 {
+    let a = seed ^ K1
+    let b = seed ^ K2
+    let i: u64 = 0
+    while i < 64 {
+        let u = plane[i]
+        let v = plane[i + 1]
+        a = fold(a ^ u, v ^ K2)
+        b = fold(b ^ v, u ^ K1)
+        i += 2
+    }
+    Hash128 { a, b }
+}
+
+fn hash_brick(rows: [u64; 64]) -> Hash128 {
+    hash_plane(rows, K3)
+}
+
+/// For a brick with marks or damage on its voxels.
+fn hash_brick_extra(rows: [u64; 64], extra: [u64; 64]) -> Hash128 {
+    hash_plane(rows, K3).plus(hash_plane(extra, K4).placed(0))
+}
+
+/// Hashes of bricks and chunks of a single material, by its number.
+struct UniformHashes {
+    bricks: Vec<Hash128>
+    chunks: Vec<Hash128>
+}
+
+fn uniform_hashes() -> UniformHashes {
+    let bricks: Vec<Hash128> = [Hash128.ZERO]
+    let chunks: Vec<Hash128> = [Hash128.ZERO]
+    for m in 1u64..256 {
+        let rows: [u64; 64] = [m * EVERY_BYTE; 64]
+        let brick = hash_brick(rows)
+        let chunk = Hash128.ZERO
+        for i in 0u64..64 {
+            chunk = chunk.plus(brick.placed(i))
+        }
+        bricks.push(brick)
+        chunks.push(chunk)
+    }
+    UniformHashes { bricks, chunks }
+}
+
+fn VoxelWorld.brick_hash(w: VoxelWorld, brick: u32) -> Hash128 {
+    if brick < STORED { w.uniform.bricks[brick] } else { w.store.brick_hash[brick - STORED] }
+}
+
+fn VoxelWorld.chunk_hash(w: VoxelWorld, chunk: u32) -> Hash128 {
+    if chunk < STORED { w.uniform.chunks[chunk] } else { w.store.chunks[chunk - STORED].content }
+}
+
+priv fn hash_material(m: Material) -> Hash128 {
+    let h = Hash128 { a: K1, b: K4 }.with(m.name.len())
+    for i in 0u64..m.name.len() {
+        h = h.with(m.name.byte(i).to_u64())
+    }
+    let values: [u32; 6] = [m.density_kg_m3, m.hardness, m.tension_kpa, m.compression_kpa, m.shear_kpa, m.fragment_mm]
+    for value in values {
+        h = h.with(value.to_u64())
+    }
+    h
+}
+
+/// Adds what isn't voxels: ids, sizes and materials.
+priv fn finish_hash(w: VoxelWorld, version: Version, contents: Vec<Hash128>) -> str {
+    let h = Hash128 { a: K2, b: K1 }.with(version.next_volume.to_u64()).with(version.volumes.len())
+    for i in 0u64..version.volumes.len() {
+        let v = w.store.volumes[version.volumes[i]]
+        let s = v.spec
+        h = h.with(v.id.to_u64()).with(s.voxel_mm.to_u64()).with(s.chunks_x.to_u64())
+            .with(s.chunks_y.to_u64()).with(s.chunks_z.to_u64()).with(if s.grounded { 1 } else { 0 })
+            .with(contents[i].a).with(contents[i].b)
+    }
+    let table = w.store.tables[version.table].list
+    h = h.with(table.len())
+    for i in 0u64..table.len() {
+        let m = hash_material(table[i])
+        h = h.with(m.a).with(m.b)
+    }
+    "${VOXEL_HASH_VERSION}:${std.text.fmt_hex_u64(h.a, 16)}${std.text.fmt_hex_u64(h.b, 16)}"
+}
+
+fn version_hash(w: VoxelWorld, version: Version) -> str {
+    let contents: Vec<Hash128> = []
+    for node in version.volumes {
+        contents.push(w.store.volumes[node].content)
+    }
+    finish_hash(w, version, contents)
+}
+
+/// Names the whole state of the world: voxels with their damage and marks, volumes with their sizes, and
+/// materials. The sums are kept up to date by the edits, so this is quick.
+pub fn world_hash(w: VoxelWorld) -> str {
+    version_hash(w, w.now)
+}
+
+/// The same hash from the voxels alone, without the sums that the edits keep. For tests.
+pub fn fresh_hash(w: VoxelWorld) -> str {
+    let contents: Vec<Hash128> = []
+    for node in w.now.volumes {
+        let sum = Hash128.ZERO
+        for place in 0u64..w.store.volumes[node].places() {
+            let chunk = w.store.chunk_at(node.to_u64(), place)
+            let content = Hash128.ZERO
+            for i in 0u64..64 {
+                let rows: [u64; 64] = [0u64; 64]
+                let extra: [u64; 64] = [0u64; 64]
+                w.store.read_brick(w.store.brick_of(chunk, i), mut rows, mut extra)
+                let filled = false
+                let marked = false
+                for k in 0u64..64 {
+                    filled = filled || rows[k] != 0
+                    marked = marked || extra[k] != 0
+                }
+                if marked {
+                    content = content.plus(hash_brick_extra(rows, extra).placed(i))
+                } else if filled {
+                    content = content.plus(hash_brick(rows).placed(i))
+                }
+            }
+            sum = sum.plus(content.placed(place))
+        }
+        contents.push(sum)
+    }
+    finish_hash(w, w.now, contents)
+}

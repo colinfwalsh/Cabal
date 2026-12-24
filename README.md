@@ -72,7 +72,7 @@ build/cabal_cli describe --category physics            # methods with their para
 | `mcp`, `serve` | the agent servers, on stdio or with `--http PORT` |
 | `test [PATH]` | runs `*.test.json` play tests; exit code 1 if one fails or none are found |
 | `run GAME.json` | runs a game without a window |
-| `replay RECORDING.json` | replays a session and checks the hash of the world after every `sim.step` and `sim.expect` |
+| `replay RECORDING.json` | replays a session and checks the hashes of the world and of physics after every `sim.step` and `sim.expect` |
 | `screenshot GAME.json OUT.png` | renders a game |
 | `describe`, `call METHOD` | explore the API by hand |
 
@@ -81,20 +81,23 @@ build/cabal_cli describe --category physics            # methods with their para
 | Package | What it holds |
 | --- | --- |
 | `pkg/cabal_core` | entities, components, hierarchy, prefabs, scene files, state hashes |
-| `pkg/cabal_crew` | work on several CPU cores with the same result for every number of threads; nothing uses it yet |
+| `pkg/cabal_crew` | work on several CPU cores with the same result for every number of threads; only the reference pictures use it so far |
 | `pkg/cabal_physics` | rigid bodies, joints, continuous collision, sleeping, queries |
 | `pkg/cabal_physics_scenes` | scenes that measure how fast and how correct the physics is |
-| `pkg/cabal_render` | software renderer, materials, `.glb` meshes, frame graph, level-of-detail planning |
+| `pkg/cabal_render` | software renderer, materials, `.glb` meshes, frame graph, level-of-detail planning, and what judges pictures: a path tracer and the FLIP comparison |
+| `pkg/cabal_render_scenes` | scenes that show how fast a renderer is and how far from correct light |
+| `pkg/cabal_reference` | the path tracer on several CPU cores |
 | `pkg/cabal_media` | clips, springs, audio analysis |
 | `pkg/cabal_ai` | navigation mesh, crowds, behavior trees |
 | `pkg/cabal_vfx` | particles, terrain, inverse kinematics |
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
 | `pkg/cabal_assets` | content-addressed assets and their dependencies |
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
+| `pkg/cabal_voxel` | destructible voxel worlds, as a library that nothing uses yet |
 | `pkg/cabal_runtime` | the engine: game rules, transactions, recordings and the JSON-RPC methods |
 | `pkg/cabal_host`, `pkg/cabal_web` | project files, test runner, MCP, HTTP and its guards |
 | `pkg/cabal_arena`, `pkg/cabal_cowboy` | the logic of the two demo games |
-| `apps/` | `cabal_cli`, the physics benchmark `cabal_bench`, the macOS editor `cabal_studio`, and Mac and web versions of the demos |
+| `apps/` | `cabal_cli`, the macOS editor `cabal_studio`, Mac and web versions of the demos, and the benchmarks `cabal_bench` (physics and pictures) and `cabal_voxel_bench` |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how they fit together.
 
@@ -126,4 +129,4 @@ scripts/check.sh types tests     # the quick part
 
 ## License
 
-[MIT](LICENSE). The physics solver and three benchmark scenes are translated in part from Box3D, and the Blood language reference in `.agents/skills/blood` comes from the Blood project. Their MIT notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MIT](LICENSE). The physics solver, three benchmark scenes and the FLIP picture comparison are translated in part from other projects, and the Blood language reference in `.agents/skills/blood` comes from the Blood project. Their notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

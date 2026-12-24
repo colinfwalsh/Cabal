@@ -1,0 +1,292 @@
+namespace cabal_render
+
+/// A repeatable number in `[0, 1)` that depends only on its arguments. `which` tells the draws at one
+/// bounce apart and stays below 16, `bounce` below 64 and `sample` below 65,536.
+@overflow(wrap)
+priv fn path_random(pixel: u64, sample: u64, bounce: u64, which: u64) -> f64 {
+    let z = ((pixel << 26) | (sample << 10) | (bounce << 4) | which) * 0x9E3779B97F4A7C15u64 + 0x632BE59BD9B4E019u64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z = (z ^ (z >> 31)) * 0xD6E8FEB86659FD93u64
+    z = z ^ (z >> 32)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Two unit vectors that stand at right angles on unit vector `n` and on each other.
+priv fn tangents(n: Vec3r) -> (Vec3r, Vec3r) {
+    let s = signed_unit(n.z)
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    (Vec3r.new(1.0 + s * n.x * n.x * a, s * b, -s * n.x), Vec3r.new(b, s + n.y * n.y * a, -n.y))
+}
+
+/// Brightness of a colour as the eye weighs it (Rec. 709).
+@inline(always)
+priv fn luminance(c: RgbColor) -> f64 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+@inline(always)
+priv fn scale_color(c: RgbColor, s: f64) -> RgbColor { RgbColor { r: c.r * s, g: c.g * s, b: c.b * s } }
+
+@inline(always)
+priv fn tint_color(a: RgbColor, b: RgbColor) -> RgbColor { RgbColor { r: a.r * b.r, g: a.g * b.g, b: a.b * b.b } }
+
+@inline(always)
+priv fn add_color(a: RgbColor, b: RgbColor) -> RgbColor { RgbColor { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b } }
+
+@inline(always)
+priv fn mix_color(a: RgbColor, b: RgbColor, t: f64) -> RgbColor {
+    RgbColor { r: mix(a.r, b.r, t), g: mix(a.g, b.g, t), b: mix(a.b, b.b, t) }
+}
+
+@inline(always)
+priv fn fifth_power(x: f64) -> f64 { x * x * x * x * x }
+
+/// How much light a GGX surface mirrors in total, for a viewer at each angle and for each roughness:
+/// `plain + F90 * rim` when the mirror colour is `F0` at a steep angle and `F90` at a grazing one,
+/// with `plain` multiplied by `F0`. A single bounce between the microscopic facets loses light on rough
+/// surfaces; the material uses these sums to put it back.
+priv struct MirrorTable {
+    plain: Vec<f64>
+    rim: Vec<f64>
+    /// Mean of `coat_share` over all directions, by roughness.
+    coat_mean: Vec<f64>
+}
+
+priv const TABLE_COSINES: u64 = 20
+priv const TABLE_ROUGHNESSES: u64 = 12
+/// Facets that one table entry averages: turns to one side of the viewer (the other side is alike)
+/// times tilts.
+priv const TABLE_TURNS: u64 = 8
+priv const TABLE_TILTS: u64 = 64
+priv const MIN_ROUGHNESS: f64 = 0.05
+/// Share of light that everything but metal mirrors at a steep angle.
+priv const DIELECTRIC_F0: f64 = 0.04
+
+/// Microfacet normal seen from `v` (z up), distributed as the visible part of GGX with width `a`.
+/// Dupuy and Benyoub 2023, "Sampling Visible GGX Normals with Spherical Caps".
+priv fn visible_facet(v: Vec3r, a: f64, u1: f64, u2: f64) -> Vec3r {
+    let s = Vec3r.new(v.x * a, v.y * a, v.z).normalize()
+    let phi = 2.0 * std.f64.PI * u1
+    let z = (1.0 - u2) * (1.0 + s.z) - s.z
+    let r = std.f64.sqrt(std.f64.clamp(1.0 - z * z, 0.0, 1.0))
+    let (sin, cos) = std.f64.sin_cos(phi)
+    let h = Vec3r.new(r * cos + s.x, r * sin + s.y, z + s.z)
+    Vec3r.new(h.x * a, h.y * a, std.f64.max(h.z, 1.0e-12)).normalize()
+}
+
+/// `G2 / G1`: the share of light leaving at cosine `nl` that other facets let through, for a facet that
+/// the viewer at cosine `nv` sees (height-correlated Smith).
+@inline(always)
+priv fn passed_share(nv: f64, nl: f64, a2: f64) -> f64 {
+    let gv = std.f64.sqrt(a2 + (1.0 - a2) * nv * nv)
+    let gl = std.f64.sqrt(a2 + (1.0 - a2) * nl * nl)
+    nl * (nv + gv) / (nl * gv + nv * gl)
+}
+
+priv fn build_mirror_table() -> MirrorTable {
+    let table = MirrorTable { plain: [], rim: [], coat_mean: [] }
+    let samples = (TABLE_TURNS * TABLE_TILTS).to_f64()
+    for j in 0..TABLE_ROUGHNESSES {
+        let roughness = MIN_ROUGHNESS + (1.0 - MIN_ROUGHNESS) * j.to_f64() / (TABLE_ROUGHNESSES - 1u64).to_f64()
+        let a = roughness * roughness
+        for i in 0..TABLE_COSINES {
+            // Finer steps near grazing angles, where the sums change fastest.
+            let x = i.to_f64() / (TABLE_COSINES - 1u64).to_f64()
+            let nv = std.f64.max(x * x, 1.0e-4)
+            let v = Vec3r.new(std.f64.sqrt(1.0 - nv * nv), 0.0, nv)
+            let plain = 0.0
+            let rim = 0.0
+            for k in 0..TABLE_TURNS * TABLE_TILTS {
+                let u1 = 0.5 * ((k % TABLE_TURNS).to_f64() + 0.5) / TABLE_TURNS.to_f64()
+                let u2 = ((k / TABLE_TURNS).to_f64() + 0.5) / TABLE_TILTS.to_f64()
+                let h = visible_facet(v, a, u1, u2)
+                let vh = std.f64.max(v.dot(h), 0.0)
+                let nl = 2.0 * vh * h.z - nv
+                if !(nl > 0.0) { continue }
+                let share = passed_share(nv, nl, a * a)
+                let f = fifth_power(1.0 - std.f64.min(vh, 1.0))
+                plain += (1.0 - f) * share
+                rim += f * share
+            }
+            table.plain.push(plain / samples)
+            table.rim.push(rim / samples)
+        }
+    }
+    for j in 0..TABLE_ROUGHNESSES {
+        let roughness = MIN_ROUGHNESS + (1.0 - MIN_ROUGHNESS) * j.to_f64() / (TABLE_ROUGHNESSES - 1u64).to_f64()
+        let sum = 0.0
+        for k in 0..128u64 {
+            let c = (k.to_f64() + 0.5) / 128.0
+            sum += coat_share(mirror_sums(table, c, roughness)) * 2.0 * c / 128.0
+        }
+        table.coat_mean.push(sum)
+    }
+    table
+}
+
+/// Position in a table axis: `(cell, share of the next cell)`.
+@inline(always)
+priv fn table_cell(x: f64, cells: u64) -> (u64, f64) {
+    let f = std.f64.clamp(x, 0.0, 1.0) * (cells - 1u64).to_f64()
+    let i = std.num.min(std.f64.floor(f).to_u64(), cells - 2u64)
+    (i, f - i.to_f64())
+}
+
+/// `(plain, rim)` for a viewer at cosine `nv`.
+priv fn mirror_sums(t: MirrorTable, nv: f64, roughness: f64) -> (f64, f64) {
+    let (i, fi) = table_cell(std.f64.sqrt(std.f64.max(nv, 0.0)), TABLE_COSINES)
+    let (j, fj) = table_cell((roughness - MIN_ROUGHNESS) / (1.0 - MIN_ROUGHNESS), TABLE_ROUGHNESSES)
+    let k = j * TABLE_COSINES + i
+    let plain = mix(
+        mix(t.plain[k], t.plain[k + 1u64], fi),
+        mix(t.plain[k + TABLE_COSINES], t.plain[k + TABLE_COSINES + 1u64], fi),
+        fj,
+    )
+    let rim = mix(
+        mix(t.rim[k], t.rim[k + 1u64], fi),
+        mix(t.rim[k + TABLE_COSINES], t.rim[k + TABLE_COSINES + 1u64], fi),
+        fj,
+    )
+    (plain, rim)
+}
+
+/// Factor that puts back the light lost between facets, for mirror colour `f0`.
+@inline(always)
+priv fn regained(sums: (f64, f64), f0: f64) -> f64 {
+    let (plain, rim) = sums
+    let whole = std.f64.max(plain + rim, 1.0e-3)
+    1.0 + f0 * (1.0 - whole) / whole
+}
+
+/// Share of light that the clear coat of everything but metal mirrors away from the colour below it.
+priv fn coat_share(sums: (f64, f64)) -> f64 {
+    let (plain, rim) = sums
+    (DIELECTRIC_F0 * plain + rim) * regained(sums, DIELECTRIC_F0)
+}
+
+/// Surface under one viewer, ready to be asked about light. It mirrors with a GGX lobe and scatters the
+/// rest like chalk (Lambert), and a white one gives back exactly the light that it gets.
+///
+/// Metal and everything else are two complete materials, mixed by `metallic`. Below the coat of a
+/// non-metal, light passes the surface on its way in and out, so the scattered part is weakened by both
+/// angles (Kulla and Conty 2017).
+@derive(Copy)
+priv struct PathLobes {
+    normal: Vec3r
+    to_viewer: Vec3r
+    nv: f64
+    roughness: f64
+    a2: f64
+    /// Mirror colour at a steep and at a grazing angle, with the regained light.
+    steep: RgbColor
+    grazing: RgbColor
+    /// Colour of scattered light, without the factor for the incoming angle.
+    scatter: RgbColor
+    coated: bool
+    /// Total share of light mirrored and scattered toward the viewer, for choosing between the two.
+    mirror_total: RgbColor
+    scatter_total: RgbColor
+}
+
+priv fn path_lobes(
+    t: MirrorTable,
+    normal: Vec3r,
+    to_viewer: Vec3r,
+    base: RgbColor,
+    metallic: f64,
+    roughness: f64,
+    mirrors: bool,
+) -> PathLobes {
+    let metal = std.f64.clamp(metallic, 0.0, 1.0)
+    let rough = std.f64.clamp(roughness, MIN_ROUGHNESS, 1.0)
+    let nv = std.f64.max(normal.dot(to_viewer), 1.0e-4)
+    let a = rough * rough
+    if !mirrors {
+        let scatter = scale_color(base, 1.0 - metal)
+        return PathLobes {
+            normal
+            to_viewer
+            nv
+            roughness: rough
+            a2: a * a
+            steep: RgbColor {}
+            grazing: RgbColor {}
+            scatter
+            coated: false
+            mirror_total: RgbColor {}
+            scatter_total: scatter
+        }
+    }
+    let sums = mirror_sums(t, nv, rough)
+    let (plain, rim) = sums
+    let coat = (1.0 - metal) * regained(sums, DIELECTRIC_F0)
+    // A black metal mirrors nothing, at no angle: the glow of real metals toward the rim needs some F0.
+    let edge = metal * std.f64.min(1.0, 50.0 * std.f64.max(base.r, std.f64.max(base.g, base.b)))
+    let gain = RgbColor { r: regained(sums, base.r), g: regained(sums, base.g), b: regained(sums, base.b) }
+    let steep = RgbColor {
+        r: coat * DIELECTRIC_F0 + metal * base.r * gain.r
+        g: coat * DIELECTRIC_F0 + metal * base.g * gain.g
+        b: coat * DIELECTRIC_F0 + metal * base.b * gain.b
+    }
+    let grazing = RgbColor { r: coat + edge * gain.r, g: coat + edge * gain.g, b: coat + edge * gain.b }
+    let below = (1.0 - metal) * (1.0 - coat_share(sums))
+    let (j, fj) = table_cell((rough - MIN_ROUGHNESS) / (1.0 - MIN_ROUGHNESS), TABLE_ROUGHNESSES)
+    let mean = mix(t.coat_mean[j], t.coat_mean[j + 1u64], fj)
+    PathLobes {
+        normal
+        to_viewer
+        nv
+        roughness: rough
+        a2: a * a
+        steep
+        grazing
+        scatter: scale_color(base, below / (1.0 - mean))
+        coated: true
+        mirror_total: add_color(scale_color(steep, plain), scale_color(grazing, rim))
+        scatter_total: scale_color(base, below)
+    }
+}
+
+/// Colour of light scattered from a direction at cosine `nl`: the BRDF times pi.
+@inline(always)
+priv fn scattered_share(t: MirrorTable, s: PathLobes, nl: f64) -> RgbColor {
+    if s.coated { scale_color(s.scatter, 1.0 - coat_share(mirror_sums(t, nl, s.roughness))) } else { s.scatter }
+}
+
+/// The whole BRDF times pi for light from unit direction `dir` at cosine `nl`.
+priv fn lobes_toward(t: MirrorTable, s: PathLobes, dir: Vec3r, nl: f64) -> RgbColor {
+    let out = scattered_share(t, s, nl)
+    if !s.coated { return out }
+    let h = dir.add(s.to_viewer).normalize()
+    let nh = std.f64.clamp(s.normal.dot(h), 0.0, 1.0)
+    let d = nh * nh * (s.a2 - 1.0) + 1.0
+    let gv = std.f64.sqrt(s.a2 + (1.0 - s.a2) * s.nv * s.nv)
+    let gl = std.f64.sqrt(s.a2 + (1.0 - s.a2) * nl * nl)
+    // D * pi and the Smith term with the BRDF's 1 / (4 nl nv) in it.
+    let peak = s.a2 / (d * d) * 0.5 / (nl * gv + s.nv * gl)
+    let f = fifth_power(1.0 - std.f64.clamp(dir.dot(h), 0.0, 1.0))
+    add_color(out, scale_color(mix_color(s.steep, s.grazing, f), peak))
+}
+
+/// A direction for scattered light and its weight, or a zero weight.
+priv fn scatter_direction(t: MirrorTable, s: PathLobes, u1: f64, u2: f64) -> (Vec3r, RgbColor) {
+    let (x_axis, y_axis) = tangents(s.normal)
+    let r = std.f64.sqrt(u2)
+    let nl = std.f64.sqrt(std.f64.max(1.0 - u2, 1.0e-12))
+    let (sin, cos) = std.f64.sin_cos(2.0 * std.f64.PI * u1)
+    let dir = x_axis.scale(r * cos).add(y_axis.scale(r * sin)).add(s.normal.scale(nl)).normalize()
+    (dir, scattered_share(t, s, nl))
+}
+
+/// A direction for mirrored light and its weight, or a zero weight.
+priv fn mirror_direction(s: PathLobes, u1: f64, u2: f64) -> (Vec3r, RgbColor) {
+    let (x_axis, y_axis) = tangents(s.normal)
+    let v = Vec3r.new(s.to_viewer.dot(x_axis), s.to_viewer.dot(y_axis), s.nv).normalize()
+    let h = visible_facet(v, s.roughness * s.roughness, u1, u2)
+    let vh = std.f64.max(v.dot(h), 0.0)
+    let l = h.scale(2.0 * vh).sub(v)
+    if !(l.z > 0.0) { return (s.normal, RgbColor {}) }
+    let f = fifth_power(1.0 - std.f64.min(vh, 1.0))
+    let dir = x_axis.scale(l.x).add(y_axis.scale(l.y)).add(s.normal.scale(l.z)).normalize()
+    (dir, scale_color(mix_color(s.steep, s.grazing, f), passed_share(v.z, l.z, s.a2)))
+}

@@ -1,0 +1,369 @@
+namespace cabal_voxel
+
+// What the other tests share: numbers from a fixed seed, and a plain model of a volume with one byte for
+// each voxel. The model knows no bricks, so it shows whether their shortcuts are right.
+
+/// SplitMix64. The golden hashes depend on it.
+struct Dice {
+    state: u64
+}
+
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = d.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+/// 0 up to but not including `n`.
+fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.next() % n
+}
+
+/// `lo` to `hi` metres in steps of a millimetre.
+fn Dice.metres(mut d: Dice, lo: i64, hi: i64) -> f64 {
+    let mm = lo * 1000 + d.below(((hi - lo) * 1000 + 1).to_u64()).to_i64()
+    mm.to_f64() / 1000.0
+}
+
+fn Dice.point(mut d: Dice, lo: i64, hi: i64) -> Point {
+    let x = d.metres(lo, hi)
+    let y = d.metres(lo, hi)
+    let z = d.metres(lo, hi)
+    Point.new(x, y, z)
+}
+
+struct Model {
+    nx: u64
+    ny: u64
+    nz: u64
+    voxel_mm: u32
+    grounded: bool
+    /// Voxel (x, y, z) is at x + nx (y + ny z).
+    material: Vec<u8>
+    marks: Vec<u8>
+}
+
+fn Model.at(m: Model, x: u64, y: u64, z: u64) -> u64 {
+    x + m.nx * (y + m.ny * z)
+}
+
+fn read_model(w: VoxelWorld, volume: u32) -> Model fails { VoxelError } {
+    let node = volume_node(w, volume)?
+    let spec = volume_spec(w, volume)?
+    let nx = spec.chunks_x.to_u64() * 32
+    let ny = spec.chunks_y.to_u64() * 32
+    let nz = spec.chunks_z.to_u64() * 32
+    let m = Model {
+        nx, ny, nz
+        voxel_mm: spec.voxel_mm
+        grounded: spec.grounded
+        material: std.Vec.filled(nx * ny * nz, 0u8)
+        marks: std.Vec.filled(nx * ny * nz, 0u8)
+    }
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    for z in 0u64..nz / 8 {
+        for y in 0u64..ny / 8 {
+            for x in 0u64..nx / 8 {
+                let brick = w.brick_near(node, V3 { x: x.to_i64() * 8, y: y.to_i64() * 8, z: z.to_i64() * 8 })
+                if brick == 0 {
+                    continue
+                }
+                w.store.read_brick(brick, mut rows, mut extra)
+                for k in 0u64..64 {
+                    let at = m.at(x * 8, y * 8 + (k & 7), z * 8 + (k >> 3))
+                    for i in 0u64..8 {
+                        m.material[at + i] = ((rows[k] >> (i * 8)) & 255).to_u8()
+                        m.marks[at + i] = ((extra[k] >> (i * 8)) & 255).to_u8()
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+/// An edit that the world and the model both understand.
+@derive(Copy)
+enum TestEdit {
+    Fill { shape: Shape, material: u8 }
+    Carve { shape: Shape }
+    Paint { shape: Shape, material: u8 }
+    Fix { shape: Shape, fixed: bool }
+    Stamp { source: u32, at: VoxelOffset }
+    Explode { blast: Blast }
+}
+
+/// A shape in or near a volume with sides of `side` metres. A third of the boxes end at bricks or chunks.
+fn dice_shape(mut d: Dice, side: i64) -> Shape {
+    match d.below(6) {
+        0 => {
+            let bricks = side * 10 / 8
+            let a: [f64; 6] = [0.0; 6]
+            let step: u64 = if d.below(2) == 0 { 1 } else { 4 }
+            for i in 0u64..3 {
+                let lo = d.below(bricks.to_u64() / step) * step
+                let size = (1 + d.below(3)) * step
+                a[i] = lo.to_f64() * 0.8
+                a[i + 3] = (lo + size).to_f64() * 0.8
+            }
+            Shape.Box { min: Point.new(a[0], a[1], a[2]), max: Point.new(a[3], a[4], a[5]) }
+        }
+        1 => dice_box(mut d, side),
+        2 => dice_box(mut d, side),
+        3 => {
+            let center = d.point(-1, side + 1)
+            Shape.Sphere { center, radius: d.metres(0, 2) + 0.05 }
+        }
+        4 => {
+            let from = d.point(-1, side + 1)
+            let to = d.point(-1, side + 1)
+            Shape.Cylinder { from, to, radius: d.metres(0, 1) + 0.05 }
+        }
+        _ => {
+            let from = d.point(-1, side + 1)
+            let to = d.point(-1, side + 1)
+            Shape.Capsule { from, to, radius: d.metres(0, 1) + 0.05 }
+        }
+    }
+}
+
+priv fn dice_box(mut d: Dice, side: i64) -> Shape {
+    let min = d.point(-1, side)
+    let size = d.point(0, 3)
+    Shape.Box { min, max: Point.new(min.x + size.x + 0.05, min.y + size.y + 0.05, min.z + size.z + 0.05) }
+}
+
+/// Explosions and stamps are less frequent than the rest. `source` is the volume that stamps come from.
+fn dice_edit(mut d: Dice, side: i64, materials: u64, source: u32) -> TestEdit {
+    let kind = d.below(12)
+    if kind < 4 {
+        let shape = dice_shape(mut d, side)
+        return TestEdit.Fill { shape, material: (1 + d.below(materials)).to_u8() }
+    }
+    if kind < 6 {
+        return TestEdit.Carve { shape: dice_shape(mut d, side) }
+    }
+    if kind == 6 {
+        let shape = dice_shape(mut d, side)
+        return TestEdit.Paint { shape, material: (1 + d.below(materials)).to_u8() }
+    }
+    if kind == 7 {
+        let shape = dice_shape(mut d, side)
+        return TestEdit.Fix { shape, fixed: d.below(3) != 0 }
+    }
+    if kind < 10 {
+        let center = d.point(-1, side + 1)
+        let radius = d.metres(0, 3) + 0.05
+        return TestEdit.Explode { blast: Blast { center, radius, power: (1 + d.below(1500)).to_u32() } }
+    }
+    // A third of the stamps lies on chunks, a third on bricks.
+    let grid: i64 = [1i64, 8, 32][d.below(3)]
+    let at: [i32; 3] = [0i32; 3]
+    for i in 0u64..3 {
+        let voxels = side * 10 + 32
+        at[i] = ((d.below((voxels / grid).to_u64()).to_i64() - 32 / grid) * grid).to_i32()
+    }
+    TestEdit.Stamp { source, at: VoxelOffset { x: at[0], y: at[1], z: at[2] } }
+}
+
+fn apply(mut w: VoxelWorld, volume: u32, e: TestEdit) -> EditReport fails { VoxelError } {
+    match e {
+        .Fill { shape, material } => fill(mut w, volume, shape, material)?,
+        .Carve { shape } => carve(mut w, volume, shape)?,
+        .Paint { shape, material } => paint(mut w, volume, shape, material)?,
+        .Fix { shape, fixed } => set_fixed(mut w, volume, shape, fixed)?,
+        .Stamp { source, at } => stamp(mut w, volume, source, at)?,
+        .Explode { blast } => explode(mut w, volume, blast)?,
+    }
+}
+
+/// The same edit, voxel by voxel. `w` is the world before it.
+fn Model.apply(mut m: Model, w: VoxelWorld, volume: u32, e: TestEdit) fails { VoxelError } {
+    match e {
+        .Fill { shape, .. } => m.apply_shape(solid_of_shape(shape, m.voxel_mm)?, e),
+        .Carve { shape } => m.apply_shape(solid_of_shape(shape, m.voxel_mm)?, e),
+        .Paint { shape, .. } => m.apply_shape(solid_of_shape(shape, m.voxel_mm)?, e),
+        .Fix { shape, .. } => m.apply_shape(solid_of_shape(shape, m.voxel_mm)?, e),
+        .Stamp { source, at } => m.apply_stamp(read_model(w, source)?, at),
+        .Explode { blast } => m.apply_blast(w, volume_node(w, volume)?, blast)?,
+    }
+}
+
+priv fn center_of(x: u64, y: u64, z: u64) -> V3 {
+    V3 { x: x.to_i64() * UNIT + UNIT / 2, y: y.to_i64() * UNIT + UNIT / 2, z: z.to_i64() * UNIT + UNIT / 2 }
+}
+
+priv fn Model.apply_shape(mut m: Model, solid: Solid, e: TestEdit) {
+    let i: u64 = 0
+    for z in 0u64..m.nz {
+        for y in 0u64..m.ny {
+            for x in 0u64..m.nx {
+                if solid.holds(center_of(x, y, z)) {
+                    match e {
+                        .Fill { material, .. } => {
+                            m.material[i] = material
+                            m.marks[i] = 0
+                        }
+                        .Carve { .. } => {
+                            m.material[i] = 0
+                            m.marks[i] = 0
+                        }
+                        .Paint { material, .. } => {
+                            if m.material[i] != 0 {
+                                m.material[i] = material
+                            }
+                        }
+                        .Fix { fixed, .. } => {
+                            if m.material[i] != 0 {
+                                m.marks[i] = (m.marks[i] & 127) | (if fixed { 128u8 } else { 0u8 })
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn Model.apply_stamp(mut m: Model, source: Model, at: VoxelOffset) {
+    for z in 0u64..source.nz {
+        for y in 0u64..source.ny {
+            for x in 0u64..source.nx {
+                let i = source.at(x, y, z)
+                let to = V3 { x: x.to_i64() + at.x.to_i64(), y: y.to_i64() + at.y.to_i64(), z: z.to_i64() + at.z.to_i64() }
+                if source.material[i] == 0 || to.x < 0 || to.y < 0 || to.z < 0 ||
+                    to.x >= m.nx.to_i64() || to.y >= m.ny.to_i64() || to.z >= m.nz.to_i64() {
+                    continue
+                }
+                let k = m.at(to.x.to_u64(), to.y.to_u64(), to.z.to_u64())
+                m.material[k] = source.material[i]
+                m.marks[k] = source.marks[i]
+            }
+        }
+    }
+}
+
+/// The formula from the head of blast.blood for every voxel, without skipping anything.
+priv fn Model.apply_blast(mut m: Model, w: VoxelWorld, node: u64, blast: Blast) fails { VoxelError } {
+    let center = point_steps("center", blast.center, m.voxel_mm)?
+    let radius = radius_steps(blast.radius, m.voxel_mm)?
+    let hardness: [i64; 256] = [0i64; 256]
+    for i in 0u64..w.store.tables[w.now.table].list.len() {
+        hardness[i + 1] = w.store.tables[w.now.table].list[i].hardness.to_i64()
+    }
+    let rr = radius * radius
+    let force = Force { center, power: blast.power.to_i64(), rr, voxel_mm: m.voxel_mm.to_i64(), hardness }
+    let cx = m.nx / 8 + 1
+    let cy = m.ny / 8 + 1
+    let shields: Vec<i64> = std.Vec.filled(cx * cy * (m.nz / 8 + 1), -1i64)
+    for z in 0u64..m.nz {
+        for y in 0u64..m.ny {
+            for x in 0u64..m.nx {
+                let i = m.at(x, y, z)
+                let d = center_of(x, y, z).minus(center)
+                if m.material[i] == 0 || d.dot(d) >= rr {
+                    continue
+                }
+                let shield: i64 = 0
+                let along: [u64; 3] = [2 * (x & 7) + 1, 2 * (y & 7) + 1, 2 * (z & 7) + 1]
+                for corner in 0u64..8 {
+                    let at: [u64; 3] = [x / 8 + (corner & 1), y / 8 + ((corner >> 1) & 1), z / 8 + (corner >> 2)]
+                    let slot = at[0] + cx * (at[1] + cy * at[2])
+                    if shields[slot] < 0 {
+                        let to = V3 { x: at[0].to_i64() * 8 * UNIT, y: at[1].to_i64() * 8 * UNIT, z: at[2].to_i64() * 8 * UNIT }
+                        shields[slot] = shield_on_line(w, node, force, to)
+                    }
+                    let weight: u64 = 1
+                    for a in 0u64..3 {
+                        weight = weight * (if (corner >> a) & 1 == 1 { along[a] } else { 16 - along[a] })
+                    }
+                    shield += shields[slot] * weight.to_i64()
+                }
+                let h = hardness[m.material[i]]
+                let net = force.power * 4096 * (rr - d.dot(d)) - shield * rr
+                if h == MAX_VOXEL_POWER.to_i64() || net <= 0 {
+                    continue
+                }
+                let damage = (m.marks[i] & 127).to_i64()
+                if net > h * (256 - damage) * 16 * rr {
+                    m.material[i] = 0
+                    m.marks[i] = 0
+                } else if 2 * net >= h * 4096 * rr {
+                    let strength = net / (16 * rr)
+                    let more = std.num.max((2 * strength - 256 * h) * 127 / (256 * h), 1)
+                    m.marks[i] = (m.marks[i] & 128) | std.num.min(damage + more, 127).to_u8()
+                }
+            }
+        }
+    }
+}
+
+/// What a report must say about the way from one model to another.
+fn difference_report(a: Model, b: Model) -> EditReport {
+    let removed: [u64; 256] = [0u64; 256]
+    let r = EditReport {}
+    let bricks: Vec<bool> = std.Vec.filled(a.material.len() / 512, false)
+    let chunks: Vec<bool> = std.Vec.filled(a.material.len() / 32_768, false)
+    for z in 0u64..a.nz {
+        for y in 0u64..a.ny {
+            for x in 0u64..a.nx {
+                let i = a.at(x, y, z)
+                if a.material[i] == b.material[i] && a.marks[i] == b.marks[i] {
+                    continue
+                }
+                r.changed_voxels += 1
+                if a.material[i] != 0 && b.material[i] == 0 {
+                    removed[a.material[i]] += 1
+                }
+                bricks[x / 8 + a.nx / 8 * (y / 8 + a.ny / 8 * (z / 8))] = true
+                chunks[x / 32 + a.nx / 32 * (y / 32 + a.ny / 32 * (z / 32))] = true
+            }
+        }
+    }
+    for m in 1u64..256 {
+        if removed[m] > 0 {
+            r.removed.push(MaterialCount { material: m.to_u8(), voxels: removed[m] })
+        }
+    }
+    for changed in bricks {
+        if changed { r.changed_bricks += 1 }
+    }
+    for c in 0u64..chunks.len() {
+        if chunks[c] { r.chunks.push(c.to_u32()) }
+    }
+    r
+}
+
+fn plain_material(name: str, density: u32, hardness: u32) -> Material {
+    Material { name: name.clone(), density_kg_m3: density, hardness }
+}
+
+/// Earth, brick, concrete and bedrock, which nothing breaks.
+fn add_test_materials(mut w: VoxelWorld) fails { VoxelError } {
+    add_material(mut w, plain_material("earth", 1600, 40))?
+    add_material(mut w, plain_material("brick", 1900, 150))?
+    add_material(mut w, plain_material("concrete", 2400, 400))?
+    let _bedrock = add_material(mut w, plain_material("bedrock", 2700, 16_383))?
+}
+
+/// Volume 0 with 2 x 2 x 2 chunks of 10 cm voxels, which is 6.4 m, on the ground, and volume 1, a small one
+/// to stamp from.
+fn test_world() -> VoxelWorld fails { VoxelError } {
+    let w = VoxelWorld.new()
+    add_test_materials(mut w)?
+    add_volume(mut w, VolumeSpec { chunks_x: 2, chunks_y: 2, chunks_z: 2, grounded: true })?
+    add_volume(mut w, VolumeSpec { chunks_x: 1, chunks_y: 1, chunks_z: 1 })?
+    fill(mut w, 1, Shape.Box { min: Point.new(0.0, 0.0, 0.0), max: Point.new(3.2, 0.8, 1.7) }, 2)?
+    fill(mut w, 1, Shape.Cylinder { from: Point.new(1.0, 0.0, 1.0), to: Point.new(1.6, 3.0, 2.2), radius: 0.4 }, 3)?
+    set_fixed(mut w, 1, Shape.Sphere { center: Point.new(1.0, 0.0, 1.0), radius: 0.3 }, true)?
+    w
+}
+
+fn box(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> Shape {
+    Shape.Box { min: Point.new(x0, y0, z0), max: Point.new(x1, y1, z1) }
+}

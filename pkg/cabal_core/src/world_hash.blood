@@ -1,0 +1,498 @@
+namespace cabal_core
+
+// The hash of a whole world. It covers what a `WorldSnapshot` holds, but reads the world directly and
+// writes bytes instead of JSON. Two worlds get the same hash exactly when their snapshots encode to
+// the same JSON, so:
+//   - `-0.0` counts as `0.0`, and every infinite value or NaN as the same one (JSON has `null` for all)
+//   - custom data is ordered by its top-level keys; inside a value the order of members counts, and a
+//     number counts as written, so `1` and `1.0` differ
+//   - the generation of every slot counts, and so does the order in which free slots will be reused
+//
+// Everything of variable length starts with its length, and everything optional with a mark, so no two
+// different worlds can produce the same bytes. A new field must be written here too: the test "every
+// field of the world changes its hash" fails until it is.
+
+/// Names the way in which `snapshot_hash` reads a world, and starts every hash. Raise it when the same
+/// world gets another hash than before, so that hashes stored by an older engine can be recognised.
+pub const WORLD_HASH_VERSION: str = "w2"
+
+/// Bytes collected before they go into the hash.
+priv const HASH_BUFFER_BYTES: u64 = 262_144
+
+/// Written where the slot of the next entity would be.
+priv const NO_MORE_ENTITIES: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// The version in front of a stored world hash. Hashes had none before `w2`, which makes them `w1`.
+pub fn world_hash_version(hash: str) -> str {
+    let colon: Result<u64, std.NotFound> = try hash.find(":")
+    if colon is .Ok(end) { hash[..end].clone() } else { "w1" }
+}
+
+/// Collects bytes in one buffer of fixed size and hashes them whenever it is full.
+priv struct ByteHash {
+    hash: std.hash.Blake3
+    bytes: buf<u8>
+    used: u64
+}
+
+priv fn ByteHash.new() -> ByteHash {
+    ByteHash { hash: std.hash.Blake3.new(), bytes: std.buf.filled<u8>(HASH_BUFFER_BYTES, 0u8), used: 0 }
+}
+
+priv fn flush(mut h: ByteHash) {
+    h.hash.update(std.buf.slice_u8(h.bytes, 0, h.used))
+    h.used = 0
+}
+
+/// Makes room for `n` bytes, at most `HASH_BUFFER_BYTES`, and returns where they start.
+@inline(always)
+@overflow(wrap)
+priv fn claim(mut h: ByteHash, n: u64) -> u64 {
+    if h.used > HASH_BUFFER_BYTES - n {
+        flush(mut h)
+    }
+    let at = h.used
+    h.used = at + n
+    at
+}
+
+@inline(always)
+priv fn put_u8(mut h: ByteHash, x: u8) {
+    let at = claim(mut h, 1)
+    h.bytes[at] = x
+}
+
+@inline(always)
+priv fn put_u32(mut h: ByteHash, x: u32) {
+    let at = claim(mut h, 4)
+    std.bytes.store_u32_le(mut h.bytes, at, x)
+}
+
+@inline(always)
+priv fn put_u64(mut h: ByteHash, x: u64) {
+    let at = claim(mut h, 8)
+    std.bytes.store_u64_le(mut h.bytes, at, x)
+}
+
+/// The bits that stand for `x`: one pattern for both zeros, one for every infinite value and NaN.
+@inline(always)
+priv fn number_bits(x: f64) -> u64 {
+    if x == 0.0 { 0u64 } else if x.is_finite() { x.to_bits() } else { 0x7FF8_0000_0000_0000u64 }
+}
+
+@inline(always)
+priv fn put_f64(mut h: ByteHash, x: f64) {
+    put_u64(mut h, number_bits(x))
+}
+
+/// Several numbers at once, which is faster than one after another.
+@inline(always)
+@overflow(wrap)
+priv fn put_f64s(mut h: ByteHash, xs: [f64]) {
+    let at = claim(mut h, xs.len * 8)
+    for i in 0..xs.len {
+        std.bytes.store_u64_le(mut h.bytes, at + i * 8, number_bits(xs[i]))
+    }
+}
+
+/// Up to eight yes-or-no values in one byte.
+@inline(always)
+@overflow(wrap)
+priv fn put_bools(mut h: ByteHash, xs: [bool]) {
+    let bits: u8 = 0
+    for i in 0..xs.len {
+        bits = (bits << 1u8) | (if xs[i] { 1u8 } else { 0u8 })
+    }
+    put_u8(mut h, bits)
+}
+
+priv fn put_text(mut h: ByteHash, text: str) {
+    let raw: [u8] = text
+    put_u64(mut h, raw.len)
+    if raw.len > HASH_BUFFER_BYTES {
+        flush(mut h)
+        h.hash.update(raw)
+    } else if raw.len > 0 {
+        let at = claim(mut h, raw.len)
+        h.bytes.copy_from_slice(at, raw, 0, raw.len)
+    }
+}
+
+priv fn put_id(mut h: ByteHash, id: EntityId) {
+    put_u64(mut h, id.to_u64())
+}
+
+priv fn put_optional_id(mut h: ByteHash, id: Option<EntityId>) {
+    put_bools(mut h, [id is .Some(_)])
+    if id is .Some(some) {
+        put_id(mut h, some)
+    }
+}
+
+priv fn put_vec3(mut h: ByteHash, v: Vec3Data) {
+    put_f64s(mut h, [v.x, v.y, v.z])
+}
+
+priv fn put_quat(mut h: ByteHash, q: QuatData) {
+    put_f64s(mut h, [q.x, q.y, q.z, q.w])
+}
+
+priv fn put_transform(mut h: ByteHash, t: TransformComp) {
+    let p = t.position
+    let r = t.rotation
+    let s = t.scale
+    put_f64s(mut h, [p.x, p.y, p.z, r.x, r.y, r.z, r.w, s.x, s.y, s.z])
+}
+
+priv fn put_name(mut h: ByteHash, n: NameComp) {
+    put_text(mut h, n.name)
+    put_text(mut h, n.tag)
+    put_u32(mut h, n.layer)
+}
+
+priv fn put_hierarchy(mut h: ByteHash, c: HierarchyComp) {
+    put_optional_id(mut h, c.parent)
+    put_u64(mut h, c.children.len())
+    for i in 0..c.children.len() {
+        put_id(mut h, c.children[i])
+    }
+}
+
+priv fn put_mesh_renderer(mut h: ByteHash, m: MeshRendererComp) {
+    put_text(mut h, m.mesh_asset)
+    put_text(mut h, m.material_slug)
+    put_text(mut h, m.shader_id)
+    put_bools(mut h, [m.cast_shadows, m.visible])
+    put_vec3(mut h, m.bounds_half_extents)
+}
+
+priv fn put_camera(mut h: ByteHash, c: CameraComp) {
+    put_f64s(mut h, [c.fov_deg, c.near, c.far])
+    put_bools(mut h, [c.active])
+}
+
+priv fn put_light(mut h: ByteHash, l: LightComp) {
+    let kind: u8 = match l.kind {
+        .Directional => 0,
+        .Point => 1,
+        .Spot => 2,
+    }
+    put_u8(mut h, kind)
+    let c = l.color
+    put_f64s(mut h, [c.r, c.g, c.b, c.a, l.intensity, l.range, l.spot_angle_deg])
+}
+
+priv fn put_rigid_body(mut h: ByteHash, r: RigidBodyComp) {
+    let v = r.linear_vel
+    let a = r.angular_vel
+    put_f64s(mut h, [
+        r.mass, v.x, v.y, v.z, a.x, a.y, a.z,
+        r.linear_damping, r.restitution, r.friction, r.angular_damping, r.gravity_scale,
+    ])
+    put_bools(mut h, [r.is_kinematic, r.use_gravity, r.fixed_rotation, r.ccd])
+}
+
+priv fn put_collider(mut h: ByteHash, c: ColliderComp) {
+    match c.shape {
+        .Box { half_extents } => {
+            put_u8(mut h, 0u8)
+            put_vec3(mut h, half_extents)
+        },
+        .Sphere { radius } => {
+            put_u8(mut h, 1u8)
+            put_f64(mut h, radius)
+        },
+        .Plane { normal, offset } => {
+            put_u8(mut h, 2u8)
+            put_vec3(mut h, normal)
+            put_f64(mut h, offset)
+        },
+        .Capsule { radius, half_height } => {
+            put_u8(mut h, 3u8)
+            put_f64s(mut h, [radius, half_height])
+        },
+    }
+    put_bools(mut h, [c.is_trigger])
+    put_vec3(mut h, c.offset)
+    put_u32(mut h, c.group)
+    put_u32(mut h, c.mask)
+}
+
+priv fn put_audio_source(mut h: ByteHash, a: AudioSourceComp) {
+    put_text(mut h, a.clip_asset)
+    put_f64s(mut h, [a.volume, a.pitch, a.max_distance])
+    put_bools(mut h, [a.spatial, a.playing, a.looping])
+}
+
+priv fn put_animator(mut h: ByteHash, a: AnimatorComp) {
+    put_text(mut h, a.clip_name)
+    put_text(mut h, a.state)
+    put_u64(mut h, a.time_ns)
+    put_f64(mut h, a.speed)
+    put_bools(mut h, [a.playing])
+}
+
+priv fn put_agent_note(mut h: ByteHash, n: AgentNoteComp) {
+    put_text(mut h, n.owner_agent)
+    put_text(mut h, n.intent)
+    put_text(mut h, n.metadata_json)
+}
+
+priv fn put_joint(mut h: ByteHash, j: JointComp) {
+    let kind: u8 = match j.kind {
+        .Fixed => 0,
+        .Ball => 1,
+        .Hinge => 2,
+        .Slider => 3,
+        .Distance => 4,
+    }
+    put_u8(mut h, kind)
+    put_id(mut h, j.body_a)
+    put_optional_id(mut h, j.body_b)
+    put_vec3(mut h, j.anchor_a)
+    put_vec3(mut h, j.anchor_b)
+    put_vec3(mut h, j.axis)
+    put_bools(mut h, [j.reference is .Some(_), j.limits_enabled, j.motor_enabled, j.collide_connected])
+    if j.reference is .Some(q) {
+        put_quat(mut h, q)
+    }
+    put_f64s(mut h, [j.rest_length, j.lower_limit, j.upper_limit, j.motor_speed, j.motor_max_force])
+}
+
+priv fn digits_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len && text[at] >= '0' && text[at] <= '9' {
+        at += 1
+    }
+    at
+}
+
+/// Whether `text` is a number as JSON defines it. The encoder writes anything else as `null`.
+priv fn is_json_number(text: [u8]) -> bool {
+    let n = text.len
+    let first: u64 = if n > 0 && text[0] == '-' { 1 } else { 0 }
+    let at = digits_end(text, first)
+    if at == first || (at > first + 1 && text[first] == '0') {
+        return false
+    }
+    if at < n && text[at] == '.' {
+        let end = digits_end(text, at + 1)
+        if end == at + 1 {
+            return false
+        }
+        at = end
+    }
+    if at < n && (text[at] == 'e' || text[at] == 'E') {
+        let sign: u64 = if at + 1 < n && (text[at + 1] == '+' || text[at + 1] == '-') { 1 } else { 0 }
+        let from = at + 1 + sign
+        at = digits_end(text, from)
+        if at == from {
+            return false
+        }
+    }
+    at == n
+}
+
+priv fn put_value(mut h: ByteHash, v: std.json.Value) {
+    match v {
+        .Null => put_u8(mut h, 0u8),
+        .Bool { value } => put_u8(mut h, if value { 2u8 } else { 1u8 }),
+        .Number { value } => {
+            if is_json_number(value.text) {
+                put_u8(mut h, 3u8)
+                put_text(mut h, value.text)
+            } else {
+                put_u8(mut h, 0u8)
+            }
+        },
+        .Str { value } => {
+            put_u8(mut h, 4u8)
+            put_text(mut h, value)
+        },
+        .List { items } => {
+            put_u8(mut h, 5u8)
+            put_u64(mut h, items.len())
+            for i in 0..items.len() {
+                put_value(mut h, items[i])
+            }
+        },
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            put_u8(mut h, 6u8)
+            put_u64(mut h, n)
+            for i in 0..n {
+                put_text(mut h, keys[i])
+                put_value(mut h, values[i])
+            }
+        },
+    }
+}
+
+priv fn put_data(mut h: ByteHash, data: Map<str, std.json.Value>) {
+    let keys = data.keys_view()
+    let values = data.values_view()
+    put_u64(mut h, keys.len)
+    if keys.len == 1 {
+        put_text(mut h, keys[0])
+        put_value(mut h, values[0])
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity(keys.len)
+    for i in 0..keys.len {
+        order.push(i)
+    }
+    order.sort_by { x, y => keys[x].cmp(keys[y]) }
+    for i in 0..order.len() {
+        put_text(mut h, keys[order[i]])
+        put_value(mut h, values[order[i]])
+    }
+}
+
+priv fn mark(present: bool, bit: u32) -> u32 {
+    if present { 1u32 << bit } else { 0u32 }
+}
+
+/// One entity of a prefab. `snapshot_hash` writes the world's own entities in the same way.
+priv fn put_snapshot(mut h: ByteHash, s: EntitySnapshot) {
+    put_id(mut h, s.id)
+    put_u32(
+        mut h,
+        mark(s.transform is .Some(_), 0)
+            | mark(s.name is .Some(_), 1)
+            | mark(s.hierarchy is .Some(_), 2)
+            | mark(s.mesh_renderer is .Some(_), 3)
+            | mark(s.camera is .Some(_), 4)
+            | mark(s.light is .Some(_), 5)
+            | mark(s.rigid_body is .Some(_), 6)
+            | mark(s.collider is .Some(_), 7)
+            | mark(s.audio_source is .Some(_), 8)
+            | mark(s.animator is .Some(_), 9)
+            | mark(s.agent_note is .Some(_), 10)
+            | mark(s.joint is .Some(_), 11)
+            | mark(s.data is .Some(_), 12),
+    )
+    if s.transform is .Some(c) { put_transform(mut h, c) }
+    if s.name is .Some(c) { put_name(mut h, c) }
+    if s.hierarchy is .Some(c) { put_hierarchy(mut h, c) }
+    if s.mesh_renderer is .Some(c) { put_mesh_renderer(mut h, c) }
+    if s.camera is .Some(c) { put_camera(mut h, c) }
+    if s.light is .Some(c) { put_light(mut h, c) }
+    if s.rigid_body is .Some(c) { put_rigid_body(mut h, c) }
+    if s.collider is .Some(c) { put_collider(mut h, c) }
+    if s.audio_source is .Some(c) { put_audio_source(mut h, c) }
+    if s.animator is .Some(c) { put_animator(mut h, c) }
+    if s.agent_note is .Some(c) { put_agent_note(mut h, c) }
+    if s.joint is .Some(c) { put_joint(mut h, c) }
+    if s.data is .Some(c) { put_data(mut h, c) }
+}
+
+priv fn put_prefab(mut h: ByteHash, p: Prefab) {
+    put_text(mut h, p.name)
+    put_snapshot(mut h, p.root_components)
+    put_u64(mut h, p.children.len())
+    for i in 0..p.children.len() {
+        put_prefab(mut h, p.children[i])
+    }
+}
+
+/// For each slot the place of its entity's component in `components`, counted from 1, or 0 without one.
+/// Finding them all in one pass costs a fraction of looking up every entity.
+priv fn places<T>(w: World, components: Map<EntityId, T>) -> Vec<u32> {
+    let keys = components.keys_view()
+    let out: Vec<u32> = Vec.filled(w.slots.len(), 0u32)
+    for i in 0..keys.len {
+        let id: EntityId = keys[i]
+        if is_alive(w, id) {
+            out[id.index.to_u64()] = (i + 1).to_u32()
+        }
+    }
+    out
+}
+
+/// A hash of everything in the world: `WORLD_HASH_VERSION`, a colon and 64 hexadecimal digits of BLAKE3.
+/// Equal hashes mean equal worlds, on every machine.
+pub fn snapshot_hash(w: World) -> str {
+    let h = ByteHash.new()
+    put_u64(mut h, w.tick)
+    put_u64(mut h, w.slots.len())
+    for i in 0..w.slots.len() {
+        put_u32(mut h, w.slots[i].generation)
+    }
+    put_u64(mut h, w.free_list.len())
+    for i in 0..w.free_list.len() {
+        put_u32(mut h, w.free_list[i])
+    }
+
+    let transforms = places(w, w.transforms)
+    let names = places(w, w.names)
+    let hierarchies = places(w, w.hierarchies)
+    let mesh_renderers = places(w, w.mesh_renderers)
+    let cameras = places(w, w.cameras)
+    let lights = places(w, w.lights)
+    let rigid_bodies = places(w, w.rigid_bodies)
+    let colliders = places(w, w.colliders)
+    let audio_sources = places(w, w.audio_sources)
+    let animators = places(w, w.animators)
+    let agent_notes = places(w, w.agent_notes)
+    let joints = places(w, w.joints)
+    let custom_data = places(w, w.custom_data)
+    for slot in 0..w.slots.len() {
+        if !w.slots[slot].alive {
+            continue
+        }
+        let transform = transforms[slot].to_u64()
+        let name = names[slot].to_u64()
+        let hierarchy = hierarchies[slot].to_u64()
+        let mesh_renderer = mesh_renderers[slot].to_u64()
+        let camera = cameras[slot].to_u64()
+        let light = lights[slot].to_u64()
+        let rigid_body = rigid_bodies[slot].to_u64()
+        let collider = colliders[slot].to_u64()
+        let audio_source = audio_sources[slot].to_u64()
+        let animator = animators[slot].to_u64()
+        let agent_note = agent_notes[slot].to_u64()
+        let joint = joints[slot].to_u64()
+        let data = custom_data[slot].to_u64()
+        put_u64(mut h, slot)
+        put_u32(
+            mut h,
+            mark(transform > 0, 0)
+                | mark(name > 0, 1)
+                | mark(hierarchy > 0, 2)
+                | mark(mesh_renderer > 0, 3)
+                | mark(camera > 0, 4)
+                | mark(light > 0, 5)
+                | mark(rigid_body > 0, 6)
+                | mark(collider > 0, 7)
+                | mark(audio_source > 0, 8)
+                | mark(animator > 0, 9)
+                | mark(agent_note > 0, 10)
+                | mark(joint > 0, 11)
+                | mark(data > 0, 12),
+        )
+        if transform > 0 { put_transform(mut h, w.transforms.values_view()[transform - 1]) }
+        if name > 0 { put_name(mut h, w.names.values_view()[name - 1]) }
+        if hierarchy > 0 { put_hierarchy(mut h, w.hierarchies.values_view()[hierarchy - 1]) }
+        if mesh_renderer > 0 { put_mesh_renderer(mut h, w.mesh_renderers.values_view()[mesh_renderer - 1]) }
+        if camera > 0 { put_camera(mut h, w.cameras.values_view()[camera - 1]) }
+        if light > 0 { put_light(mut h, w.lights.values_view()[light - 1]) }
+        if rigid_body > 0 { put_rigid_body(mut h, w.rigid_bodies.values_view()[rigid_body - 1]) }
+        if collider > 0 { put_collider(mut h, w.colliders.values_view()[collider - 1]) }
+        if audio_source > 0 { put_audio_source(mut h, w.audio_sources.values_view()[audio_source - 1]) }
+        if animator > 0 { put_animator(mut h, w.animators.values_view()[animator - 1]) }
+        if agent_note > 0 { put_agent_note(mut h, w.agent_notes.values_view()[agent_note - 1]) }
+        if joint > 0 { put_joint(mut h, w.joints.values_view()[joint - 1]) }
+        if data > 0 { put_data(mut h, w.custom_data.values_view()[data - 1]) }
+    }
+    put_u64(mut h, NO_MORE_ENTITIES)
+
+    let prefab_names = list_prefabs(w)
+    put_u64(mut h, prefab_names.len())
+    for i in 0..prefab_names.len() {
+        if w.prefabs.get_view(prefab_names[i]) is .Some(p) {
+            put_prefab(mut h, p)
+        }
+    }
+    flush(mut h)
+    "${WORLD_HASH_VERSION}:${digest_to_hex(h.hash.finish())}"
+}

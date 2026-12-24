@@ -1,0 +1,556 @@
+namespace cabal_voxel
+
+// An edit has two halves. The first finds the bricks that the shape touches and refuses the edit if they
+// are too many or might not find room. The second writes, chunk by chunk in the order z, y, x, and can't
+// fail any more.
+
+/// How many voxels of one material.
+@derive(Copy, Eq, Show)
+pub struct MaterialCount {
+    pub material: u8
+    pub voxels: u64
+}
+
+/// What an edit did.
+@derive(Eq)
+pub struct EditReport {
+    /// Voxels that are different now, in their material, damage or fixed mark.
+    pub changed_voxels: u64 = 0
+    /// Voxels that are air now and weren't before, by material.
+    pub removed: Vec<MaterialCount> = []
+    /// Bricks with a changed voxel.
+    pub changed_bricks: u64 = 0
+    /// Chunks with a changed voxel, in rising order. A chunk's number is x + chunks_x (y + chunks_y z).
+    pub chunks: Vec<u32> = []
+}
+
+/// Voxels that aren't there any more.
+pub fn EditReport.removed_voxels(r: EditReport) -> u64 {
+    let sum: u64 = 0
+    for m in r.removed {
+        sum += m.voxels
+    }
+    sum
+}
+
+/// What happens to the voxels in the shape.
+@derive(Copy, Eq)
+enum Act {
+    Fill { material: u8 }
+    Carve
+    Paint { material: u8 }
+    SetFixed { fixed: bool }
+}
+
+/// The bricks of one chunk that an edit touches.
+@derive(Copy)
+struct PlannedChunk {
+    place: u64
+    /// Lowest voxel.
+    at: V3
+    /// The whole chunk is one material and the shape covers all of it.
+    whole: bool
+    /// Bricks with a voxel in the shape, perhaps, and those that lie in it with all their voxels.
+    touched: u64 = 0
+    covered: u64 = 0
+}
+
+/// Counts while an edit writes.
+struct Tally {
+    changed_voxels: u64 = 0
+    changed_bricks: u64 = 0
+    removed: [u64; 256] = [0u64; 256]
+    chunks: Vec<u32> = []
+}
+
+fn Tally.report(move t: Tally) -> EditReport {
+    let removed: Vec<MaterialCount> = []
+    for m in 1u64..256 {
+        if t.removed[m] > 0 {
+            removed.push(MaterialCount { material: m.to_u8(), voxels: t.removed[m] })
+        }
+    }
+    EditReport { changed_voxels: t.changed_voxels, removed, changed_bricks: t.changed_bricks, chunks: t.chunks.clone() }
+}
+
+/// Fills a shape with a material. Damage and fixed marks in it are gone.
+pub fn fill(mut w: VoxelWorld, volume: u32, shape: Shape, material: u8) -> EditReport fails { VoxelError } {
+    known_material(w, material)?
+    edit(mut w, volume, shape, .Fill { material })?
+}
+
+/// Makes air of everything in a shape.
+pub fn carve(mut w: VoxelWorld, volume: u32, shape: Shape) -> EditReport fails { VoxelError } {
+    edit(mut w, volume, shape, .Carve)?
+}
+
+/// Gives the filled voxels in a shape another material. They keep their damage and fixed marks.
+pub fn paint(mut w: VoxelWorld, volume: u32, shape: Shape, material: u8) -> EditReport fails { VoxelError } {
+    known_material(w, material)?
+    edit(mut w, volume, shape, .Paint { material })?
+}
+
+/// Marks the filled voxels in a shape as fixed, or takes the mark away. A fixed voxel holds everything
+/// that is connected to it, as the ground does.
+pub fn set_fixed(mut w: VoxelWorld, volume: u32, shape: Shape, fixed: bool) -> EditReport fails { VoxelError } {
+    edit(mut w, volume, shape, .SetFixed { fixed })?
+}
+
+priv fn edit(mut w: VoxelWorld, volume: u32, shape: Shape, act: Act) -> EditReport fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    let solid = solid_of_shape(shape, w.store.volumes[w.now.volumes[slot]].spec.voxel_mm)?
+    let on_air = act is .Fill { .. }
+    let plan = plan_edit(w, w.now.volumes[slot].to_u64(), solid, on_air, true)?
+    let tally = Tally {}
+    for c in plan {
+        if c.whole {
+            edit_whole_chunk(mut w, slot, c.place, act, mut tally)
+        } else {
+            edit_chunk(mut w, slot, c, solid, act, mut tally)
+        }
+    }
+    tally.report()
+}
+
+/// The bricks that a shape touches, as far as they aren't air or `on_air` is set. With `whole_chunks` the
+/// caller promises to make at most one new brick for a chunk of one material that the shape covers.
+fn plan_edit(w: VoxelWorld, node: u64, solid: Solid, on_air: bool, whole_chunks: bool) -> Vec<PlannedChunk> fails { VoxelError } {
+    let v = w.store.volumes[node]
+    let range = chunks_around(v.spec, solid.lo, solid.hi)
+    if range.count() > MAX_VOXEL_EDIT_CHUNKS {
+        fail VoxelError.ShapeTooWide { chunks: range.count(), max: MAX_VOXEL_EDIT_CHUNKS }
+    }
+    let plan: Vec<PlannedChunk> = []
+    let bricks: u64 = 0
+    for cz in range.lo.z..range.hi.z {
+        for cy in range.lo.y..range.hi.y {
+            for cx in range.lo.x..range.hi.x {
+                let place = v.place(cx.to_u64(), cy.to_u64(), cz.to_u64())
+                let chunk = w.store.chunk_at(node, place)
+                if chunk == 0 && !on_air {
+                    continue
+                }
+                let at = V3 { x: cx * 32, y: cy * 32, z: cz * 32 }
+                let cover = solid.cover(at, 32)
+                if cover == .None {
+                    continue
+                }
+                if whole_chunks && cover == .All && chunk < STORED {
+                    bricks += 1
+                    plan.push(PlannedChunk { place, at, whole: true })
+                } else {
+                    let planned = PlannedChunk { place, at, whole: false }
+                    for i in 0u64..64 {
+                        if !on_air && w.store.brick_of(chunk, i) == 0 {
+                            continue
+                        }
+                        let brick_cover = if cover == .All { Cover.All } else { solid.cover(brick_at(at, i), 8) }
+                        if brick_cover != .None {
+                            planned.touched = planned.touched | (1u64 << i)
+                        }
+                        if brick_cover == .All {
+                            planned.covered = planned.covered | (1u64 << i)
+                        }
+                    }
+                    if planned.touched != 0 {
+                        bricks += planned.touched.popcount()
+                        plan.push(planned)
+                    }
+                }
+                if bricks > MAX_VOXEL_EDIT_BRICKS {
+                    fail VoxelError.EditTooLarge { max_bricks: MAX_VOXEL_EDIT_BRICKS }
+                }
+            }
+        }
+    }
+    w.check_room(bricks, plan.len())?
+    plan
+}
+
+/// Lowest voxel of brick `i` in the chunk whose lowest voxel is `at`.
+@inline
+fn brick_at(at: V3, i: u64) -> V3 {
+    V3 {
+        x: at.x + (i & 3).to_i64() * 8
+        y: at.y + ((i >> 2) & 3).to_i64() * 8
+        z: at.z + (i >> 4).to_i64() * 8
+    }
+}
+
+/// What a brick or chunk of one material, or of air, becomes when the shape covers all of it. `.None` if
+/// it needs a closer look.
+priv fn act_on_uniform(act: Act, now: u32) -> Option<u32> {
+    match act {
+        .Fill { material } => .Some(material.to_u32()),
+        .Carve => .Some(0),
+        .Paint { material } => .Some(if now == 0 { 0 } else { material.to_u32() }),
+        // Without a mark there is none to take away.
+        .SetFixed { fixed } => if fixed && now != 0 { .None } else { .Some(now) },
+    }
+}
+
+priv fn edit_whole_chunk(mut w: VoxelWorld, slot: u64, place: u64, act: Act, mut tally: Tally) {
+    let old = w.store.chunk_at(w.now.volumes[slot].to_u64(), place)
+    if act_on_uniform(act, old) is .Some(new) {
+        if new != old {
+            tally.changed_voxels += CHUNK_VOXELS * CHUNK_VOXELS * CHUNK_VOXELS
+            tally.changed_bricks += 64
+            if new == 0 {
+                tally.removed[old] += CHUNK_VOXELS * CHUNK_VOXELS * CHUNK_VOXELS
+            }
+            tally.chunks.push(place.to_u32())
+            w.put_chunk(slot, place, new)
+        }
+        return
+    }
+    // All bricks of the chunk become the same new brick.
+    let rows: [u64; 64] = [old.to_u64() * EVERY_BYTE; 64]
+    let extra: [u64; 64] = [FIXED_BIT * EVERY_BYTE; 64]
+    let brick = w.add_brick(rows, extra, true)
+    for _i in 1u64..64 {
+        w.store.keep_brick(brick)
+    }
+    let bricks: [u32; 64] = [brick; 64]
+    tally.changed_voxels += CHUNK_VOXELS * CHUNK_VOXELS * CHUNK_VOXELS
+    tally.changed_bricks += 64
+    tally.chunks.push(place.to_u32())
+    w.put_bricks(slot, place, bricks, std.u64.MAX)
+}
+
+/// The bricks of the chunk at a place.
+fn VoxelWorld.bricks_at(w: VoxelWorld, slot: u64, place: u64) -> [u32; 64] {
+    let chunk = w.store.chunk_at(w.now.volumes[slot].to_u64(), place)
+    if chunk < STORED { [chunk; 64] } else { w.store.chunks[chunk - STORED].bricks }
+}
+
+priv fn edit_chunk(mut w: VoxelWorld, slot: u64, c: PlannedChunk, solid: Solid, act: Act, mut tally: Tally) {
+    let bricks = w.bricks_at(slot, c.place)
+    let changed: u64 = 0
+    let rest = c.touched
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    while rest != 0 {
+        let i = rest.trailing_zeros()
+        rest = rest.clear_lowest()
+        let old = bricks[i]
+        let covered = (c.covered >> i) & 1 == 1
+        if covered && old < STORED {
+            if act_on_uniform(act, old) is .Some(new) {
+                if new != old {
+                    tally.changed_voxels += 512
+                    tally.changed_bricks += 1
+                    if new == 0 {
+                        tally.removed[old] += 512
+                    }
+                    bricks[i] = new
+                    changed = changed | (1u64 << i)
+                }
+                continue
+            }
+        }
+        let mask: [u64; 8] = if covered { [std.u64.MAX; 8] } else { solid.brick_mask(brick_at(c.at, i)) }
+        w.store.read_brick(old, mut rows, mut extra)
+        let voxels = act_on_rows(act, mask, mut rows, mut extra, mut tally.removed)
+        if voxels > 0 {
+            tally.changed_voxels += voxels
+            tally.changed_bricks += 1
+            bricks[i] = w.add_brick(rows, extra, true)
+            changed = changed | (1u64 << i)
+        }
+    }
+    if changed != 0 {
+        tally.chunks.push(c.place.to_u32())
+        w.put_bricks(slot, c.place, bricks, changed)
+    }
+}
+
+/// Edits the voxels of one brick whose bit is set. Returns how many are different.
+priv fn act_on_rows(act: Act, mask: [u64; 8], mut rows: [u64; 64], mut extra: [u64; 64], mut removed: [u64; 256]) -> u64 {
+    let changed: u64 = 0
+    for k in 0u64..64 {
+        let bits = row_bits(mask, k)
+        if bits == 0 {
+            continue
+        }
+        let row = rows[k]
+        let marks = extra[k]
+        let new_row = row
+        let new_marks = marks
+        match act {
+            .Fill { material } => {
+                let pick = spread_bits(bits)
+                new_row = (row & ~pick) | (material.to_u64().wrapping_mul(EVERY_BYTE) & pick)
+                new_marks = marks & ~pick
+            }
+            .Carve => {
+                let pick = spread_bits(bits)
+                new_row = row & ~pick
+                new_marks = marks & ~pick
+            }
+            .Paint { material } => {
+                let pick = spread_bits(bits & filled_bits(row))
+                new_row = (row & ~pick) | (material.to_u64().wrapping_mul(EVERY_BYTE) & pick)
+            }
+            .SetFixed { fixed } => {
+                let pick = spread_bits(bits & filled_bits(row)) & (FIXED_BIT * EVERY_BYTE)
+                new_marks = if fixed { marks | pick } else { marks & ~pick }
+            }
+        }
+        changed += filled_bits((row ^ new_row) | (marks ^ new_marks)).popcount()
+        let gone = filled_bits(row) & ~filled_bits(new_row)
+        while gone != 0 {
+            let x = gone.trailing_zeros()
+            gone = gone.clear_lowest()
+            removed[(row >> (x * 8)) & 255] += 1
+        }
+        rows[k] = new_row
+        extra[k] = new_marks
+    }
+    changed
+}
+
+// Stamps
+
+/// Where the lowest voxel of a stamp goes, in voxels of the volume that receives it. May be negative.
+@derive(Copy, Eq)
+pub struct VoxelOffset {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// Copies everything in volume `source` into `volume`, with its damage and fixed marks. Air in the source
+/// leaves what is there. What doesn't fit into `volume` is cut off. A volume may be stamped into itself:
+/// the copy shows it as it was before.
+pub fn stamp(mut w: VoxelWorld, volume: u32, source: u32, at: VoxelOffset) -> EditReport fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    let from = volume_node(w, source)?
+    let spec = w.store.volumes[w.now.volumes[slot]].spec
+    let source_spec = w.store.volumes[from].spec
+    if spec.voxel_mm != source_spec.voxel_mm {
+        fail VoxelError.BadStamp { detail: "source ${source} has voxels of ${source_spec.voxel_mm} mm and volume ${volume} of ${spec.voxel_mm} mm; both must have the same size" }
+    }
+    let offset = V3 { x: at.x.to_i64(), y: at.y.to_i64(), z: at.z.to_i64() }
+    let lo = offset
+    let hi = V3 {
+        x: offset.x + source_spec.chunks_x.to_i64() * 32
+        y: offset.y + source_spec.chunks_y.to_i64() * 32
+        z: offset.z + source_spec.chunks_z.to_i64() * 32
+    }
+    let range = ChunkRange {
+        lo: V3 { x: std.num.max(lo.x >> 5, 0), y: std.num.max(lo.y >> 5, 0), z: std.num.max(lo.z >> 5, 0) }
+        hi: V3 {
+            x: std.num.min((hi.x + 31) >> 5, spec.chunks_x.to_i64())
+            y: std.num.min((hi.y + 31) >> 5, spec.chunks_y.to_i64())
+            z: std.num.min((hi.z + 31) >> 5, spec.chunks_z.to_i64())
+        }
+    }
+    if range.count() > MAX_VOXEL_EDIT_CHUNKS {
+        fail VoxelError.ShapeTooWide { chunks: range.count(), max: MAX_VOXEL_EDIT_CHUNKS }
+    }
+    let plan = plan_stamp(w, slot, from, offset, range)?
+
+    // Hold the source, so that writing makes copies if it is the same volume.
+    w.store.volumes[from].refs += 1
+    let tally = Tally {}
+    for c in plan {
+        if c.whole {
+            stamp_whole_chunk(mut w, slot, from, offset, c, mut tally)
+        } else {
+            stamp_chunk(mut w, slot, from, offset, c, mut tally)
+        }
+    }
+    w.store.drop_volume(from.to_u32())
+    tally.report()
+}
+
+priv fn plan_stamp(w: VoxelWorld, slot: u64, from: u64, offset: V3, range: ChunkRange) -> Vec<PlannedChunk> fails { VoxelError } {
+    let node = w.now.volumes[slot].to_u64()
+    let aligned = (offset.x | offset.y | offset.z) & 31 == 0
+    let plan: Vec<PlannedChunk> = []
+    let bricks: u64 = 0
+    for cz in range.lo.z..range.hi.z {
+        for cy in range.lo.y..range.hi.y {
+            for cx in range.lo.x..range.hi.x {
+                let place = w.store.volumes[node].place(cx.to_u64(), cy.to_u64(), cz.to_u64())
+                let at = V3 { x: cx * 32, y: cy * 32, z: cz * 32 }
+                if aligned {
+                    let chunk = source_chunk(w, from, at.minus(offset))
+                    if chunk == 0 {
+                        continue
+                    }
+                    // Nothing of what is there shows through: take the chunk over as it is.
+                    if chunk < STORED || w.store.chunk_at(node, place) == 0 {
+                        bricks += 1
+                        plan.push(PlannedChunk { place, at, whole: true })
+                        if bricks > MAX_VOXEL_EDIT_BRICKS {
+                            fail VoxelError.EditTooLarge { max_bricks: MAX_VOXEL_EDIT_BRICKS }
+                        }
+                        continue
+                    }
+                }
+                let planned = PlannedChunk { place, at, whole: false }
+                for i in 0u64..64 {
+                    if window_has_something(w, from, brick_at(at, i).minus(offset)) {
+                        planned.touched = planned.touched | (1u64 << i)
+                    }
+                }
+                if planned.touched != 0 {
+                    bricks += planned.touched.popcount()
+                    plan.push(planned)
+                }
+                if bricks > MAX_VOXEL_EDIT_BRICKS {
+                    fail VoxelError.EditTooLarge { max_bricks: MAX_VOXEL_EDIT_BRICKS }
+                }
+            }
+        }
+    }
+    w.check_room(bricks, plan.len())?
+    plan
+}
+
+/// Number of the chunk that holds a voxel, or air outside of the volume.
+priv fn source_chunk(w: VoxelWorld, node: u64, p: V3) -> u32 {
+    let v = w.store.volumes[node]
+    if p.x < 0 || p.y < 0 || p.z < 0 || p.x >> 5 >= v.spec.chunks_x.to_i64() || p.y >> 5 >= v.spec.chunks_y.to_i64() || p.z >> 5 >= v.spec.chunks_z.to_i64() {
+        return 0
+    }
+    w.store.chunk_at(node, v.place((p.x >> 5).to_u64(), (p.y >> 5).to_u64(), (p.z >> 5).to_u64()))
+}
+
+/// Number of the brick that holds a voxel, or air outside of the volume.
+fn VoxelWorld.brick_near(w: VoxelWorld, node: u64, p: V3) -> u32 {
+    let chunk = source_chunk(w, node, p)
+    w.store.brick_of(chunk, (((p.x >> 3) & 3) | (((p.y >> 3) & 3) << 2) | (((p.z >> 3) & 3) << 4)).to_u64())
+}
+
+/// Is there a brick that isn't air under the 8 x 8 x 8 voxels from `p` on?
+priv fn window_has_something(w: VoxelWorld, node: u64, p: V3) -> bool {
+    for corner in 0u64..8 {
+        let q = V3 {
+            x: if corner & 1 == 0 { p.x } else { p.x + 7 }
+            y: if corner & 2 == 0 { p.y } else { p.y + 7 }
+            z: if corner & 4 == 0 { p.z } else { p.z + 7 }
+        }
+        if w.brick_near(node, q) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads the 8 x 8 x 8 voxels from `p` on, wherever `p` lies.
+priv fn read_window(w: VoxelWorld, node: u64, p: V3, mut rows: [u64; 64], mut extra: [u64; 64]) {
+    let shift = ((p.x & 7) * 8).to_u64()
+    for z in 0u64..8 {
+        for y in 0u64..8 {
+            let q = V3 { x: p.x, y: p.y + y.to_i64(), z: p.z + z.to_i64() }
+            let k = ((q.y & 7) + 8 * (q.z & 7)).to_u64()
+            let (row, marks) = row_of(w, w.brick_near(node, q), k)
+            row = row >> shift
+            marks = marks >> shift
+            if shift != 0 {
+                let (next_row, next_marks) = row_of(w, w.brick_near(node, V3 { x: q.x + 7, y: q.y, z: q.z }), k)
+                row = row | (next_row << (64 - shift))
+                marks = marks | (next_marks << (64 - shift))
+            }
+            rows[z * 8 + y] = row
+            extra[z * 8 + y] = marks
+        }
+    }
+}
+
+priv fn row_of(w: VoxelWorld, brick: u32, k: u64) -> (u64, u64) {
+    if brick < STORED {
+        return (brick.to_u64() * EVERY_BYTE, 0)
+    }
+    let e = w.store.brick_extra[brick - STORED]
+    (w.store.rows[brick - STORED][k], if e == 0 { 0 } else { w.store.extras[e - 1][k] })
+}
+
+priv fn stamp_whole_chunk(mut w: VoxelWorld, slot: u64, from: u64, offset: V3, c: PlannedChunk, mut tally: Tally) {
+    let new = source_chunk(w, from, c.at.minus(offset))
+    let old = w.bricks_at(slot, c.place)
+    let changed_before = tally.changed_voxels
+    for i in 0u64..64 {
+        let voxels = difference(w, old[i], w.store.brick_of(new, i))
+        if voxels > 0 {
+            tally.changed_voxels += voxels
+            tally.changed_bricks += 1
+        }
+    }
+    if tally.changed_voxels > changed_before {
+        tally.chunks.push(c.place.to_u32())
+        w.store.keep_chunk(new)
+        w.put_chunk(slot, c.place, new)
+    }
+}
+
+/// Number of voxels in which two bricks differ.
+priv fn difference(w: VoxelWorld, a: u32, b: u32) -> u64 {
+    if a == b {
+        return 0
+    }
+    if a < STORED && b < STORED {
+        return 512
+    }
+    let voxels: u64 = 0
+    for k in 0u64..64 {
+        let (row_a, marks_a) = row_of(w, a, k)
+        let (row_b, marks_b) = row_of(w, b, k)
+        voxels += filled_bits((row_a ^ row_b) | (marks_a ^ marks_b)).popcount()
+    }
+    voxels
+}
+
+priv fn stamp_chunk(mut w: VoxelWorld, slot: u64, from: u64, offset: V3, c: PlannedChunk, mut tally: Tally) {
+    let bricks = w.bricks_at(slot, c.place)
+    let changed: u64 = 0
+    let rest = c.touched
+    let aligned = (offset.x | offset.y | offset.z) & 7 == 0
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    let new_rows: [u64; 64] = [0u64; 64]
+    let new_extra: [u64; 64] = [0u64; 64]
+    while rest != 0 {
+        let i = rest.trailing_zeros()
+        rest = rest.clear_lowest()
+        let p = brick_at(c.at, i).minus(offset)
+        let old = bricks[i]
+        if aligned {
+            let new = w.brick_near(from, p)
+            if old == 0 || new < STORED {
+                let voxels = difference(w, old, new)
+                if voxels > 0 {
+                    tally.changed_voxels += voxels
+                    tally.changed_bricks += 1
+                    w.store.keep_brick(new)
+                    bricks[i] = new
+                    changed = changed | (1u64 << i)
+                }
+                continue
+            }
+        }
+        read_window(w, from, p, mut new_rows, mut new_extra)
+        w.store.read_brick(old, mut rows, mut extra)
+        let voxels: u64 = 0
+        for k in 0u64..64 {
+            let pick = spread_bits(filled_bits(new_rows[k]))
+            let row = (rows[k] & ~pick) | new_rows[k]
+            let marks = (extra[k] & ~pick) | new_extra[k]
+            voxels += filled_bits((row ^ rows[k]) | (marks ^ extra[k])).popcount()
+            rows[k] = row
+            extra[k] = marks
+        }
+        if voxels > 0 {
+            tally.changed_voxels += voxels
+            tally.changed_bricks += 1
+            bricks[i] = w.add_brick(rows, extra, true)
+            changed = changed | (1u64 << i)
+        }
+    }
+    if changed != 0 {
+        tally.chunks.push(c.place.to_u32())
+        w.put_bricks(slot, c.place, bricks, changed)
+    }
+}

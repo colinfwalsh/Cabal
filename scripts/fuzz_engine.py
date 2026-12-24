@@ -36,7 +36,8 @@ WORDS = ["Player", "Coin", "a", "b", "", "self", "other", "id:0", "id:1", "id:2"
 IDS = [0, 1, 2, 3, 4, 5, 99, 2**64 - 1]
 LARGEST = {"u8": 2**8 - 1, "u16": 2**16 - 1, "u32": 2**32 - 1, "u64": 2**64 - 1, "i32": 2**31 - 1, "i64": 2**63 - 1}
 OFTEN = {"world.spawn": 6, "sim.step": 10, "world.set_component": 5, "logic.add_rule": 3, "sim.expect": 3,
-         "scene.save": 2, "scene.load": 4, "sim.start_recording": 2, "sim.stop_recording": 2, "sim.replay": 3}
+         "scene.save": 2, "scene.load": 4, "sim.start_recording": 2, "sim.stop_recording": 2, "sim.replay": 3,
+         "sim.keep_states": 2, "sim.rewind": 4}
 
 
 class Dead(Exception):
@@ -81,7 +82,8 @@ class Engine:
 
     def state(self):
         status = self.call("engine.status", {})["result"]
-        return {k: v for k, v in status.items() if not k.startswith("active_tx")}
+        stored = self.call("sim.list_states", {})["result"]
+        return {**{k: v for k, v in status.items() if not k.startswith("active_tx")}, "stored_states": stored}
 
 
 # --- The parameter notation of engine.describe ---
@@ -442,7 +444,26 @@ class PropertyRun:
     def rewound_expect(self):
         before = self.engine.state()
         self.do("sim.expect", {**self.values.params("sim.expect"), "agent": None, "rewind": True})
-        self.same(before, "rewind-left-something")
+        self.same(before, "expect-left-something")
+
+    def went_back(self):
+        """Going back brings the old game back, and playing on from there gives the same game again."""
+        self.needed(self.do("sim.keep_states", {"every": self.rng.choice([1, 7, 30])}), "keeping-states-refused")
+        before, start = self.engine.state(), len(self.calls)
+        first = self.do("sim.step", {"ticks": 40})
+        self.some_calls()
+        if any(method in ("sim.keep_states", "sim.rewind") for method, _ in self.calls[start:]):
+            return  # the state that was stored at the start may be another one by now, or gone
+        if before["tick"] not in [one["tick"] for one in self.engine.state()["stored_states"]["states"]]:
+            return  # more than 900 ticks ago
+        self.needed(self.do("sim.rewind", {"tick": before["tick"]}), "rewind-refused")
+        after = self.engine.state()
+        after["stored_states"] = before["stored_states"]  # later ones stay until the game goes on
+        if before != after:
+            raise Violation("rewind-left-something", changed(before, after))
+        second = self.do("sim.step", {"ticks": 40})
+        if first.get("result") != second.get("result"):
+            raise Violation("rewound-game-differs", [first, second])
 
     def failed_batch(self):
         before = self.engine.state()
@@ -456,7 +477,8 @@ class PropertyRun:
 def property_run(api, rng, report, until):
     with api.start() as engine:
         run = PropertyRun(api, rng, report, engine)
-        checks = [run.rollback, run.save_and_load, run.record_and_replay, run.rewound_expect, run.failed_batch]
+        checks = [run.rollback, run.save_and_load, run.record_and_replay, run.rewound_expect, run.failed_batch,
+                  run.went_back]
         try:
             while len(run.calls) < 160 and time.monotonic() < until:
                 run.some_calls()

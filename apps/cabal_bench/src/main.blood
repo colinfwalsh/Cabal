@@ -1,11 +1,12 @@
 namespace cabal_bench
 
-// The `cabal_bench` command: how fast the physics solver is, and how correct. The scenes are in
-// `cabal_physics_scenes`; the clock is only here. Exit codes: 0 when everything was measured, whatever the
-// numbers are, 1 when a scene gave different results in different runs, 2 when the command line is wrong.
+// The `cabal_bench` command: how fast the physics solver and the renderer are, and how correct. The scenes
+// are in `cabal_physics_scenes` and `cabal_render_scenes`; the clock is only here. Exit codes: 0 when
+// everything was measured, whatever the numbers are, 1 when a scene gave different results in different runs
+// or a file can't be read or written, 2 when the command line is wrong.
 
 priv const HELP: str = """
-Measures the physics solver.
+Measures the physics solver and the renderer.
 
 usage: cabal_bench COMMAND [options]
 
@@ -17,7 +18,19 @@ usage: cabal_bench COMMAND [options]
                    [--only KEY]   only one test, such as T5
     rewind         how many bodies a late input changes when 8 ticks are computed again, in about 30 s
 
-    --json         prints JSON instead of a table
+    pictures       the software renderer's light against a path tracer's, in about 20 seconds
+                   [--only NAME]  only one scene, such as room-open
+                   [--full]       larger pictures with half the noise; takes 16 times as long
+                   [--threads N]  for the path tracer, 1 to 16 (default 8); changes no number
+                   [--out FOLDER] writes both pictures and their difference as PNG files
+    frames         time per frame of the software renderer and of its stages, in about 12 seconds
+                   [--runs N] [--only NAME]
+    flip REFERENCE PICTURE
+                   how different two PNG files look, by NVIDIA's FLIP
+                   [--out FILE]   writes the difference of each pixel as a PNG file
+    crew           how much faster a solver-like loop gets with more threads
+
+    --json         prints JSON instead of a table (not for crew)
     --help
 
 Use a release build, and look at the machine's load (uptime) before believing a time.
@@ -33,6 +46,11 @@ pub struct Options {
     pub runs: u64 = 5
     /// Empty for all.
     pub only: str = ""
+    pub threads: u64 = 8
+    /// Folder or file for pictures. Empty for none.
+    pub out: str = ""
+    /// What `flip` compares: the reference and the picture.
+    pub files: Vec<str> = []
 }
 
 @derive(Eq, Show)
@@ -40,23 +58,33 @@ pub enum WrongCommand {
     Usage { message: str },
 }
 
+priv const COMMANDS: [str; 7] = ["speed", "checks", "rewind", "pictures", "frames", "flip", "crew"]
+
 pub fn parse_args(args: Vec<str>) -> Options fails { WrongCommand } {
     let o = Options {}
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         return o
     }
     o.command = args[0].clone()
-    if o.command != "speed" && o.command != "checks" && o.command != "rewind" {
-        fail WrongCommand.Usage { message: "no command '${o.command}'; there are speed, checks and rewind" }
+    if !COMMANDS.to_vec().contains(o.command) {
+        fail WrongCommand.Usage { message: "no command '${o.command}'; there are ${std.text.join(COMMANDS.to_vec(), ", ")}" }
     }
     let i: u64 = 1
     while i < args.len() {
         let arg = args[i].clone()
         i += 1
+        if o.command == "flip" && !arg.starts_with("-") {
+            o.files.push(arg)
+            continue
+        }
         let known = match arg {
-            "--json" | "--help" | "-h" => true,
-            "--runs" | "--full" => o.command == "speed",
-            "--only" => o.command != "rewind",
+            "--help" | "-h" => true,
+            "--json" => o.command != "crew",
+            "--runs" => o.command == "speed" || o.command == "frames",
+            "--full" => o.command == "speed" || o.command == "pictures",
+            "--only" => !["rewind", "flip", "crew"].to_vec().contains(o.command),
+            "--threads" => o.command == "pictures",
+            "--out" => o.command == "pictures" || o.command == "flip",
             _ => false,
         }
         if !known {
@@ -69,14 +97,23 @@ pub fn parse_args(args: Vec<str>) -> Options fails { WrongCommand } {
             "--full" => {
                 o.full = true
             },
-            "--runs" | "--only" => {
+            "--runs" | "--only" | "--threads" | "--out" => {
                 if i >= args.len() {
                     fail WrongCommand.Usage { message: "${arg} needs a value" }
                 }
-                if arg == "--only" {
-                    o.only = args[i].clone()
-                } else {
-                    o.runs = parse_runs(args[i])?
+                match arg {
+                    "--only" => {
+                        o.only = args[i].clone()
+                    },
+                    "--out" => {
+                        o.out = args[i].clone()
+                    },
+                    "--threads" => {
+                        o.threads = parse_count(arg, args[i], cabal_crew.MAX_CREW_THREADS)?
+                    },
+                    _ => {
+                        o.runs = parse_count(arg, args[i], MAX_RUNS)?
+                    },
                 }
                 i += 1
             },
@@ -86,28 +123,40 @@ pub fn parse_args(args: Vec<str>) -> Options fails { WrongCommand } {
             },
         }
     }
+    if o.command == "flip" && o.files.len() != 2 {
+        fail WrongCommand.Usage { message: "flip compares 2 PNG files, the reference and the picture, not ${o.files.len()}" }
+    }
     o
 }
 
-priv fn parse_runs(text: str) -> u64 fails { WrongCommand } {
-    let runs = std.num.parse_u64(text) ?? 0
-    if runs < 1 || runs > MAX_RUNS {
-        fail WrongCommand.Usage { message: "--runs takes a whole number from 1 to ${MAX_RUNS}, not '${text}'" }
+priv fn parse_count(option: str, text: str, most: u64) -> u64 fails { WrongCommand } {
+    let count = std.num.parse_u64(text) ?? 0
+    if count < 1 || count > most {
+        fail WrongCommand.Usage { message: "$option takes a whole number from 1 to $most, not '$text'" }
     }
-    runs
+    count
 }
 
-priv fn run_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+priv fn run_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     match o.command {
         "speed" => run_speed(o),
         "checks" => run_checks(o),
         "rewind" => run_rewind(o),
+        "pictures" => run_pictures(o),
+        "frames" => run_frames(o),
+        "flip" => run_flip(o),
+        "crew" => run_crew(),
         _ => say(HELP.trim(), 0),
     }
 }
 
+/// The benchmark that `cabal_crew` keeps beside its code.
+priv fn run_crew() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    try { cabal_crew.bench.measure()?; 0 } catch { cabal_crew.CrewError { .. } => 1 }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
             run_command(parse_args(std.os.args())?)
         } catch {
