@@ -19,18 +19,20 @@ namespace cabal_voxel
 //
 // All forces are in balance at every node, whatever the rounding does: the last way gets what is left.
 // By the theorem of plasticity that makes the result cautious for materials that yield before they break.
-// It is a function of the voxels, their wear and the materials alone. Nothing is remembered between calls
-// except to save work.
+// It is a function of the voxels, their wear and the materials alone.
 //
-// `load_step` wears the joints that are above their limit, and only the worst of those that carry the same
-// load (`find_waiting`). A collapse so takes many steps and starts where the load is highest.
+// The work comes in parts (`Structure.work`), because all of it is too much for one tick of a large building.
+// `load_step.blood` spreads them, and lets joints above their limit wear and crack.
 
-priv const NONE: u32 = 0xffffffff
+const NONE: u32 = 0xffffffff
 /// A way that is longer than the shortest one by this much gets nothing.
 priv const SPREAD: u64 = 512
 /// Joints above and below that count as one cross-section with a joint in a wall or a floor.
 priv const STACK_REACH: u64 = 16
 priv const RING: u64 = 32_768
+/// How much longer a way is that hangs from a joint without a bond. It is taken if there is no other. Together
+/// with the longest way through a joint this has to stay below `RING`.
+priv const HANGING: u64 = 24_000
 /// Loads count up to a thousand times the limit.
 priv const MOST_USE: i64 = 1_000_000
 
@@ -143,6 +145,8 @@ struct Structure {
     use_: Vec<u32> = []
     kind: Vec<u8> = []
     too_large: bool = false
+    priv spare: Vec<Spare> = []
+    priv balance: Balance = Balance {}
 }
 
 // The graph
@@ -215,8 +219,38 @@ priv fn VoxelWorld.rests(mut w: VoxelWorld, chunk: u32, below: u32, below_is_gro
     true
 }
 
+/// Learns about every `parts`th chunk of a volume, from number `part` on, what `structure` needs to know. That
+/// is most of the work when many chunks have changed.
+fn VoxelWorld.renew_frames(mut w: VoxelWorld, volume: u64, t: LoadTable, part: u64, parts: u64) {
+    let spec = w.store.volumes[volume].spec
+    let count: u64 = 0
+    for k in 0u64..w.store.volumes[volume].pages.len() {
+        let page = w.store.volumes[volume].pages[k]
+        if page == 0 {
+            continue
+        }
+        for i in 0u64..PAGE_CHUNKS {
+            let chunk = w.store.pages[page - 1].chunks[i]
+            if chunk < STORED {
+                continue
+            }
+            count += 1
+            if count % parts != part {
+                continue
+            }
+            // A bare frame will do for most of the soil. `structure` sees to the rest.
+            w.renew_frame(chunk, true, t)
+            if !w.store.chunks[chunk - STORED].frame.soil {
+                w.renew_frame(chunk, false, t)
+                let next = w.next_chunks(volume, k * PAGE_CHUNKS + i, spec.chunks_x.to_u64(), spec.chunks_y.to_u64(), spec.chunks_z.to_u64())
+                w.renew_outer(chunk, next, t)
+            }
+        }
+    }
+}
+
 /// The nodes and joints of a volume.
-priv fn VoxelWorld.structure(mut w: VoxelWorld, volume: u64, t: LoadTable) -> Structure {
+fn VoxelWorld.structure(mut w: VoxelWorld, volume: u64, t: LoadTable) -> Structure {
     let g = Structure {}
     let spec = w.store.volumes[volume].spec
     let nx = spec.chunks_x.to_u64()
@@ -337,7 +371,7 @@ priv const GROUND_CHUNK: u64 = 0xfffffffe
 priv const NO_CHUNK: u64 = 0xffffffff
 
 /// Places of the next chunks along x, y and z, or `std.u64.MAX` at the border.
-priv fn next_places(place: u64, nx: u64, ny: u64, nz: u64) -> [u64; 3] {
+fn next_places(place: u64, nx: u64, ny: u64, nz: u64) -> [u64; 3] {
     let x = place % nx
     let y = (place / nx) % ny
     let z = place / (nx * ny)
@@ -449,7 +483,13 @@ priv fn Structure.connect(mut g: Structure) {
 @inline
 priv fn Joint.length_from(j: Joint, node: u64) -> u64 {
     let cost = j.c.cost.to_u64()
-    if j.c.axis != 1 { 16 * cost } else if j.b.to_u64() == node { cost } else { 8 * cost }
+    if j.c.axis != 1 { 16 * cost } else if j.b.to_u64() == node { cost } else { 8 * cost + HANGING * j.c.loose.to_u64() / 100 }
+}
+
+/// What a joint withstands per face if it carries weight, or if weight hangs from it.
+@inline
+priv fn Contact.holds(c: Contact, hangs: bool) -> i64 {
+    if c.axis != 1 { c.shear } else if hangs && c.loose > 0 { std.num.max(1, std.num.min(c.tension, c.compression)) } else { c.compression }
 }
 
 /// Distances from the ground, by buckets of equal distance.
@@ -537,7 +577,7 @@ priv fn Structure.carry_weight(mut g: Structure) {
                 if excess >= SPREAD {
                     continue
                 }
-                let strength = if j.c.axis == 1 { j.c.compression } else { j.c.shear }
+                let strength = j.c.holds(j.a == i)
                 let share = (SPREAD - excess).to_i64() * j.c.area.to_i64() * std.num.max(strength, 1)
                 g.joints[k].used = true
                 g.ways.push(Way { joint: k, to, sign: if j.b == i { 1 } else { -1 }, push: share })
@@ -584,13 +624,13 @@ priv fn Structure.share_turns(mut g: Structure, from: u64) {
 }
 
 /// Passes the moments on, and the weights once more with what goes round.
-priv fn Structure.carry_moments(mut g: Structure, spare: Vec<Spare>) {
+priv fn Structure.carry_moments(mut g: Structure) {
     for i in 0u64..g.nodes.len() {
         g.nodes[i].mx = 0
         g.nodes[i].mz = 0
         g.nodes[i].down = g.nodes[i].weight
     }
-    for s in spare {
+    for s in g.spare {
         let j = g.joints[s.joint]
         g.joints[s.joint].push = s.push
         if j.c.axis == 0 {
@@ -663,8 +703,12 @@ priv fn Structure.load_node(mut g: Structure, i: u32, j: Joint, push: i64) {
     g.nodes[i].mz -= (j.x - g.nodes[i].x) * push
 }
 
-/// Lets forces and moments go round so that they spread over all joints that can carry them.
-priv fn Structure.spread(mut g: Structure, mut spare: Vec<Spare>) {
+/// All of something that `part_of` divides.
+priv const WHOLE: f32 = 65_536.0
+
+/// Prepares the search for forces and moments that go round, so that the loads spread over all joints that can
+/// carry them.
+priv fn Structure.begin_spread(mut g: Structure) {
     let n = g.order.len()
     // From far to near, as the ways are listed. Nodes on the ground have no number.
     let number: Vec<u32> = std.Vec.filled(g.nodes.len(), NONE)
@@ -672,7 +716,7 @@ priv fn Structure.spread(mut g: Structure, mut spare: Vec<Spare>) {
         let i = g.order[n - 1 - h]
         if !g.nodes[i].foot { number[i] = h.to_u32() }
     }
-    let count = g.ways.len() + spare.len()
+    let count = g.ways.len() + g.spare.len()
     let struts: Vec<Strut> = std.Vec.with_capacity(count)
     let limits: Vec<Effort> = std.Vec.with_capacity(count)
     let efforts: Vec<Effort> = std.Vec.with_capacity(count)
@@ -685,16 +729,15 @@ priv fn Structure.spread(mut g: Structure, mut spare: Vec<Spare>) {
             struts.push(Strut {
                 a: NONE
                 b: number[way.to]
-                ax: (j.x - node.x).to_i32()
-                az: (j.z - node.z).to_i32()
-                bx: (j.x - next.x).to_i32()
-                bz: (j.z - next.z).to_i32()
-                part: way.part.to_i32()
-                part_x: way.part_x.to_i32()
-                part_z: way.part_z.to_i32()
+                ax: (j.x - node.x).to_f32()
+                az: (j.z - node.z).to_f32()
+                bx: (j.x - next.x).to_f32()
+                bz: (j.z - next.z).to_f32()
+                part: way.part.to_f32() / WHOLE
+                part_x: way.part_x.to_f32() / WHOLE
+                part_z: way.part_z.to_f32() / WHOLE
             })
-            let strength = if j.c.axis == 1 { j.c.compression } else { j.c.shear }
-            let limit = Effort { push: strength * j.c.area.to_i64(), x: way.can_x, z: way.can_z }
+            let limit = Effort { push: j.c.holds(way.sign < 0) * j.c.area.to_i64(), x: way.can_x, z: way.can_z }
             // A wall or a floor bends as one with the joints above and below.
             if j.c.axis == 0 { limit.z = j.c.turn_z * g.deep[way.joint].to_i64() }
             if j.c.axis == 2 { limit.x = j.c.turn_x * g.deep[way.joint].to_i64() }
@@ -703,42 +746,45 @@ priv fn Structure.spread(mut g: Structure, mut spare: Vec<Spare>) {
         }
     }
     let ways = struts.len()
-    for s in spare {
+    for s in g.spare {
         let j = g.joints[s.joint]
         let a = g.nodes[j.a]
         let b = g.nodes[j.b]
         struts.push(Strut {
             a: number[j.a]
             b: number[j.b]
-            ax: (j.x - a.x).to_i32()
-            az: (j.z - a.z).to_i32()
-            bx: (j.x - b.x).to_i32()
-            bz: (j.z - b.z).to_i32()
-            bends_x: j.c.axis == 2
+            ax: (j.x - a.x).to_f32()
+            az: (j.z - a.z).to_f32()
+            bx: (j.x - b.x).to_f32()
+            bz: (j.z - b.z).to_f32()
+            part_x: if j.c.axis == 2 { 1.0 } else { 0.0 }
+            part_z: if j.c.axis == 2 { 0.0 } else { 1.0 }
         })
         let limit = Effort { push: j.c.shear * j.c.area.to_i64() }
         if j.c.axis == 0 { limit.z = s.can } else { limit.x = s.can }
         limits.push(limit.worn(j.wear))
         efforts.push(Effort {})
     }
-    let b = balance(move g.ways_begin.clone(), ways, move struts, limits)
-    let now: Vec<Load> = std.Vec.with_capacity(count)
-    for k in 0u64..count {
-        now.push(b.load_of(k, efforts[k]))
-    }
-    let change = b.descend(now)
+    g.balance = balance(move g.ways_begin.clone(), ways, move struts, limits, efforts)
+}
+
+/// Lets go round what the search found.
+priv fn Structure.end_spread(mut g: Structure) {
+    let change = g.balance.rounds()
+    let ways = g.ways.len()
     for e in 0u64..ways {
         g.ways[e].ring_x = change[e].one
         g.ways[e].ring_z = change[e].two
     }
-    for h in 0u64..n {
+    for h in 0u64..g.order.len() {
         g.close_rings(g.ways_begin[h].to_u64(), g.ways_begin[h + 1].to_u64())
     }
-    for k in 0u64..spare.len() {
+    for k in 0u64..g.spare.len() {
         let c = change[ways + k]
-        spare[k].push = c.one
-        spare[k].m = c.two
+        g.spare[k].push = c.one
+        g.spare[k].m = c.two
     }
+    g.balance = Balance {}
 }
 
 /// Moments that go round add up to nothing, whatever the rounding did.
@@ -957,17 +1003,29 @@ priv fn Structure.press_levels(mut g: Structure) {
         let middle = b.mean + b.along_x.times(j.x - b.x) + b.along_z.times(j.z - b.z)
         let edge = b.along_x.times(j.c.ez.to_i64()).abs() + b.along_z.times(j.c.ex.to_i64()).abs()
         g.note_edges(k, middle, edge, b.mean)
+        if j.c.loose > 0 {
+            // What only lies there tips over one edge when the weight leaves its base: when bending about one
+            // axis alone pulls at the edge with three times the mean pressure.
+            let pull_x = b.along_x.times(j.c.ez.to_i64()).abs() - b.along_x.times(j.x - b.x)
+            let pull_z = b.along_z.times(j.c.ex.to_i64()).abs() - b.along_z.times(j.z - b.z)
+            let held = std.num.max(0, std.num.min(pull_x, pull_z)) * (100 - j.c.loose.to_i64()) / 100
+            let pulled = std.num.max(pull_x, pull_z) + held - b.mean
+            let holds = j.c.tension + 2 * std.num.max(b.mean, 0) * j.c.loose.to_i64() / 100
+            g.note(k, pulled, holds, if pulled > 2 * b.mean.abs() { LoadKind.Bending } else { LoadKind.Tension })
+        }
     }
 }
 
-/// Stress at both edges of a joint, positive if pressed.
+/// Stress at both edges of a joint, positive if pressed. `press_levels` judges by itself what may lift off.
 priv fn Structure.note_edges(mut g: Structure, k: u64, middle: i64, edge: i64, mean: i64) {
     let c = g.joints[k].c
     let much = 2 * mean.abs()
     let pressed = middle + edge
     let pulled = edge - middle
     g.note(k, pressed, c.compression, if pressed > much { LoadKind.Bending } else { LoadKind.Compression })
-    g.note(k, pulled, c.tension, if pulled > much { LoadKind.Bending } else { LoadKind.Tension })
+    if c.axis != 1 || c.loose == 0 {
+        g.note(k, pulled, c.tension, if pulled > much { LoadKind.Bending } else { LoadKind.Tension })
+    }
 }
 
 /// Stress in the joints between bricks side by side. They bend as one with those above and below them.
@@ -1020,21 +1078,37 @@ priv fn Structure.press_stacks(mut g: Structure) {
     }
 }
 
-/// Finds the use of every joint.
-priv fn Structure.solve(mut g: Structure) {
-    g.connect()
-    g.find_ways()
-    g.carry_weight()
-    g.find_sections()
-    g.find_depths()
-    let spare = g.spare_joints()
-    g.carry_moments(spare)
-    g.spread(mut spare)
-    g.carry_moments(spare)
-    g.use_ = std.Vec.filled(g.joints.len(), 0u32)
-    g.kind = std.Vec.filled(g.joints.len(), 0u8)
-    g.press_levels()
-    g.press_stacks()
+/// The calculation after `structure` comes in this many parts. For a large building they take about equally long.
+const LOAD_PARTS: u64 = 5
+/// Of these, how many the search in `balance.blood` is spread over.
+priv const BALANCE_PARTS: u64 = 2
+
+/// Does part 0, 1, ... of the calculation. After the last one the use of every joint is known.
+fn Structure.work(mut g: Structure, part: u64) {
+    if part == 0 {
+        g.connect()
+        g.find_ways()
+        g.carry_weight()
+    } else if part == 1 {
+        g.find_sections()
+        g.find_depths()
+        g.spare = g.spare_joints()
+        g.carry_moments()
+        g.begin_spread()
+    } else if part < 2 + BALANCE_PARTS {
+        g.balance.descend(part - 2, BALANCE_PARTS)
+    } else {
+        g.end_spread()
+        g.carry_moments()
+        g.use_ = std.Vec.filled(g.joints.len(), 0u32)
+        g.kind = std.Vec.filled(g.joints.len(), 0u8)
+        g.press_levels()
+        g.press_stacks()
+    }
+}
+
+fn Structure.solve(mut g: Structure) {
+    for part in 0u64..LOAD_PARTS { g.work(part) }
 }
 
 // What callers see
@@ -1077,27 +1151,6 @@ pub struct LoadReport {
     pub too_large: bool = false
 }
 
-@derive(Eq)
-pub struct LoadStep {
-    /// Highest load of a joint in thousandths of the limit, before this step changed anything.
-    pub peak: u64 = 0
-    /// Joints that wore, without those that cracked.
-    pub worn: u64 = 0
-    /// Joints that cracked, the first `MAX_VOXEL_LISTED_JOINTS` in the order of chunks and bricks.
-    pub cracks: Vec<VoxelJoint> = []
-    /// Cracks after these.
-    pub more_cracks: u64 = 0
-    /// What came loose and is now a volume of its own or a fragment.
-    pub split: SplitReport
-    /// See `LoadReport`.
-    pub too_large: bool = false
-}
-
-/// The most that a joint wears in one step. A sound joint cracks at 255.
-priv const MOST_WEAR: u64 = 16
-/// Thousandths above the limit for one more step of wear.
-priv const WEAR_STEP: u64 = 64
-
 /// Finds out how a volume carries its own weight and names its `most` loaded joints.
 ///
 /// To make a structure stand, help the first joint of the list and ask again. If `at` and `to` lie side by side,
@@ -1113,7 +1166,7 @@ pub fn load_report(mut w: VoxelWorld, volume: u32, most: u64) -> LoadReport fail
     if !w.is_held(node) {
         return LoadReport {}
     }
-    let t = w.load_table(w.store.volumes[node].spec.voxel_mm)
+    let t = w.load_table(w.now.table.to_u64(), w.store.volumes[node].spec.voxel_mm)
     let g = w.structure(node, t)
     if g.too_large {
         return LoadReport { too_large: true }
@@ -1146,152 +1199,13 @@ pub fn load_report(mut w: VoxelWorld, volume: u32, most: u64) -> LoadReport fail
     }
     worst.truncate(most)
     for k in worst {
-        report.joints.push(w.describe(node, g, k.to_u64()))
+        report.joints.push(w.describe(node, w.now.table.to_u64(), g, k.to_u64()))
     }
     report
 }
 
-/// Lets the weight of a volume work on it for one tick. Joints above their limit wear, the more the
-/// higher the load, and worn joints crack. What hangs on nothing after that is taken out, as by
-/// `split_loose`: also what earlier edits cut off.
-///
-/// Call it once per tick, or every few ticks for a slower collapse. A volume in which nothing is above its
-/// limit never changes, and asking again costs nothing until somebody edits it. A volume that neither
-/// stands on the ground nor has a fixed voxel carries nothing.
-pub fn load_step(mut w: VoxelWorld, volume: u32, options: SplitOptions) -> LoadStep fails { VoxelError } {
-    check_options(options)?
-    let slot = volume_slot(w, volume)?
-    let node = w.now.volumes[slot].to_u64()
-    let stamp = w.store.tables[w.now.table].stamp
-    let known = w.store.volumes[node].settled
-    if known.known && known.content == w.store.volumes[node].content && known.table == stamp {
-        return LoadStep { peak: known.peak, split: SplitReport {} }
-    }
-    if !w.is_held(node) {
-        return LoadStep { split: SplitReport {} }
-    }
-    let t = w.load_table(w.store.volumes[node].spec.voxel_mm)
-    let g = w.structure(node, t)
-    if g.too_large {
-        return LoadStep { too_large: true, split: SplitReport {} }
-    }
-    g.solve()
-    let step = LoadStep { split: SplitReport {} }
-    // Joints above the limit, by chunk and number in it.
-    let over: Vec<(u64, u64, u32)> = []
-    for k in 0u64..g.joints.len() {
-        let load = g.use_[k].to_u64()
-        step.peak = std.num.max(step.peak, load)
-        if load > 1000 {
-            let j = g.joints[k]
-            over.push((g.places[j.chunk], 3 * j.c.low.to_u64() + j.c.axis.to_u64(), k.to_u32()))
-        }
-    }
-    let near: Vec<u32> = []
-    for i in 1u64..g.nodes.len() {
-        if g.nodes[i].way == std.u64.MAX {
-            near.push(g.places[g.chunk_of(i)].to_u32())
-        }
-    }
-    if over.len() == 0 && near.len() == 0 {
-        w.store.volumes[node].settled = Settled { known: true, content: w.store.volumes[node].content, table: stamp, peak: step.peak }
-        return step
-    }
-    over.sort_unstable_by { a, b =>
-        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
-    }
-    let waits = g.find_waiting()
-    let touched: u64 = 0
-    for h in 0u64..over.len() {
-        if h == 0 || over[h].0 != over[h - 1].0 { touched += 1 }
-    }
-    w.check_room(0, touched)?
-    let before = w.hold()
-    let h: u64 = 0
-    while h < over.len() {
-        let place = over[h].0
-        let chunk = w.store.chunk_at(w.now.volumes[slot].to_u64(), place)
-        let wear = w.store.wear_of(chunk)
-        while h < over.len() && over[h].0 == place {
-            // The worst contact of a joint counts.
-            let number = over[h].1
-            let worst = NONE
-            while h < over.len() && over[h].0 == place && over[h].1 == number {
-                let k = over[h].2
-                if !waits[k] && (worst == NONE || g.use_[k] > g.use_[worst]) { worst = k }
-                h += 1
-            }
-            if worst == NONE {
-                continue
-            }
-            let i = number / 3
-            let axis = number % 3
-            let more = wear_step(g.use_[worst].to_u64())
-            let now = std.num.min(CRACKED, wear_in(wear, i, axis) + more)
-            set_wear(mut wear, i, axis, now)
-            if now < CRACKED {
-                step.worn += 1
-                continue
-            }
-            near.push(place.to_u32())
-            if step.cracks.len() < MAX_VOXEL_LISTED_JOINTS {
-                step.cracks.push(w.describe(node, g, worst.to_u64()))
-            } else {
-                step.more_cracks += 1
-            }
-        }
-        w.put_wear(slot, place, wear)
-    }
-    if near.len() == 0 {
-        w.let_go(move before)
-        return step
-    }
-    near.sort_unstable_by { a, b => a.cmp(b) }
-    near.dedup()
-    match (try split_loose_near(mut w, volume, near, options)) {
-        .Ok(split) => {
-            w.let_go(move before)
-            step.split = split
-            step
-        },
-        .Err(e) => {
-            w.go_back(move before)
-            fail e
-        },
-    }
-}
-
-/// Wear of a joint in one step.
-priv fn wear_step(load: u64) -> u64 {
-    std.num.min(MOST_WEAR, (load - 1001) / WEAR_STEP + 1)
-}
-
-/// Joints that don't wear yet although they may be overloaded: some of their load comes through a joint that
-/// is worse off. A chain breaks at its weakest link, and then the load is gone from the others: a floor that
-/// falls tears out of the wall and doesn't take the wall with it. The most loaded joint never waits.
-priv fn Structure.find_waiting(mut g: Structure) -> Vec<bool> {
-    // The highest use on the way to each node, and to the joints that act as one cross-section.
-    let worst: Vec<u32> = std.Vec.filled(g.nodes.len(), 0u32)
-    let level: Vec<u32> = std.Vec.filled(g.joints.len(), 0u32)
-    for h in 0u64..g.order.len() {
-        let i = g.order[g.order.len() - 1 - h]
-        for e in g.ways_begin[h]..g.ways_begin[h + 1] {
-            let way = g.ways[e]
-            let root = root_of(mut g.level, way.joint.to_u64())
-            level[root] = std.num.max(level[root], worst[i])
-            worst[way.to] = std.num.max(worst[way.to], std.num.max(worst[i], g.use_[way.joint]))
-        }
-    }
-    let waits: Vec<bool> = std.Vec.filled(g.joints.len(), false)
-    for way in g.ways {
-        let k = way.joint.to_u64()
-        waits[k] = g.use_[k] < level[root_of(mut g.level, k)]
-    }
-    waits
-}
-
 /// Entry in `chunks` of the chunk with a node.
-priv fn Structure.chunk_of(g: Structure, node: u64) -> u64 {
+fn Structure.chunk_of(g: Structure, node: u64) -> u64 {
     let low: u64 = 0
     let high = g.chunks.len()
     while high - low > 1 {
@@ -1307,7 +1221,7 @@ priv fn Joint.rank(j: Joint) -> u64 {
 }
 
 /// A joint as callers see it.
-priv fn VoxelWorld.describe(w: VoxelWorld, node: u64, g: Structure, k: u64) -> VoxelJoint {
+fn VoxelWorld.describe(w: VoxelWorld, node: u64, table: u64, g: Structure, k: u64) -> VoxelJoint {
     let j = g.joints[k]
     let spec = w.store.volumes[node].spec
     let place = g.places[j.chunk]
@@ -1346,7 +1260,7 @@ priv fn VoxelWorld.describe(w: VoxelWorld, node: u64, g: Structure, k: u64) -> V
     }
     let kind = kind_of(g.kind[k])
     // The weakest voxel on the way through it, the nearest one if several are equal. See `strengths_at`.
-    let list = w.store.tables[w.now.table].list
+    let list = w.store.tables[table].list
     let found: u64 = 0
     let least = std.u32.MAX
     let across_at = at[axis]

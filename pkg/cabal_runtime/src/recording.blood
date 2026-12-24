@@ -84,7 +84,7 @@ fn record_call(mut engine: Engine, method: str, given: std.json.Value, tick_befo
         return
     }
     let ran = method == "sim.step" || method == "sim.expect" || method == "sim.rewind"
-    let world_hash = if ran { cabal_core.snapshot_hash(engine.world) } else { "" }
+    let world_hash = if ran { game_hash(engine) } else { "" }
     let physics_hash = if ran && (engine.world.tick != tick_before || method == "sim.rewind") { cabal_physics.state_hash(engine.physics) } else { "" }
     let tick = engine.world.tick
     // `is .Some(rec)` would bind a copy, so take the recording out and put it back.
@@ -117,7 +117,7 @@ fn start_recording(mut engine: Engine) fails { jsonrpc.RpcError } {
         fail jsonrpc.RpcError.new(-32005i32, "transaction_already_active: finish it before recording")
     }
     let every: Option<std.json.Value> = try std.json.Value.parse("${engine.rewind.every}")
-    let start = save_game(engine, "recording")
+    let start = save_game(mut engine, "recording")
     load_game(mut engine, start.clone())?
     engine.recording = .Some(Recording {
         format: RECORDING_FORMAT.clone()
@@ -132,12 +132,30 @@ fn start_recording(mut engine: Engine) fails { jsonrpc.RpcError } {
     }
 }
 
-fn stop_recording(mut engine: Engine) -> Recording fails { jsonrpc.RpcError } {
-    let .Some(rec) = std.mem.replace(mut engine.recording, .None) else {
+/// The running recording as it would be if it stopped now.
+pub fn recording_so_far(engine: Engine) -> Recording fails { jsonrpc.RpcError } {
+    let .Some(running) = engine.recording else {
         fail jsonrpc.RpcError.new(-32009i32, "not_recording: call sim.start_recording first")
     }
+    let rec = running.clone()
     rec.end_tick = engine.world.tick
-    rec.end_hash = cabal_core.snapshot_hash(engine.world)
+    rec.end_hash = game_hash(engine)
+    rec
+}
+
+/// Ends the running recording. What it holds is gone, unless `recording_so_far` was asked before.
+pub fn stop_recording(mut engine: Engine) {
+    engine.recording = .None
+}
+
+/// `sim.stop_recording`. A recording with many voxels is too long for an answer and goes on.
+fn end_recording(mut engine: Engine) -> Recording fails { jsonrpc.RpcError } {
+    let rec = recording_so_far(engine)?
+    let bytes = rec.start.voxel_bytes()
+    if bytes > MAX_INLINE_VOXEL_BYTES {
+        fail jsonrpc.RpcError.new(-32008i32, "limit_exceeded: the recording begins with ${bytes} bytes of voxels, and an answer holds at most ${MAX_INLINE_VOXEL_BYTES}. It is still running: project.save_recording without `recording` ends it and writes it to a file")
+    }
+    stop_recording(mut engine)
     rec
 }
 
@@ -167,7 +185,7 @@ priv fn play(mut engine: Engine, move rec: Recording) -> ReplayResult fails { js
         }
     }
     result.end_tick = engine.world.tick
-    result.actual_hash = cabal_core.snapshot_hash(engine.world)
+    result.actual_hash = game_hash(engine)
     if result.ok {
         if difference(engine, rec.end_hash, "") is .Some(what) {
             result.ok = false
@@ -179,7 +197,7 @@ priv fn play(mut engine: Engine, move rec: Recording) -> ReplayResult fails { js
 
 /// What is not as recorded, if anything. An empty hash was not recorded and isn't compared.
 priv fn difference(engine: Engine, world_hash: str, physics_hash: str) -> Option<str> {
-    if !world_hash.is_empty() && cabal_core.snapshot_hash(engine.world) != world_hash {
+    if !world_hash.is_empty() && game_hash(engine) != world_hash {
         return .Some("the world is different")
     }
     if !physics_hash.is_empty() && cabal_physics.state_hash(engine.physics) != physics_hash {
@@ -224,14 +242,19 @@ fn replay(mut engine: Engine, document: std.json.Value, keep: bool) -> ReplayRes
     // Leases guard the shared game. Playback happens apart from it, so it runs without them. No
     // recorded call needs assets or networking, and without them stored states take no more room than
     // when recorded, so that none is missing.
-    let before = capture_state(engine)
+    let before = capture_state(mut engine)
     let assets = std.mem.replace(mut engine.assets, cabal_assets.AssetRegistry.new())
     let rollback = std.mem.replace(mut engine.rollback, .None)
     let net_channel = std.mem.replace(mut engine.net_channel, .None)
     let stored = std.mem.replace(mut engine.rewind, RewindStore {})
     let loom = std.mem.replace(mut engine.loom, cabal_loom.LoomMesh.new())
     let tx = std.mem.replace(mut engine.active_tx, .None)
+    // The game that is set aside doesn't take room from the playback, which has to come out as it did.
+    let lent = cabal_voxel.lent_room(engine.voxels)
+    cabal_voxel.lend_room(mut engine.voxels, lent.add(cabal_voxel.used_room(engine.voxels)))
     let outcome = try play(mut engine, move rec)
+    drop_transaction(mut engine)
+    forget_stored_states(mut engine)
     engine.loom = loom
     engine.active_tx = tx
     engine.assets = assets
@@ -241,8 +264,10 @@ fn replay(mut engine: Engine, document: std.json.Value, keep: bool) -> ReplayRes
     if !keep || outcome.is_err() {
         let _ = restore_state(mut engine, move before)
     } else {
+        forget_state(mut engine, move before)
         store_new_game(mut engine)
     }
+    cabal_voxel.lend_room(mut engine.voxels, lent)
     match move outcome {
         .Ok(result) => result,
         .Err(e) => fail e,

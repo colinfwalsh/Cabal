@@ -5,7 +5,7 @@
     scripts/check_determinism.py build/cabal_cli --write    store new answers after an intended change
 
 It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles, terrain,
-inverse kinematics and the renderer. Numbers are printed with all their digits, so equal text means equal
+inverse kinematics, the renderer and buildings of voxels. Numbers are printed with all their digits, so equal text means equal
 bits. The stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
 """
 import hashlib
@@ -116,7 +116,129 @@ def session():
     view = {"position": at(6, 5, 11), "target": at(0, 0.5, 0)}
     calls += [("render.screenshot", {"width": 240, "height": 136, "view": kind, "from": view, "image": False})
               for kind in ("shaded", "unlit", "normals", "depth", "entity_id")]
-    return calls + [("sim.stop_recording", {})]
+    return calls + [("sim.stop_recording", {})] + voxel_session()
+
+
+def voxel_session():
+    """Buildings of voxels: put up, looked at, blown apart, saved, taken back and replayed."""
+    dice = random.Random(11)
+    house, tower, barrel = 0, 1, 2  # the ids that a cleared game gives
+    window = {"params": {"w": 1}, "steps": [
+        {"do": "carve", "box": {"min": at(0, 1, -0.2), "size": at("w", 1, 0.8)}},
+        {"do": "fill", "material": "concrete", "box": {"min": at(0, 0.8, 0), "size": at("w", 0.2, 0.4)}}]}
+    storey = {"steps": [
+        {"do": "fill", "material": "brick", "box": {"min": at(0, 0, 0), "size": at(9.6, 2.8, 0.4)}},
+        {"do": "fill", "material": "brick", "box": {"min": at(0, 0, 9.2), "size": at(9.6, 2.8, 0.4)}},
+        {"do": "fill", "material": "brick", "box": {"min": at(0, 0, 0), "size": at(0.4, 2.8, 9.6)}},
+        {"do": "fill", "material": "brick", "box": {"min": at(9.2, 0, 0), "size": at(0.4, 2.8, 9.6)}},
+        {"do": "fill", "material": "concrete", "box": {"min": at(0, 2.8, 0), "size": at(9.6, 0.2, 9.6)}},
+        {"do": "repeat", "count": 3, "offset": at(2.6, 0, 0), "steps": [
+            {"do": "place", "module": "window", "at": at(1.2, 0, 0), "with": {"w": 1.4}}]},
+        {"do": "place", "module": "window", "at": at(0, 0, 6), "turn": 90}]}
+    recipe = {"modules": {"window": window, "storey": storey}, "steps": [
+        {"do": "repeat", "count": 2, "offset": at(0, 3, 0), "steps": [{"do": "place", "module": "storey"}]},
+        {"do": "paint", "material": "steel", "sphere": {"center": at(0.3, 3, 0.3), "radius": 1.3}},
+        {"do": "fix", "box": {"min": at(0, 0, 0), "size": at(9.6, 0.2, 9.6)}}]}
+    round_shapes = {"steps": [
+        {"do": "fill", "material": "steel",
+         "cylinder": {"from": at(1.6, 0, 1.6), "to": at(2.1, 5, 1.3), "radius": 0.7}},
+        {"do": "carve", "capsule": {"from": at(0.4, 1, 1.6), "to": at(3, 2.2, 1.7), "radius": 0.33}}]}
+    calls = [("scene.clear", {})]
+    for name, density, hardness in (("brick", 1800, 60), ("concrete", 2400, 180), ("steel", 7850, 900)):
+        calls.append(("voxel.set_material", {  # all of it, because some of these names are known
+            "name": name, "density_kg_m3": density, "hardness": hardness, "tension_kpa": 0, "compression_kpa": 0,
+            "shear_kpa": 0, "fragment_mm": 200, "fragment_stretch": 1}))
+    calls += [
+        ("sim.keep_states", {"every": 5}),
+        ("sim.start_recording", {}),
+        ("voxel.create", {"name": "House", "size": at(9.6, 6.4, 9.6), "position": at(-3.3, 0, 1.7),
+                          "rotation": {"x": 0, "y": 0.28, "z": 0, "w": 0.96}, "recipe": recipe}),
+        ("voxel.create", {"name": "Tower", "size": at(3.2, 6.4, 3.2), "voxel_mm": 50, "position": at(6, 0, -4),
+                          "recipe": round_shapes}),
+        spawn("Barrel", at(1, 1, 1)),
+        ("logic.add_rule", {"rule": {"id": "bang", "on": {"event": "every", "ticks": 12}, "actions": [
+            {"action": "explode", "target": "name:Barrel", "radius": 2.5, "power": 900, "pieces": False}]}}),
+        ("voxel.describe", {"entity_id": house}),
+        ("voxel.describe", {"entity_id": tower}),
+        ("voxel.slice", {"entity_id": house, "axis": "y", "at": 1.5}),
+        ("voxel.edit", {"entity_id": house, "space": "world", "recipe": {"steps": [
+            {"do": "carve", "sphere": {"center": at(0.07, 1.3, -0.45), "radius": 1.1}}]}}),
+    ]
+    for i in range(12):
+        along, across = dice.uniform(0, 9.6), dice.choice([0.2, 4.8, 9.4])  # in the house, which is turned
+        place = at(-3.3 + 0.8432 * along + 0.5376 * across, dice.uniform(0, 6),
+                   1.7 - 0.5376 * along + 0.8432 * across)
+        if i % 5 == 4:
+            place = at(7.5 + dice.uniform(-1, 1), dice.uniform(0, 5), -2.5)  # at the tower
+        calls.append(("voxel.raycast", {"origin": at(20, 9, 15), "dir": at(place["x"] - 20, place["y"] - 9,
+                                                                         place["z"] - 15)}))
+        calls.append(("voxel.explode", {"at": place, "radius": dice.uniform(0.5, 4), "power": dice.randint(100, 3000),
+                                        "pieces": False, "dry_run": i % 4 == 3}))
+        calls.append(("sim.step", {"ticks": 3}))
+    return calls + [
+        ("voxel.describe", {"entity_id": house}),
+        ("voxel.slice", {"entity_id": tower, "axis": "x", "at": 1.6}),
+        ("engine.status", {}),
+        ("sim.events", {"limit": 100}),
+        ("scene.save", {"voxels": True}),
+        ("tx.begin", {}),
+        ("voxel.explode", {"at": at(6.5, 2, -3), "radius": 3, "power": 5000, "pieces": False}),
+        ("world.despawn", {"entity_id": house}),
+        ("engine.status", {}),
+        ("tx.rollback", {}),
+        ("engine.status", {}),
+        ("sim.stop_recording", {}),
+        ("sim.list_states", {}),
+        ("sim.rewind", {"tick": 20}),
+        ("scene.save", {"voxels": True}),
+        ("sim.step", {"ticks": 20}),
+        ("engine.status", {}),
+    ] + collapse_session()
+
+
+def collapse_session():
+    """A hall and a floor that is too long: checked, shot at with lumps that fly off, and falling down."""
+    hall, floor = 0, 1
+    walls = {"brick masonry": {"density_kg_m3": 1800, "hardness": 150, "tension_kpa": 200, "compression_kpa": 3400,
+                               "shear_kpa": 200, "fragment_mm": 250},
+             "reinforced concrete": {"density_kg_m3": 2500, "hardness": 1200, "tension_kpa": 5000,
+                                     "compression_kpa": 25000, "shear_kpa": 5600, "fragment_mm": 700}}
+    pillars = [{"do": "fill", "material": "reinforced concrete", "box": {"min": at(x, 0, z), "size": at(0.8, 2.8, 0.8)}}
+               for x in (0.4, 5.2) for z in (0.4, 5.2)]
+    house = pillars + [
+        {"do": "fill", "material": "reinforced concrete", "box": {"min": at(0.4, 2.8, 0.4), "size": at(5.6, 0.4, 5.6)}},
+        {"do": "fill", "material": "brick masonry", "box": {"min": at(0.4, 3.2, 0.4), "size": at(5.6, 2.4, 5.6)}},
+        {"do": "carve", "box": {"min": at(0.8, 3.2, 0.8), "size": at(4.8, 2.4, 4.8)}}]
+    span = [{"do": "fill", "material": "brick masonry", "box": {"min": at(0, 0, 0), "size": at(0.8, 3, 1.6)}},
+            {"do": "fill", "material": "brick masonry", "box": {"min": at(0, 2.8, 0), "size": at(9.6, 0.2, 1.6)}}]
+    shots = [{"at": at(x, 1.2, -2.4), "radius": 1.5, "power": 16000} for x in (-2.4, 2.4)]
+    return [("scene.clear", {})] + [("voxel.set_material", {"name": name, **values}) for name, values in walls.items()] + [
+        ("voxel.create", {"name": "Hall", "size": at(6.4, 6.4, 6.4), "position": at(-3.2, 0, -3.2),
+                          "recipe": {"steps": house}}),
+        ("voxel.create", {"name": "Floor", "size": at(9.6, 3.2, 3.2), "position": at(8, 0, 0),
+                          "rotation": {"x": 0, "y": 0.28, "z": 0, "w": 0.96}, "recipe": {"steps": span}}),
+        ("voxel.check", {"entity_id": hall}),
+        ("voxel.check", {"entity_id": floor}),
+        ("sim.keep_states", {"every": 10}),
+        ("sim.start_recording", {}),
+        ("voxel.set_collapse", {"on": True}),
+        ("voxel.explode", {**shots[0], "dry_run": True}),
+        ("voxel.explode", shots[0]),
+        ("voxel.explode", shots[1]),
+        ("sim.step", {"ticks": 10}),
+        ("voxel.check", {"entity_id": hall}),
+        ("sim.step", {"ticks": 20}),
+        ("scene.save", {"voxels": True}),
+        ("sim.step", {"ticks": 30}),
+        ("sim.events", {"kinds": ["topic", "problem"], "limit": 100}),
+        ("voxel.describe", {"entity_id": hall}),
+        ("voxel.describe", {"entity_id": floor}),
+        ("engine.status", {}),
+        ("sim.stop_recording", {}),
+        ("sim.rewind", {"tick": 20}),
+        ("sim.step", {"ticks": 40}),
+        ("engine.status", {}),
+    ]
 
 
 def play(binary):

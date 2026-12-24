@@ -44,9 +44,9 @@ pub const MAX_VOXEL_STRENGTH_KPA: u64 = 100_000_000
 pub const MAX_VOXEL_FRAGMENT_MM: u64 = 10_000
 /// Largest `Material.fragment_stretch`.
 pub const MAX_VOXEL_FRAGMENT_STRETCH: u64 = 16
-/// Marks that are held at the same time. Rollback alone may keep 256 checkpoints, and transactions and
-/// `sim.expect` come on top.
-pub const MAX_VOXEL_MARKS: u64 = 1024
+/// Different marks that are held at the same time. The engine takes one for every state it captures and may
+/// not be refused: `MAX_LIVING_STATES` in `cabal_runtime` adds up how many there can be.
+pub const MAX_VOXEL_MARKS: u64 = 8192
 /// Voxels along one side of a loose part whose mass can be summed up without overflow.
 pub const MAX_VOXEL_PIECE_SIDE: u64 = 512
 /// Loose parts that one search lists, and bricks in all of them. It counts the parts after that.
@@ -83,6 +83,10 @@ pub enum VoxelError {
     BadBlast { detail: str }
     BadStamp { detail: str }
     BadQuery { detail: str }
+    /// `step` names the place in the recipe, or is empty when the whole of it is meant.
+    BadRecipe { step: str, detail: str }
+    /// `place` names the part of the saved world.
+    BadSave { place: str, detail: str }
     BadSplit { detail: str }
     BadLoad { detail: str }
     TooManyPieces { pieces: u64, free: u64 }
@@ -110,6 +114,8 @@ pub fn VoxelError.message(e: VoxelError) -> str {
         .BadBlast { detail } => detail.clone(),
         .BadStamp { detail } => detail.clone(),
         .BadQuery { detail } => detail.clone(),
+        .BadRecipe { step, detail } => if step.is_empty() { "recipe: $detail" } else { "recipe, $step: $detail" },
+        .BadSave { place, detail } => "voxels.$place: $detail",
         .BadSplit { detail } => detail.clone(),
         .BadLoad { detail } => detail.clone(),
         .TooManyPieces { pieces, free } => "the parts need $pieces new volumes and there is room for $free; remove volumes, or call with max_pieces: $free, and the smaller parts become fragments",
@@ -122,7 +128,7 @@ pub fn VoxelError.message(e: VoxelError) -> str {
 }
 
 /// What one kind of voxel is like.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Material {
     pub name: str
     pub density_kg_m3: u32
@@ -134,6 +140,12 @@ pub struct Material {
     pub tension_kpa: u32 = 0
     pub compression_kpa: u32 = 0
     pub shear_kpa: u32 = 0
+    /// How well it holds on to another material above or below it, from 0 to 100 per cent of what the weaker
+    /// one withstands when pulled. The lower number of the two counts. With 0 it just lies there: it can be
+    /// pressed, but lifted off or tipped over. Sideways this doesn't count, because beams lie in pockets of
+    /// the wall or are nailed. `.None` is 100, and a given 100 is kept as `.None`.
+    @std.Json(omit_empty)
+    pub bond_percent: Option<u32> = .None
     /// Typical width of its fragments. If it is less than half a voxel, `shatter` turns everything that
     /// breaks to dust.
     pub fragment_mm: u32 = 200
@@ -186,6 +198,8 @@ struct Version {
 
 struct SavedVersion {
     id: u64
+    /// How often the mark was given out and not yet released.
+    holds: u64
     version: Version
 }
 
@@ -195,6 +209,8 @@ pub struct VoxelWorld {
     /// Ordered by id.
     marks: Vec<SavedVersion>
     next_mark: u64
+    /// The mark at which the world was last. It may be gone, and the world may have changed since.
+    last_mark: u64
     store: Store
     uniform: UniformHashes
     /// The parts of a chunk that is solid all through.
@@ -209,6 +225,7 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         now: Version {}
         marks: []
         next_mark: 1
+        last_mark: 0
         store
         uniform: uniform_hashes()
         solid_chunk: join_of_solid_chunk()
@@ -307,17 +324,25 @@ pub fn volume_spec(w: VoxelWorld, id: u32) -> VolumeSpec fails { VoxelError } {
     w.store.volumes[volume_node(w, id)?].spec
 }
 
+/// Leaves out what is the same as saying nothing, so that alike materials are equal and look alike in a file.
+priv fn as_kept(m: Material) -> Material {
+    let out = m.clone()
+    if (m.bond_percent ?? 100) == 100 { out.bond_percent = .None }
+    out
+}
+
 priv fn check_material(m: Material) fails { VoxelError } {
     let bytes = m.name.len()
     if bytes == 0 || bytes > MAX_VOXEL_MATERIAL_NAME_BYTES {
         fail VoxelError.BadMaterial { detail: "name has $bytes bytes; use 1 to ${MAX_VOXEL_MATERIAL_NAME_BYTES}" }
     }
-    let values: [(str, u32, u64, u64); 7] = [
+    let values: [(str, u32, u64, u64); 8] = [
         ("density_kg_m3", m.density_kg_m3, 1, MAX_VOXEL_DENSITY)
         ("hardness", m.hardness, 1, MAX_VOXEL_POWER)
         ("tension_kpa", m.tension_kpa, 0, MAX_VOXEL_STRENGTH_KPA)
         ("compression_kpa", m.compression_kpa, 0, MAX_VOXEL_STRENGTH_KPA)
         ("shear_kpa", m.shear_kpa, 0, MAX_VOXEL_STRENGTH_KPA)
+        ("bond_percent", m.bond_percent ?? 100, 0, 100)
         ("fragment_mm", m.fragment_mm, 1, MAX_VOXEL_FRAGMENT_MM)
         ("fragment_stretch", m.fragment_stretch, 1, MAX_VOXEL_FRAGMENT_STRETCH)
     ]
@@ -330,6 +355,7 @@ priv fn check_material(m: Material) fails { VoxelError } {
 
 /// Adds a material and returns its number, from 1 up.
 pub fn add_material(mut w: VoxelWorld, material: Material) -> u8 fails { VoxelError } {
+    let material = as_kept(material)
     check_material(material)?
     let list = w.store.tables[w.now.table].list.clone()
     if list.len() >= MAX_VOXEL_MATERIALS {
@@ -340,7 +366,7 @@ pub fn add_material(mut w: VoxelWorld, material: Material) -> u8 fails { VoxelEr
             fail VoxelError.BadMaterial { detail: "material ${i + 1} is already called '${material.name}'; choose another name, or change it with set_material" }
         }
     }
-    list.push(material.clone())
+    list.push(material)
     let number = list.len().to_u8()
     replace_materials(mut w, move list)
     number
@@ -349,6 +375,7 @@ pub fn add_material(mut w: VoxelWorld, material: Material) -> u8 fails { VoxelEr
 /// Changes a material everywhere.
 pub fn set_material(mut w: VoxelWorld, number: u8, material: Material) fails { VoxelError } {
     known_material(w, number)?
+    let material = as_kept(material)
     check_material(material)?
     let list = w.store.tables[w.now.table].list.clone()
     for i in 0u64..list.len() {
@@ -356,8 +383,12 @@ pub fn set_material(mut w: VoxelWorld, number: u8, material: Material) fails { V
             fail VoxelError.BadMaterial { detail: "material ${i + 1} is already called '${material.name}'; choose another name" }
         }
     }
-    list[number.to_u64() - 1] = material.clone()
+    if list[number.to_u64() - 1] == material {
+        return
+    }
+    list[number.to_u64() - 1] = material
     replace_materials(mut w, move list)
+    w.forget_loads()
 }
 
 priv fn replace_materials(mut w: VoxelWorld, move list: Vec<Material>) {

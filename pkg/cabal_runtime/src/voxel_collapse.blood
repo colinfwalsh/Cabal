@@ -1,0 +1,383 @@
+namespace cabal_runtime
+
+// Buildings that carry their weight and give way. One setting for the whole game, off at first.
+//
+// A volume is awake from the moment something changes it until a calculation finds that it stands. Only
+// volumes that are awake cost time. They take turns by rising id, a fixed number in each tick, so ten
+// buildings that collapse at once take longer to fall and don't make a tick longer.
+//
+// The setting, the volumes that are awake and whose turn it was decide what happens next. So they are
+// state: in the hash, in saved games, and brought back by undo and sim.rewind as a part of `GameState`.
+
+/// Volumes whose load one tick calculates. The others wait for their turn.
+/// With ten collapsing mills the worst tick takes just under 2 ms at 2 and 3.4 ms at 4: `cabal_voxel_bench falling`.
+pub const MAX_VOXEL_LOADS_PER_TICK: u64 = 2
+/// Pieces, and fragments, that one topic `voxels_loose` names.
+pub const MAX_VOXEL_LOOSE_NAMED: u64 = 16
+/// Tag of the entities that hold a piece of another.
+pub const VOXEL_PIECE_TAG: str = "voxel_piece"
+/// A piece is called after what it came off, unless that name is longer than this.
+priv const LONGEST_PARENT_NAME: u64 = 100
+
+struct CollapseState {
+    on: bool = false
+    /// Volumes whose load may have changed since it was last found to hold, by rising id. Empty while
+    /// `on` is false.
+    awake: Vec<u32> = []
+    /// The volume that had the last turn. The next is the first one awake after it.
+    last: u32 = 0
+}
+
+/// `CollapseState` in a saved game. A file without it has the setting off.
+@derive(Eq, std.Json)
+struct CollapseFile {
+    awake: Vec<u32> = []
+    last: u32 = 0
+}
+
+@derive(std.Json)
+struct CollapseParams {
+    on: bool
+    agent: Option<str> = .None
+}
+
+@derive(std.Json)
+struct CollapseSet {
+    on: bool
+    /// Volumes whose load is still to be calculated.
+    awake: u64
+}
+
+/// Payload of the topic `voxels_cracked`.
+@derive(Eq, std.Json)
+struct VoxelsCracked {
+    /// Where the most loaded of the joints was, in the world.
+    at: cabal_core.Vec3Data
+    material: str
+    kind: str
+    /// All joints of the volume that cracked in this tick.
+    joints: u64
+}
+
+/// Payload of the topic `voxels_loose`.
+@derive(Eq, std.Json)
+struct VoxelsLoose {
+    /// The new entities, the largest first, up to `MAX_VOXEL_LOOSE_NAMED`.
+    pieces: Vec<u64>
+    pieces_total: u64
+    /// Of all pieces together.
+    voxels: u64
+    kg: f64
+    /// What was too small for an entity and is gone, the largest first, up to `MAX_VOXEL_LOOSE_NAMED`.
+    fragments: Vec<FragmentLine>
+    fragments_total: u64
+}
+
+@derive(Eq, std.Json)
+struct FragmentLine {
+    material: str
+    voxels: u64
+    /// Its middle in the world.
+    at: cabal_core.Vec3Data
+}
+
+// --- Who is awake ---
+
+/// Has the load of a volume calculated from the next tick on. Whatever changes a volume, what it stands on
+/// or what it carries calls this.
+fn wake_volume(mut engine: Engine, volume: u32) {
+    if !engine.game.collapse.on {
+        return
+    }
+    let at = engine.game.collapse.first_from(volume)
+    if at < engine.game.collapse.awake.len() && engine.game.collapse.awake[at] == volume {
+        return
+    }
+    let _ = try engine.game.collapse.awake.insert(at, volume)
+}
+
+/// For a change that may concern every volume, such as another strength of a material.
+fn wake_all_volumes(mut engine: Engine) {
+    if engine.game.collapse.on {
+        engine.game.collapse.awake = cabal_voxel.volume_ids(engine.voxels)
+    }
+}
+
+/// For a volume that stands, or that is gone.
+fn let_volume_rest(mut engine: Engine, volume: u32) {
+    engine.game.collapse.awake.retain { v => v != volume }
+}
+
+/// Place of the first awake volume with this id or a higher one.
+priv fn CollapseState.first_from(c: CollapseState, volume: u32) -> u64 {
+    let at: u64 = 0
+    while at < c.awake.len() && c.awake[at] < volume {
+        at += 1
+    }
+    at
+}
+
+/// The volumes whose turn it is, each at most once.
+fn CollapseState.next_turns(c: CollapseState, most: u64) -> Vec<u32> {
+    let turns: Vec<u32> = []
+    let start = c.first_from(c.last.saturating_add(1))
+    for k in 0u64..std.num.min(most, c.awake.len()) {
+        turns.push(c.awake[(start + k) % c.awake.len()])
+    }
+    turns
+}
+
+/// What the hash of the game has to know of this. "" while the setting is off, so that a game without it
+/// keeps its hash.
+fn CollapseState.hash_text(c: CollapseState) -> str {
+    if !c.on {
+        return ""
+    }
+    ";collapse:${c.last}:${std.json.encode(c.awake)}"
+}
+
+fn CollapseState.to_file(c: CollapseState) -> Option<CollapseFile> {
+    if !c.on {
+        return .None
+    }
+    .Some(CollapseFile { awake: c.awake.clone(), last: c.last })
+}
+
+/// Takes the setting from a file whose volumes are loaded already.
+fn load_collapse(mut engine: Engine, file: Option<CollapseFile>) fails { jsonrpc.RpcError } {
+    let .Some(given) = file else {
+        engine.game.collapse = CollapseState {}
+        return
+    }
+    let volumes = cabal_voxel.volume_ids(engine.voxels)
+    // Both lists rise, so one walk finds every id or the first that is missing, double or out of order.
+    let next: u64 = 0
+    for id in given.awake {
+        while next < volumes.len() && volumes[next] != id {
+            next += 1
+        }
+        if next == volumes.len() {
+            fail invalid_scene("voxel_collapse.awake: ${id} is not the id of a volume in voxels.volumes, or it doesn't come after the one before it. List each id once, in rising order")
+        }
+        next += 1
+    }
+    engine.game.collapse = CollapseState { on: true, awake: given.awake.clone(), last: given.last }
+}
+
+fn set_collapse(mut engine: Engine, p: CollapseParams) -> CollapseSet {
+    if p.on != engine.game.collapse.on {
+        engine.game.collapse = CollapseState { on: p.on }
+        wake_all_volumes(mut engine)
+    }
+    CollapseSet { on: p.on, awake: engine.game.collapse.awake.len() }
+}
+
+// --- In the tick ---
+
+/// Lets the buildings whose turn it is carry their weight for one tick.
+fn run_loads(mut engine: Engine) {
+    if engine.game.collapse.awake.is_empty() {
+        return
+    }
+    for volume in engine.game.collapse.next_turns(MAX_VOXEL_LOADS_PER_TICK) {
+        engine.game.collapse.last = volume
+        carry_weight(mut engine, volume)
+    }
+}
+
+/// One call of `load_step` for a volume, with everything that follows from it.
+priv fn carry_weight(mut engine: Engine, volume: u32) {
+    let .Some(owner) = owner_of(engine, volume) else {
+        let_volume_rest(mut engine, volume)
+        return
+    }
+    let tick = engine.world.tick
+    let about: Option<u64> = .Some(owner.to_u64())
+    match move (try make_change(mut engine, .Load { volume }, true)) {
+        .Ok(outcome) => {
+            let .Some(step) = outcome.load else {
+                return
+            }
+            if step.too_large {
+                engine.game.note_problem(tick, about, "voxels: this volume has more than ${cabal_voxel.MAX_VOXEL_LOAD_PIECES} separate pieces of bricks, so its load isn't calculated and it stands whatever it is. Divide it into several entities, or use larger voxels")
+            }
+            if step.split.too_large > 0 {
+                engine.game.note_problem(tick, about, "voxels: a loose part of this volume has more than ${cabal_voxel.MAX_VOXEL_LOOSE_BRICKS} bricks and stays where it is. Divide the volume into several entities")
+            }
+            raise_cracked(mut engine, owner, volume, step)
+            let _pieces = settle_split(mut engine, owner, volume, step.split)
+            // Not `!step.unfinished`: the calculation that just ended may not know of the last edit.
+            if step.settled {
+                let_volume_rest(mut engine, volume)
+            }
+        },
+        // The volume stays awake and tries again at its next turn. No number in the text, because a text is
+        // logged once.
+        .Err(e) => match e {
+            .TooManyPieces { .. } | .TooManyVolumes { .. } | .WorldTooLarge { .. } | .StoreFull { .. } =>
+                engine.game.note_problem(tick, about, "voxels: a building would give way, and there is no room for its pieces. It stands until there is. Despawn some entities with voxels, for example those with the tag ${VOXEL_PIECE_TAG}"),
+            other => engine.game.note_problem(tick, about, "voxels: the load of this volume can't be calculated: ${other.message()}"),
+        },
+    }
+}
+
+/// The entity that holds a volume.
+fn owner_of(engine: Engine, volume: u32) -> Option<cabal_core.EntityId> {
+    for id in cabal_core.list_voxel_volumes(engine.world) {
+        if volume_of(engine, id) == .Some(volume) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Raises a topic about voxels. `run_topics` handles so many and says that it dropped the rest.
+fn raise_voxel_topic(mut engine: Engine, topic: str, source: cabal_core.EntityId, payload: str) {
+    if engine.game.raised.len() <= GAME_MAX_TOPICS_PER_TICK {
+        engine.game.raise(topic, .Some(source.to_u64()), payload)
+    }
+}
+
+priv fn raise_cracked(mut engine: Engine, owner: cabal_core.EntityId, volume: u32, step: cabal_voxel.LoadStep) {
+    if step.cracks.is_empty() {
+        return
+    }
+    let worst = step.cracks[0]
+    for j in step.cracks {
+        if j.load > worst.load {
+            worst = j
+        }
+    }
+    let .Some(place) = volume_place(engine, owner) else {
+        return
+    }
+    let names = cabal_voxel.materials(engine.voxels)
+    let payload = std.json.encode(VoxelsCracked {
+        at: to_millimetre(place.to_world(middle_of(worst.at, worst.to, volume_mm(engine, volume))))
+        material: names[worst.material - 1].name.clone()
+        kind: load_kind_name(worst.kind)
+        joints: step.cracks.len() + step.more_cracks
+    })
+    raise_voxel_topic(mut engine, "voxels_cracked", owner, payload)
+}
+
+/// A place for people and programs to read, without the noise of the last digits.
+priv fn to_millimetre(at: cabal_core.Vec3Data) -> cabal_core.Vec3Data {
+    cabal_core.Vec3Data { x: (at.x * 1000.0).round() / 1000.0, y: (at.y * 1000.0).round() / 1000.0, z: (at.z * 1000.0).round() / 1000.0 }
+}
+
+// --- Pieces ---
+
+/// Makes entities of the pieces that came off a volume and raises `voxels_loose` if anything did. Returns
+/// the entities in the order of the pieces. `make_change` has seen to it that there is room.
+fn settle_split(mut engine: Engine, parent: cabal_core.EntityId, volume: u32, split: cabal_voxel.SplitReport) -> Vec<cabal_core.EntityId> {
+    let made: Vec<cabal_core.EntityId> = Vec.with_capacity(split.pieces.len())
+    let .Some(place) = volume_place(engine, parent) else {
+        return made
+    }
+    let mm = volume_mm(engine, volume)
+    if split.stays is .Some(rest) {
+        if loose_body(place, parent, rest, mm) is .Some(body) {
+            set_piece_body(mut engine, body)
+        }
+    }
+    if split.pieces.is_empty() && split.fragments.is_empty() {
+        return made
+    }
+    let voxels: u64 = 0
+    let kg: f64 = 0.0
+    let name = piece_name(engine, parent)
+    let transform = cabal_core.TransformComp.identity()
+    transform.rotation = cabal_core.compute_world_transform(engine.world, parent).rotation.normalized()
+    for piece in split.pieces {
+        transform.position = place.to_world(low_corner(piece.offset, mm))
+        let id = cabal_core.spawn(mut engine.world, name.name)
+        // The entity is new and alive, so none of these is refused.
+        let _ = try cabal_core.set_name(mut engine.world, id, name.clone())
+        let _ = try cabal_core.set_transform(mut engine.world, id, transform)
+        let _ = try cabal_core.set_voxel_volume(mut engine.world, id, cabal_core.VoxelVolumeComp { volume: piece.volume })
+        made.push(id)
+        voxels += piece.voxels
+        if volume_place(engine, id) is .Some(own) {
+            if loose_body(own, id, piece, mm) is .Some(body) {
+                kg += body.mass.kg
+                set_piece_body(mut engine, body)
+            }
+        }
+    }
+    let names = cabal_voxel.materials(engine.voxels)
+    let fragments: Vec<FragmentLine> = []
+    for f in split.fragments {
+        if fragments.len() == MAX_VOXEL_LOOSE_NAMED {
+            break
+        }
+        fragments.push(FragmentLine { material: names[f.material - 1].name.clone(), voxels: f.voxels, at: to_millimetre(place.to_world(middle_of(f.min, f.max, mm))) })
+    }
+    let named: Vec<u64> = []
+    for id in made {
+        if named.len() == MAX_VOXEL_LOOSE_NAMED {
+            break
+        }
+        named.push(id.to_u64())
+    }
+    let payload = std.json.encode(VoxelsLoose { pieces: named, pieces_total: made.len(), voxels, kg: tidy_kg(kg), fragments, fragments_total: split.fragments.len() })
+    raise_voxel_topic(mut engine, "voxels_loose", parent, payload)
+    made
+}
+
+/// A piece of "Hall" is called "Hall piece", and so is a piece of that.
+priv fn piece_name(engine: Engine, parent: cabal_core.EntityId) -> cabal_core.NameComp {
+    let from = cabal_core.get_name(engine.world, parent) ?? cabal_core.NameComp {}
+    let name = if from.name.is_empty() || from.name.len() > LONGEST_PARENT_NAME {
+        "piece"
+    } else if from.tag == VOXEL_PIECE_TAG {
+        from.name.clone()
+    } else {
+        "${from.name} piece"
+    }
+    cabal_core.NameComp { name, tag: VOXEL_PIECE_TAG, layer: from.layer }
+}
+
+/// A piece that nobody made something else of: it has the tag of a piece and carries no other entities.
+fn is_bare_piece(engine: Engine, id: cabal_core.EntityId) -> bool {
+    let name = cabal_core.get_name(engine.world, id) ?? cabal_core.NameComp {}
+    if name.tag != VOXEL_PIECE_TAG {
+        return false
+    }
+    match cabal_core.get_hierarchy(engine.world, id) {
+        .Some(h) => h.children.is_empty(),
+        .None => true,
+    }
+}
+
+/// What physics will need to know of a volume that nothing holds.
+struct LooseBody {
+    entity: cabal_core.EntityId
+    volume: u32
+    /// Centre of mass in the world.
+    center: cabal_core.Vec3Data
+    /// Its inertia is about the centre of mass, along the axes of the volume.
+    mass: cabal_voxel.MassProperties
+}
+
+/// `.None` for what is too large to weigh.
+priv fn loose_body(place: VolumePlace, entity: cabal_core.EntityId, piece: cabal_voxel.VoxelPiece, voxel_mm: u32) -> Option<LooseBody> {
+    let .Some(sums) = piece.sums else {
+        return .None
+    }
+    let mass = cabal_voxel.mass_of(sums, voxel_mm)
+    .Some(LooseBody { entity, volume: piece.volume, center: mass_center(place, voxel_mm, piece.min, mass), mass })
+}
+
+/// The one place where a piece gets its body, or a new one because it lost voxels. Every volume that nothing
+/// holds passes here when it comes off and when an explosion takes lumps off it. A plain hole and
+/// `voxel.edit` also change what a volume weighs and don't come here yet.
+///
+/// Physics doesn't know voxels yet, so nothing happens here, and pieces stay where they came off.
+priv fn set_piece_body(mut _engine: Engine, _body: LooseBody) {}
+
+/// The low corner of a voxel, in metres.
+priv fn low_corner(v: cabal_voxel.Voxel, voxel_mm: u32) -> cabal_voxel.Point {
+    let side = voxel_mm.to_f64() / 1000.0
+    cabal_voxel.Point { x: v.x.to_f64() * side, y: v.y.to_f64() * side, z: v.z.to_f64() * side }
+}
