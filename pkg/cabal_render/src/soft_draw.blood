@@ -1,0 +1,291 @@
+/// Finding the surface in front at every pixel takes two steps.
+///
+/// 1. **Set up.** Blocks of items move corners before the camera, and keep only the triangles and voxel faces
+///    that turn towards it and cover the centre of a pixel (`ReadyPieces`).
+/// 2. **Fill.** Bands of `BAND_ROWS` rows each go through all that is ready, in the order of the items, and
+///    fill what lies in their rows.
+///
+/// The bands stay as they are: nobody has to copy them into one large picture.
+namespace cabal_render
+
+/// Rows of pixels in a band, `1 << BAND_SHIFT`. A tile lies in one band.
+priv const BAND_ROWS: u64 = 32
+priv const BAND_SHIFT: u64 = 5
+
+/// So many triangles make a block of items worth a turn of its own.
+priv const SETUP_TRIANGLES: u64 = 2048
+
+/// Chunks of voxels in a block, unless there are very many.
+priv const SETUP_CHUNKS: u64 = 16
+
+/// A chunk counts as so many triangles when items are put into blocks.
+priv const CHUNK_TRIANGLES: u64 = 128
+
+/// The most blocks that one volume is cut into.
+priv const MAX_VOLUME_CUTS: u64 = 4096
+
+/// Triangles or faces that share one look at their rows.
+priv const RUN_LENGTH: u64 = 64
+
+/// Items that one block sets up: whole items, or some places for chunks of a single volume.
+@derive(Copy)
+priv struct ItemCut {
+    first: u64
+    end: u64
+    first_place: u64
+    end_place: u64
+}
+
+/// A triangle that covers the centre of at least one pixel. Its corners go round so that its area is
+/// positive.
+@derive(Copy)
+priv struct ReadyTriangle {
+    ax: i32
+    ay: i32
+    bx: i32
+    by: i32
+    cx: i32
+    cy: i32
+    iz_a: f64
+    iz_b: f64
+    iz_c: f64
+    triangle: u32
+    first_row: u16
+    last_row: u16
+}
+
+/// A face of a chunk of voxels that turns towards the camera, and the rows that may show it.
+@derive(Copy)
+priv struct ReadyFace {
+    face: u32
+    first_row: u16
+    last_row: u16
+}
+
+/// Up to `RUN_LENGTH` triangles of one item, or faces of one chunk.
+@derive(Copy)
+priv struct ReadyRun {
+    /// Which triangles or faces of the block.
+    first: u32
+    end: u32
+    /// Rows that show any of them.
+    first_row: u16
+    last_row: u16
+    item: u32
+    /// For faces, the chunk among those of the block. `NO_CHUNK` for triangles.
+    chunk: u32
+}
+
+priv const NO_CHUNK: u32 = 4_294_967_295
+
+/// Which sides of an item's triangles were seen.
+@derive(Copy)
+priv struct SeenSides {
+    item: u32
+    front: bool
+    back: bool
+    edge_on: bool
+}
+
+/// What one block of items has ready for filling.
+priv struct ReadyPieces {
+    runs: Vec<ReadyRun>
+    triangles: Vec<ReadyTriangle>
+    faces: Vec<ReadyFace>
+    chunks: Vec<DrawnChunk>
+    /// How the camera sees each volume, and which of these belongs to a chunk.
+    views: Vec<VolumeView>
+    view_of_chunk: Vec<u32>
+    sides: Vec<SeenSides>
+    submitted: u64
+    /// Chunks of the blocks before this one.
+    chunks_before: u64
+}
+
+/// The nearest surface at every pixel of a band.
+priv struct RasterBand {
+    /// `1 / z`; starts at `1 / far`, so nothing beyond the far plane is ever drawn.
+    inv_depth: Vec<f64>
+    /// Index of the visible item plus one; zero is background. Chunks of voxels count on after the items.
+    item: Vec<u32>
+    /// Triangle of that item's mesh, or face of the chunk.
+    triangle: Vec<u32>
+}
+
+/// A band that is being filled.
+priv struct BandFill {
+    band: RasterBand
+    first_row: u64
+    end_row: u64
+    width: u64
+    /// Tag of the last entity that covered the pixel, visible or not.
+    stamp: Vec<u32>
+    /// Pixels that each entity covers, counted once each.
+    silhouettes: Vec<u64>
+}
+
+/// Visibility buffer: the nearest surface at every pixel, in bands.
+priv struct RasterTarget {
+    bands: Vec<RasterBand>
+    width: u64
+}
+
+/// What a pixel shows. See `RasterBand` for the numbers.
+@derive(Copy)
+priv struct Front {
+    item: u32
+    triangle: u32
+    inv_depth: f64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn front_at(t: RasterTarget, x: u64, y: u64) -> Front {
+    let band: view RasterBand = t.bands[y >> BAND_SHIFT]
+    let i = (y & (BAND_ROWS - 1u64)) * t.width + x
+    Front { item: band.item[i], triangle: band.triangle[i], inv_depth: band.inv_depth[i] }
+}
+
+/// As `front_at`, for the number of a pixel, counted row by row from the top left of the picture.
+@inline(always)
+@overflow(wrap)
+priv fn front_of(t: RasterTarget, pixel: u64) -> Front { front_at(t, pixel % t.width, pixel / t.width) }
+
+/// Item in front at a pixel, or 0; quicker than `front_at` for a pixel that may be empty.
+@inline(always)
+@overflow(wrap)
+priv fn front_item(t: RasterTarget, x: u64, y: u64) -> u32 {
+    t.bands[y >> BAND_SHIFT].item[(y & (BAND_ROWS - 1u64)) * t.width + x]
+}
+
+/// Cuts the items into blocks for setting up.
+priv fn cut_items(items: [DrawItem], library: MeshLibrary) -> Vec<ItemCut> {
+    let cuts: Vec<ItemCut> = []
+    let first: u64 = 0
+    let weight: u64 = 0
+    for i in 0..items.len() {
+        let places: u64 = if items[i].volume == NO_VOLUME { 0 } else { library.voxels.volumes[items[i].volume].meshes.len() }
+        if places > SETUP_CHUNKS {
+            if first < i { cuts.push(ItemCut { first, end: i, first_place: 0, end_place: u64.MAX }) }
+            let size = std.num.max(SETUP_CHUNKS, places / MAX_VOLUME_CUTS + 1u64)
+            let place: u64 = 0
+            while place < places {
+                cuts.push(ItemCut { first: i, end: i + 1u64, first_place: place, end_place: std.num.min(place + size, places) })
+                place += size
+            }
+            first = i + 1u64
+            weight = 0
+            continue
+        }
+        weight += if places > 0u64 { places * CHUNK_TRIANGLES } else { library.meshes[items[i].mesh].indices.len() / 3u64 }
+        if weight >= SETUP_TRIANGLES {
+            cuts.push(ItemCut { first, end: i + 1u64, first_place: 0, end_place: u64.MAX })
+            first = i + 1u64
+            weight = 0
+        }
+    }
+    if first < items.len() { cuts.push(ItemCut { first, end: items.len(), first_place: 0, end_place: u64.MAX }) }
+    cuts
+}
+
+/// Sets up the items of one block.
+priv fn set_up_items(f: PreparedFrame, library: MeshLibrary, cut: ItemCut) -> ReadyPieces {
+    let out = ReadyPieces {
+        runs: [], triangles: [], faces: [], chunks: [], views: [], view_of_chunk: [], sides: [], submitted: 0, chunks_before: 0,
+    }
+    let scratch = RasterScratch { verts: [], poly: [], clipped: [] }
+    for index in cut.first..cut.end {
+        let item: view DrawItem = f.rays.items[index]
+        let sides = SeenSides { item: index.to_u32(), front: false, back: false, edge_on: false }
+        if item.volume != NO_VOLUME {
+            set_up_volume(mut out, mut sides, f.projection, f.camera, library.voxels, item, cut.first_place, cut.end_place)
+        } else {
+            let mesh: view SoftMesh = library.meshes[item.mesh]
+            if sphere_outside_view(f.projection, affine_point(item.to_view, mesh.center), item.radius) { continue }
+            out.submitted += mesh.indices.len() / 3u64
+            let first = out.triangles.len()
+            set_up_mesh(mut out.triangles, mut sides, mut scratch, f.projection, mesh, item)
+            add_runs(mut out, first, index.to_u32())
+        }
+        out.sides.push(sides)
+    }
+    out
+}
+
+/// Notes the runs of the triangles from `first` on.
+priv fn add_runs(mut out: ReadyPieces, first: u64, item: u32) {
+    let at = first
+    while at < out.triangles.len() {
+        let end = std.num.min(at + RUN_LENGTH, out.triangles.len())
+        let first_row = u16.MAX
+        let last_row: u16 = 0
+        for i in at..end {
+            first_row = std.num.min(first_row, out.triangles[i].first_row)
+            last_row = std.num.max(last_row, out.triangles[i].last_row)
+        }
+        out.runs.push(ReadyRun { first: at.to_u32(), end: end.to_u32(), first_row, last_row, item, chunk: NO_CHUNK })
+        at = end
+    }
+}
+
+/// Notes the runs of the faces from `first` on, which belong to the last chunk.
+priv fn add_face_runs(mut out: ReadyPieces, first: u64, item: u32) {
+    let chunk = out.chunks.len().to_u32() - 1u32
+    let at = first
+    while at < out.faces.len() {
+        let end = std.num.min(at + RUN_LENGTH, out.faces.len())
+        let first_row = u16.MAX
+        let last_row: u16 = 0
+        for i in at..end {
+            first_row = std.num.min(first_row, out.faces[i].first_row)
+            last_row = std.num.max(last_row, out.faces[i].last_row)
+        }
+        out.runs.push(ReadyRun { first: at.to_u32(), end: end.to_u32(), first_row, last_row, item, chunk })
+        at = end
+    }
+}
+
+/// Fills the rows of band `block` with all that is ready.
+priv fn fill_band(f: PreparedFrame, ready: [ReadyPieces], library: MeshLibrary, entities: u64, block: u64) -> BandFill {
+    // A local copy: the compiler would otherwise read it again after every pixel written.
+    let p = f.projection
+    let first_row = block * BAND_ROWS
+    let end_row = std.num.min(first_row + BAND_ROWS, p.height)
+    let n = (end_row - first_row) * p.width
+    let t = BandFill {
+        band: RasterBand { inv_depth: Vec.filled(n, 1.0 / p.far), item: Vec.filled(n, 0u32), triangle: Vec.filled(n, 0u32) }
+        first_row
+        end_row
+        width: p.width
+        stamp: Vec.filled(n, 0u32)
+        silhouettes: Vec.filled(entities, 0u64)
+    }
+    let item_count = f.rays.items.len()
+    for pieces in ready {
+        for run in pieces.runs {
+            if run.last_row.to_u64() < first_row || run.first_row.to_u64() >= end_row { continue }
+            let entity = f.rays.items[run.item.to_u64()].entity
+            let covered: u64 = 0
+            if run.chunk == NO_CHUNK {
+                for i in run.first.to_u64()..run.end.to_u64() {
+                    let v = pieces.triangles[i]
+                    if v.last_row.to_u64() < first_row || v.first_row.to_u64() >= end_row { continue }
+                    covered += fill_triangle(mut t, p, v, run.item + 1u32, entity.to_u32() + 1u32)
+                }
+            } else {
+                let at = run.chunk.to_u64()
+                let chunk: view DrawnChunk = pieces.chunks[at]
+                let volume: view VolumeView = pieces.views[pieces.view_of_chunk[at].to_u64()]
+                let mesh: view cabal_voxel.ChunkMesh = library.voxels.meshes[chunk.mesh.to_u64()]
+                let tag = (item_count + pieces.chunks_before + at + 1u64).to_u32()
+                for i in run.first.to_u64()..run.end.to_u64() {
+                    let v = pieces.faces[i]
+                    if v.last_row.to_u64() < first_row || v.first_row.to_u64() >= end_row { continue }
+                    covered += fill_face(mut t, p, volume, chunk.low, mesh.faces[v.face.to_u64()], v, tag, entity.to_u32() + 1u32)
+                }
+            }
+            t.silhouettes[entity] += covered
+        }
+    }
+    t
+}

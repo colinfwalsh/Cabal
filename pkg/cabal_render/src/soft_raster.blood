@@ -101,56 +101,9 @@ priv fn project_clipped(p: Projection, v: Vec3r, flags: u32) -> ScreenVertex {
     }
 }
 
-/// Visibility buffer: the nearest surface per pixel, plus which entity last touched each pixel.
-priv struct RasterTarget {
-    /// `1 / z`; starts at `1 / far`, so nothing beyond the far plane is ever drawn.
-    inv_depth: Vec<f64>
-    /// Index of the visible item plus one; zero is background.
-    item: Vec<u32>
-    /// Triangle of that item's mesh.
-    triangle: Vec<u32>
-    /// Tag of the last entity that covered the pixel, visible or not.
-    stamp: Vec<u32>
-    /// Pixels covered by the entity being drawn, counted once each.
-    silhouette: u64
-    saw_front: bool
-    saw_back: bool
-    saw_edge_on: bool
-}
-
-/// Stands in while the real target is being drawn to.
-priv fn empty_raster_target() -> RasterTarget {
-    RasterTarget {
-        inv_depth: []
-        item: []
-        triangle: []
-        stamp: []
-        silhouette: 0
-        saw_front: false
-        saw_back: false
-        saw_edge_on: false
-    }
-}
-
-priv fn new_raster_target(p: Projection) -> RasterTarget {
-    let n = p.width * p.height
-    RasterTarget {
-        inv_depth: Vec.filled(n, 1.0 / p.far)
-        item: Vec.filled(n, 0u32)
-        triangle: Vec.filled(n, 0u32)
-        stamp: Vec.filled(n, 0u32)
-        silhouette: 0
-        saw_front: false
-        saw_back: false
-        saw_edge_on: false
-    }
-}
-
-/// Identity and facing rules of the triangle being filled.
+/// Number and facing rules of a triangle.
 @derive(Copy)
-priv struct FillKey {
-    item_tag: u32
-    entity_tag: u32
+priv struct TriangleKey {
     triangle: u32
     double_sided: bool
     mirrored: bool
@@ -171,17 +124,17 @@ priv struct EdgeRow {
     row_step: i64
 }
 
-/// Sets up the edge from `p` to `q` for the row at fixed-point `y`. Pixels exactly on the edge belong
+/// Sets up the edge from `(px, py)` to `(qx, qy)` for the row at fixed-point `y`. Pixels exactly on the edge belong
 /// to the triangle only when it is a left or top edge.
 @inline(always)
 @overflow(wrap)
-priv fn edge_row(p: ScreenVertex, q: ScreenVertex, y: i64) -> EdgeRow {
-    let dx = q.fx - p.fx
-    let dy = q.fy - p.fy
+priv fn edge_row(px: i64, py: i64, qx: i64, qy: i64, y: i64) -> EdgeRow {
+    let dx = qx - px
+    let dy = qy - py
     let owns_edge = dy < 0i64 || (dy == 0i64 && dx > 0i64)
     let bias: i64 = if owns_edge { 0 } else { 1 }
     EdgeRow {
-        c: dx * (y - p.fy) - dy * (SUBPIXEL_HALF - p.fx) - bias
+        c: dx * (y - py) - dy * (SUBPIXEL_HALF - px) - bias
         step: dy * SUBPIXEL_ONE
         row_step: dx * SUBPIXEL_ONE
     }
@@ -202,16 +155,18 @@ priv fn narrow_span(e: EdgeRow, lo: i64, hi: i64) -> (i64, i64) {
     }
 }
 
-/// Rasterizes one projected triangle into the visibility buffer. Whole numbers can't overflow here:
-/// `GUARD_BAND` and `MAX_SOFT_RENDER_SIDE` keep coordinates below 2^27.
+/// Keeps a projected triangle in `out` if it covers the centre of a pixel and shows a side that counts, and
+/// notes in `sides` what was seen. Whole numbers can't overflow here: `GUARD_BAND` and
+/// `MAX_SOFT_RENDER_SIDE` keep coordinates below 2^27.
 @overflow(wrap)
-priv fn fill_triangle(
-    mut t: RasterTarget,
+priv fn set_up_triangle(
+    mut out: Vec<ReadyTriangle>,
+    mut sides: SeenSides,
     p: Projection,
     v0: ScreenVertex,
     v1: ScreenVertex,
     v2: ScreenVertex,
-    key: FillKey,
+    key: TriangleKey,
 ) {
     let min_fx = std.num.min(v0.fx, std.num.min(v1.fx, v2.fx))
     let max_fx = std.num.max(v0.fx, std.num.max(v1.fx, v2.fx))
@@ -223,16 +178,16 @@ priv fn fill_triangle(
 
     let area = (v1.fx - v0.fx) * (v2.fy - v0.fy) - (v2.fx - v0.fx) * (v1.fy - v0.fy)
     if area == 0i64 {
-        t.saw_edge_on = true
+        sides.edge_on = true
         return
     }
     // The image is y-down, so a counter-clockwise triangle has negative area.
     let is_front = (area < 0i64) != key.mirrored
     if !is_front && !key.double_sided {
-        t.saw_back = true
+        sides.back = true
         return
     }
-    t.saw_front = true
+    sides.front = true
 
     let px_lo = std.num.max(0i64, (min_fx + SUBPIXEL_HALF - 1i64) >> SUBPIXEL_BITS)
     let px_hi = std.num.min(w - 1i64, (max_fx - SUBPIXEL_HALF) >> SUBPIXEL_BITS)
@@ -240,24 +195,52 @@ priv fn fill_triangle(
     let py_hi = std.num.min(h - 1i64, (max_fy - SUBPIXEL_HALF) >> SUBPIXEL_BITS)
     if px_lo > px_hi || py_lo > py_hi { return }
 
-    let a = v0
     let b = if area > 0i64 { v1 } else { v2 }
     let c = if area > 0i64 { v2 } else { v1 }
-    let area_f = area.abs().to_f64()
+    out.push(ReadyTriangle {
+        ax: v0.fx.to_i32()
+        ay: v0.fy.to_i32()
+        bx: b.fx.to_i32()
+        by: b.fy.to_i32()
+        cx: c.fx.to_i32()
+        cy: c.fy.to_i32()
+        iz_a: v0.inv_z
+        iz_b: b.inv_z
+        iz_c: c.inv_z
+        triangle: key.triangle
+        first_row: py_lo.to_u16()
+        last_row: py_hi.to_u16()
+    })
+}
+
+/// Fills the rows of a triangle that lie in the band. Returns how many pixels `entity_tag` covers for the
+/// first time.
+@overflow(wrap)
+priv fn fill_triangle(mut t: BandFill, p: Projection, v: ReadyTriangle, item_tag: u32, entity_tag: u32) -> u64 {
+    let (ax, ay) = (v.ax.to_i64(), v.ay.to_i64())
+    let (bx, by) = (v.bx.to_i64(), v.by.to_i64())
+    let (cx, cy) = (v.cx.to_i64(), v.cy.to_i64())
+    let px_lo = std.num.max(0i64, (std.num.min(ax, std.num.min(bx, cx)) + SUBPIXEL_HALF - 1i64) >> SUBPIXEL_BITS)
+    let px_hi = std.num.min(p.width.to_i64() - 1i64, (std.num.max(ax, std.num.max(bx, cx)) - SUBPIXEL_HALF) >> SUBPIXEL_BITS)
+    let area_f = ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)).to_f64()
 
     // `1 / z` is linear in screen space.
-    let d1 = b.inv_z - a.inv_z
-    let d2 = c.inv_z - a.inv_z
-    let grad_x = (d1 * (c.fy - a.fy).to_f64() - d2 * (b.fy - a.fy).to_f64()) / area_f
-    let grad_y = (d2 * (b.fx - a.fx).to_f64() - d1 * (c.fx - a.fx).to_f64()) / area_f
-    let iz_min = lesser(a.inv_z, lesser(b.inv_z, c.inv_z))
-    let iz_max = greater(a.inv_z, greater(b.inv_z, c.inv_z))
+    let d1 = v.iz_b - v.iz_a
+    let d2 = v.iz_c - v.iz_a
+    let grad_x = (d1 * (cy - ay).to_f64() - d2 * (by - ay).to_f64()) / area_f
+    let grad_y = (d2 * (bx - ax).to_f64() - d1 * (cx - ax).to_f64()) / area_f
+    let iz_min = lesser(v.iz_a, lesser(v.iz_b, v.iz_c))
+    let iz_max = greater(v.iz_a, greater(v.iz_b, v.iz_c))
     let far_iz = 1.0 / p.far
 
+    let band_row = t.first_row.to_i64()
+    let py_lo = std.num.max(v.first_row.to_i64(), band_row)
+    let py_hi = std.num.min(v.last_row.to_i64(), t.end_row.to_i64() - 1i64)
     let first_y = py_lo * SUBPIXEL_ONE + SUBPIXEL_HALF
-    let e0 = edge_row(a, b, first_y)
-    let e1 = edge_row(b, c, first_y)
-    let e2 = edge_row(c, a, first_y)
+    let e0 = edge_row(ax, ay, bx, by, first_y)
+    let e1 = edge_row(bx, by, cx, cy, first_y)
+    let e2 = edge_row(cx, cy, ax, ay, first_y)
+    let covered: u64 = 0
     for py in py_lo..py_hi + 1i64 {
         let (lo0, hi0) = narrow_span(e0, px_lo, px_hi)
         let (lo1, hi1) = narrow_span(e1, lo0, hi0)
@@ -266,27 +249,28 @@ priv fn fill_triangle(
         e1.c += e1.row_step
         e2.c += e2.row_step
         if lo > hi { continue }
-        let y_f = (py * SUBPIXEL_ONE + SUBPIXEL_HALF - a.fy).to_f64()
-        let row = py.to_u64() * p.width
+        let y_f = (py * SUBPIXEL_ONE + SUBPIXEL_HALF - ay).to_f64()
+        let row = (py - band_row).to_u64() * p.width
         for px in lo..hi + 1i64 {
-            let x_f = (px * SUBPIXEL_ONE + SUBPIXEL_HALF - a.fx).to_f64()
-            let iz = greater(iz_min, lesser(iz_max, a.inv_z + grad_x * x_f + grad_y * y_f))
+            let x_f = (px * SUBPIXEL_ONE + SUBPIXEL_HALF - ax).to_f64()
+            let iz = greater(iz_min, lesser(iz_max, v.iz_a + grad_x * x_f + grad_y * y_f))
             if !(iz >= far_iz) { continue }
             let i = row + px.to_u64()
-            if t.stamp[i] != key.entity_tag {
-                t.stamp[i] = key.entity_tag
-                t.silhouette += 1u64
+            if t.stamp[i] != entity_tag {
+                t.stamp[i] = entity_tag
+                covered += 1u64
             }
-            if iz > t.inv_depth[i] {
-                t.inv_depth[i] = iz
-                t.item[i] = key.item_tag
-                t.triangle[i] = key.triangle
+            if iz > t.band.inv_depth[i] {
+                t.band.inv_depth[i] = iz
+                t.band.item[i] = item_tag
+                t.band.triangle[i] = v.triangle
             }
         }
     }
+    covered
 }
 
-/// Reused buffers, so drawing an item allocates nothing.
+/// Reused buffers, so setting up an item allocates little.
 priv struct RasterScratch {
     verts: Vec<ScreenVertex>
     poly: Vec<Vec3r>
@@ -346,15 +330,16 @@ priv fn clip_against(mut scratch: RasterScratch, p: Projection, plane: u64) {
     for v in scratch.clipped { scratch.poly.push(v) }
 }
 
-/// Clips a triangle to the near plane and the guard band, then fills what is left.
-priv fn fill_clipped(
-    mut t: RasterTarget,
+/// Clips a triangle to the near plane and the guard band, then sets up what is left.
+priv fn set_up_clipped(
+    mut out: Vec<ReadyTriangle>,
+    mut sides: SeenSides,
     mut scratch: RasterScratch,
     p: Projection,
     v0: ScreenVertex,
     v1: ScreenVertex,
     v2: ScreenVertex,
-    key: FillKey,
+    key: TriangleKey,
 ) {
     scratch.poly.truncate(0)
     scratch.poly.push(Vec3r.new(v0.x, v0.y, v0.z))
@@ -371,33 +356,32 @@ priv fn fill_clipped(
     let prev = project_clipped(p, scratch.poly[1], 0)
     for i in 2u64..scratch.poly.len() {
         let next = project_clipped(p, scratch.poly[i], 0)
-        fill_triangle(mut t, p, first, prev, next, key)
+        set_up_triangle(mut out, mut sides, p, first, prev, next, key)
         prev = next
     }
 }
 
-/// Draws every triangle of `mesh` through `to_view`. `shaft` stretches capsules (see `SoftMesh`).
+/// Sets up every triangle of `mesh`, which `item` shows.
 @overflow(wrap)
-priv fn raster_mesh(
-    mut t: RasterTarget,
+priv fn set_up_mesh(
+    mut out: Vec<ReadyTriangle>,
+    mut sides: SeenSides,
     mut scratch: RasterScratch,
     p: Projection,
     mesh: SoftMesh,
-    to_view: Affine3,
-    shaft: f64,
-    key: FillKey,
+    item: DrawItem,
 ) {
+    let to_view = item.to_view
     scratch.verts.truncate(0)
     let vertex_count = mesh.positions.len() / 3u64
     for v in 0..vertex_count {
-        let local = capsule_vertex(mesh, v, shaft)
+        let local = capsule_vertex(mesh, v, item.shaft)
         scratch.verts.push(project_vertex(p, affine_point(to_view, local)))
     }
     for s in 0..mesh.submeshes.len() {
         let first = mesh.submeshes[s].first_triangle
         let end = first + mesh.submeshes[s].triangle_count
-        let k = key
-        k.double_sided = mesh.submeshes[s].double_sided
+        let k = TriangleKey { triangle: 0, double_sided: mesh.submeshes[s].double_sided, mirrored: item.mirrored }
         for tri in first..end {
             let a = scratch.verts[mesh.indices[tri * 3u64].to_u64()]
             let b = scratch.verts[mesh.indices[tri * 3u64 + 1u64].to_u64()]
@@ -405,9 +389,9 @@ priv fn raster_mesh(
             if (a.flags & b.flags & c.flags & (CLIP_GUARD - 1u32)) != 0u32 { continue }
             k.triangle = tri.to_u32()
             if ((a.flags | b.flags | c.flags) & (CLIP_NEAR | CLIP_GUARD)) != 0u32 {
-                fill_clipped(mut t, mut scratch, p, a, b, c, k)
+                set_up_clipped(mut out, mut sides, mut scratch, p, a, b, c, k)
             } else {
-                fill_triangle(mut t, p, a, b, c, k)
+                set_up_triangle(mut out, mut sides, p, a, b, c, k)
             }
         }
     }

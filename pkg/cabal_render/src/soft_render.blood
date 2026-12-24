@@ -131,6 +131,11 @@ pub struct SoftDrawing {
     frame: PreparedFrame
     options: SoftRenderOptions
     step: PictureStep
+    /// The items in blocks, and what is ready for filling.
+    cuts: Vec<ItemCut>
+    ready: Vec<ReadyPieces>
+    /// Made when the last block of light is in, for all blocks of `PictureStep.Show`.
+    gamma: GammaSteps
     tallies: Vec<EntityTally>
     unresolved: Vec<UnresolvedMesh>
     missing_volumes: Vec<UnresolvedVolume>
@@ -478,13 +483,17 @@ pub fn SoftDrawing.place(
         items.push(item)
     }
 
-    let target = new_raster_target(projection)
     let caster_tree = build_caster_tree(casters)
+    let cuts = cut_items(items, library)
     let rays = new_ray_scene(items, surfaces, looks, scene.ambient)
+    let target = RasterTarget { bands: [], width: projection.width }
     SoftDrawing {
         frame: PreparedFrame { projection, camera, rays, chunks: [], casters, caster_tree, lights, target }
         options: options.clone()
-        step: PictureStep.Raster
+        step: PictureStep.SetUp
+        cuts
+        ready: []
+        gamma: GammaSteps { starts: [], first: [] }
         tallies
         unresolved
         missing_volumes
@@ -497,51 +506,6 @@ pub fn SoftDrawing.place(
         light: LightRows { rows: TILE_SIDE, parts: [] }
         rgba: []
     }
-}
-
-/// Finds the triangle or the voxel face in front at every pixel.
-priv fn draw_items(mut d: SoftDrawing, library: MeshLibrary) {
-    // Local copies: the compiler would otherwise read them again after every pixel written.
-    let projection = d.frame.projection
-    let scratch = RasterScratch { verts: [], poly: [], clipped: [] }
-    let target = std.mem.replace(mut d.frame.target, empty_raster_target())
-    let chunks: Vec<DrawnChunk> = []
-    let first_chunk_tag = d.frame.rays.items.len().to_u32() + 1u32
-    for item_index in 0..d.frame.rays.items.len() {
-        let item: view DrawItem = d.frame.rays.items[item_index]
-        let mesh: view SoftMesh = library.meshes[item.mesh]
-        let is_volume = item.volume != NO_VOLUME
-        if !is_volume {
-            if sphere_outside_view(projection, affine_point(item.to_view, mesh.center), item.radius) { continue }
-            d.submitted += mesh.indices.len() / 3u64
-        }
-        target.silhouette = 0
-        target.saw_front = false
-        target.saw_back = false
-        target.saw_edge_on = false
-        let entity = item.entity
-        let to_view = item.to_view
-        let key = FillKey {
-            item_tag: item_index.to_u32() + 1u32
-            entity_tag: entity.to_u32() + 1u32
-            triangle: 0
-            double_sided: false
-            mirrored: item.mirrored
-        }
-        if is_volume {
-            key.item_tag = first_chunk_tag
-            let faces = raster_volume(mut target, mut chunks, projection, d.frame.camera, library.voxels, item, item_index, key)
-            d.submitted += faces * 2u64
-        } else {
-            raster_mesh(mut target, mut scratch, projection, mesh, to_view, item.shaft, key)
-        }
-        d.tallies[entity].silhouette += target.silhouette
-        d.tallies[entity].saw_front = d.tallies[entity].saw_front || target.saw_front
-        d.tallies[entity].saw_back = d.tallies[entity].saw_back || target.saw_back
-        d.tallies[entity].saw_edge_on = d.tallies[entity].saw_edge_on || target.saw_edge_on
-    }
-    d.frame.target = target
-    d.frame.chunks = chunks
 }
 
 /// What it took to find the light between surfaces, complete when the stage `Shade` is over.
@@ -648,15 +612,18 @@ priv fn resolve_visibility(f: PreparedFrame, before: [EntityTally]) -> SeenPixel
     let depth: Vec<f32> = Vec.filled(pixels, std.f64.INFINITY.to_f32())
     let entity_ids: Vec<u64> = Vec.filled(pixels, NO_ENTITY)
     let background: u64 = 0
+    let w = f.projection.width
     for y in 0..f.projection.height {
-        for x in 0..f.projection.width {
-            let i = y * f.projection.width + x
-            let tag = f.target.item[i]
+        let band: view RasterBand = f.target.bands[y / BAND_ROWS]
+        for x in 0..w {
+            let i = y * w + x
+            let at = y % BAND_ROWS * w + x
+            let tag = band.item[at]
             if tag == 0u32 {
                 background += 1u64
                 continue
             }
-            let z = 1.0 / f.target.inv_depth[i]
+            let z = 1.0 / band.inv_depth[at]
             let e = f.rays.items[item_of_tag(f, tag)].entity
             depth[i] = z.to_f32()
             entity_ids[i] = tallies[e].entity_id
@@ -815,15 +782,14 @@ priv struct SurfaceShape {
     local_n: Vec3r
 }
 
-/// Finds the surface at pixel `i`, which shows a triangle. `dir` is the direction through the pixel.
+/// Finds the surface at a pixel that shows a triangle. `dir` is the direction through the pixel.
 @inline(always)
 @overflow(wrap)
-priv fn triangle_shape(f: PreparedFrame, item: DrawItem, mesh: SoftMesh, mut t: TriangleFrame, i: u64, dir: Vec3r) -> SurfaceShape {
-    let tag = f.target.item[i]
-    if t.item_tag != tag || t.triangle != f.target.triangle[i] {
-        load_triangle_frame(mut t, item, mesh, tag, f.target.triangle[i])
+priv fn triangle_shape(item: DrawItem, mesh: SoftMesh, mut t: TriangleFrame, front: Front, dir: Vec3r) -> SurfaceShape {
+    if t.item_tag != front.item || t.triangle != front.triangle {
+        load_triangle_frame(mut t, item, mesh, front.item, front.triangle)
     }
-    let z = 1.0 / f.target.inv_depth[i]
+    let z = 1.0 / front.inv_depth
     let rel = dir.scale(z).sub(t.p0)
     // Pixels on a snapped edge can fall just outside the true triangle; pull them back in.
     let b1 = greater(t.g1.dot(rel), 0.0)
@@ -850,12 +816,13 @@ priv fn triangle_shape(f: PreparedFrame, item: DrawItem, mesh: SoftMesh, mut t: 
 @overflow(wrap)
 priv fn surface_hit(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame, px: u64, py: u64) -> SurfaceHit {
     let i = py * f.projection.width + px
-    let tag = f.target.item[i]
+    let front = front_at(f.target, px, py)
+    let tag = front.item
     let dir = pixel_direction(f.camera, f.projection, px, py)
-    if tag.to_u64() > f.rays.items.len() { return voxel_surface_hit(f, library, i, dir) }
+    if tag.to_u64() > f.rays.items.len() { return voxel_surface_hit(f, library, front, i, dir) }
     let item: view DrawItem = f.rays.items[tag.to_u64() - 1u64]
     let mesh: view SoftMesh = library.meshes[item.mesh]
-    let shape = triangle_shape(f, item, mesh, mut t, i, dir)
+    let shape = triangle_shape(item, mesh, mut t, front, dir)
     let sub: view SoftSubmesh = mesh.submeshes[t.submesh]
     let s = mesh_material(sub)
     if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
@@ -1139,6 +1106,8 @@ priv fn shade_tiles(
         stack: node_stack()
     }
     let is_lit = options.view == SoftViewMode.Shaded
+    let band: view RasterBand = f.target.bands[ty * TILE_SIDE / BAND_ROWS]
+    let band_first = ty * TILE_SIDE / BAND_ROWS * BAND_ROWS * w
     for tx in 0..tiles_along(w, TILE_SIDE) {
         tile.hits.truncate(0)
         tile.places.truncate(0)
@@ -1148,7 +1117,7 @@ priv fn shade_tiles(
             tile.places.push(NO_HIT)
             if px >= w || py >= h { continue }
             let i = py * w + px
-            if f.target.item[i] == 0u32 {
+            if band.item[i - band_first] == 0u32 {
                 if part == LightPart.ScatteredSky { continue }
                 let c = match scene.background {
                     .Sky => sky_color(pixel_direction(f.camera, f.projection, px, py).normalize(), scene.ambient)
@@ -1239,9 +1208,9 @@ priv fn overlay_grid(mut light: Vec<f64>, first: u64, f: PreparedFrame, g: SoftG
             if dir.y.abs() < 1.0e-9 { continue }
             let t = height / dir.y
             if !(t >= f.projection.near && t <= f.projection.far) { continue }
-            let i = py * f.projection.width + px
+            let front = front_at(f.target, px, py)
             // A floor drawn in the same plane must not hide the grid, hence the tolerance.
-            if f.target.item[i] != 0u32 && 1.0 / f.target.inv_depth[i] < t * 0.998 - 0.002 { continue }
+            if front.item != 0u32 && 1.0 / front.inv_depth < t * 0.998 - 0.002 { continue }
             let x = cam.origin.x + dir.x * t
             let z = cam.origin.z + dir.z * t
             if x.abs() > g.half_extent || z.abs() > g.half_extent { continue }
@@ -1257,7 +1226,7 @@ priv fn overlay_grid(mut light: Vec<f64>, first: u64, f: PreparedFrame, g: SoftG
                 color = RgbColor { r: 0.12, g: 0.25, b: 0.95 }
                 alpha = 0.85
             }
-            let k = (i - first * f.projection.width) * 3u64
+            let k = ((py - first) * f.projection.width + px) * 3u64
             light[k] = mix(light[k], color.r, alpha)
             light[k + 1u64] = mix(light[k + 1u64], color.g, alpha)
             light[k + 2u64] = mix(light[k + 2u64], color.b, alpha)
@@ -1291,16 +1260,16 @@ priv fn show_rows(d: SoftDrawing, library: MeshLibrary, first: u64, end: u64) ->
     let h = d.frame.projection.height
     let out: Vec<u8> = Vec.with_capacity(w * (end - first) * 4u64)
     match d.options.view {
-        .Shaded => finish_rows(w, h, d.light, d.options.post, first, end, mut out)
+        .Shaded => finish_rows(w, h, d.light, d.gamma, d.options.post, first, end, mut out)
         .Unlit => {
             let plain = PostProcessConfig { enabled: false, ..d.options.post }
-            finish_rows(w, h, d.light, plain, first, end, mut out)
+            finish_rows(w, h, d.light, d.gamma, plain, first, end, mut out)
         }
         .Normals => {
             let tri = empty_triangle_frame()
             for py in first..end {
                 for px in 0..w {
-                    if d.frame.target.item[py * w + px] == 0u32 {
+                    if front_item(d.frame.target, px, py) == 0u32 {
                         push_rgb(mut out, 0, 0, 0)
                         continue
                     }
