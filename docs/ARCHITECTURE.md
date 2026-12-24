@@ -1,94 +1,94 @@
-# Cabal — Agent-First Game Engine in Blood
+# Architecture
 
-> **Mission:** Build a deterministic, full-featured 3D/2D game engine with Unity & Unreal capability parity where **AI agents are the primary control surface** — not a chat sidebar bolted onto a legacy GUI editor.
+Cabal is a library of engine packages with one door: 135 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
-## 1. Core Architectural Pillars
-
-### 1.1 Agent-First Control Surface (Everything Addressable, Inspectable, Transactable)
-In Unity and Unreal, the human GUI editor is the source of truth and programmatic automation is secondary or fragile. In **Cabal**, the inverse is true:
-- **Canonical Protocol (`cabal_runtime` + `pkg/jsonrpc`)**: Every engine mutation, query, inspection, simulation step, asset import, shader parameter tweak, physics raycast, audio mix probe, and build command is a typed, versioned JSON-RPC 2.0 method derived directly from Blood structs (`@derive(std.Json)`).
-- **Self-Describing Schema (`engine.describe`)**: Any agent connecting to Cabal immediately discovers every method, parameter schema, component type, material catalog entry, shader uniform, and invariant without scraping source code.
-- **Transactional Dry-Runs & Time-Travel Verification**: Agents can open a transaction (`tx.begin`), apply arbitrary scene/physics/shader/audio edits, deterministically step the simulation forward `N` ticks (`sim.step`), inspect physics contacts, raycasts, rendered pixel buffers, and audio LUFS/peak metrics, verify invariants, and either `tx.commit` or `tx.rollback`.
-- **Headless-First Perception**: Because Blood separates effects (`service` / `layer` / `provide`), the entire engine runs deterministically without a window or GPU (`provide { Gpu.Sim, std.sys.Clock.Test, std.sys.MemFs }`) AND renders deterministic CPU shader previews (`pkg/shader`) + audio critic metrics (`pkg/audio`) so agents can literally "see" and "hear" their changes in tests and CI before a human ever opens a window.
-
-### 1.2 Why Blood?
-Cabal exploits Blood's unique language features directly:
-1. **Effect-Driven Determinism (`needs` / `provide`)**: Swap deterministic simulation layers (`Gpu.Sim`, `Clock.Test`, `MemFs`, deterministic RNG) with live native hardware layers (`Host`, Metal/Vulkan/WebGPU, CoreAudio/WASAPI) without changing a single line of engine logic.
-2. **Zero-GC Ownership & Linear Handles**: GPU resources (`pkg/gpu` `Buffer`, `Texture`, `Pipeline`, `RenderPass`, `Fence`) and engine handles are statically ownership-checked with zero garbage collection pauses and `@budget(max_heap_allocs: 0)` hot loops.
-3. **First-Party Batteries Included**: Native reuse of Blood's zero-FFI libraries:
-   - `pkg/math`: Right-handed `+X/+Y/-Z`, column-major `Mat4`, Hamilton `Quat`, `Transform`, `Aabb`, `Ray`, zero-alloc.
-   - `pkg/gpu`: Capability-safe `service Gpu`, linear handles, `LeaseTracker`, `FrameRing`, `Gpu.Sim` deterministic trace verifier.
-   - `pkg/shader`: WGSL/MSL shaders as data, typed uniform schema reflection, deterministic CPU software preview renderer.
-   - `pkg/materials`: 20-material SI-metre OpenPBR 1.0 catalog & seamless procedural surface recipes.
-   - `pkg/motion` & `pkg/timeline`: Exact nanosecond timebases, edit clocks, time ramps, springs, and analytic easing.
-   - `pkg/audio`: Zero-alloc studio DSP, polyphonic synths, convolution/FDN reverb, WAV I/O, and BS.1770-4 LUFS/peak QA critic.
-   - `pkg/graph`: Dynamic SoA and static CSR directed/undirected graphs, topological sort, Tarjan SCC, Dijkstra/A* (asset dependencies, render graph, navmesh/pathfinding).
-   - `pkg/jsonrpc`: Strict RFC 8259 + JSON-RPC 2.0 framing-independent protocol layer.
-   - `pkg/verify`: Property-based shrinking & finite state-machine model checking for engine invariants.
-4. **Incremental Sub-Second Compilation**: Agents editing game systems or engine packages get instant `blood test` feedback on only the affected test closure.
-
----
-
-## 2. Workspace Package Architecture
+## The layers
 
 ```
-Cabal/
-├── workspace.blood
-├── docs/
-│   ├── ARCHITECTURE.md      # Engine architecture & Unity/Unreal parity roadmap
-│   └── LOOM_PROTOCOL.md     # Novel inter-agent messaging, scoping & work-stealing protocol
-├── .cabal/loom/             # Build-time Scope Membranes & Boundary Capsules
-├── pkg/
-│   ├── cabal_loom/          # Novel multi-agent messaging, Scope Membranes, Frontier Cleaving
-│   ├── cabal_core/          # Generational ECS, Scene Graph, Prefabs, Snapshots, Diffs
-│   ├── cabal_assets/        # Content-addressed Asset Registry, Dependency DAG, Serialization
-│   ├── cabal_physics/       # Deterministic 3D RigidBody, Colliders, Broad/Narrowphase, Raycasts
-│   ├── cabal_render/        # Render Graph, PBR Materials, Shaders, Lighting, Gpu.Sim + CPU Capture
-│   ├── cabal_media/         # Timeline/Animation Sequencer, Springs/Blending, 3D Spatial Audio + QA
-│   └── cabal_runtime/       # Unified Engine Runtime, Deterministic Loop, JSON-RPC 2.0 Control Surface
-└── apps/
-    └── cabal_cli/           # Native `cabal` binary (JSON-RPC stdio server, headless demo, inspector)
+apps      cabal_cli            cabal_studio   cabal_demo_{mac,web}   cabal_cowboy_{mac,web}
+             │                       │               │                      │
+host      cabal_host ── cabal_web    │          cabal_arena            cabal_cowboy
+             │  files, tests, MCP    │               │                      │
+runtime   cabal_runtime ─────────────┴───────────────┴──────────────────────┘
+             │  methods, checks, transactions, game rules, the tick, recordings
+systems   core  physics  render  media  ai  vfx  net  assets  loom
+             │
+Blood     std  math  gpu  shader  materials  graph  noise  timeline  motion  audio  lz4  jsonrpc  http
 ```
 
-### Dependency DAG (Strictly Acyclic)
-```
-cabal_loom     ──► (std, math, verify)
-cabal_core     ──► (std, math)
-cabal_assets   ──► (std, graph)
-cabal_physics  ──► (std, math)
-cabal_render   ──► (std, math, gpu, shader, materials)
-cabal_media    ──► (std, math, timeline, motion, audio)
-cabal_runtime  ──► (cabal_core, cabal_loom, cabal_assets, cabal_physics, cabal_render, cabal_media, jsonrpc, math, gpu)
-cabal_cli      ──► (cabal_runtime, jsonrpc)
-```
+- **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
+- **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
-Notice that `cabal_loom`, `cabal_core`, `cabal_assets`, `cabal_physics`, `cabal_render`, and `cabal_media` have **zero cyclic dependencies** and clean disjoint boundaries — allowing independent parallel development and verification via Cabal Loom!
+## What happens to a request
 
----
+`dispatch_rpc_line` in `rpc_dispatch.blood` is the only way in. For each call:
 
-## 3. Unity & Unreal Feature-Parity Matrix (Agent-First)
+1. **Parse** JSON-RPC, alone or as a batch.
+2. **Check the parameters** against the method's description (`api_schema.blood`). Unknown names, wrong types, numbers out of range and missing values are refused with the path, the reason and the nearest valid name. `engine.describe` prints the same descriptions, so documentation and checks can't drift apart.
+3. **Ask permission** (`write_gate.blood`). Every method declares what it writes: nothing, an entity, a subsystem or the coordination state. Someone else's transaction or lease refuses the write.
+4. **Run** the method.
+5. **Record** it, if a recording is on and it succeeded.
 
-| Engine Pillar | Unity / Unreal Equivalent | Cabal Agent-First Architecture | Phase |
-|---|---|---|---|
-| **Scene & ECS** | GameObject/Actor + DOTS/Mass ECS | Generational `EntityId`, typed component stores, hierarchical `Transform` propagation, tags/layers, Prefabs with overrides, deterministic world snapshots & structural diffs | **Implemented (`pkg/cabal_core`)** |
-| **Multi-Agent Coordination** | *(None — novel to Cabal)* | **Cabal Loom**: Scope Membranes (`OwnSet`/`WatchSet`), Interest-Filtered Coordinate Routing, Boundary Capsules, Pressure-Driven Frontier Cleaving, Commutative Overlay Merge | **Implemented (`pkg/cabal_loom`)** |
-| **Agent Control Surface** | Editor Scripting / Python API | Native JSON-RPC 2.0 control plane (**89 self-describing methods**: `engine.*`, `world.*`, `tx.*`, `physics.*`, `render.*`, `media.*`, `assets.*`, `loom.*`, `ai.*`, `vfx.*`, `net.*`, `build.*`), atomic transactions, dry-run simulation | **Implemented (`pkg/cabal_runtime`, `apps/cabal_cli`)** |
-| **3D Physics & Queries** | PhysX / Chaos | Deterministic 3D rigid bodies, semi-implicit Euler, AABB/Sphere/Plane/Capsule colliders, spatial-grid broadphase, contact manifolds & impulse resolution, triggers, raycast & spherecast | **Implemented (`pkg/cabal_physics`)** |
-| **Rendering, Shadows, Post-FX & LOD** | URP/HDRP / Lumen+Nanite | 3-pass Render Graph (`Gpu.Sim`), 20-material OpenPBR catalog (`pkg/materials`), WGSL/MSL shader reflection (`pkg/shader`), 5-tap PCF shadow occlusion, Narkowicz ACES + Gaussian bloom + vignette, 4-tier Nanite-style LOD/meshlets, real `pkg/image` PNG export | **Implemented (`pkg/cabal_render`)** |
-| **Animation & Sequencer** | Animator / Timeline / Sequencer | Exact nanosecond `timeline` tracks, `motion` closed-form springs & easing curves, keyframe clips, skeletal FK/pose blending, analytic 2-bone & FABRIK IK | **Implemented (`pkg/cabal_media`, `pkg/cabal_vfx`)** |
-| **Spatial Audio & DSP** | FMOD/Wwise / MetaSounds | 3D distance attenuation & stereo panning, procedural synth/SFX score DSL (`pkg/audio`), offline stem bounce, objective BS.1770-4 LUFS/peak/click QA critic | **Implemented (`pkg/cabal_media`)** |
-| **Asset Pipeline** | AssetDatabase / Content Browser | Content-addressed Asset IDs, `pkg/graph` DAG with cycle detection & transitive invalidation, prefab/scene JSON serialization, cook manifests | **Implemented (`pkg/cabal_assets`)** |
-| **Native Viewport & Live UI** | Unity Editor / Unreal Viewport | Live macOS Metal GPU desktop window (`pkg/ui` + `pkg/ui/app`) visualizing entities, shadow/bloom viewport preview, and live Loom Scope Membranes with interactive `SplitBid` cleaving | **Implemented (`apps/cabal_studio`)** |
-| **AI, NavMesh & Scripting** | NavMesh / Behavior Trees / Blueprints | `pkg/graph` NavMesh baker + A*/Dijkstra + supercover LOS smoothing + Jacobi RVO crowd steering, agent-authored Behavior Tree IR/debugger, cascade-guarded Reactive Event Graphs | **Implemented (`pkg/cabal_ai`)** |
-| **VFX, Particles & Terrain** | VFX Graph / Niagara / Terrain | Deterministic `pkg/noise` curl-turbulence particle emitters + procedural FBM terrain heightfields, unit normals, biomes, and raycasting | **Implemented (`pkg/cabal_vfx`)** |
-| **Multiplayer & Rollback** | Netcode / Replication Graph | Deterministic GGPO-style rollback sessions with `pkg/lz4` compressed checkpoints, spatial Replication Graph with delta suppression, deterministic simulated packet-loss/jitter channel | **Implemented (`pkg/cabal_net`)** |
-| **Packaging & Cross-Target** | Build Settings / UAT | 5-target reproducible build planning & `pkg/lz4` bundle packaging (`MacosArm64`, `LinuxX86_64`, `LinuxArm64`, `WindowsX86_64`, `Wasm32`) | **Implemented (`pkg/cabal_net`)** |
+**A refused call changes nothing**, not even an id counter. The fuzzer checks this by comparing state hashes and by replaying sessions that contain refused calls.
 
----
+### Add a method
 
-## 4. Verification Strategy
+1. Describe it in `api_methods.blood` or `api_methods_services.blood`: name, summary, parameters, what it writes.
+2. Handle it in the matching `rpc_*.blood` file.
+3. If it adds engine state, add the state to `capture_state`, `restore_state` and the scene file, or undo and saving will lose it.
+4. Test it with the helpers in `rpc_test_tools.blood`, including one refused call.
 
-Every package enforces Blood's verification discipline:
-1. **Deterministic Unit & Integration Tests** (`blood test`): Every subsystem runs deterministically with fixed seeds and mock/sim layers (`Gpu.Sim`, `MemFs`, `Clock.Test`).
-2. **Formal Property & Model Verification (`pkg/verify`)**: Core invariants (Loom lease exclusivity, work-weight conservation under frontier cleaving, ECS generational safety, physics determinism) are proven via `verify.property` and `verify.spec` finite-state exploration.
-3. **Finish Gate**: `blood check`, `blood lint`, `blood test`, and `blood build cabal_cli.main`.
+## Time
+
+The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `game_loop.blood` always does the same things in the same order:
+
+1. Leases that have run out are given up.
+2. Clips, springs and animators write their properties.
+3. Rules for start, tick, every and input run, then behavior trees, then the crowd.
+4. Physics steps, in 4 substeps by default. The results are written back to the entities.
+5. Rules for touches run.
+6. Particles move.
+7. Rules for topics run, and with them whatever was raised during the tick.
+
+A game is data: entities with components, plus rules of the form *on this trigger, when these checks hold, do these actions*. `engine.describe` lists the triggers, checks and actions. Games that need code can use the packages from Blood, as `cabal_arena` does.
+
+## Determinism
+
+The same calls give the same bits on every supported machine. This rests on a few rules:
+
+- No clock, no thread and no unseeded random number reaches the simulation.
+- Everything is visited in a fixed order: entity order, or insertion order.
+- Arithmetic is IEEE 754 double precision. Blood doesn't fuse or reorder it, and its `sin`, `pow` and the like are its own code and not the system's.
+
+`scripts/check_determinism.py` plays one session through every subsystem and compares 219 answers with stored ones. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+
+Two limits. A saved game doesn't contain the solver's caches, so a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
+
+## Undo, save, record
+
+| | Covers | Used for |
+| --- | --- | --- |
+| Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
+| Scene (`scene.save`) | entities, rules, clips, trees, emitters, navigation, terrain | `*.game.json` files |
+| Recording (`sim.start_recording`) | a start state and every accepted call with the state hash after it | bug reports, regression tests |
+
+Agents and leases aren't rolled back with a transaction: they describe who is working, not the game.
+
+## Several agents
+
+`cabal serve --http` and `cabal mcp --http` keep one engine for all clients. Calls run one after another, in the order they arrive. Two mechanisms keep agents apart:
+
+- **Leases** on a region, a subtree or a subsystem. See [LOOM_PROTOCOL.md](LOOM_PROTOCOL.md).
+- **Transactions.** While a named agent has one open, others can read but not write. An unnamed transaction keeps nobody out.
+
+The server listens on the loopback address only and wants a token on every request but `/health`. It refuses requests from web pages of other origins. [SECURITY.md](../SECURITY.md) has the details.
+
+## Rendering
+
+`render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading with light from the sky, shadow maps, directional, point and spot lights, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 11 ms.
+
+The frame graph and the shaders for a GPU renderer exist and are checked against a simulated GPU. `cabal_metal` is an unfinished driver for Macs that only `cabal screenshot --gpu-experimental` uses; it draws no shadows, and [it has locked up a GPU](specs/gpu-renderer.md#lockups). The demo games bring their own drawing.
+
+## Limits
+
+Every size that a caller controls has a limit, listed under `limits` in `engine.describe`. Going past one returns `limit_exceeded` and doesn't crash. In Blood an integer overflow or a bad index ends the program, so inputs are checked at the door and the fuzzer looks for what slipped through.

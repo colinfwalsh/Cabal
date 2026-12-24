@@ -1,0 +1,45 @@
+# Changelog
+
+## 0.1.0, unreleased
+
+The first version meant for others. If you used an earlier state of the repository, read *Changed*: games and clients may need an update.
+
+### Added
+
+- **MCP server** with 18 tools, over stdio and HTTP (revision 2026-07-28): `cabal mcp`.
+- **HTTP server** for several agents in one world, with a token and named agents: `--http PORT`.
+- **Game rules as data:** triggers, checks and actions, with inputs and events.
+- **`sim.expect`** runs the game until conditions hold and explains what didn't.
+- **Play tests** in `*.test.json` files: `cabal test`.
+- **Recordings** that replay a session and compare the state after every call.
+- **Project files:** save and load games below one folder.
+- **`render.screenshot`** from a software renderer, with views for depth, normals and entity ids, and `render.pick`.
+- **`.glb` import** of geometry and material factors.
+- **Physics:** capsules, hinge, slider, ball, fixed and distance joints with limits and motors, continuous collision, sleeping, collision groups, sweeps.
+- **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
+- **`cabal screenshot --gpu-experimental`** (Mac only): an unfinished GPU renderer without shadows. Its shadow rays locked up a graphics processor and are switched off; see [the spec](docs/specs/gpu-renderer.md#lockups).
+- **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
+
+### Changed
+
+- A refused call or a failed batch changes nothing.
+- Unknown parameters, wrong types and values out of range are refused. They used to be ignored or replaced by defaults.
+- `Vec3` parameters need `x`, `y` and `z`.
+- A rigid body without a collider falls.
+- A named agent's open transaction keeps other writers out.
+- `loom.*` leases apply to every method that writes.
+- `scene.load` checks the whole file before it replaces the world, and holds it to the same limits as calls.
+- `sim.events` refuses a cursor from the future.
+- `net.receive_input` reports refused packets as errors.
+- Navigation takes the rotation and offset of colliders into account.
+- Screenshots use metal/roughness shading with light from the sky, so all pixel hashes changed.
+
+### Fixed
+
+- Recordings contained no calls.
+- Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
+- On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
+
+### Removed
+
+- Claims in the documentation that the code didn't back: feature parity with Unity and Unreal, formal proofs of the lease protocol, packaging for five platforms.

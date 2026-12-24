@@ -1,0 +1,25 @@
+# Spec: collision shapes and terrain
+
+**Status:** proposed. **Why:** levels made of single boxes, spheres and capsules limit what agents can build.
+
+## Decisions
+
+1. **Convex shapes meet in one routine:** GJK for distance and EPA or face clipping for depth. The special cases for boxes and spheres stay, because they are faster.
+2. **Meshes and height fields are static.** Moving objects use compounds of convex shapes.
+3. **Order is part of the result.** Contacts are sorted by entity, child and feature before solving, as they are now.
+
+## Work
+
+1. `Compound`: up to 64 children with own offsets and one mass.
+2. `ConvexHull`: up to 64 points, hull built at import.
+3. `TriangleMesh`: static, with a tree over its triangles. Contacts on inner edges are removed, so a ball rolls smoothly over a flat mesh.
+4. `HeightField`: made from the terrain; also a source for the navigation mesh and the renderers.
+5. A dynamic tree for the broad phase that persists between ticks.
+6. Character controller: slides, steps, stays on slopes, follows moving ground.
+
+## Checks
+
+- A sphere rolling over a mesh of coplanar triangles follows the same path as on a plane, within 1 mm over 10 m.
+- Stacks of 10 hulls stay up for 60 seconds. Nothing falls through a mesh at 100 m/s.
+- 1,000 bodies on a mesh of 100,000 triangles take less than 4 ms per tick.
+- `check_determinism.py` covers each new shape.
