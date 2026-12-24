@@ -1,0 +1,793 @@
+namespace cabal_voxel
+
+// Buildings as data. A recipe is a list of steps:
+//
+//     { "do": "fill",  "box": { "min": {..}, "max": {..} }, "material": "brick" }
+//     { "do": "carve" | "paint" | "fix" | "unfix", "sphere" | "cylinder" | "capsule": {..} }
+//     { "do": "repeat", "count": 8, "offset": { "y": 3 }, "steps": [..] }
+//     { "do": "place", "module": "window", "at": { "x": 2 }, "turn": 90, "with": { "w": 1.6 } }
+//
+// A module is a named list of steps with parameters. A length is a number of metres or a sum as text, like
+// "depth - 0.2" or "2 * w". `plan_recipe` works everything out first, down to a list of plain shapes, so a
+// mistake shows before anything changes.
+
+/// Steps that a recipe may take, with every round of a repetition counted.
+pub const MAX_VOXEL_RECIPE_STEPS: u64 = 4096
+/// Repetitions and modules inside each other.
+pub const MAX_VOXEL_RECIPE_DEPTH: u64 = 16
+/// A recipe written as JSON.
+pub const MAX_VOXEL_RECIPE_BYTES: u64 = 262_144
+/// Bytes of a length written as a sum.
+pub const MAX_VOXEL_RECIPE_SUM_BYTES: u64 = 256
+/// Parameters of a recipe or of a module.
+pub const MAX_VOXEL_RECIPE_PARAMS: u64 = 32
+/// Chunks that all steps of a recipe touch together, each step counted by itself.
+pub const MAX_VOXEL_RECIPE_CHUNKS: u64 = 524_288
+
+@derive(Eq, std.Json)
+pub struct Recipe {
+    /// Values that every step and every module may use.
+    @std.Json(omit_empty)
+    pub params: Map<str, std.json.Value> = Map.new()
+    @std.Json(omit_empty)
+    pub modules: Map<str, RecipeModule> = Map.new()
+    pub steps: Vec<RecipeStep>
+}
+
+@derive(Eq, std.Json)
+pub struct RecipeModule {
+    /// The parameters with the values they have when `with` doesn't name them.
+    @std.Json(omit_empty)
+    pub params: Map<str, std.json.Value> = Map.new()
+    pub steps: Vec<RecipeStep>
+}
+
+/// Numbers, or sums as text.
+@derive(Eq, std.Json)
+pub struct RecipePoint {
+    @std.Json(omit_empty)
+    pub x: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    pub y: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    pub z: Option<std.json.Value> = .None
+}
+
+/// Has either `max` or `size`.
+@derive(Eq, std.Json)
+pub struct RecipeBox {
+    pub min: RecipePoint
+    @std.Json(omit_empty)
+    pub max: Option<RecipePoint> = .None
+    @std.Json(omit_empty)
+    pub size: Option<RecipePoint> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct RecipeSphere {
+    pub center: RecipePoint
+    pub radius: std.json.Value
+}
+
+/// A cylinder or a capsule.
+@derive(Eq, std.Json)
+pub struct RecipeTube {
+    pub from: RecipePoint
+    pub to: RecipePoint
+    pub radius: std.json.Value
+}
+
+/// Which fields count depends on `do`.
+@derive(Eq, std.Json)
+pub struct RecipeStep {
+    @std.Json(rename: "do")
+    pub act: str
+    @std.Json(omit_empty)
+    pub box: Option<RecipeBox> = .None
+    @std.Json(omit_empty)
+    pub sphere: Option<RecipeSphere> = .None
+    @std.Json(omit_empty)
+    pub cylinder: Option<RecipeTube> = .None
+    @std.Json(omit_empty)
+    pub capsule: Option<RecipeTube> = .None
+    /// Name of a material, or of a parameter that holds one.
+    @std.Json(omit_empty)
+    pub material: str = ""
+    @std.Json(omit_empty)
+    pub count: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    pub offset: Option<RecipePoint> = .None
+    @std.Json(omit_empty)
+    pub steps: Vec<RecipeStep> = []
+    @std.Json(omit_empty)
+    pub module: str = ""
+    @std.Json(omit_empty)
+    pub at: Option<RecipePoint> = .None
+    /// Degrees about the y axis, as a rotation of an entity counts them: 0, 90, 180 or 270.
+    @std.Json(omit_empty)
+    pub turn: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub with: Map<str, std.json.Value> = Map.new()
+}
+
+/// Where a recipe lies in a volume: the place of its origin and the directions of its axes, in metres.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub origin: Point
+    pub x: Point
+    pub y: Point
+    pub z: Point
+}
+
+pub const VOLUME_FRAME: Frame = Frame {
+    origin: Point { x: 0.0, y: 0.0, z: 0.0 }
+    x: Point { x: 1.0, y: 0.0, z: 0.0 }
+    y: Point { x: 0.0, y: 1.0, z: 0.0 }
+    z: Point { x: 0.0, y: 0.0, z: 1.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecipeAct {
+    Fill
+    Carve
+    Paint
+    Fix
+    Unfix
+}
+
+pub struct PlannedStep {
+    /// Where the step is written, like `steps[2] > window.steps[0]`.
+    pub path: str
+    pub act: RecipeAct
+    pub shape: Shape
+    /// 0 when the step needs none.
+    pub material: u8
+}
+
+/// A recipe worked out for one volume.
+pub struct RecipePlan {
+    pub steps: Vec<PlannedStep>
+    /// Steps that lie beside the volume and change nothing. They aren't in `steps`.
+    pub outside: u64
+    /// Chunks that the steps touch, each step counted by itself.
+    pub chunks: u64
+    /// Box around all steps, in metres and in the frame of the volume.
+    pub min: Point
+    pub max: Point
+}
+
+// Frames
+
+fn Point.plus(a: Point, b: Point) -> Point {
+    Point { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+fn Point.times(a: Point, k: f64) -> Point {
+    Point { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+/// Turns a direction into the frame around `f`.
+fn Frame.turned(f: Frame, d: Point) -> Point {
+    f.x.times(d.x).plus(f.y.times(d.y)).plus(f.z.times(d.z))
+}
+
+pub fn Frame.place(f: Frame, p: Point) -> Point {
+    f.origin.plus(f.turned(p))
+}
+
+fn Frame.then(f: Frame, inner: Frame) -> Frame {
+    Frame { origin: f.place(inner.origin), x: f.turned(inner.x), y: f.turned(inner.y), z: f.turned(inner.z) }
+}
+
+/// Whether the axes lie along those of the volume, so that a box stays a box.
+fn Frame.is_square(f: Frame) -> bool {
+    f.x.is_along_axis() && f.y.is_along_axis() && f.z.is_along_axis()
+}
+
+priv fn Point.is_along_axis(d: Point) -> bool {
+    (d.x == 0.0 && d.y == 0.0) || (d.y == 0.0 && d.z == 0.0) || (d.x == 0.0 && d.z == 0.0)
+}
+
+/// Directions of the x and z axes after a turn about y.
+priv fn turned_axes(degrees: u32) -> Option<(Point, Point)> {
+    let (c, s) = match degrees {
+        0 => (1.0f64, 0.0f64),
+        90 => (0.0f64, 1.0f64),
+        180 => (-1.0f64, 0.0f64),
+        270 => (0.0f64, -1.0f64),
+        _ => return .None,
+    }
+    .Some((Point { x: c, y: 0.0, z: 0.0 - s }, Point { x: s, y: 0.0, z: c }))
+}
+
+// Sums
+
+@derive(Eq)
+priv enum Bound {
+    Length { metres: f64 }
+    Text { text: str }
+}
+
+priv struct Param {
+    name: str
+    value: Bound
+}
+
+/// What the steps of one module see: its own parameters before those of the recipe.
+priv struct Scope {
+    own: Vec<Param>
+}
+
+priv fn find_param(list: Vec<Param>, name: str) -> Option<u64> {
+    for i in 0u64..list.len() {
+        if list[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_letter(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+/// Letters, digits and `_`, not starting with a digit: what a sum can refer to.
+priv fn is_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 || !is_letter(text.byte(0)) {
+        return false
+    }
+    for i in 1u64..text.len() {
+        if !is_letter(text.byte(i)) && !is_digit(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct SumReader {
+    text: str
+    at: u64 = 0
+}
+
+/// The next byte that isn't a space, or 0 at the end.
+priv fn SumReader.next(mut r: SumReader) -> u8 {
+    while r.at < r.text.len() && r.text.byte(r.at) == 32 {
+        r.at += 1
+    }
+    if r.at < r.text.len() { r.text.byte(r.at) } else { 0 }
+}
+
+/// Everything about a recipe that stays the same while it is worked out.
+priv struct Planner {
+    spec: VolumeSpec
+    materials: Vec<str>
+    /// Parameters of the recipe itself.
+    shared: Vec<Param> = []
+    out: RecipePlan
+    done: u64 = 0
+}
+
+priv fn bad_step(path: str, detail: str) -> VoxelError {
+    VoxelError.BadRecipe { step: path.clone(), detail: detail.clone() }
+}
+
+/// "a, b and c", at most the first twenty.
+priv fn listed(names: Vec<str>) -> str {
+    if names.is_empty() {
+        return "none"
+    }
+    let shown: Vec<str> = []
+    for name in names {
+        if shown.len() == 20 {
+            shown.push("and ${names.len() - 20} more")
+            break
+        }
+        shown.push(name.clone())
+    }
+    std.text.join(shown, ", ")
+}
+
+priv fn Planner.param(p: Planner, scope: Scope, name: str) -> Option<Bound> {
+    if find_param(scope.own, name) is .Some(i) {
+        return .Some(scope.own[i].value.clone())
+    }
+    if find_param(p.shared, name) is .Some(i) {
+        return .Some(p.shared[i].value.clone())
+    }
+    .None
+}
+
+priv fn Planner.known_params(p: Planner, scope: Scope) -> str {
+    let names: Vec<str> = []
+    for one in scope.own {
+        names.push(one.name.clone())
+    }
+    for one in p.shared {
+        if find_param(scope.own, one.name) is .None {
+            names.push(one.name.clone())
+        }
+    }
+    listed(names)
+}
+
+priv fn Planner.factor(p: Planner, scope: Scope, mut r: SumReader, what: str, path: str) -> f64 fails { VoxelError } {
+    let b = r.next()
+    let start = r.at
+    if b == 45 {
+        r.at += 1
+        return 0.0 - p.factor(scope, mut r, what, path)?
+    }
+    if is_digit(b) || b == 46 {
+        while r.at < r.text.len() && (is_digit(r.text.byte(r.at)) || r.text.byte(r.at) == 46) {
+            r.at += 1
+        }
+        let digits = r.text[start..r.at]
+        if (try std.num.parse_f64(digits)) is .Ok(value) {
+            return value
+        }
+        fail bad_step(path, "$what: '$digits' in \"${r.text}\" is not a number")
+    }
+    if is_letter(b) {
+        while r.at < r.text.len() && (is_letter(r.text.byte(r.at)) || is_digit(r.text.byte(r.at))) {
+            r.at += 1
+        }
+        let name = r.text[start..r.at]
+        return match p.param(scope, name) {
+            .Some(.Length { metres }) => metres,
+            .Some(.Text { text }) => fail bad_step(path, "$what: parameter '$name' is the text \"$text\", but a number is needed here"),
+            .None => fail bad_step(path, "$what: there is no parameter '$name' here; known: ${p.known_params(scope)}"),
+        }
+    }
+    fail bad_step(path, "$what: \"${r.text}\" can't be read from character ${start + 1} on; use numbers and parameters with + - * /, like \"depth - 0.2\"")
+}
+
+priv fn Planner.product(p: Planner, scope: Scope, mut r: SumReader, what: str, path: str) -> f64 fails { VoxelError } {
+    let value = p.factor(scope, mut r, what, path)?
+    loop {
+        let b = r.next()
+        if b != 42 && b != 47 {
+            return value
+        }
+        r.at += 1
+        let other = p.factor(scope, mut r, what, path)?
+        if b == 42 {
+            value = value * other
+        } else if other == 0.0 {
+            fail bad_step(path, "$what: \"${r.text}\" divides by 0")
+        } else {
+            value = value / other
+        }
+    }
+}
+
+/// Works out a length: a number, or text with numbers and parameters. * and / go before + and -.
+priv fn Planner.length(p: Planner, scope: Scope, given: std.json.Value, what: str, path: str) -> f64 fails { VoxelError } {
+    match given {
+        .Number { .. } => {
+            if given.as_f64() is .Some(number) {
+                return number
+            }
+            fail bad_step(path, "$what: ${given.encode()} is not a number that can be used")
+        }
+        .Str { value } => {
+            if value.len() > MAX_VOXEL_RECIPE_SUM_BYTES {
+                fail bad_step(path, "$what: the text has ${value.len()} bytes; use at most ${MAX_VOXEL_RECIPE_SUM_BYTES}")
+            }
+            let r = SumReader { text: value.clone() }
+            let sum = p.product(scope, mut r, what, path)?
+            loop {
+                let b = r.next()
+                if b == 0 {
+                    return sum
+                }
+                if b != 43 && b != 45 {
+                    fail bad_step(path, "$what: \"$value\" can't be read from character ${r.at + 1} on; use numbers and parameters with + - * /, like \"depth - 0.2\"")
+                }
+                r.at += 1
+                let other = p.product(scope, mut r, what, path)?
+                sum = if b == 43 { sum + other } else { sum - other }
+            }
+        }
+        _ => fail bad_step(path, "$what: ${given.encode()} is no length; use a number of metres, or text like \"depth - 0.2\""),
+    }
+}
+
+/// `needed` is for the corners of shapes. In an offset a missing coordinate is 0.
+priv fn Planner.point(p: Planner, scope: Scope, given: RecipePoint, needed: bool, what: str, path: str) -> Point fails { VoxelError } {
+    let out: [f64; 3] = [0.0f64; 3]
+    let sides: [str; 3] = ["x", "y", "z"]
+    for i in 0u64..3 {
+        let side = match i { 0 => given.x.clone(), 1 => given.y.clone(), _ => given.z.clone() }
+        if side is .Some(value) {
+            out[i] = p.length(scope, value, "$what.${sides[i]}", path)?
+        } else if needed {
+            fail bad_step(path, "$what.${sides[i]} is missing")
+        }
+    }
+    Point { x: out[0], y: out[1], z: out[2] }
+}
+
+/// Reads the value of a parameter, as `params` sets it or `with` passes it on. Text is a sum if all names in
+/// it are parameters, and otherwise the name of a material.
+priv fn Planner.bind(p: Planner, scope: Scope, given: std.json.Value, what: str, path: str) -> Bound fails { VoxelError } {
+    if given is .Str { value } {
+        if p.param(scope, value) is .Some(bound) {
+            return bound
+        }
+        if !value.is_empty() && value.len() <= MAX_VOXEL_RECIPE_SUM_BYTES && is_letter(value.byte(0)) {
+            return try {
+                Bound.Length { metres: p.length(scope, given, what, path)? }
+            } catch {
+                _ => Bound.Text { text: value.clone() },
+            }
+        }
+    }
+    .Length { metres: p.length(scope, given, what, path)? }
+}
+
+priv fn Planner.number_of_material(p: Planner, name: str) -> u8 {
+    for i in 0u64..p.materials.len() {
+        if p.materials[i] == name {
+            return (i + 1).to_u8()
+        }
+    }
+    0
+}
+
+priv fn Planner.material(p: Planner, scope: Scope, given: str, path: str) -> u8 fails { VoxelError } {
+    let name = match p.param(scope, given) {
+        .Some(.Text { text }) => text,
+        .Some(.Length { metres }) => fail bad_step(path, "material: parameter '$given' is the number $metres, but the name of a material is needed here"),
+        .None => given.clone(),
+    }
+    let number = p.number_of_material(name)
+    if number == 0 {
+        fail bad_step(path, "material '$name' doesn't exist; known: ${listed(p.materials)}. Add it first, or use one of these")
+    }
+    number
+}
+
+priv fn Planner.shape(p: Planner, scope: Scope, step: RecipeStep, frame: Frame, path: str) -> Shape fails { VoxelError } {
+    let given: u64 = 0
+    for one in [step.box.is_some(), step.sphere.is_some(), step.cylinder.is_some(), step.capsule.is_some()] {
+        if one {
+            given += 1
+        }
+    }
+    if given != 1 {
+        fail bad_step(path, "${step.act} has $given shapes; give it exactly one of box, sphere, cylinder and capsule")
+    }
+    if step.box is .Some(box) {
+        let min = p.point(scope, box.min, true, "box.min", path)?
+        let max = match (box.max, box.size) {
+            (.Some(end), .None) => p.point(scope, end, true, "box.max", path)?,
+            (.None, .Some(size)) => min.plus(p.point(scope, size, true, "box.size", path)?),
+            _ => fail bad_step(path, "box: give it either max or size"),
+        }
+        if !(max.x > min.x && max.y > min.y && max.z > min.z) {
+            fail bad_step(path, "box goes from (${min.x}, ${min.y}, ${min.z}) to (${max.x}, ${max.y}, ${max.z}); the second corner must be greater in x, y and z")
+        }
+        if !frame.is_square() {
+            fail bad_step(path, "a box must lie along the axes of the volume, which is turned by an angle that is no multiple of 90 degrees; give the recipe in the volume's own frame, or use a sphere, cylinder or capsule")
+        }
+        let a = frame.place(min)
+        let b = frame.place(max)
+        return Shape.Box {
+            min: Point { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+            max: Point { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+        }
+    }
+    if step.sphere is .Some(ball) {
+        let center = frame.place(p.point(scope, ball.center, true, "sphere.center", path)?)
+        return Shape.Sphere { center, radius: p.length(scope, ball.radius, "sphere.radius", path)? }
+    }
+    let name = if step.cylinder.is_some() { "cylinder" } else { "capsule" }
+    let tube = step.cylinder.clone() ?? step.capsule.clone() ?? fail bad_step(path, "a shape is missing")
+    let from = frame.place(p.point(scope, tube.from, true, "$name.from", path)?)
+    let to = frame.place(p.point(scope, tube.to, true, "$name.to", path)?)
+    let radius = p.length(scope, tube.radius, "$name.radius", path)?
+    if step.cylinder.is_some() { Shape.Cylinder { from, to, radius } } else { Shape.Capsule { from, to, radius } }
+}
+
+/// Refuses fields that a step of this kind would silently ignore.
+priv fn check_fields(step: RecipeStep, path: str) fails { VoxelError } {
+    let shape = step.box.is_some() || step.sphere.is_some() || step.cylinder.is_some() || step.capsule.is_some()
+    let edits = match step.act {
+        "fill" => true,
+        "carve" => true,
+        "paint" => true,
+        "fix" => true,
+        "unfix" => true,
+        "repeat" => false,
+        "place" => false,
+        _ => fail bad_step(path, "do is '${step.act}'; use fill, carve, paint, fix, unfix, repeat or place"),
+    }
+    let colours = step.act == "fill" || step.act == "paint"
+    let repeats = step.act == "repeat"
+    let places = step.act == "place"
+    let fields: [(str, bool, bool); 9] = [
+        ("a shape", shape, edits)
+        ("material", !step.material.is_empty(), colours)
+        ("count", step.count.is_some(), repeats)
+        ("offset", step.offset.is_some(), repeats)
+        ("steps", !step.steps.is_empty(), repeats)
+        ("module", !step.module.is_empty(), places)
+        ("at", step.at.is_some(), places)
+        ("turn", step.turn.is_some(), places)
+        ("with", !step.with.is_empty(), places)
+    ]
+    for (name, given, allowed) in fields {
+        if given && !allowed {
+            fail bad_step(path, "${step.act} doesn't take $name")
+        }
+    }
+    if colours && step.material.is_empty() {
+        fail bad_step(path, "${step.act} needs a material")
+    }
+    if repeats && (step.count.is_none() || step.steps.is_empty()) {
+        fail bad_step(path, "repeat needs count and steps")
+    }
+    if places && step.module.is_empty() {
+        fail bad_step(path, "place needs module, the name of one of the recipe's modules")
+    }
+}
+
+priv fn Planner.expand(mut p: Planner, recipe: Recipe, steps: Vec<RecipeStep>, scope: Scope, frame: Frame, inside: str, depth: u64) fails { VoxelError } {
+    for i in 0u64..steps.len() {
+        let step = steps[i]
+        let path = "${inside}steps[$i]"
+        p.done += 1
+        if p.done > MAX_VOXEL_RECIPE_STEPS {
+            fail bad_step(path, "the recipe takes more than ${MAX_VOXEL_RECIPE_STEPS} steps with all repetitions; split it into several edits, or use larger shapes")
+        }
+        check_fields(step, path)?
+        if step.act == "repeat" {
+            if depth >= MAX_VOXEL_RECIPE_DEPTH {
+                fail bad_step(path, "repetitions and modules are nested deeper than ${MAX_VOXEL_RECIPE_DEPTH}")
+            }
+            let count = p.length(scope, step.count ?? .Null, "count", path)?
+            if !(count >= 0.0 && count <= MAX_VOXEL_RECIPE_STEPS.to_f64()) || std.f64.floor(count) != count {
+                fail bad_step(path, "count is $count; use a whole number from 0 to ${MAX_VOXEL_RECIPE_STEPS}")
+            }
+            let offset = p.point(scope, step.offset ?? RecipePoint {}, false, "offset", path)?
+            for round in 0u64..count.to_u64() {
+                // Multiplied and not added up, so that the last window is as exact as the first.
+                let moved = Frame { origin: frame.place(offset.times(round.to_f64())), ..frame }
+                p.expand(recipe, step.steps, scope, moved, "$path[round $round] > ", depth + 1)?
+            }
+        } else if step.act == "place" {
+            if depth >= MAX_VOXEL_RECIPE_DEPTH {
+                fail bad_step(path, "repetitions and modules are nested deeper than ${MAX_VOXEL_RECIPE_DEPTH}; does module '${step.module}' place itself?")
+            }
+            let .Some(module) = recipe.modules.lookup(step.module) else {
+                fail bad_step(path, "there is no module '${step.module}'; known: ${listed(recipe.modules.keys())}")
+            }
+            let at = p.point(scope, step.at ?? RecipePoint {}, false, "at", path)?
+            let turn = step.turn ?? 0
+            let .Some((x, z)) = turned_axes(turn) else {
+                fail bad_step(path, "turn is $turn; use 0, 90, 180 or 270")
+            }
+            let own: Vec<Param> = []
+            for name in module.params.keys() {
+                // A default sees the parameters of the recipe, `with` those of whoever places the module.
+                let value = if step.with.lookup(name) is .Some(given) {
+                    p.bind(scope, given, "with.$name", path)?
+                } else {
+                    p.bind(Scope { own: [] }, module.params.lookup(name) ?? .Null, "modules.${step.module}.params.$name", path)?
+                }
+                own.push(Param { name: name.clone(), value })
+            }
+            for name in step.with.keys() {
+                if !module.params.contains(name) {
+                    fail bad_step(path, "with.$name: module '${step.module}' has no such parameter; it has ${listed(module.params.keys())}")
+                }
+            }
+            let inner = frame.then(Frame { origin: at, x, y: Point { x: 0.0, y: 1.0, z: 0.0 }, z })
+            p.expand(recipe, module.steps, Scope { own }, inner, "$path > ${step.module}.", depth + 1)?
+        } else {
+            p.plan_edit_step(scope, step, frame, path)?
+        }
+    }
+}
+
+/// One fill, carve, paint, fix or unfix.
+priv fn Planner.plan_edit_step(mut p: Planner, scope: Scope, step: RecipeStep, frame: Frame, path: str) fails { VoxelError } {
+    let act: RecipeAct = match step.act {
+        "fill" => .Fill,
+        "carve" => .Carve,
+        "paint" => .Paint,
+        "fix" => .Fix,
+        _ => .Unfix,
+    }
+    let material = if step.material.is_empty() { 0u8 } else { p.material(scope, step.material, path)? }
+    let shape = p.shape(scope, step, frame, path)?
+    let solid = try { solid_of_shape(shape, p.spec.voxel_mm)? } catch { e => fail bad_step(path, e.message()) }
+    let chunks = chunks_around(p.spec, solid.lo, solid.hi).count()
+    if chunks == 0 {
+        p.out.outside += 1
+        return
+    }
+    if chunks > MAX_VOXEL_EDIT_CHUNKS {
+        fail bad_step(path, VoxelError.ShapeTooWide { chunks, max: MAX_VOXEL_EDIT_CHUNKS }.message())
+    }
+    p.out.chunks += chunks
+    if p.out.chunks > MAX_VOXEL_RECIPE_CHUNKS {
+        fail bad_step(path, "up to here the steps touch ${p.out.chunks} chunks of 32 x 32 x 32 voxels, each step counted by itself; at most ${MAX_VOXEL_RECIPE_CHUNKS} are possible. Split the recipe into several edits")
+    }
+    let metres = p.spec.voxel_mm.to_f64() / 1_024_000.0
+    let lo = Point { x: solid.lo.x.to_f64() * metres, y: solid.lo.y.to_f64() * metres, z: solid.lo.z.to_f64() * metres }
+    let hi = Point { x: solid.hi.x.to_f64() * metres, y: solid.hi.y.to_f64() * metres, z: solid.hi.z.to_f64() * metres }
+    if p.out.steps.is_empty() {
+        p.out.min = lo
+        p.out.max = hi
+    } else {
+        p.out.min = Point { x: std.num.min(p.out.min.x, lo.x), y: std.num.min(p.out.min.y, lo.y), z: std.num.min(p.out.min.z, lo.z) }
+        p.out.max = Point { x: std.num.max(p.out.max.x, hi.x), y: std.num.max(p.out.max.y, hi.y), z: std.num.max(p.out.max.z, hi.z) }
+    }
+    p.out.steps.push(PlannedStep { path: path.clone(), act, shape, material })
+}
+
+priv fn check_params(params: Map<str, std.json.Value>, whose: str) fails { VoxelError } {
+    if params.len() > MAX_VOXEL_RECIPE_PARAMS {
+        fail bad_step(whose, "there are ${params.len()} parameters; use at most ${MAX_VOXEL_RECIPE_PARAMS}")
+    }
+    for name in params.keys() {
+        if !is_name(name) {
+            fail bad_step("$whose.$name", "the name of a parameter has 1 to 64 letters, digits and _, and starts with a letter")
+        }
+    }
+}
+
+/// Works a recipe out for a volume of this kind, with the materials that the world has now. Changes nothing.
+pub fn plan_recipe(w: VoxelWorld, spec: VolumeSpec, recipe: Recipe, frame: Frame) -> RecipePlan fails { VoxelError } {
+    let bytes = std.json.encode(recipe).len()
+    if bytes > MAX_VOXEL_RECIPE_BYTES {
+        fail VoxelError.BadRecipe { step: "", detail: "it has $bytes bytes; use at most ${MAX_VOXEL_RECIPE_BYTES}. A repeated part can be a module" }
+    }
+    check_params(recipe.params, "params")?
+    let names: Vec<str> = []
+    for m in materials(w) {
+        names.push(m.name.clone())
+    }
+    let zero = Point { x: 0.0, y: 0.0, z: 0.0 }
+    let p = Planner { spec, materials: names, out: RecipePlan { steps: [], outside: 0, chunks: 0, min: zero, max: zero } }
+    let nobody = Scope { own: [] }
+    for name in recipe.params.keys() {
+        let value = p.bind(nobody, recipe.params.lookup(name) ?? .Null, "value", "params.$name")?
+        p.shared.push(Param { name: name.clone(), value })
+    }
+    for name in recipe.modules.keys() {
+        if recipe.modules.lookup(name) is .Some(module) {
+            check_params(module.params, "modules.$name.params")?
+        }
+    }
+    p.expand(recipe, recipe.steps, nobody, frame, "", 0)?
+    if p.out.steps.is_empty() {
+        let metres = spec.voxel_mm.to_f64() * 0.032
+        let size = "${spec.chunks_x.to_f64() * metres} x ${spec.chunks_y.to_f64() * metres} x ${spec.chunks_z.to_f64() * metres} m"
+        let why = if p.out.outside > 0 { "all ${p.out.outside} shapes lie beside the volume, which has $size from its low corner on" } else { "it has no step that changes a voxel" }
+        fail VoxelError.BadRecipe { step: "", detail: why }
+    }
+    p.out
+}
+
+/// Carries out a plan. If a step is refused, the steps before it are done: take a mark first and go back to
+/// it. A voxel that several steps change counts for each of them.
+pub fn run_plan(mut w: VoxelWorld, volume: u32, plan: RecipePlan) -> EditReport fails { VoxelError } {
+    let removed: [u64; 256] = [0u64; 256]
+    let chunks: Vec<u32> = []
+    let out = EditReport { changed_voxels: 0, removed: [], changed_bricks: 0, chunks: [] }
+    for step in plan.steps {
+        let report = try {
+            match step.act {
+                .Fill => fill(mut w, volume, step.shape, step.material)?,
+                .Carve => carve(mut w, volume, step.shape)?,
+                .Paint => paint(mut w, volume, step.shape, step.material)?,
+                .Fix => set_fixed(mut w, volume, step.shape, true)?,
+                .Unfix => set_fixed(mut w, volume, step.shape, false)?,
+            }
+        } catch {
+            VoxelError.StoreFull { what, needed, free } => fail VoxelError.StoreFull { what, needed, free },
+            e => fail bad_step(step.path, e.message()),
+        }
+        out.changed_voxels += report.changed_voxels
+        out.changed_bricks += report.changed_bricks
+        for m in report.removed {
+            removed[m.material] += m.voxels
+        }
+        for chunk in report.chunks {
+            chunks.push(chunk)
+        }
+    }
+    for m in 1u64..256 {
+        if removed[m] > 0 {
+            out.removed.push(MaterialCount { material: m.to_u8(), voxels: removed[m] })
+        }
+    }
+    chunks.sort()
+    for chunk in chunks {
+        if out.chunks.is_empty() || out.chunks[out.chunks.len() - 1] != chunk {
+            out.chunks.push(chunk)
+        }
+    }
+    out
+}
+
+// Remembering
+
+/// Recipes of all volumes together, as JSON and each different one once. A volume whose recipe doesn't fit
+/// any more is like one that was built by hand.
+pub const MAX_VOXEL_KEPT_RECIPE_BYTES: u64 = 4_194_304
+
+/// Adds a volume and builds it. If a step is refused, the volume is there with the steps before it: take a
+/// mark first and go back to it.
+///
+/// The volume remembers the recipe, see `volume_recipe`.
+pub fn build_volume(mut w: VoxelWorld, spec: VolumeSpec, recipe: Recipe) -> u32 fails { VoxelError } {
+    let plan = plan_recipe(w, spec, recipe, VOLUME_FRAME)?
+    let id = add_volume(mut w, spec)?
+    run_plan(mut w, id, plan)?
+    let bytes = std.json.encode(recipe).len()
+    let names: Vec<str> = []
+    for m in materials(w) {
+        names.push(m.name.clone())
+    }
+    let node = w.now.volumes[volume_slot(w, id)?]
+    let content = w.store.volumes[node].content
+    let kept: Vec<u32> = []
+    let sum = bytes
+    for other in w.now.volumes {
+        let r = w.store.volumes[other].recipe
+        if r != 0 && !kept.contains(r) {
+            kept.push(r)
+            sum += w.store.recipes[r - 1].bytes
+        }
+    }
+    for r in kept {
+        let one = w.store.recipes[r - 1]
+        if one.bytes == bytes && one.content == content && one.materials == names && one.recipe == recipe {
+            w.store.recipes[r - 1].refs += 1
+            w.store.volumes[node].recipe = r
+            return id
+        }
+    }
+    if sum <= MAX_VOXEL_KEPT_RECIPE_BYTES {
+        let cost = plan.chunks + plan.steps.len() + plan.outside
+        w.store.volumes[node].recipe = w.store.add_recipe(RecipeNode { refs: 1, recipe: recipe.clone(), bytes, cost, materials: names, content })
+    }
+    id
+}
+
+/// The recipe that the volume was built with, if it still is what that recipe makes.
+pub fn volume_recipe(w: VoxelWorld, id: u32) -> Option<Recipe> fails { VoxelError } {
+    let node = volume_node(w, id)?
+    if w.kept_recipe(node) is .Some(r) { .Some(w.store.recipes[r].recipe.clone()) } else { .None }
+}
+
+/// The entry in `Store.recipes` that makes just this volume with the materials of now.
+fn VoxelWorld.kept_recipe(w: VoxelWorld, node: u64) -> Option<u64> {
+    let v = w.store.volumes[node]
+    if v.recipe == 0 {
+        return .None
+    }
+    let r = (v.recipe - 1).to_u64()
+    if w.store.recipes[r].content != v.content {
+        return .None
+    }
+    // A recipe names its materials. New ones may have come since, but none may have another name.
+    let table = w.store.tables[w.now.table].list
+    let names = w.store.recipes[r].materials
+    if names.len() > table.len() {
+        return .None
+    }
+    for i in 0u64..names.len() {
+        if names[i] != table[i].name {
+            return .None
+        }
+    }
+    .Some(r)
+}
