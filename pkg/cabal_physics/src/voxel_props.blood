@@ -1,0 +1,220 @@
+namespace cabal_physics
+
+// Where something carries a body made of voxels. The solver keeps a few points of each touch, which is enough to
+// hold a body and too little to say what the body has to bear: a slab that lies flat on the ground would seem to
+// hang between them. So this looks at the voxels again.
+
+/// How far below a face something may lie that carries it, as a part of a voxel. Bodies that rest on each other keep
+/// a small gap, and one that leans touches with its edge only.
+priv const PROP_REACH: f64 = 0.4
+
+/// A voxel that is carried, after the brick of 8 x 8 x 8 that it is in. Both as z, y, x, so that sorting puts them in
+/// the order that `cabal_voxel.set_holds` wants within a brick.
+priv fn carried_at(x: u32, y: u32, z: u32) -> ((u32, u32, u32), (u32, u32, u32)) {
+    ((z / 8, y / 8, x / 8), (z, y, x))
+}
+
+/// Where the bodies that hold a body of voxels up carry it. `pushes` are those that do, as `pushes_on` lists them.
+/// Of each brick of 8 x 8 x 8 voxels that lies on one of them there are up to four voxels, the outermost of those
+/// that touch, so that `cabal_voxel.set_holds` can take them: by rising z, then y, then x. "Below" is along the y axis
+/// of the volume, so this is for a body that stands upright.
+pub fn PhysicsWorld.carried_voxels(pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, entity_id: u64, pushes: Vec<VoxelPush>) -> Vec<cabal_voxel.Voxel> {
+    let none: Vec<cabal_voxel.Voxel> = []
+    let (there, slot) = find_body_slot(pw, entity_id)
+    let (known, at) = find_form(pw.forms, entity_id)
+    if !there || !known || !pw.forms[at].known {
+        return none
+    }
+    let body = pw.bodies[slot]
+    let .Voxels { volume } = body.shape else { return none }
+    let .Ok(view) = try cabal_voxel.view_volume(voxels, volume) else { return none }
+    let size = voxel_size(view)
+    let found: Vec<((u32, u32, u32), (u32, u32, u32))> = []
+    let last: Option<u64> = .None
+    for push in pushes {
+        if last != .Some(push.from) {
+            last = .Some(push.from)
+            let (is_there, other) = find_body_slot(pw, push.from)
+            if is_there { find_carried(pw, voxels, view, pw.forms[at], body, pw.bodies[other], mut found) }
+        }
+    }
+    // The solver's own points count where that found nothing: on a ball, or on an edge between the middles of voxels.
+    found.sort()
+    let seen = found.len()
+    for push in pushes {
+        // A quarter of a voxel into the body, and a little towards its middle: many are on its very edge.
+        let inward = pw.forms[at].center.sub(push.at)
+        inward.y = 0.0
+        let p = push.at.scale(1.0 / size).add(push.force.scale(0.25 / push.force.length())).add(inward.normalize_or_zero().scale(0.05))
+        let one = carried_at(voxel_near(p.x, 8 * view.bricks_x), voxel_near(p.y, 8 * view.bricks_y), voxel_near(p.z, 8 * view.bricks_z))
+        if !has_brick(found, seen, one.0) { found.push(one) }
+    }
+    outermost(mut found)
+}
+
+/// Is one of the first `count` entries, which are sorted, in this brick?
+priv fn has_brick(found: Vec<((u32, u32, u32), (u32, u32, u32))>, count: u64, brick: (u32, u32, u32)) -> bool {
+    let (lo, hi) = (0u64, count)
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if found[middle].0 < brick { lo = middle + 1 } else { hi = middle }
+    }
+    lo < count && found[lo].0 == brick
+}
+
+priv fn voxel_near(place: f64, count: u32) -> u32 {
+    std.num.max(0.0f64, std.num.min(place.floor(), (count - 1).to_f64())).to_u32()
+}
+
+/// Adds the outermost voxels of each brick that lie on another body.
+priv fn find_carried(
+    pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    view: cabal_voxel.VolumeView,
+    form: VoxelForm,
+    body: BodyState,
+    below: BodyState,
+    mut found: Vec<((u32, u32, u32), (u32, u32, u32))>,
+) {
+    // From the frame of the body to that of the other.
+    let turn = below.rotation.conjugate().mul(body.rotation)
+    let shift = below.rotation.inv_rotate(body.position.sub(below.position))
+    let size = voxel_size(view)
+    let ground = CarrierShape { half: Vec3f.ZERO, view: cabal_voxel.VolumeView.none(), size: 0.0 }
+    let (lo, hi) = match below.shape {
+        .Box { half_extents } => {
+            ground.half = half_extents
+            (half_extents.neg(), half_extents)
+        },
+        .Voxels { volume } => {
+            let (known, at) = find_form(pw.forms, below.entity_id)
+            let .Ok(other) = try cabal_voxel.view_volume(voxels, volume) else { return }
+            if !known || !pw.forms[at].known {
+                return
+            }
+            ground.view = other
+            ground.size = voxel_size(other)
+            (pw.forms[at].lo, pw.forms[at].hi)
+        },
+        // A plane carries whatever is that low. A ball and a capsule touch in a point, which the solver knows.
+        .Plane { normal, offset } => {
+            carried_by_plane(voxels, view, form, body, normal, offset, mut found)
+            return
+        },
+        .Sphere { .. } | .Capsule { .. } => { return },
+    }
+    let near = turned_bounds(turn.conjugate().rotate(shift).neg(), turn.conjugate(), lo, hi)
+    let reach = Vec3f { x: size, y: size, z: size }
+    let range = bricks_within(view, near.min.sub(reach).max(form.lo), near.max.add(reach).min(form.hi))
+    if range.is_empty() {
+        return
+    }
+    // One voxel along each axis, seen by the other body.
+    let dx = turn.rotate(Vec3f { x: size, y: 0.0, z: 0.0 })
+    let dy = turn.rotate(Vec3f { x: 0.0, y: size, z: 0.0 })
+    let dz = turn.rotate(Vec3f { x: 0.0, y: 0.0, z: size })
+    for z in range.z0..range.z1 {
+        for y in range.y0..range.y1 {
+            for x in range.x0..range.x1 {
+                let open = open_below(voxels, view, x, y, z)
+                for k in 0u64..8 {
+                    let word = open[k]
+                    while word != 0 {
+                        let bit = word.trailing_zeros()
+                        word = word & (word - 1)
+                        let (vx, vy, vz) = (8 * x + (bit & 7).to_i64(), 8 * y + (bit >> 3).to_i64(), 8 * z + k.to_i64())
+                        let p = shift.add(dx.scale(vx.to_f64() + 0.5)).add(dy.scale(vy.to_f64() - PROP_REACH)).add(dz.scale(vz.to_f64() + 0.5))
+                        if ground.holds(voxels, p) { found.push(carried_at(vx.to_u32(), vy.to_u32(), vz.to_u32())) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Voxels of a brick with air below them: word z, bit x + 8 y.
+priv fn open_below(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, x: i64, y: i64, z: i64) -> [u64; 8] {
+    let out = [0u64; 8]
+    let brick = view.brick(voxels, x, y, z)
+    if brick == 0 {
+        return out
+    }
+    let below = view.brick(voxels, x, y - 1, z)
+    if cabal_voxel.is_uniform_brick(brick) && cabal_voxel.is_uniform_brick(below) {
+        return out
+    }
+    let mask = cabal_voxel.filled_voxels(voxels, brick)
+    let under = if below == 0 { [0u64; 8] } else { cabal_voxel.filled_voxels(voxels, below) }
+    for k in 0u64..8 {
+        out[k] = mask[k] & ~((mask[k] << 8) | (under[k] >> 56))
+    }
+    out
+}
+
+/// A body that may carry another: a box, or voxels if `size` isn't 0.
+@derive(Copy)
+priv struct CarrierShape {
+    half: Vec3f
+    view: cabal_voxel.VolumeView
+    size: f64
+}
+
+/// Is a point in the frame of the body inside of it?
+@inline
+priv fn CarrierShape.holds(s: CarrierShape, voxels: cabal_voxel.VoxelWorld, p: Vec3f) -> bool {
+    if s.size > 0.0 {
+        return s.view.is_filled(voxels, voxel_index(p.x / s.size), voxel_index(p.y / s.size), voxel_index(p.z / s.size))
+    }
+    p.x.abs() <= s.half.x && p.y.abs() <= s.half.y && p.z.abs() <= s.half.z
+}
+
+priv fn carried_by_plane(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, form: VoxelForm, body: BodyState, normal: Vec3f, offset: f64, mut found: Vec<((u32, u32, u32), (u32, u32, u32))>) {
+    let size = voxel_size(view)
+    let range = bricks_within(view, form.lo, form.hi)
+    let up = body.rotation.inv_rotate(normal)
+    let level = (offset - normal.dot(body.position)) / size
+    for z in range.z0..range.z1 {
+        for y in range.y0..range.y1 {
+            for x in range.x0..range.x1 {
+                let open = open_below(voxels, view, x, y, z)
+                for k in 0u64..8 {
+                    let word = open[k]
+                    while word != 0 {
+                        let bit = word.trailing_zeros()
+                        word = word & (word - 1)
+                        let (vx, vy, vz) = (8 * x + (bit & 7).to_i64(), 8 * y + (bit >> 3).to_i64(), 8 * z + k.to_i64())
+                        let p = Vec3f { x: vx.to_f64() + 0.5, y: vy.to_f64() - PROP_REACH, z: vz.to_f64() + 0.5 }
+                        if up.dot(p) <= level { found.push(carried_at(vx.to_u32(), vy.to_u32(), vz.to_u32())) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Of the voxels in each brick only those at the corners of what is carried, by rising z, y and x, each once.
+priv fn outermost(mut found: Vec<((u32, u32, u32), (u32, u32, u32))>) -> Vec<cabal_voxel.Voxel> {
+    found.sort()
+    let list: Vec<(u32, u32, u32)> = []
+    let from: u64 = 0
+    while from < found.len() {
+        let (brick, first) = found[from]
+        let corners = [first; 4]
+        let to = from
+        while to < found.len() && found[to].0 == brick {
+            let v = found[to].1
+            if v.0 + v.2 < corners[0].0 + corners[0].2 { corners[0] = v }
+            if v.0 + v.2 > corners[1].0 + corners[1].2 { corners[1] = v }
+            if v.0 + corners[2].2 < corners[2].0 + v.2 { corners[2] = v }
+            if v.0 + corners[3].2 > corners[3].0 + v.2 { corners[3] = v }
+            to += 1
+        }
+        for v in corners { list.push(v) }
+        from = to
+    }
+    list.sort()
+    list.dedup()
+    let out: Vec<cabal_voxel.Voxel> = Vec.with_capacity(list.len())
+    for (z, y, x) in list { out.push(cabal_voxel.Voxel { x, y, z }) }
+    out
+}
