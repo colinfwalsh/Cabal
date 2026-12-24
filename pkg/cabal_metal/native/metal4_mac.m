@@ -34,7 +34,7 @@ enum {
     // The window's pictures: `Bgra8` in FORMATS.
     SCREEN_FORMAT = 1,
     // A frame that takes longer has gone wrong. The system itself ends one after a few seconds.
-    LIMIT_SECONDS = 10,
+    LIMIT_SECONDS = 5,
     // How long to wait until another program of this engine has closed the GPU.
     TURN_SECONDS = 15,
 };
