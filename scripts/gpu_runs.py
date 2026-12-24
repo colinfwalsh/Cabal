@@ -60,6 +60,8 @@ def runs(stage):
             test("three frames are on their way at once", LAYERS),
             test("a hidden screen takes pictures", RESIZING),
             test("a small picture has the ball", LAYERS),
+            # Before any game in which something breaks.
+            test("a small picture of dust", LAYERS),
         ]
     if stage == "sizes":
         return [test(f"{n} things that stay", {}, "--release") for n in ("a thousand", "ten thousand", "a hundred thousand")]

@@ -1,0 +1,262 @@
+namespace cabal_render
+
+// Dust in the pictures of a GPU driver. Its balls are placed by the code of the software renderer (`soft_dust.blood`),
+// and the shaders in `dust_shaders.blood` of `pkg/cabal_metal` light and draw them by the same formulas. A frame with
+// dust has three passes more:
+//
+// 1. `light on dust` finds the light that each ball sends to the camera.
+// 2. `dust` draws all balls into a small picture: what gets through, and the light of the dust itself.
+// 3. `light behind dust` lays the small picture over the light of the scene.
+//
+// The small picture is divided into tiles, and each tile has a list of the balls that may be in it, the nearest
+// first. So the work depends on the area that the balls cover, and that has a limit: the small picture has half the
+// size of the whole one, with more dust a third or a quarter, and then the smallest balls are left out.
+
+/// Most balls of dust that one GPU picture can show: all that its puffs can have.
+pub const MAX_GPU_DUST_BALLS: u64 = MAX_SCENE_PUFFS * MAX_PUFF_BALLS
+
+/// Most crossings of a pixel of the small picture with the box around a ball, in pixels of whole pictures.
+pub const MAX_GPU_DUST_PICTURES: u64 = 4
+
+/// Pixels of the picture for one of the small picture along each side: at least, and with the most dust.
+priv const LEAST_DUST_CELL: u64 = 2
+priv const MOST_DUST_CELL: u64 = 4
+
+/// Pixels of the small picture along one side of a tile. Large pictures have larger tiles, so that there are never
+/// more than `MAX_DUST_TILES`.
+priv const DUST_TILE: u64 = 16
+priv const MAX_DUST_TILES: u64 = 4096
+
+/// Most balls in one tile. A ball that doesn't fit into all of its tiles is left out.
+pub const MAX_GPU_DUST_TILE_BALLS: u64 = 256
+
+/// `DustHead` and `DustBall` in the shaders.
+priv const DUST_HEAD_WORDS: u64 = 16
+priv const DUST_BALL_WORDS: u64 = 12
+/// `DustLight` in the shaders.
+priv const DUST_LIGHT_BYTES: u64 = 32
+
+/// Slots of this file.
+priv const AT_DUST: u32 = 28
+priv const AT_DUST_LIGHT: u32 = 29
+priv const AT_BILLOWS: u32 = 6
+priv const AT_DUST_PICTURE: u32 = 7
+
+/// The limits and sizes above, for the text of the shaders.
+pub fn dust_limits() -> str {
+    "constant uint MAX_DUST_BALLS = $MAX_GPU_DUST_BALLS;\nconstant uint MAX_DUST_TILE_BALLS = $MAX_GPU_DUST_TILE_BALLS;\nconstant uint DUST_HEAD_WORDS = $DUST_HEAD_WORDS;\nconstant uint BILLOW_SIDE = $BILLOW_SIDE;\n"
+}
+
+/// Bytes of one row of what lies in a slot of this file. The dust has its head and at least one ball.
+priv fn dust_row_bytes(slot: u32) -> u64 {
+    if slot == AT_DUST { (DUST_HEAD_WORDS + DUST_BALL_WORDS) * 4u64 } else { DUST_LIGHT_BYTES }
+}
+
+/// What stays from frame to frame.
+priv struct GpuDust {
+    /// Number of the texture with the billows, or 0 before the first dust.
+    billows: u64 = 0
+    /// The colour of each material where it broke, and the looks that it comes from.
+    inside: Vec<RgbColor> = []
+    seen_looks: Option<Vec<VoxelLook>> = .None
+}
+
+/// Which balls are drawn, and where the shaders find them.
+priv struct DustPlan {
+    /// The nearest first.
+    balls: Vec<DustBall>
+    /// Pixels of the picture for one of the small picture, along each side.
+    cell: u64
+    wide: u64
+    high: u64
+    /// Pixels of the small picture along one side of a tile.
+    tile: u64
+    tiles_wide: u64
+    tiles_high: u64
+    /// For each tile where its balls begin in `lists`, and at the end how many there are in all.
+    starts: Vec<u32>
+    lists: Vec<u32>
+}
+
+/// The tiles that a ball may be in, the last ones not included.
+priv fn DustPlan.tiles_of(d: DustPlan, b: DustBall) -> PixelBox {
+    let side = d.cell * d.tile
+    PixelBox {
+        left: b.box.left / side
+        right: (b.box.right - 1u64) / side + 1u64
+        top: b.box.top / side
+        bottom: (b.box.bottom - 1u64) / side + 1u64
+    }
+}
+
+/// Chooses the size of the small picture and what is drawn in it.
+priv fn plan_gpu_dust(camera: CameraFrame, p: Projection, move balls: Vec<DustBall>) -> DustPlan {
+    let covered: u64 = 0
+    for b in balls { covered += pixels_in(b.box) }
+    let most = MAX_GPU_DUST_PICTURES * p.width * p.height
+    let cell = LEAST_DUST_CELL
+    while covered > most * cell * cell && cell < MOST_DUST_CELL { cell += 1u64 }
+    let (wide, high) = ((p.width + cell - 1u64) / cell, (p.height + cell - 1u64) / cell)
+    let tile = DUST_TILE
+    while ((wide + tile - 1u64) / tile) * ((high + tile - 1u64) / tile) > MAX_DUST_TILES { tile *= 2 }
+    let out = DustPlan {
+        balls: [], cell, wide, high, tile
+        tiles_wide: (wide + tile - 1u64) / tile
+        tiles_high: (high + tile - 1u64) / tile
+        starts: [], lists: []
+    }
+
+    // The largest first. Those of the same size keep their order.
+    let order: Vec<u64> = Vec.with_capacity(balls.len())
+    for i in 0..balls.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let (x, y) = (pixels_in(balls[a].box), pixels_in(balls[b].box))
+        if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater } else if a < b { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let room = (most * cell * cell).to_f64()
+    let used = 0.0
+    let counts: Vec<u32> = Vec.filled(out.tiles_wide * out.tiles_high, 0u32)
+    for i in order {
+        let ball = balls[i]
+        used += pixels_in(ball.box).to_f64()
+        if used >= room { break }
+        // The last ones that have room are thinner, so that none appears or goes at once.
+        if cell == MOST_DUST_CELL { ball.thick *= lesser((room - used) / (0.25 * room), 1.0) }
+        let t = out.tiles_of(ball)
+        let fits = true
+        for y in t.top..t.bottom {
+            for x in t.left..t.right {
+                if counts[y * out.tiles_wide + x].to_u64() >= MAX_GPU_DUST_TILE_BALLS { fits = false }
+            }
+        }
+        if !fits { continue }
+        for y in t.top..t.bottom {
+            for x in t.left..t.right { counts[y * out.tiles_wide + x] += 1u32 }
+        }
+        out.balls.push(ball)
+    }
+
+    // Now the nearest first, in every list too.
+    out.balls.sort_by { a, b =>
+        let (x, y) = (a.center.dot(camera.forward), b.center.dot(camera.forward))
+        if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let sum: u32 = 0
+    for n in counts {
+        out.starts.push(sum)
+        sum += n
+    }
+    out.starts.push(sum)
+    out.lists = Vec.filled(sum.to_u64(), 0u32)
+    let next = out.starts.clone()
+    for i in 0..out.balls.len() {
+        let t = out.tiles_of(out.balls[i])
+        for y in t.top..t.bottom {
+            for x in t.left..t.right {
+                let k = y * out.tiles_wide + x
+                out.lists[next[k].to_u64()] = i.to_u32()
+                next[k] += 1u32
+            }
+        }
+    }
+    out
+}
+
+/// Everything about the dust that the shaders read: `DustHead`, the balls, the starts of the lists and the lists.
+priv fn DustPlan.words(d: DustPlan, sun: Option<(u64, Vec3r)>) -> Vec<u32> {
+    let starts = DUST_HEAD_WORDS + d.balls.len() * DUST_BALL_WORDS
+    let lists = starts + d.starts.len()
+    let out: Vec<u32> = Vec.with_capacity(lists + d.lists.len())
+    let (row, toward) = if sun is .Some((which, dir)) { (which.to_u32(), dir) } else { (NO_ROW, Vec3r { x: 0.0, y: 1.0, z: 0.0 }) }
+    for n in [d.balls.len(), d.wide, d.high, d.cell, d.tile, d.tiles_wide, d.tiles_high, starts, lists, d.lists.len()] { out.push(n.to_u32()) }
+    for w in [row, 0u32, bits(toward.x), bits(toward.y), bits(toward.z), 0u32] { out.push(w) }
+    for b in d.balls {
+        for x in [b.center.x, b.center.y, b.center.z, b.radius, b.shift.x, b.shift.y, b.shift.z, b.thick, b.color.r, b.color.g, b.color.b, 0.0] { out.push(bits(x)) }
+    }
+    for n in d.starts { out.push(n) }
+    for n in d.lists { out.push(n) }
+    out
+}
+
+/// The strongest light far away, as its row in the table of lights: lights that can't be used have none.
+priv fn dust_sun(lights: [SoftLight], camera: CameraFrame) -> Option<(u64, Vec3r)> {
+    let rows: Vec<PreparedLight> = []
+    for light in lights {
+        if rows.len() == MAX_GPU_LIGHTS { break }
+        if prepare_light(light, camera) is .Ok(row) { rows.push(row) }
+    }
+    main_light(rows)
+}
+
+/// The billows as layers of a texture. A texel has the number at its place and the one in the next layer, so that
+/// one look at the texture is enough.
+priv fn billow_layers() -> Vec<u32> {
+    let billows = new_billows()
+    let layer = BILLOW_SIDE * BILLOW_SIDE
+    let out: Vec<u32> = Vec.with_capacity(billows.len())
+    for i in 0..billows.len() {
+        let here = std.f64.floor(billows[i].to_f64() * 255.0 + 0.5).to_u32()
+        let next = std.f64.floor(billows[(i + layer) % billows.len()].to_f64() * 255.0 + 0.5).to_u32()
+        out.push(here | next << 8 | 0xFF00_0000u32)
+    }
+    out
+}
+
+/// Adds the billows to a frame, and sends them the first time.
+priv fn add_billows(mut dust: GpuDust, mut numbers: GpuNumbers, mut list: FrameList) -> u64 {
+    let is_new = dust.billows == 0u64
+    if is_new { dust.billows = new_number(mut numbers) }
+    let side = BILLOW_SIDE.to_u32()
+    let shape = TextureShape { format: .Rgba8, width: side, height: side, layers: side }
+    let place = list.add(FrameResource { name: "billows", shape: .Texture(shape), id: dust.billows, filled: !is_new })
+    if is_new { upload_layers(mut list, place, BILLOW_SIDE, billow_layers()) }
+    place
+}
+
+/// Adds the passes that lay dust over the light of a scene, which is the texture in `AT_HDR`, and puts the result
+/// there. A scene without dust in view gets none.
+priv fn add_dust(mut dust: GpuDust, mut numbers: GpuNumbers, mut assets: GpuAssets, mut list: FrameList, mut s: SceneSlots, scene: SoftScene, camera: CameraFrame, p: Projection) {
+    if scene.puffs.is_empty() { return }
+    let is_known = if dust.seen_looks is .Some(old) { old == scene.voxel_looks } else { false }
+    if !is_known {
+        dust.inside.clear()
+        for look in prepare_looks(mut assets.surfaces, scene.voxel_looks) { dust.inside.push(look.inside.color) }
+        dust.seen_looks = .Some(scene.voxel_looks.clone())
+    }
+    let balls: Vec<DustBall> = []
+    for i in 0..scene.puffs.len() {
+        let puff: view SoftPuff = scene.puffs[i]
+        if is_usable_puff(puff) { place_puff_dust(camera, p, puff, i, dust.inside[puff.material.to_u64()], mut balls) }
+    }
+    if balls.is_empty() { return }
+    let plan = plan_gpu_dust(camera, p, move balls)
+    if plan.balls.is_empty() { return }
+
+    s.buffers[AT_DUST.to_u64()] = list.constants("dust", plan.words(dust_sun(scene.lights, camera)))
+    s.buffers[AT_DUST_LIGHT.to_u64()] = list.buffer("light of dust", plan.balls.len() * DUST_LIGHT_BYTES)
+    s.textures[AT_BILLOWS.to_u64()] = add_billows(mut dust, mut numbers, mut list)
+
+    let lighting = kernel(17, "light_dust", [AT_FRAME, AT_LIGHTS, AT_VIEWS, AT_DUST], [AT_DUST_LIGHT])
+    lighting.slots.push(PipelineSlot { slot: AT_SHADOW_MAPS, stages: STAGE_COMPUTE, texture: true })
+    let light = list.pipeline(move lighting)
+    let draw = list.pipeline(cover(18, "dust_fragment", slots_of(STAGE_FRAGMENT, [AT_FRAME, AT_DUST, AT_DUST_LIGHT], [], [AT_HDR, AT_BILLOWS]), .Rgba16Float))
+    let lay = list.pipeline(cover(19, "veil_fragment", slots_of(STAGE_FRAGMENT, [AT_DUST], [], [AT_HDR, AT_DUST_PICTURE]), .Rgba16Float))
+
+    let groups = (plan.balls.len() + BATCH_SIZE - 1u64) / BATCH_SIZE
+    list.passes.push(FramePass {
+        name: "light on dust", kind: .Compute, uses: slots_used(s, list, [light])
+        dispatches: [PassDispatch { pipeline: light, groups: GroupSize { x: groups.to_u32() } }]
+    })
+    let small = list.texture("dust picture", TextureShape { format: .Rgba16Float, width: plan.wide.to_u32(), height: plan.high.to_u32() })
+    list.passes.push(FramePass {
+        name: "dust", kind: .Draw, uses: slots_used(s, list, [draw])
+        colors: [PassTarget { resource: small, start: .Clear([0.0, 0.0, 0.0, 1.0]) }], draws: [cover_draw(draw)]
+    })
+    s.textures[AT_DUST_PICTURE.to_u64()] = small
+    let result = list.texture("light with dust", picture_shape(.Rgba16Float, p))
+    list.passes.push(FramePass {
+        name: "light behind dust", kind: .Draw, uses: slots_used(s, list, [lay])
+        colors: [PassTarget { resource: result, start: .Clear([0.0, 0.0, 0.0, 1.0]) }], draws: [cover_draw(lay)]
+    })
+    s.textures[AT_HDR.to_u64()] = result
+}
