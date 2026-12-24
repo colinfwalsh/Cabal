@@ -143,9 +143,10 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 | --- | --- |
 | Volume | a box of chunks with voxels of 5, 10 or 20 cm. A world has up to 4,096 |
 | Chunk, brick | 32³ and 8³ voxels, one byte of material each. A brick or chunk of one material takes no storage of its own |
-| Material | up to 255, with density, hardness, strengths and fragment size |
+| Material | up to 255, with density, hardness, strengths and fragment size. `common_materials` has nine of them, from brick to bedrock, with sources |
 | Edits | `fill`, `carve`, `paint`, `set_fixed` with a box, sphere, cylinder or capsule; `stamp`; `explode` |
-| Questions | material at a point, filled voxels in a box, rays, counts, a slice as text, loose parts with mass, centre and inertia |
+| Breaking | `shatter`: an explosion that throws lumps; `split_loose`: loose parts become volumes; `load_step`: what is overloaded cracks and falls |
+| Questions | material at a point, filled voxels in a box, rays, counts, a slice as text, loose parts with mass, centre and inertia, the most loaded joints of a structure |
 
 **Numbers.** Metres are rounded once to 1/1024 of a voxel. After that there are only integers in a fixed order. An edit is planned in full before the first write, so a refused one changes nothing.
 
@@ -157,14 +158,23 @@ The frame graph and the shaders for a GPU renderer exist and are checked against
 
 A copy of an engine state doesn't tell anyone when it goes away. Whoever puts voxels into `capture_state` has to call `release` where states are dropped: on commit, after a batch, and in the rollback ring.
 
-**Hash.** `world_hash` has 128 bits, names its version (`vox1:`) and covers volumes, voxel sizes, materials, voxels, damage and fixed marks. Every edit brings it up to date. `fresh_hash` computes it from nothing, for tests.
+**Hash.** `world_hash` has 128 bits, names its version (`vox1:`) and covers volumes, voxel sizes, materials, voxels, damage, fixed marks and the wear of joints. Every edit brings it up to date. `fresh_hash` computes it from nothing, for tests.
 
 **Explosions.** The strength falls with the distance and with the material in between. That shield is found along lines from the centre to the corners of the bricks and interpolated inside a brick. It can begin up to a brick too early, so a thin wall in the middle of a brick weakens the blast on its own front a little. What withstands is damaged and breaks more easily next time.
 
-**Loose parts.** Voxels hang together through their faces. Parts are found per brick, joined per chunk, and both are kept until the chunk changes. `loose_parts_near` starts at the chunks of an edit and stops at the ground or at fixed voxels, so its cost follows the edit and the way to the ground. It names the parts; it doesn't cut them out or make bodies of them.
+**Loose parts.** Voxels hang together through their faces. Parts are found per brick, joined per chunk, and both are kept until the chunk changes. `loose_parts_near` starts at the chunks of an edit and stops at the ground or at fixed voxels, so its cost follows the edit and the way to the ground. `split_loose` makes a volume of each part and says where it lies in the old one. Bricks that belong to one part alone are shared, not copied. Parts below `min_voxels` are removed and only reported as fragments, with material, place and size, for somebody else to draw. The same happens to what comes after the largest `max_pieces`. Nothing makes bodies of the new volumes yet.
 
-`apps/cabal_voxel_bench` measures all this in a house of 1.3 million voxels.
+**Fracture.** `shatter` divides the shell around an explosion into cells around points that come from a seed. The material gives their size and stretch: brick breaks into small lumps, timber into long splinters, concrete into large chunks. Neighbouring cells touch without a gap. At most 64 become volumes, the largest first; the others are fragments.
+
+**Load.** A brick, or each part of one that hangs together, is a piece. Two pieces that touch have a joint, which carries a force and two moments up to the strength of the weaker material. `load_report` lists the most loaded joints with place, material, kind of load and thousandths of the limit. `load_step`, called once per tick, wears what is above its limit, cracks what is worn through, and splits off what then hangs on nothing. So a collapse takes seconds and starts where the load is highest. A structure at rest costs nothing until it changes.
+
+- The weight first goes to the ground on the shortest ways. Then forces that go round are added until the sum of (load / limit)² over all joints is small, with 12 to 128 steps of conjugate gradients in integers. Slender columns and arms come out within 3 % of the formula, and a beam between two pillars within 11 % of the one for a beam that is held at both ends and yields.
+- Nothing is carried over from the last tick, because two worlds with the same hash have to break the same way. Wear is state: it is hashed, marked and rewound.
+- What it can't do: there are no sideways forces such as wind, falling volumes don't hit what stands, and cracks follow the grid of bricks. Tall crooked towers may be judged too strictly.
+- The ground, soil and bedrock, carries but isn't part of the structure.
+
+`apps/cabal_voxel_bench` measures all this in a house and a mill, and draws holes and a collapse as text with `pictures`.
 
 ## Limits
 
-Every size that a caller controls has a limit, listed under `limits` in `engine.describe`. Those of the voxel package are the `MAX_VOXEL_` constants in `cabal_voxel.blood`, and will be listed when methods use them. Going past one returns `limit_exceeded` and doesn't crash. In Blood an integer overflow or a bad index ends the program, so inputs are checked at the door and the fuzzer looks for what slipped through.
+Every size that a caller controls has a limit, listed under `limits` in `engine.describe`. Those of the voxel package are its `MAX_VOXEL_` constants, and will be listed when methods use them. Going past one returns `limit_exceeded` and doesn't crash. In Blood an integer overflow or a bad index ends the program, so inputs are checked at the door and the fuzzer looks for what slipped through.
