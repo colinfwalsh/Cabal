@@ -1,0 +1,522 @@
+/// A path tracer on the CPU: what a `SoftScene` looks like when light bounces as it does in nature.
+///
+/// It is the reference that renderers are compared with, not a renderer for games. It reads the same
+/// scenes, meshes, materials and lamps as `render_soft_scene`, sees the same surface at every pixel
+/// centre, and returns linear light split into direct light, bounced light and reflections.
+///
+/// Where both could differ, the scene decides and physics comes second: lamps fade by the engine's own
+/// curve (`(1 - d / range) / (1 + 0.15 d²)`), objects and lamps with `cast_shadows: false` cast none,
+/// and rays that leave the scene find the sky that lights the software renderer, which is not the one
+/// it paints as background. Everything after that follows the laws of light: no surface sends out more
+/// than it receives, and glowing surfaces light their surroundings.
+///
+/// Known simplifications: the back of a one-sided surface is black to bounced light. After light has
+/// been scattered or mirrored by a rough surface, later mirrors count as at least that rough; this keeps
+/// rare, extremely bright paths out of the picture and blurs light that polished metal throws on other
+/// surfaces.
+namespace cabal_render
+
+pub const MAX_PATH_SAMPLES: u32 = 65536
+pub const MAX_PATH_BOUNCES: u32 = 32
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PathOptions {
+    /// Paths for each pixel, an even number. Every path follows scattered and mirrored light. Twice
+    /// the accuracy needs four times as many.
+    pub samples: u32 = 64
+    /// How often light may bounce after the first surface.
+    pub max_bounces: u32 = 12
+    /// When false, nothing mirrors: metal is black and the rest is chalk in its base colour. For
+    /// comparing with formulas.
+    pub mirrors: bool = true
+}
+
+/// Numbers that `PathScene.trace_pixels` writes for each pixel.
+pub const PATH_NUMBERS: u64 = 12
+
+/// A scene made ready for tracing. Reading it from several threads at once is safe.
+pub struct PathScene {
+    projection: Projection
+    camera: CameraFrame
+    items: Vec<DrawItem>
+    to_local: Vec<Affine3>
+    casts_shadow: Vec<bool>
+    /// Boxes of the items.
+    tree: Bvh
+    lamps: Vec<PreparedLight>
+    /// Lamps without a limit to their range come first; the tree holds the others.
+    endless_lamps: u64
+    lamp_tree: Bvh
+    surfaces: SurfaceCache
+    mirrors: MirrorTable
+    ambient: RgbColor
+    background: SoftBackground
+    options: PathOptions
+}
+
+/// Surface that a ray met.
+@derive(Copy)
+priv struct PathSurface {
+    /// Item to leave out for rays that start here, because a convex shape cannot meet itself.
+    skip: u64
+    /// Just above the surface.
+    origin: Vec3r
+    normal: Vec3r
+    face: Vec3r
+    base: RgbColor
+    metallic: f64
+    roughness: f64
+    emissive: RgbColor
+    ao: f64
+}
+
+/// A traced picture with a measure of its noise.
+pub struct PathPicture {
+    pub light: LightLayers
+    /// The same light from the first half of the paths alone. The difference from the rest shows how
+    /// much chance is left in the picture.
+    pub first_half: Vec<f64>
+}
+
+/// Prepares `scene` for tracing. Fails as `render_soft_scene` does, and when an option is out of range.
+pub fn PathScene.new(
+    scene: SoftScene,
+    library: MeshLibrary,
+    width: u32,
+    height: u32,
+    options: PathOptions,
+) -> PathScene fails { SoftRenderError } {
+    if options.samples < 2u32 || options.samples > MAX_PATH_SAMPLES || options.samples % 2u32 != 0u32 {
+        fail SoftRenderError.InvalidOptions {
+            detail: "samples is ${options.samples}; it must be an even number from 2 to $MAX_PATH_SAMPLES"
+        }
+    }
+    if options.max_bounces > MAX_PATH_BOUNCES {
+        fail SoftRenderError.InvalidOptions {
+            detail: "max_bounces is ${options.max_bounces}; it must be at most $MAX_PATH_BOUNCES"
+        }
+    }
+    let drawing = SoftDrawing.place(scene, library, width, height, SoftRenderOptions {})?
+    let placed = std.mem.replace(mut drawing.frame.items, [])
+    let casts = Vec.filled(placed.len(), false)
+    for c in drawing.frame.casters { casts[c.item] = true }
+
+    let items: Vec<DrawItem> = []
+    let to_local: Vec<Affine3> = []
+    let casts_shadow: Vec<bool> = []
+    let boxes: Vec<Aabb> = []
+    for i in 0..placed.len() {
+        // A flattened item has no inside to change into, and nothing of it can be seen.
+        let .Some(inverse) = affine_inverse(placed[i].to_world) else { continue }
+        boxes.push(item_bounds(placed[i], library.meshes[placed[i].mesh]))
+        items.push(placed[i].clone())
+        to_local.push(inverse)
+        casts_shadow.push(casts[i])
+    }
+
+    let lamps: Vec<PreparedLight> = []
+    for l in drawing.frame.lights { if !(l.range < std.f64.INFINITY) || l.kind == SoftLightKind.Directional { lamps.push(l.clone()) } }
+    let endless_lamps = lamps.len()
+    let reach: Vec<Aabb> = []
+    for l in drawing.frame.lights {
+        if !(l.range < std.f64.INFINITY) || l.kind == SoftLightKind.Directional { continue }
+        let r = Vec3r.new(l.range, l.range, l.range)
+        reach.push(aabb_grow(aabb_grow(aabb_empty(), l.position.sub(r)), l.position.add(r)))
+        lamps.push(l.clone())
+    }
+    PathScene {
+        projection: drawing.frame.projection
+        camera: drawing.frame.camera.clone()
+        items
+        to_local
+        casts_shadow
+        tree: build_bvh(boxes)
+        lamps
+        endless_lamps
+        lamp_tree: build_bvh(reach)
+        surfaces: std.mem.replace(mut drawing.frame.surfaces, new_surface_cache())
+        mirrors: build_mirror_table()
+        ambient: scene.ambient
+        background: scene.background
+        options
+    }
+}
+
+pub fn PathScene.pixel_count(p: PathScene) -> u64 { p.projection.width * p.projection.height }
+
+/// Traces the pixels `first..end`, counted row by row from the top left, and adds `PATH_NUMBERS`
+/// numbers for each to `out`: red, green and blue of the direct light, the bounced light, the
+/// reflections, and the whole light from the first half of the paths. A pixel's numbers do not depend
+/// on which other pixels are traced, when, or by whom.
+pub fn PathScene.trace_pixels(p: PathScene, library: MeshLibrary, first: u64, end: u64, mut out: Vec<f64>) {
+    let scratch = new_path_scratch()
+    for pixel in first..std.num.min(end, p.pixel_count()) { trace_pixel(p, library, pixel, mut out, mut scratch) }
+}
+
+/// Puts the numbers of all pixels, in order, into a picture.
+pub fn PathPicture.from_numbers(width: u32, height: u32, numbers: [f64]) -> PathPicture {
+    let pixels = numbers.len() / PATH_NUMBERS
+    PathPicture {
+        light: LightLayers {
+            width
+            height
+            direct: three_of_each(numbers, pixels, 0u64)
+            bounced: three_of_each(numbers, pixels, 3u64)
+            reflections: three_of_each(numbers, pixels, 6u64)
+        }
+        first_half: three_of_each(numbers, pixels, 9u64)
+    }
+}
+
+/// The three numbers from `start` on, of each pixel.
+priv fn three_of_each(numbers: [f64], pixels: u64, start: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(pixels * 3u64)
+    for i in 0..pixels {
+        for c in start..start + 3u64 { v.push(numbers[i * PATH_NUMBERS + c]) }
+    }
+    v
+}
+
+/// Traces a whole picture on the calling thread. `cabal_reference` does the same with several.
+pub fn trace_soft_scene(
+    scene: SoftScene,
+    library: MeshLibrary,
+    width: u32,
+    height: u32,
+    options: PathOptions,
+) -> PathPicture fails { SoftRenderError } {
+    let p = PathScene.new(scene, library, width, height, options)?
+    let numbers: Vec<f64> = Vec.with_capacity(p.pixel_count() * PATH_NUMBERS)
+    p.trace_pixels(library, 0u64, p.pixel_count(), mut numbers)
+    PathPicture.from_numbers(width, height, numbers)
+}
+
+/// The light from the second half of the paths, three numbers for each pixel.
+pub fn PathPicture.second_half(picture: PathPicture) -> Vec<f64> {
+    let out = picture.light.total()
+    for i in 0..out.len() { out[i] = 2.0 * out[i] - picture.first_half[i] }
+    out
+}
+
+/// Where the paths of one pixel are drawn from the unit square. Each half of the paths spreads evenly
+/// on its own (Roberts' R2 sequence, moved by a random step), so the halves stay independent.
+priv fn spread_pair(pixel: u64, sample: u64, lobe: u64) -> (f64, f64) {
+    let half = sample & 1u64
+    let k = (sample >> 1).to_f64()
+    let u = path_random(pixel, half, 0u64, lobe) + k * 0.7548776662466927
+    let v = path_random(pixel, half, 0u64, lobe + 1u64) + k * 0.5698402909980532
+    (std.f64.fract(u), std.f64.fract(v))
+}
+
+priv fn trace_pixel(p: PathScene, library: MeshLibrary, pixel: u64, mut out: Vec<f64>, mut scratch: PathScratch) {
+    let dir = pixel_direction(p.camera, p.projection, pixel % p.projection.width, pixel / p.projection.width)
+    let origin = Vec3r {}
+    let hit = nearest_hit(p, library, origin, dir, p.projection.near, p.projection.far, NO_ITEM, true, mut scratch)
+    let black = RgbColor {}
+    if hit.item == NO_ITEM {
+        let c = match p.background {
+            .Sky => sky_color(dir.normalize(), p.ambient)
+            .Solid { color } => color
+        }
+        for part in [c, black, black, c] { push_light(mut out, part) }
+        return
+    }
+    let footprint = hit.t * p.projection.tan_y / p.projection.half_h
+    let s = path_surface(p, library, hit, origin, dir, footprint)
+    let lobes = path_lobes(p.mirrors, s.normal, dir.normalize().scale(-1.0), s.base, s.metallic, s.roughness, p.options.mirrors)
+    // The camera always looks through the pixel's centre, so direct light needs no chance at all.
+    let direct = add_color(s.emissive, light_from_all_lamps(p, library, s, lobes, mut scratch))
+
+    let samples = p.options.samples.to_u64()
+    let scattered = [black, black]
+    let mirrored = [black, black]
+    if p.options.max_bounces > 0u32 {
+        for sample in 0..samples {
+            let half = sample & 1u64
+            if luminance(lobes.scatter_total) > 0.0 {
+                let (u1, u2) = spread_pair(pixel, sample, 8u64)
+                let (d, weight) = scatter_direction(p.mirrors, lobes, u1, u2)
+                let c = follow_path(p, library, s, d, scale_color(weight, s.ao), pixel, sample, 0u64, 1.0, 0.1, mut scratch)
+                scattered[half] = add_color(scattered[half], c)
+            }
+            if luminance(lobes.mirror_total) > 0.0 {
+                let (u1, u2) = spread_pair(pixel, sample, 10u64)
+                let (d, weight) = mirror_direction(lobes, u1, u2)
+                let spread = std.f64.max(p.projection.tan_y / p.projection.half_h, 0.1 * lobes.roughness * lobes.roughness)
+                let c = follow_path(p, library, s, d, scale_color(weight, s.ao), pixel, sample, 8u64, lobes.roughness, spread, mut scratch)
+                mirrored[half] = add_color(mirrored[half], c)
+            }
+        }
+    }
+    let share = 1.0 / samples.to_f64()
+    push_light(mut out, direct)
+    push_light(mut out, scale_color(add_color(scattered[0], scattered[1]), share))
+    push_light(mut out, scale_color(add_color(mirrored[0], mirrored[1]), share))
+    push_light(mut out, add_color(direct, scale_color(add_color(scattered[0], mirrored[0]), 2.0 * share)))
+}
+
+priv fn push_light(mut out: Vec<f64>, c: RgbColor) {
+    out.push(c.r)
+    out.push(c.g)
+    out.push(c.b)
+}
+
+/// Position, normals and material where a ray met a surface.
+priv fn path_surface(
+    p: PathScene,
+    library: MeshLibrary,
+    hit: PathHit,
+    origin: Vec3r,
+    dir: Vec3r,
+    footprint: f64,
+) -> PathSurface {
+    let item: view DrawItem = p.items[hit.item]
+    let mesh: view SoftMesh = library.meshes[item.mesh]
+    let is_mesh = mesh.shape == ShadowShape.Triangles
+    let position = origin.add(dir.scale(hit.t))
+    let local = affine_point(p.to_local[hit.item], position)
+    let local_n = Vec3r {}
+    let face = Vec3r {}
+    let submesh: u64 = 0
+    if is_mesh {
+        let k = hit.triangle * 3u64
+        let v0 = mesh.indices[k].to_u64()
+        let v1 = mesh.indices[k + 1u64].to_u64()
+        let v2 = mesh.indices[k + 2u64].to_u64()
+        let b0 = 1.0 - hit.b1 - hit.b2
+        local_n = blend3(vec3_at(mesh.normals, v0), vec3_at(mesh.normals, v1), vec3_at(mesh.normals, v2), b0, hit.b1, hit.b2)
+        let p0 = vec3_at(mesh.positions, v0)
+        let flat = vec3_at(mesh.positions, v1).sub(p0).cross(vec3_at(mesh.positions, v2).sub(p0))
+        face = affine_vector(item.normal_to_world, flat).normalize()
+        submesh = submesh_of(mesh, hit.triangle)
+    } else {
+        local_n = shape_normal(mesh.shape, item.shaft, local)
+        face = affine_vector(item.normal_to_world, local_n).normalize()
+    }
+    let world_n = affine_vector(item.normal_to_world, local_n)
+    let normal = if world_n.length_sq() > 1.0e-60 { world_n.normalize() } else { face }
+    if face.dot(dir) > 0.0 {
+        face = face.scale(-1.0)
+        normal = normal.scale(-1.0)
+    }
+    // Where a smoothed normal turns away from the viewer, the true one takes its place.
+    if normal.dot(dir) > -1.0e-4 * dir.length() { normal = face }
+
+    let sub: view SoftSubmesh = mesh.submeshes[submesh]
+    let m = mesh_material(sub)
+    if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
+        m = textured_material(p.surfaces, item, mesh, m, local, local_n, footprint)
+    }
+    let lift = 1.0e-7 * std.f64.max(1.0, position.x.abs() + position.y.abs() + position.z.abs())
+    PathSurface {
+        skip: if is_mesh { NO_ITEM } else { hit.item }
+        origin: position.add(face.scale(lift))
+        normal
+        face
+        base: tint_color(m.color, item.tint)
+        metallic: item.metallic ?? m.metallic
+        roughness: item.roughness ?? m.roughness
+        emissive: add_color(sub.emissive, item.emissive)
+        ao: m.ao
+    }
+}
+
+/// Light that one lamp sends to the eye by way of a surface, if nothing stands between.
+@derive(Copy)
+priv struct LampLight {
+    color: RgbColor
+    /// Unit direction toward the lamp and the distance to it.
+    dir: Vec3r
+    distance: f64
+}
+
+/// Light of `lamp` by way of `s`, without looking for shadows. Black when the lamp cannot reach it.
+priv fn lamp_light(p: PathScene, lamp: PreparedLight, s: PathSurface, lobes: PathLobes) -> LampLight {
+    let dir = lamp.axis
+    let distance = std.f64.INFINITY
+    let power = 1.0
+    let nothing = LampLight { color: RgbColor {}, dir, distance: 0.0 }
+    if lamp.kind != SoftLightKind.Directional {
+        let d = lamp.position.sub(s.origin)
+        distance = d.length()
+        if distance >= lamp.range || !(distance > 1.0e-9) { return nothing }
+        dir = d.scale(1.0 / distance)
+        power = (1.0 - distance / lamp.range) / (1.0 + 0.15 * distance * distance)
+        if lamp.kind == SoftLightKind.Spot {
+            let c = -dir.dot(lamp.axis)
+            if c <= lamp.cos_outer { return nothing }
+            if c < lamp.cos_inner { power *= (c - lamp.cos_outer) / (lamp.cos_inner - lamp.cos_outer) }
+        }
+    }
+    let nl = s.normal.dot(dir)
+    if !(nl > 0.0) || !(s.face.dot(dir) > 0.0) { return nothing }
+    LampLight { color: scale_color(tint_color(lobes_toward(p.mirrors, lobes, dir, nl), lamp.color), nl * power), dir, distance }
+}
+
+/// Fills `scratch.lamps` with every lamp whose range includes `point`.
+priv fn gather_lamps(p: PathScene, point: Vec3r, mut scratch: PathScratch) {
+    scratch.lamps.truncate(0)
+    for i in 0..p.endless_lamps { scratch.lamps.push(i.to_u32()) }
+    if p.lamp_tree.nodes.len() == 0u64 { return }
+    scratch.items[0] = 0u32
+    let depth: u64 = 1
+    while depth > 0u64 {
+        depth -= 1u64
+        let n = p.lamp_tree.nodes[scratch.items[depth].to_u64()]
+        let outside = point.x < n.min_x || point.x > n.max_x || point.y < n.min_y || point.y > n.max_y
+            || point.z < n.min_z || point.z > n.max_z
+        if outside { continue }
+        let first = n.first.to_u64()
+        if n.count == 0u32 {
+            scratch.items[depth] = n.first + 1u32
+            scratch.items[depth + 1u64] = n.first
+            depth += 2u64
+            continue
+        }
+        for k in first..first + n.count.to_u64() {
+            scratch.lamps.push(p.lamp_tree.order[k] + p.endless_lamps.to_u32())
+        }
+    }
+}
+
+priv fn is_lamp_hidden(
+    p: PathScene,
+    library: MeshLibrary,
+    lamp: u64,
+    s: PathSurface,
+    l: LampLight,
+    mut scratch: PathScratch,
+) -> bool {
+    p.lamps[lamp].cast_shadows && is_blocked(p, library, s.origin, l.dir, l.distance, s.skip, mut scratch)
+}
+
+priv fn light_from_all_lamps(p: PathScene, library: MeshLibrary, s: PathSurface, lobes: PathLobes, mut scratch: PathScratch) -> RgbColor {
+    let sum = RgbColor {}
+    gather_lamps(p, s.origin, mut scratch)
+    for k in 0..scratch.lamps.len() {
+        let lamp = scratch.lamps[k].to_u64()
+        let l = lamp_light(p, p.lamps[lamp], s, lobes)
+        if !(luminance(l.color) > 0.0) || is_lamp_hidden(p, library, lamp, s, l, mut scratch) { continue }
+        sum = add_color(sum, l.color)
+    }
+    sum
+}
+
+/// Up to this many lamps in reach are all asked at every bounce; of more, chance picks one.
+priv const LAMPS_ASKED: u64 = 3
+
+/// Like `light_from_all_lamps`, but where many lamps reach the surface, `u` picks one of them, the
+/// brighter ones more often, and it stands for all. Right on average.
+priv fn light_from_some_lamp(
+    p: PathScene,
+    library: MeshLibrary,
+    s: PathSurface,
+    lobes: PathLobes,
+    u: f64,
+    mut scratch: PathScratch,
+) -> RgbColor {
+    gather_lamps(p, s.origin, mut scratch)
+    let sum = RgbColor {}
+    let few = scratch.lamps.len() <= LAMPS_ASKED
+    let chosen: Option<(u64, LampLight)> = .None
+    let whole = 0.0
+    let rest = u
+    for k in 0..scratch.lamps.len() {
+        let lamp = scratch.lamps[k].to_u64()
+        let l = lamp_light(p, p.lamps[lamp], s, lobes)
+        let y = luminance(l.color)
+        if !(y > 0.0) { continue }
+        if few {
+            if !is_lamp_hidden(p, library, lamp, s, l, mut scratch) { sum = add_color(sum, l.color) }
+            continue
+        }
+        whole += y
+        // What is left of the random number after each choice is random again.
+        let share = y / whole
+        if rest < share {
+            chosen = .Some((lamp, l))
+            rest = rest / share
+        } else {
+            rest = (rest - share) / (1.0 - share)
+        }
+    }
+    let .Some((lamp, l)) = chosen else { return sum }
+    if is_lamp_hidden(p, library, lamp, s, l, mut scratch) { return sum }
+    scale_color(l.color, whole / luminance(l.color))
+}
+
+/// Light that arrives at `from` against unit direction `dir`, times `weight`. `lane` keeps the random
+/// numbers of paths of one sample apart, `roughness` is that of the surface the path came from, and
+/// `spread` tells how much wider the path gets per metre, for choosing the detail of textures.
+priv fn follow_path(
+    p: PathScene,
+    library: MeshLibrary,
+    from: PathSurface,
+    direction: Vec3r,
+    start_weight: RgbColor,
+    pixel: u64,
+    sample: u64,
+    lane: u64,
+    roughness: f64,
+    spread: f64,
+    mut scratch: PathScratch,
+) -> RgbColor {
+    let sum = RgbColor {}
+    let s = from
+    let dir = direction
+    let weight = start_weight
+    let least_roughness = roughness
+    let widening = spread
+    let width = 0.0
+    for bounce in 1..p.options.max_bounces.to_u64() + 1u64 {
+        // A smoothed normal can send light into the surface, where it ends.
+        if !(luminance(weight) > 0.0) || !(s.face.dot(dir) > 0.0) { return sum }
+        let hit = nearest_hit(p, library, s.origin, dir, 0.0, std.f64.INFINITY, s.skip, false, mut scratch)
+        if hit.item == NO_ITEM {
+            return add_color(sum, scale_color(tint_color(weight, p.ambient), surroundings(dir.y, 0.0)))
+        }
+        if hit.from_behind && !is_two_sided(p, library, hit) { return sum }
+        width += hit.t * widening
+        s = path_surface(p, library, hit, s.origin, dir, width)
+        sum = add_color(sum, tint_color(weight, s.emissive))
+        let rough = std.f64.max(s.roughness, least_roughness)
+        let lobes = path_lobes(p.mirrors, s.normal, dir.scale(-1.0), s.base, s.metallic, rough, p.options.mirrors)
+        let scatter = luminance(lobes.scatter_total)
+        let mirror = luminance(lobes.mirror_total)
+        if !(scatter + mirror > 0.0) { return sum }
+        let lamps = light_from_some_lamp(p, library, s, lobes, path_random(pixel, sample, bounce, lane), mut scratch)
+        sum = add_color(sum, tint_color(weight, lamps))
+        if bounce == p.options.max_bounces.to_u64() { return sum }
+
+        // Light goes on one way: scattered or mirrored, by their shares.
+        let u1 = path_random(pixel, sample, bounce, lane + 1u64)
+        let u2 = path_random(pixel, sample, bounce, lane + 2u64)
+        let mirror_share = mirror / (scatter + mirror)
+        let step = RgbColor {}
+        if path_random(pixel, sample, bounce, lane + 3u64) < mirror_share {
+            let (d, w) = mirror_direction(lobes, u1, u2)
+            dir = d
+            step = scale_color(w, 1.0 / mirror_share)
+            least_roughness = lobes.roughness
+        } else {
+            let (d, w) = scatter_direction(p.mirrors, lobes, u1, u2)
+            dir = d
+            step = scale_color(w, 1.0 / (1.0 - mirror_share))
+            least_roughness = 1.0
+            widening = std.f64.max(widening, 0.1)
+        }
+        weight = scale_color(tint_color(weight, step), s.ao)
+        // Faint paths end early; those that go on count for more, so the mean stays the same.
+        if bounce >= 2u64 {
+            let keep = std.f64.min(0.95, std.f64.max(weight.r, std.f64.max(weight.g, weight.b)))
+            if !(path_random(pixel, sample, bounce, lane + 4u64) < keep) { return sum }
+            weight = scale_color(weight, 1.0 / keep)
+        }
+    }
+    sum
+}
+
+priv fn is_two_sided(p: PathScene, library: MeshLibrary, hit: PathHit) -> bool {
+    let mesh: view SoftMesh = library.meshes[p.items[hit.item].mesh]
+    mesh.submeshes[submesh_of(mesh, hit.triangle)].double_sided
+}
