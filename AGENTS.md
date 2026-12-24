@@ -14,6 +14,7 @@ scripts/check.sh                     # everything CI runs, about 5 minutes
 ```
 
 - Run `blood` commands one after another. A check, a build and a test at the same time cancel each other or fail oddly. Only tests of *different* packages may run in parallel.
+- Keep every test under about 5 seconds. `blood test PKG --slowest 5` shows the slowest. A test that takes 14 seconds on a laptop has run into the 30-second limit in CI.
 - After a build, `scripts/smoke_test.py build/cabal_cli` takes a second and `scripts/check_determinism.py build/cabal_cli` takes three.
 
 ## Rules
