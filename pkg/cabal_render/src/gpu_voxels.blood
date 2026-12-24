@@ -1,0 +1,479 @@
+namespace cabal_render
+
+// Volumes of voxels in the GPU's tables. The faces are those of `cabal_voxel.VoxelGeometry`, which the
+// software renderer draws too. They are cut into clusters of up to 64, and a cluster is what the GPU
+// culls and draws: the vertex shader takes the corners of a face out of its 8 bytes.
+//
+// `VoxelGeometry` says which of its entries changed (`VoxelGeometry.edit`), and only those are copied. A
+// volume that moves changes one row.
+
+/// Clusters of 64 faces that the GPU keeps. They take 256 MiB.
+pub const MAX_GPU_VOXEL_CLUSTERS: u64 = 524_288
+/// Clusters in one picture. A volume that is shown twice counts twice. 61,000 of them, 144 mills, took an M4 Max
+/// 8 to 22 ms at 1920 x 1080 with shadows, and a frame should stay below 50 ms.
+pub const MAX_GPU_SHOWN_CLUSTERS: u64 = 131_072
+
+priv const CLUSTER_FACES: u64 = 64
+priv const CLUSTER_WORDS: u64 = 5
+priv const VOLUME_WORDS: u64 = 20
+priv const LOOK_WORDS: u64 = 12
+/// Words of a view's row in "voxel arguments": those of an indirect draw, then the number of faces.
+priv const VOXEL_DRAW_WORDS: u64 = 8
+/// Numbers in the picture of entities from this one on are volumes.
+priv const FIRST_VOLUME_ID: u32 = 0x8000_0000
+
+/// Slots of buffers; `gpu_scene.blood` has the others.
+priv const AT_SHOWN: u32 = 16
+priv const AT_CLUSTERS: u32 = 17
+priv const AT_FACES: u32 = 18
+priv const AT_VOLUMES: u32 = 19
+priv const AT_LOOKS: u32 = 20
+priv const AT_VOXEL_MASKS: u32 = 21
+priv const AT_VOXEL_STARTS: u32 = 22
+priv const AT_VOXEL_ARGUMENTS: u32 = 23
+priv const AT_VOXEL_VISIBLE: u32 = 24
+priv const AT_WORN: u32 = 25
+priv const AT_CHUNKS: u32 = 26
+/// Where a frame's list of slots has the indices of a cluster's corners. No shader binds them.
+priv const AT_CORNERS: u64 = 27
+
+priv struct GpuVoxels {
+    /// 64 faces of two words each for every cluster.
+    faces: GpuTable
+    /// `Cluster` in the shaders: where its chunk is, how many faces and which sides, the box around
+    /// them, and the number of its chunk.
+    clusters: GpuTable
+    /// Clusters of each entry of `VoxelGeometry.meshes`.
+    of_mesh: Vec<Vec<u32>> = []
+    free: Vec<u32> = []
+    used: u64 = 0
+    /// The 64 brick numbers of each entry of `VoxelGeometry.chunks`.
+    chunks: GpuTable
+    /// Voxels of each stored brick that are broken open.
+    worn: GpuTable
+    /// `VoxelGeometry.edit` of what is in these tables.
+    edit: u64 = 0
+    /// `VoxelGeometry.edit` of a geometry that had no room in them, or 0.
+    full_at: u64 = 0
+
+    /// `Volume` in the shaders, one for each entry of the scene's list.
+    volumes: GpuTable
+    seen: Vec<SoftVolume> = []
+    /// How many the scene has, also beyond the limit.
+    wished: u64 = 0
+    /// Whether each of them can be drawn, and its place in `VoxelGeometry.volumes`.
+    places: Vec<Option<u64>> = []
+    /// Middle and radius in the world; the radius is negative when nothing of it is drawn.
+    spheres: Vec<f64> = []
+    /// Cluster and volume of everything that the picture shows.
+    shown: GpuTable
+    shown_count: u64 = 0
+    /// Whether clusters of a volume are in it.
+    has_faces: Vec<bool> = []
+    casters: u64 = 0
+
+    /// `Look` in the shaders, for each of the 256 material numbers.
+    looks: GpuTable
+    seen_looks: Option<Vec<VoxelLook>> = .None
+    /// Six corners for each face of a cluster.
+    corners: GpuTable
+    /// Something came, went or moved since the last shadow maps.
+    moved: bool = true
+    complaints: Vec<str> = []
+}
+
+priv fn new_gpu_voxels() -> GpuVoxels {
+    let v = GpuVoxels {
+        faces: new_table("voxel faces", CLUSTER_FACES * 2, 64, MAX_GPU_VOXEL_CLUSTERS)
+        clusters: new_table("voxel clusters", CLUSTER_WORDS, 64, MAX_GPU_VOXEL_CLUSTERS)
+        chunks: new_table("voxel chunks", 64, 16, cabal_voxel.MAX_VOXEL_GEOMETRY_BRICKS)
+        worn: new_table("voxel damage", 16, 64, cabal_voxel.MAX_VOXEL_GEOMETRY_BRICKS)
+        volumes: new_table("voxel volumes", VOLUME_WORDS, 8, MAX_SCENE_VOLUMES)
+        shown: new_table("shown clusters", 2, 64, MAX_GPU_SHOWN_CLUSTERS)
+        looks: new_table("voxel looks", LOOK_WORDS, 256, 256)
+        corners: new_table("corners of faces", CLUSTER_FACES * 6, 1, 1)
+    }
+    let corners: Vec<u32> = []
+    for face in 0..CLUSTER_FACES.to_u32() {
+        for corner in [0u32, 1, 2, 0, 2, 3] { corners.push(4 * face + corner) }
+    }
+    set_row(mut v.corners, 0, corners)
+    v
+}
+
+/// The numbers of the buffers that a driver has.
+priv fn voxel_table_ids(v: GpuVoxels) -> [u64; 8] {
+    [v.faces.id, v.clusters.id, v.chunks.id, v.worn.id, v.volumes.id, v.shown.id, v.looks.id, v.corners.id]
+}
+
+priv fn clusters_for(faces: u64) -> u64 { (faces + CLUSTER_FACES - 1) / CLUSTER_FACES }
+
+/// Words of 64-bit numbers, the lower half first.
+priv fn halves_of(numbers: [u64]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(numbers.len() * 2)
+    for n in numbers {
+        out.push((n & 0xFFFF_FFFF).to_u32())
+        out.push((n >> 32).to_u32())
+    }
+    out
+}
+
+/// Follows the geometry. When it doesn't fit, nothing is drawn of it until it changes again.
+priv fn GpuVoxels.follow(mut v: GpuVoxels, mut numbers: GpuNumbers, g: cabal_voxel.VoxelGeometry) {
+    if v.full_at != 0 {
+        if v.full_at == g.edit { return }
+        v.full_at = 0
+    }
+    if !v.copy_changes(mut numbers, g) {
+        v.full_at = g.edit
+        // Half of it is copied, so the next attempt begins with everything.
+        v.edit = 0
+        v.of_mesh.clear()
+        v.free.clear()
+        v.used = 0
+        return
+    }
+    for volume in g.volumes {
+        if volume.edit > v.edit { v.name_chunks(volume) }
+    }
+    v.edit = g.edit
+}
+
+/// Copies the bricks and surfaces that changed. False when they don't fit.
+priv fn GpuVoxels.copy_changes(mut v: GpuVoxels, mut numbers: GpuNumbers, g: cabal_voxel.VoxelGeometry) -> bool {
+    if !reserve_rows(mut v.chunks, mut numbers, g.chunks.len()) || !reserve_rows(mut v.worn, mut numbers, g.worn.len()) { return false }
+    for i in 0..g.chunks.len() {
+        if g.chunk_edits[i] > v.edit { set_row(mut v.chunks, i, g.chunks[i].bricks) }
+    }
+    for i in 0..g.worn.len() {
+        if g.brick_edits[i] > v.edit { set_row(mut v.worn, i, halves_of(g.worn[i])) }
+    }
+    while v.of_mesh.len() < g.meshes.len() { v.of_mesh.push([]) }
+    if v.edit == 0 {
+        // Some room from the start: a table that grows is sent as a whole, and blasts make more faces.
+        let all: u64 = 0
+        for mesh in g.meshes { all += clusters_for(mesh.faces.len()) }
+        let rows = std.num.min(all + all / 2, MAX_GPU_VOXEL_CLUSTERS)
+        let _ = reserve_rows(mut v.faces, mut numbers, rows)
+        let _ = reserve_rows(mut v.clusters, mut numbers, rows)
+    }
+    // First what goes, so that its room can be used again.
+    for i in 0..g.meshes.len() {
+        if g.mesh_edits[i] <= v.edit { continue }
+        let keep = clusters_for(g.meshes[i].faces.len())
+        while v.of_mesh[i].len() > keep {
+            if v.of_mesh[i].try_pop() is .Some(c) { v.free.push(c) }
+        }
+    }
+    let row: Vec<u32> = Vec.with_capacity(CLUSTER_FACES * 2)
+    for i in 0..g.meshes.len() {
+        if g.mesh_edits[i] <= v.edit { continue }
+        let mesh: view cabal_voxel.ChunkMesh = g.meshes[i]
+        let count = mesh.faces.len()
+        for k in 0..clusters_for(count) {
+            if k == v.of_mesh[i].len() {
+                let cluster: u32 = 0
+                if v.free.try_pop() is .Some(c) { cluster = c } else {
+                    if !reserve_rows(mut v.faces, mut numbers, v.used + 1) || !reserve_rows(mut v.clusters, mut numbers, v.used + 1) { return false }
+                    cluster = v.used.to_u32()
+                    v.used += 1
+                }
+                v.of_mesh[i].push(cluster)
+            }
+            row.clear()
+            let low = [32u64; 3]
+            let high = [0u64; 3]
+            let sides: u64 = 0
+            let first = k * CLUSTER_FACES
+            let end = std.num.min(first + CLUSTER_FACES, count)
+            for f in first..end {
+                let face = mesh.faces[f]
+                row.push((face & 0xFFFF_FFFF).to_u32())
+                row.push((face >> 32).to_u32())
+                let side = (face >> 15) & 7
+                sides = sides | (1u64 << side)
+                let (a, b) = match side >> 1 {
+                    0 => (1u64, 2u64)
+                    1 => (0u64, 2u64)
+                    _ => (0u64, 1u64)
+                }
+                let to = [0u64; 3]
+                to[side >> 1] = side & 1
+                to[a] = ((face >> 18) & 31) + 1
+                to[b] = ((face >> 23) & 31) + 1
+                // A face is flat: its plane is the low side of its voxels or the high one.
+                for x in 0..3u64 {
+                    let from = (face >> (5 * x)) & 31
+                    low[x] = std.num.min(low[x], if x == side >> 1 { from + to[x] } else { from })
+                    high[x] = std.num.max(high[x], from + to[x])
+                }
+            }
+            while row.len() < CLUSTER_FACES * 2 { row.push(0) }
+            let c = v.of_mesh[i][k].to_u64()
+            set_row(mut v.faces, c, row)
+            // Its chunk is written when the volume is looked through.
+            set_row(mut v.clusters, c, [
+                v.clusters.words[c * CLUSTER_WORDS]
+                ((end - first) | (sides << 8)).to_u32()
+                (low[0] | (low[1] << 8) | (low[2] << 16)).to_u32()
+                (high[0] | (high[1] << 8) | (high[2] << 16)).to_u32()
+                v.clusters.words[c * CLUSTER_WORDS + 4]
+            ])
+        }
+    }
+    true
+}
+
+/// Tells the clusters of a volume which chunk they belong to. A chunk can have new bricks and the same
+/// faces, for example when a blast only leaves cracks.
+priv fn GpuVoxels.name_chunks(mut v: GpuVoxels, volume: cabal_voxel.VolumeGeometry) {
+    let across = volume.spec.chunks_x.to_u64()
+    let up = volume.spec.chunks_y.to_u64()
+    for place in 0..volume.meshes.len() {
+        if volume.meshes[place] == 0 { continue }
+        let at = (place % across | ((place / across % up) << 10) | ((place / across / up) << 20)).to_u32()
+        let mesh = volume.meshes[place].to_u64() - 1
+        for k in 0..v.of_mesh[mesh].len() {
+            let c = v.of_mesh[mesh][k].to_u64()
+            let from = c * CLUSTER_WORDS
+            let row = [at, v.clusters.words[from + 1], v.clusters.words[from + 2], v.clusters.words[from + 3], volume.places[place]]
+            set_row(mut v.clusters, c, row)
+        }
+    }
+}
+
+/// Writes the row of one volume and where it is.
+priv fn GpuVoxels.place(mut v: GpuVoxels, row: u64, s: SoftVolume, g: cabal_voxel.VoxelGeometry) {
+    let place = g.volume_index(s.volume)
+    v.places[row] = .None
+    v.spheres[4 * row + 3] = -1.0
+    if !s.visible { return }
+    let .Some(index) = place else { return }
+    if !is_usable_volume(s) { return }
+    v.places[row] = .Some(index)
+    let d = place_volume(s, index, g.volumes[index], world_frame(), 0)
+    let w = d.to_world
+    let (x, x_rest) = halves(w.tx)
+    let (y, y_rest) = halves(w.ty)
+    let (z, z_rest) = halves(w.tz)
+    set_row(mut v.volumes, row, [
+        bits(w.xx), bits(w.xy), bits(w.xz), x
+        bits(w.yx), bits(w.yy), bits(w.yz), y
+        bits(w.zx), bits(w.zy), bits(w.zz), z
+        x_rest, y_rest, z_rest, bits(d.unit_m.x)
+        if s.cast_shadows { CASTS_SHADOW } else { 0u32 }, 0, 0, 0
+    ])
+    let nothing = g.volumes[index].high[0] == 0
+    v.spheres[4 * row] = d.center.x
+    v.spheres[4 * row + 1] = d.center.y
+    v.spheres[4 * row + 2] = d.center.z
+    v.spheres[4 * row + 3] = if nothing { -1.0 } else { d.radius }
+}
+
+/// Brings everything up to date. What is as before costs a comparison for each volume.
+priv fn show_volumes(mut v: GpuVoxels, mut numbers: GpuNumbers, mut assets: GpuAssets, scene: SoftScene, g: cabal_voxel.VoxelGeometry) {
+    let count = std.num.min(scene.volumes.len(), MAX_SCENE_VOLUMES)
+    if count == 0 && v.seen.is_empty() { return }
+    let is_known = if v.seen_looks is .Some(old) { old == scene.voxel_looks } else { false }
+    if !is_known {
+        write_looks(mut v, mut numbers, mut assets, scene.voxel_looks)
+        v.seen_looks = .Some(scene.voxel_looks.clone())
+    }
+
+    let edited = v.edit != g.edit
+    if edited { v.follow(mut numbers, g) }
+    let relist = edited || count != v.seen.len()
+    let changed = relist
+    let _ = reserve_rows(mut v.volumes, mut numbers, count)
+    v.seen.truncate(count)
+    v.places.truncate(count)
+    v.spheres.truncate(4 * count)
+    for row in 0..count {
+        let is_new = row == v.seen.len()
+        if is_new {
+            v.seen.push(scene.volumes[row].clone())
+            v.places.push(.None)
+            for _ in 0..4u64 { v.spheres.push(-1.0) }
+        } else if v.seen[row] != scene.volumes[row] {
+            v.seen[row] = scene.volumes[row].clone()
+        } else if !edited { continue }
+        let before = v.places[row]
+        v.place(row, scene.volumes[row], g)
+        changed = true
+        if v.places[row] != before { relist = true }
+    }
+    if !changed && scene.volumes.len() == v.wished { return }
+    v.wished = scene.volumes.len()
+    v.moved = true
+    if relist { v.list_clusters(mut numbers, g) }
+    v.complain(g)
+}
+
+/// The middle and radius of the sphere around a volume of the scene, if there is something to draw.
+priv fn volume_sphere(v: GpuVoxels, row: u64) -> Option<(Vec3r, f64)> {
+    if 4 * row >= v.spheres.len() || v.spheres[4 * row + 3] < 0.0 { return .None }
+    .Some((Vec3r.new(v.spheres[4 * row], v.spheres[4 * row + 1], v.spheres[4 * row + 2]), v.spheres[4 * row + 3]))
+}
+
+/// Lists the clusters of all volumes in the order of the scene.
+priv fn GpuVoxels.list_clusters(mut v: GpuVoxels, mut numbers: GpuNumbers, g: cabal_voxel.VoxelGeometry) {
+    v.shown_count = 0
+    v.has_faces = Vec.filled(v.places.len(), false)
+    for row in 0..v.places.len() {
+        let .Some(index) = v.places[row] else { continue }
+        let clusters: u64 = 0
+        if v.full_at == 0 {
+            for m in g.volumes[index].meshes {
+                if m != 0 { clusters += v.of_mesh[m.to_u64() - 1].len() }
+            }
+        }
+        if !reserve_rows(mut v.shown, mut numbers, v.shown_count + clusters) { continue }
+        v.has_faces[row] = clusters > 0
+        if clusters == 0 { continue }
+        for m in g.volumes[index].meshes {
+            if m == 0 { continue }
+            let mesh = m.to_u64() - 1
+            for k in 0..v.of_mesh[mesh].len() {
+                let cluster = v.of_mesh[mesh][k]
+                set_row(mut v.shown, v.shown_count, [cluster, row.to_u32()])
+                v.shown_count += 1
+            }
+        }
+    }
+}
+
+/// Finds out what is missing in the picture, and what casts a shadow.
+priv fn GpuVoxels.complain(mut v: GpuVoxels, g: cabal_voxel.VoxelGeometry) {
+    v.complaints.clear()
+    v.casters = 0
+    let left_out = v.wished - v.seen.len()
+    for row in 0..v.seen.len() {
+        let s: view SoftVolume = v.seen[row]
+        if !s.visible { continue }
+        if v.places[row] is .Some(index) {
+            if v.has_faces[row] {
+                if s.cast_shadows { v.casters += 1 }
+            } else if g.volumes[index].high[0] > 0 {
+                left_out += 1
+                v.spheres[4 * row + 3] = -1.0
+            }
+        } else if g.volume_index(s.volume) is .None {
+            v.complaints.push("missing voxel volume ${s.volume} of entity ${s.entity_id} is not drawn")
+        } else {
+            v.complaints.push("entity ${s.entity_id} has an unusable transform")
+        }
+    }
+    if left_out > 0 {
+        v.complaints.push("$left_out voxel volumes are not drawn: a picture has room for $MAX_SCENE_VOLUMES volumes, $MAX_GPU_VOXEL_CLUSTERS clusters of ${CLUSTER_FACES} faces, and $MAX_GPU_SHOWN_CLUSTERS clusters shown; show fewer or simpler volumes")
+    }
+}
+
+/// Writes how each material looks: `prepare_looks` in `soft_voxel.blood` says what the numbers mean.
+priv fn write_looks(mut v: GpuVoxels, mut numbers: GpuNumbers, mut assets: GpuAssets, looks: [VoxelLook]) {
+    let made = prepare_looks(mut assets.surfaces, looks)
+    for k in 0..made.len() {
+        let look: view VoxelSurface = made[k]
+        let recipe = NO_ROW
+        if look.recipe != NO_SURFACE_SLOT { recipe = gpu_recipe_row(mut assets, mut numbers, looks[k - 1].material_slug) }
+        let pattern: u32 = match look.pattern {
+            .Plain => 0
+            .Bricks => 1
+            .Boards => 2
+        }
+        set_row(mut v.looks, k, [
+            bits(look.tint.r), bits(look.tint.g), bits(look.tint.b), bits(look.roughness ?? -1.0)
+            bits(look.inside.color.r), bits(look.inside.color.g), bits(look.inside.color.b), bits(look.inside.roughness)
+            bits(look.metallic ?? -1.0), bits(look.inside.metallic), recipe, pattern
+        ])
+    }
+}
+
+/// The last numbers of `Frame` in the shaders: lengths of the tables of voxels.
+priv fn voxel_numbers(v: GpuVoxels) -> [u64; 8] {
+    [
+        v.shown_count, std.num.min(table_rows(v.clusters), table_rows(v.faces)), table_rows(v.volumes), voxel_batches(v)
+        table_rows(v.chunks), table_rows(v.worn), 0, 0
+    ]
+}
+
+/// Bytes of one row of what lies in a slot of this file.
+priv fn voxel_row_bytes(slot: u32) -> u64 {
+    match slot {
+        AT_CLUSTERS => CLUSTER_WORDS * 4
+        AT_FACES | AT_SHOWN | AT_VOXEL_VISIBLE => 8
+        AT_VOLUMES => VOLUME_WORDS * 4
+        AT_LOOKS => LOOK_WORDS * 4
+        AT_VOXEL_MASKS => 16
+        AT_VOXEL_ARGUMENTS => VOXEL_DRAW_WORDS * 4
+        _ => 4
+    }
+}
+
+/// Groups of 64 shown clusters, which the GPU looks at together.
+priv fn voxel_batches(v: GpuVoxels) -> u64 { (v.shown_count + BATCH_SIZE - 1) / BATCH_SIZE }
+
+/// The places of the pipelines that draw voxels.
+@derive(Copy)
+priv struct VoxelPipelines {
+    find: u64
+    count: u64
+    pick: u64
+    shadow: u64
+    surface: u64
+    ids: u64
+}
+
+priv fn add_voxel_pipelines(mut list: FrameList) -> VoxelPipelines {
+    let corner = [AT_FRAME, AT_VIEW, AT_VOXEL_VISIBLE, AT_CLUSTERS, AT_FACES, AT_VOLUMES]
+    VoxelPipelines {
+        find: list.pipeline(kernel(10, "find_clusters", [AT_FRAME, AT_VIEWS, AT_SHOWN, AT_CLUSTERS, AT_VOLUMES], [AT_VOXEL_MASKS]))
+        count: list.pipeline(kernel(11, "count_clusters", [AT_FRAME, AT_VOXEL_MASKS], [AT_VOXEL_STARTS, AT_VOXEL_ARGUMENTS]))
+        pick: list.pipeline(kernel(12, "list_clusters", [AT_FRAME, AT_SHOWN, AT_VOXEL_MASKS, AT_VOXEL_STARTS], [AT_VOXEL_VISIBLE]))
+        shadow: list.pipeline(FramePipeline {
+            name: "voxel shadow", id: 13, kind: .Draw, main: "voxel_shadow_vertex"
+            slots: slots_of(STAGE_VERTEX, corner, [], []), colors: [], depth: true, clamp_depth: true
+        })
+        surface: list.pipeline(FramePipeline {
+            name: "voxels", id: 14, kind: .Draw, main: "voxel_vertex", fragment: "voxel_fragment"
+            slots: both_stages(
+                corner,
+                [AT_FRAME, AT_CLUSTERS, AT_VOLUMES, AT_LOOKS, AT_CHUNKS, AT_WORN, AT_MATERIALS, AT_LIGHTS, AT_VIEWS],
+                [AT_RECIPE_COLOR, AT_RECIPE_SURFACE, AT_SHADOW_MAPS],
+            )
+            colors: [.Rgba16Float], depth: true, samples: SAMPLES
+        })
+        ids: list.pipeline(FramePipeline {
+            name: "voxel ids", id: 15, kind: .Draw, main: "voxel_id_vertex", fragment: "id_fragment"
+            slots: slots_of(STAGE_VERTEX, corner, [], []), colors: [.R32Uint, .R32Float], depth: true
+        })
+    }
+}
+
+/// Adds the lasting tables to a frame and writes their places into `buffers`, by slot.
+priv fn add_voxel_tables(mut v: GpuVoxels, mut numbers: GpuNumbers, mut list: FrameList, mut buffers: Vec<u64>) {
+    buffers[AT_SHOWN.to_u64()] = add_table(mut v.shown, mut numbers, mut list)
+    buffers[AT_CLUSTERS.to_u64()] = add_table(mut v.clusters, mut numbers, mut list)
+    buffers[AT_FACES.to_u64()] = add_table(mut v.faces, mut numbers, mut list)
+    buffers[AT_VOLUMES.to_u64()] = add_table(mut v.volumes, mut numbers, mut list)
+    buffers[AT_LOOKS.to_u64()] = add_table(mut v.looks, mut numbers, mut list)
+    buffers[AT_CHUNKS.to_u64()] = add_table(mut v.chunks, mut numbers, mut list)
+    buffers[AT_WORN.to_u64()] = add_table(mut v.worn, mut numbers, mut list)
+    buffers[AT_CORNERS] = add_table(mut v.corners, mut numbers, mut list)
+}
+
+/// Adds what the kernels write.
+priv fn add_voxel_buffers(v: GpuVoxels, mut list: FrameList, mut buffers: Vec<u64>, views: u64) {
+    let tests = voxel_batches(v) * views
+    buffers[AT_VOXEL_MASKS.to_u64()] = list.buffer("voxel masks", tests * 16)
+    buffers[AT_VOXEL_STARTS.to_u64()] = list.buffer("voxel starts", tests * 4)
+    buffers[AT_VOXEL_ARGUMENTS.to_u64()] = list.buffer("voxel arguments", views * VOXEL_DRAW_WORDS * 4)
+    buffers[AT_VOXEL_VISIBLE.to_u64()] = list.buffer("visible clusters", v.shown_count * views * 8)
+}
+
+/// Draws all voxels that a view sees. The vertex shader drops the faces that look away from it.
+priv fn voxel_draw(pipeline: u64, buffers: [u64], view: u64) -> PassDraw {
+    PassDraw {
+        pipeline, cull: .Nothing, depth: .Nearer, index: buffers[AT_CORNERS]
+        indirect: buffers[AT_VOXEL_ARGUMENTS.to_u64()], indirect_from: view * VOXEL_DRAW_WORDS * 4
+    }
+}

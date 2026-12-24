@@ -1,0 +1,444 @@
+namespace cabal_render
+
+// The light of a picture as a chain of steps, each in blocks that don't need one another, like the steps in
+// `soft_steps.blood`. `soft_light.blood`, `light_cells.blood` and `soft_mirror.blood` tell what the steps do.
+//
+// What a block finds stays in its own lists, where later steps read it. So nothing is copied into one large
+// table, which would have to wait for one thread.
+
+/// How much one block does. It depends on nothing but the picture.
+priv const PROBES_AT_ONCE: u64 = 32
+priv const CELLS_AT_ONCE: u64 = 32
+priv const BOUNCES_AT_ONCE: u64 = 256
+priv const MIRRORS_AT_ONCE: u64 = 32
+priv const LOOKS_AT_ONCE: u64 = 1_024
+priv const EDGES_AT_ONCE: u64 = 16
+priv const SQUARES_AT_ONCE: u64 = 64
+priv const SHARES_AT_ONCE: u64 = 32
+priv const MIRROR_SHARES_AT_ONCE: u64 = 256
+
+@derive(Copy, Eq)
+priv enum LightStep {
+    /// Places the probes, on one thread.
+    Place
+    ProbeRays
+    /// Looks at some pixels for shiny things.
+    Glance
+    /// Finds the shiny blocks.
+    Look
+    /// Finds blocks that send many rays.
+    Lonely
+    MirrorRays
+    Edges
+    EdgeRays
+    /// Finds the cells where the rays have ended.
+    Cells
+    CellRays
+    Bounce
+    /// Finds which cells lie side by side.
+    Squares
+    /// Adds the light of the cells to that of the rays.
+    Collect
+    /// Neighbours share what they have found.
+    Share
+    Done
+}
+
+priv struct LightJob {
+    step: LightStep
+    sender: RaySender
+    /// Probes of the grid. Those beside it follow in `probes`.
+    tiles: u64
+    probes: Vec<LightProbe>
+    field: LightField
+    probe_rays: Vec<ProbeRays>
+    /// Which items may be shiny.
+    shiny: Vec<bool>
+    mirror_rays: Vec<MirrorRays>
+    /// Blocks whose pixels have rays of their own.
+    edges: Vec<u32>
+    edge_rays: Vec<MirrorRays>
+    /// Visits of the lists in `probe_rays`, then of those in `mirror_rays` and `edge_rays`.
+    visits: Vec<CellVisits>
+    map: CellMap
+    cell_rays: Vec<CellRays>
+    /// Light that arrives at each cell, as the mean over all directions.
+    cell_light: Vec<RgbColor>
+    /// Bounces so far, and what the last one added.
+    bounces: u64
+    gain: RgbColor
+    near: CellSquares
+    /// All light that comes back from the ends in `probe_rays`.
+    end_light: Vec<Vec<RgbColor>>
+}
+
+/// What one block has found out.
+priv enum LightPiece {
+    Probes { rays: ProbeRays, visits: CellVisits }
+    Places { places: Vec<ShinyPlace> }
+    /// Numbers of mirror blocks.
+    Numbers { list: Vec<u32> }
+    Mirrors { rays: MirrorRays, visits: CellVisits }
+    Group { group: CellGroup }
+    Cells { rays: CellRays }
+    Lights { list: Vec<RgbColor> }
+    Squares { list: Vec<[u32; 9]>, checks: u64 }
+    Weighted { list: Vec<WeightedLight> }
+}
+
+priv fn no_light_job() -> LightJob {
+    LightJob {
+        step: LightStep.Place
+        sender: no_sender()
+        tiles: 0
+        probes: []
+        field: open_field()
+        probe_rays: []
+        shiny: []
+        mirror_rays: []
+        edges: []
+        edge_rays: []
+        visits: []
+        map: no_cells()
+        cell_rays: []
+        cell_light: []
+        bounces: 0
+        gain: RgbColor {}
+        near: CellSquares { of: [], squares: [] }
+        end_light: []
+    }
+}
+
+/// How many blocks the current step has. It can be 0.
+priv fn light_blocks(j: LightJob, f: PreparedFrame) -> u64 {
+    let mirrors = j.field.mirrors.blocks.len()
+    match j.step {
+        .Place | .Done => 0,
+        .ProbeRays => tiles_along(j.probes.len(), PROBES_AT_ONCE),
+        .Glance | .Look => tiles_along(f.projection.height, look_rows(j.field.mirrors.side)),
+        .Lonely | .Edges => tiles_along(mirrors, LOOKS_AT_ONCE),
+        .MirrorRays => tiles_along(mirrors, MIRRORS_AT_ONCE),
+        .EdgeRays => tiles_along(j.edges.len(), EDGES_AT_ONCE),
+        .Cells => CELL_GROUPS,
+        .CellRays => tiles_along(j.map.cells.len(), CELLS_AT_ONCE),
+        .Bounce => tiles_along(j.map.cells.len(), BOUNCES_AT_ONCE),
+        .Squares => tiles_along(j.map.shown.len(), SQUARES_AT_ONCE),
+        .Collect => j.visits.len(),
+        .Share => tiles_along(j.probes.len(), SHARES_AT_ONCE) + tiles_along(mirrors, MIRROR_SHARES_AT_ONCE),
+    }
+}
+
+/// The part of `count` things that belongs to a block.
+@inline(always)
+priv fn part_of(block: u64, at_once: u64, count: u64) -> (u64, u64) { (block * at_once, std.num.min((block + 1u64) * at_once, count)) }
+
+/// Runs one block of the current step.
+priv fn light_block(j: LightJob, f: PreparedFrame, library: MeshLibrary, block: u64) -> LightPiece {
+    let width = f.projection.width
+    let mirrors: view MirrorField = j.field.mirrors
+    match j.step {
+        .Place | .Done => LightPiece.Numbers { list: [] },
+        .ProbeRays => {
+            let (first, end) = part_of(block, PROBES_AT_ONCE, j.probes.len())
+            send_probe_rays(j, f, library, first, end)
+        }
+        .Glance | .Look => {
+            let (first, end) = part_of(block, look_rows(mirrors.side), f.projection.height)
+            LightPiece.Places { places: shiny_places(f, library, j.shiny.view_of(), mirrors.side, first, end) }
+        }
+        .Lonely => {
+            let (first, end) = part_of(block, LOOKS_AT_ONCE, mirrors.blocks.len())
+            LightPiece.Numbers { list: lonely_blocks(mirrors, width, first, end) }
+        }
+        .MirrorRays => {
+            let (first, end) = part_of(block, MIRRORS_AT_ONCE, mirrors.blocks.len())
+            let (rays, visits) = send_mirror_rays(f, library, mirrors, first, end)
+            LightPiece.Mirrors { rays, visits }
+        }
+        .Edges => {
+            let (first, end) = part_of(block, LOOKS_AT_ONCE, mirrors.blocks.len())
+            LightPiece.Numbers { list: find_edges(mirrors, j.mirror_rays, width, first, end) }
+        }
+        .EdgeRays => {
+            let (first, end) = part_of(block, EDGES_AT_ONCE, j.edges.len())
+            let (rays, visits) = send_edge_rays(f, library, mirrors, j.edges[first..end])
+            LightPiece.Mirrors { rays, visits }
+        }
+        .Cells => LightPiece.Group { group: gather_group(f.rays, library, j.visits, j.probe_rays.len(), block) },
+        .CellRays => {
+            let (first, end) = part_of(block, CELLS_AT_ONCE, j.map.cells.len())
+            LightPiece.Cells { rays: send_cell_rays(f.rays, library, f.camera.origin, j.sender, j.map, first, end) }
+        }
+        .Bounce => {
+            let (first, end) = part_of(block, BOUNCES_AT_ONCE, j.map.cells.len())
+            LightPiece.Lights { list: bounced(j.cell_rays, j.cell_light, first, end) }
+        }
+        .Squares => {
+            let (first, end) = part_of(block, SQUARES_AT_ONCE, j.map.shown.len())
+            let list: Vec<[u32; 9]> = Vec.with_capacity(end - first)
+            let scratch = new_path_scratch()
+            for i in first..end { list.push(cells_around(f.rays, library, j.map, j.map.shown[i], mut scratch)) }
+            LightPiece.Squares { list, checks: scratch.checks }
+        }
+        .Collect => collected(j, block),
+        .Share => {
+            let of_probes = tiles_along(j.probes.len(), SHARES_AT_ONCE)
+            let list: Vec<WeightedLight> = []
+            if block < of_probes {
+                let (first, end) = part_of(block, SHARES_AT_ONCE, j.probes.len())
+                let pixel_size = f.projection.tan_y / f.projection.half_h
+                for i in first..end {
+                    if !j.probes[i].used {
+                        list.push(WeightedLight { light: RgbColor {}, weight: 0.0 })
+                        continue
+                    }
+                    let (visible, light) = shared_light(j.field, j.probes.view_of(), j.probe_rays, j.end_light, i, j.tiles, pixel_size)
+                    list.push(WeightedLight { light, weight: visible })
+                }
+            } else {
+                let (first, end) = part_of(block - of_probes, MIRROR_SHARES_AT_ONCE, mirrors.blocks.len())
+                for i in first..end { list.push(shared_mirror(mirrors, block_of(mirrors, mirrors.blocks[i].pixel, width))) }
+            }
+            LightPiece.Weighted { list }
+        }
+    }
+}
+
+/// Sends the rays of the probes from `first` to before `end`.
+priv fn send_probe_rays(j: LightJob, f: PreparedFrame, library: MeshLibrary, first: u64, end: u64) -> LightPiece {
+    let columns = j.field.columns
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(end - first)
+    let b = new_ray_bench(PROBE_RAYS * (end - first))
+    for i in first..end {
+        let q: view LightProbe = j.probes[i]
+        if !q.used {
+            spans.push((0u32, 0u32))
+            continue
+        }
+        let is_extra = i >= j.tiles
+        // Neighbours in the grid have different sets; the probes of a tile differ too.
+        let tile = if is_extra { tile_of(j.field, q.pixel, f.projection.width) } else { i }
+        let set = tile % columns % 4u64 + 4u64 * (tile / columns % 4u64) + if is_extra { 5u64 * (i + 1u64) } else { 0u64 }
+        let at = b.ends.len().to_u32()
+        let rays = send_rays(f.rays, library, f.camera.origin, j.sender, start_at(q.s), q.s.normal, set, if is_extra { FEW_RAYS } else { PROBE_RAYS }, mut b)
+        spans.push((at, rays.to_u32()))
+    }
+    let RayBench { ends, visits, rays, scratch } = move b
+    LightPiece.Probes { rays: ProbeRays { spans, ends, rays, checks: scratch.checks }, visits: sorted_visits(move visits) }
+}
+
+/// Adds the light of the cells to what the rays of one list have found.
+priv fn collected(j: LightJob, list: u64) -> LightPiece {
+    let cells = cells_of_list(j.map, j.visits[list], list)
+    let of_probes = j.probe_rays.len()
+    let of_blocks = of_probes + j.mirror_rays.len()
+    if list < of_probes {
+        let rays: view ProbeRays = j.probe_rays[list]
+        let lights: Vec<RgbColor> = Vec.with_capacity(rays.ends.len())
+        for e in rays.ends {
+            let cell = if e.visit == NO_CELL { NO_CELL } else { cells[e.visit.to_u64()] }
+            lights.push(if cell == NO_CELL { e.light } else { add_color(e.light, tint_color(e.albedo, j.cell_light[cell.to_u64()])) })
+        }
+        return LightPiece.Lights { list: lights }
+    }
+    if list < of_blocks {
+        let blocks: view Vec<MirrorBlock> = j.field.mirrors.blocks
+        let (first, end) = part_of(list - of_probes, MIRRORS_AT_ONCE, blocks.len())
+        let rays: view Vec<MirrorRay> = j.mirror_rays[list - of_probes].list
+        return LightPiece.Weighted { list: light_of_blocks(blocks[first..end], rays.view_of(), cells.view_of(), j.near, j.cell_light.view_of()) }
+    }
+    let rays: view MirrorRays = j.edge_rays[list - of_blocks]
+    let lights: Vec<WeightedLight> = Vec.with_capacity(rays.list.len())
+    for ray in rays.list {
+        lights.push(WeightedLight { light: light_along(ray, cells.view_of(), j.near, j.cell_light.view_of()), weight: ray.weight })
+    }
+    LightPiece.Weighted { list: lights }
+}
+
+/// Ends the current step with the pieces of all its blocks, in their order, and goes on to the next step.
+/// `f.rays` must be ready for rays.
+priv fn end_light_step(mut j: LightJob, f: PreparedFrame, library: MeshLibrary, move pieces: Vec<LightPiece>) {
+    match j.step {
+        .Place => {
+            start_light(mut j, f, library)
+            j.step = LightStep.ProbeRays
+        }
+        .ProbeRays => {
+            for piece in move pieces {
+                let .Probes { rays, visits } = move piece else { continue }
+                j.field.work.rays += rays.rays
+                j.field.work.checks += rays.checks
+                j.probe_rays.push(rays)
+                j.visits.push(visits)
+            }
+            let any = false
+            for item in f.rays.items {
+                let shiny = may_mirror(item, library)
+                j.shiny.push(shiny)
+                any = any || shiny
+            }
+            j.field.mirrors.side = first_look(f)
+            j.step = if any { LightStep.Glance } else { LightStep.Cells }
+        }
+        .Glance => {
+            let places = joined_places(move pieces)
+            j.field.mirrors.side = second_look(f, mut j.shiny, places)
+            j.step = LightStep.Look
+        }
+        .Look => {
+            let places = joined_places(move pieces)
+            let side = j.field.mirrors.side
+            if places.len() > MAX_MIRROR_BLOCKS {
+                // Once more, with larger blocks.
+                j.field.mirrors.side = 2u64 * side
+            } else if places.is_empty() {
+                j.field.mirrors = no_mirrors()
+                j.step = LightStep.Cells
+            } else {
+                j.field.mirrors = mirror_field(f, side, places)
+                j.field.work.mirrors = places.len()
+                j.step = LightStep.Lonely
+            }
+        }
+        .Lonely => {
+            let alone: Vec<u32> = []
+            for piece in pieces { if piece is .Numbers { list } { alone.append_copy(list) } }
+            count_rays(mut j.field.mirrors, alone)
+            j.step = LightStep.MirrorRays
+        }
+        .MirrorRays => {
+            for piece in move pieces {
+                let .Mirrors { rays, visits } = move piece else { continue }
+                j.field.work.rays += rays.rays
+                j.field.work.checks += rays.checks
+                j.mirror_rays.push(rays)
+                j.visits.push(visits)
+            }
+            j.step = if j.field.mirrors.side > 1u64 { LightStep.Edges } else { LightStep.Cells }
+        }
+        .Edges => {
+            let found: Vec<Vec<u32>> = []
+            for piece in move pieces {
+                let .Numbers { list } = move piece else { continue }
+                found.push(list)
+            }
+            j.edges = choose_edges(f, mut j.field.mirrors, found)
+            j.step = LightStep.EdgeRays
+        }
+        .EdgeRays => {
+            for piece in move pieces {
+                let .Mirrors { rays, visits } = move piece else { continue }
+                j.field.work.rays += rays.rays
+                j.field.work.checks += rays.checks
+                j.edge_rays.push(rays)
+                j.visits.push(visits)
+            }
+            j.step = LightStep.Cells
+        }
+        .Cells => {
+            let groups: Vec<CellGroup> = Vec.with_capacity(CELL_GROUPS)
+            for piece in move pieces {
+                let .Group { group } = move piece else { continue }
+                j.field.work.checks += group.checks
+                groups.push(group)
+            }
+            j.map = join_groups(j.visits, move groups)
+            j.field.work.cells = j.map.cells.len()
+            j.step = LightStep.CellRays
+        }
+        .CellRays => {
+            for piece in move pieces {
+                let .Cells { rays } = move piece else { continue }
+                j.field.work.rays += rays.rays
+                j.field.work.checks += rays.checks
+                j.cell_light.append_copy(rays.start)
+                j.cell_rays.push(rays)
+            }
+            j.step = LightStep.Bounce
+        }
+        .Bounce => {
+            let next: Vec<RgbColor> = Vec.with_capacity(j.cell_light.len())
+            for piece in pieces { if piece is .Lights { list } { next.append_copy(list) } }
+            j.bounces += 1u64
+            let is_last = j.bounces + 1u64 == BOUNCE_ROUNDS
+            j.gain = take_bounce(mut j.cell_light, next, j.gain, is_last)
+            if is_last { j.step = LightStep.Squares }
+        }
+        .Squares => {
+            for piece in pieces {
+                if piece is .Squares { list, checks } {
+                    j.near.squares.append_copy(list)
+                    j.field.work.checks += checks
+                }
+            }
+            j.near.of = Vec.filled(j.map.cells.len(), NO_CELL)
+            for i in 0..j.map.shown.len() { j.near.of[j.map.shown[i].to_u64()] = i.to_u32() }
+            j.step = LightStep.Collect
+        }
+        .Collect => {
+            let next: u64 = 0
+            for piece in move pieces {
+                match move piece {
+                    .Lights { list } => j.end_light.push(list),
+                    .Weighted { list } => for lit in list {
+                        if next < j.field.mirrors.blocks.len() {
+                            j.field.mirrors.blocks[next].light = lit.light
+                            j.field.mirrors.blocks[next].weight = lit.weight
+                            next += 1u64
+                        } else {
+                            j.field.mirrors.fine.push(lit)
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            j.step = LightStep.Share
+        }
+        .Share => {
+            let next: u64 = 0
+            for piece in pieces {
+                let .Weighted { list } = piece else { continue }
+                for lit in list {
+                    if next < j.probes.len() {
+                        j.field.probes[next].light = lit.light
+                        j.field.probes[next].visible = lit.weight
+                    } else {
+                        j.field.mirrors.blocks[next - j.probes.len()].light = lit.light
+                        j.field.mirrors.blocks[next - j.probes.len()].weight = lit.weight
+                    }
+                    next += 1u64
+                }
+            }
+            j.step = LightStep.Done
+        }
+        .Done => {}
+    }
+}
+
+priv fn joined_places(move pieces: Vec<LightPiece>) -> Vec<ShinyPlace> {
+    let out: Vec<ShinyPlace> = []
+    for piece in pieces { if piece is .Places { places } { out.append_copy(places) } }
+    out
+}
+
+/// Lays the probes over the picture.
+priv fn start_light(mut j: LightJob, f: PreparedFrame, library: MeshLibrary) {
+    let width = f.projection.width
+    let height = f.projection.height
+    j.sender.saves_rays = width * height <= SMALL_PICTURE
+    j.sender.directions = light_directions()
+    j.field.spacing = probe_spacing(width, height)
+    j.field.way = ways_in_square(j.field.spacing)
+    j.field.columns = tiles_along(width, j.field.spacing)
+    j.field.rows = tiles_along(height, j.field.spacing)
+    j.field.ambient = f.rays.ambient
+    j.tiles = j.field.columns * j.field.rows
+    j.field.extras = Vec.filled(j.tiles * EXTRAS_PER_TILE, NO_PROBE)
+    let scratch = new_path_scratch()
+    place_probes(f, library, mut j.field, mut j.probes, mut scratch)
+    j.field.work.checks = scratch.checks
+    for i in 0..j.probes.len() {
+        if !j.probes[i].used { continue }
+        if i < j.tiles { j.field.work.probes += 1u64 } else { j.field.work.extra_probes += 1u64 }
+    }
+}

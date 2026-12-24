@@ -1,0 +1,240 @@
+namespace cabal_render
+
+// Rays that look for light, from probes and from cells, and what they add up to at the cells.
+
+priv const PROBE_RAYS: u64 = 32
+priv const CELL_RAYS: u64 = 32
+/// Rays of an extra probe, and of a cell where fewer than `FEW_USERS` rays end. Little of the picture depends
+/// on them, and there are many where a picture is full of small things.
+priv const FEW_RAYS: u64 = 16
+priv const FEW_USERS: u32 = 8
+/// Greatest number of pixels of a small picture, 320x240. It has as many probes as a large one, but each
+/// lights only a few pixels.
+priv const SMALL_PICTURE: u64 = 76_800
+/// In a small picture half the rays of a point are enough when at least one in this many finds the sky.
+/// Elsewhere, as in a room with a door, few rays bring most of the light, and with half of them walls get
+/// spots.
+priv const OPEN_SHARE: u64 = 4
+/// Sets of directions. Together their `RAY_SETS * 32` directions are one even lattice.
+priv const RAY_SETS: u64 = 16
+priv const RAY_LATTICE_STEP: u64 = 89
+priv const BOUNCE_ROUNDS: u64 = 8
+
+/// Where a ray ended.
+@derive(Copy)
+priv struct RayEnd {
+    /// Light that comes back from there without that of its cell: glow and lamps.
+    light: RgbColor
+    /// Share of the light arriving there that comes back.
+    albedo: RgbColor
+    /// The place of its visit in the list of its block, or `NO_CELL`.
+    visit: u32
+    /// The ray left the scene and found `sky`.
+    open: bool
+    /// Light of the sky in this direction for an ambient light of 1, hidden or not.
+    sky: f64
+    t: f64
+}
+
+/// What all these rays have in common.
+priv struct RaySender {
+    /// Whether points under the open sky do with half their rays.
+    saves_rays: bool
+    /// All sets of directions, around the z axis.
+    directions: Vec<Vec3r>
+    /// White chalk, to find the light on a surface apart from its colour.
+    chalk: PathLobes
+}
+
+/// What rays have found so far, in one block of a step.
+priv struct RayBench {
+    ends: Vec<RayEnd>
+    visits: Vec<CellVisit>
+    rays: u64
+    scratch: PathScratch
+}
+
+/// The rays of a block of probes.
+priv struct ProbeRays {
+    /// For each probe the place of its first end and how many it has.
+    spans: Vec<(u32, u32)>
+    ends: Vec<RayEnd>
+    rays: u64
+    checks: u64
+}
+
+/// Light that comes from another cell.
+@derive(Copy)
+priv struct CellLink { albedo: RgbColor, cell: u32 }
+
+/// The rays of a block of cells.
+priv struct CellRays {
+    /// For each cell the light that is there from the start: what its rays know without other cells.
+    start: Vec<RgbColor>
+    /// For each cell how many rays it sent.
+    sent: Vec<u32>
+    /// For each cell the place of its first link, and the end.
+    first: Vec<u32>
+    links: Vec<CellLink>
+    rays: u64
+    checks: u64
+}
+
+priv fn no_sender() -> RaySender {
+    let up = Vec3r.new(0.0, 1.0, 0.0)
+    RaySender { saves_rays: false, directions: [], chalk: path_lobes(up, up, RgbColor { r: 1.0, g: 1.0, b: 1.0 }, 0.0, 1.0, false) }
+}
+
+priv fn new_ray_bench(most: u64) -> RayBench {
+    RayBench { ends: Vec.with_capacity(most), visits: Vec.with_capacity(most), rays: 0, scratch: new_path_scratch() }
+}
+
+/// Sixteen sets of directions around the z axis, more of them near it as chalk scatters light.
+priv fn light_directions() -> Vec<Vec3r> {
+    let count = PROBE_RAYS * RAY_SETS
+    let out: Vec<Vec3r> = Vec.with_capacity(count)
+    for set in 0..RAY_SETS {
+        for i in 0..PROBE_RAYS {
+            let k = i * RAY_SETS + set
+            let u1 = (k.to_f64() + 0.5) / count.to_f64()
+            let u2 = (((k * RAY_LATTICE_STEP) % count).to_f64() + 0.5) / count.to_f64()
+            let (sin, cos) = std.f64.sin_cos(2.0 * std.f64.PI * u1)
+            let r = std.f64.sqrt(u2)
+            out.push(Vec3r.new(r * cos, r * sin, std.f64.sqrt(1.0 - u2)))
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn turned(d: Vec3r, x_axis: Vec3r, y_axis: Vec3r, n: Vec3r) -> Vec3r {
+    x_axis.scale(d.x).add(y_axis.scale(d.y)).add(n.scale(d.z)).normalize()
+}
+
+@inline(always)
+priv fn start_at(s: PathSurface) -> RayStart { RayStart { origin: s.origin, face: s.face, skip: s.skip } }
+
+/// Follows one ray from a surface to its end.
+priv fn follow_light(p: RayScene, library: MeshLibrary, camera: Vec3r, chalk: PathLobes, from: RayStart, dir: Vec3r, mut b: RayBench) -> RayEnd {
+    let black = RgbColor {}
+    let end = RayEnd { light: black, albedo: black, visit: NO_CELL, open: false, sky: surroundings(dir.y, 0.0), t: 0.0 }
+    // A smoothed normal can send rays into the surface itself.
+    if !(from.face.dot(dir) > 0.0) { return end }
+    b.rays += 1u64
+    let hit = nearest_hit(p, library, from.origin, dir, 0.0, std.f64.INFINITY, from.skip, false, mut b.scratch)
+    end.t = hit.t
+    if hit.item == NO_ITEM {
+        end.open = true
+        return end
+    }
+    if hit.from_behind && !is_two_sided(p, library, hit) { return end }
+    let there = path_surface(p, library, hit, from.origin, dir, 0.1 * hit.t)
+    let lobes = path_lobes(there.normal, dir.scale(-1.0), there.base, there.metallic, there.roughness, true)
+    let color = add_color(lobes.scatter_total, lobes.mirror_total)
+    end.albedo = scale_color(color, there.ao)
+    let white = chalk
+    white.normal = there.normal
+    let lamps = light_from_all_lamps(p, library, there, white, mut b.scratch)
+    end.light = add_color(there.emissive, tint_color(color, lamps))
+    end.visit = b.visits.len().to_u32()
+    b.visits.push(visit_at(camera, start_at(there)))
+    end
+}
+
+/// Sends rays of one set around `n`, all or every second one: `rays` of them, or half as many where that is
+/// enough. Returns how many there are.
+priv fn send_rays(
+    p: RayScene,
+    library: MeshLibrary,
+    camera: Vec3r,
+    sender: RaySender,
+    from: RayStart,
+    n: Vec3r,
+    set: u64,
+    rays: u64,
+    mut b: RayBench,
+) -> u64 {
+    let (x_axis, y_axis) = tangents(n)
+    let start = (set % RAY_SETS) * PROBE_RAYS
+    let step = PROBE_RAYS / rays
+    let half = rays / 2u64
+    let open: u64 = 0
+    for i in 0..rays {
+        if sender.saves_rays && i == half && open * OPEN_SHARE >= half { return half }
+        // Where half may be enough, every second ray goes first.
+        let k = if !sender.saves_rays { i } else if i < half { 2u64 * i } else { 2u64 * (i - half) + 1u64 }
+        let end = follow_light(p, library, camera, sender.chalk, from, turned(sender.directions[start + k * step], x_axis, y_axis, n), mut b)
+        if end.open { open += 1u64 }
+        b.ends.push(end)
+    }
+    rays
+}
+
+/// Sends the rays of the cells from `first` to before `end`.
+priv fn send_cell_rays(p: RayScene, library: MeshLibrary, camera: Vec3r, sender: RaySender, map: CellMap, first: u64, end: u64) -> CellRays {
+    let out = CellRays { start: [], sent: [], first: [0u32], links: [], rays: 0, checks: 0 }
+    let b = new_ray_bench(CELL_RAYS * (end - first))
+    for i in first..end {
+        let from = map.cells[i].at
+        b.ends.clear()
+        b.visits.clear()
+        let rays = send_rays(p, library, camera, sender, from, from.face, i, if map.users[i] < FEW_USERS { FEW_RAYS } else { CELL_RAYS }, mut b)
+        let sum = RgbColor {}
+        for k in 0..rays {
+            let e = b.ends[k]
+            sum = add_color(sum, if e.open { scale_color(p.ambient, e.sky) } else { e.light })
+            if e.visit == NO_CELL { continue }
+            let visit = b.visits[e.visit.to_u64()]
+            let cell = find_cell(p, library, map.table, map.cells.view_of(), visit, mut b.scratch)
+            // Where no ray of a probe has found the surface, it sees this cell, so it takes its light.
+            out.links.push(CellLink { albedo: e.albedo, cell: if cell == NO_CELL { i.to_u32() } else { cell } })
+        }
+        out.start.push(scale_color(sum, 1.0 / rays.to_f64()))
+        out.sent.push(rays.to_u32())
+        out.first.push(out.links.len().to_u32())
+    }
+    out.rays = b.rays
+    out.checks = b.scratch.checks
+    out
+}
+
+/// Light at the cells from `first` to before `end` after one more bounce. Each list in `lists` has the rays
+/// of `CELLS_AT_ONCE` cells.
+priv fn bounced(lists: Vec<CellRays>, light: Vec<RgbColor>, first: u64, end: u64) -> Vec<RgbColor> {
+    let out: Vec<RgbColor> = Vec.with_capacity(end - first)
+    for i in first..end {
+        let list: view CellRays = lists[i / CELLS_AT_ONCE]
+        let at = i % CELLS_AT_ONCE
+        let sum = RgbColor {}
+        for k in list.first[at].to_u64()..list.first[at + 1u64].to_u64() {
+            let link = list.links[k]
+            sum = add_color(sum, tint_color(link.albedo, light[link.cell.to_u64()]))
+        }
+        out.push(add_color(list.start[at], scale_color(sum, 1.0 / list.sent[at].to_f64())))
+    }
+    out
+}
+
+/// Takes the light after a bounce and returns how much it added to all cells together. The last bounce stands
+/// for all further ones too: each adds less light than the one before, `before`, in the end by the same factor.
+priv fn take_bounce(mut light: Vec<RgbColor>, next: Vec<RgbColor>, before: RgbColor, is_last: bool) -> RgbColor {
+    let gain = RgbColor {}
+    for i in 0..next.len() { gain = add_color(gain, add_color(next[i], scale_color(light[i], -1.0))) }
+    let rest = if is_last {
+        RgbColor { r: rest_of_series(before.r, gain.r), g: rest_of_series(before.g, gain.g), b: rest_of_series(before.b, gain.b) }
+    } else {
+        RgbColor {}
+    }
+    for i in 0..next.len() {
+        let step = add_color(next[i], scale_color(light[i], -1.0))
+        light[i] = add_color(next[i], tint_color(rest, step))
+    }
+    gain
+}
+
+/// Sum of all further steps as a multiple of the step `last`, which followed the step `before`.
+priv fn rest_of_series(before: f64, last: f64) -> f64 {
+    if !(before > 0.0 && last > 0.0) { return 0.0 }
+    let factor = std.f64.min(last / before, 0.95)
+    factor / (1.0 - factor)
+}

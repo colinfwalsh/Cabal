@@ -1,0 +1,111 @@
+namespace cabal_metal
+
+/// Rays through the voxels of `cabal_render.GpuGrid`, in plain compute: `VoxelGeometry.trace` in f32. No
+/// hardware ray tracing: that locked up the GPU (docs/specs/gpu-renderer.md). Every loop has a fixed end,
+/// and every index is held below the length of its table.
+priv const RAY_SHADERS: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+/// Numbers below this one stand for a whole chunk or brick of one material; 0 is air.
+constant uint STORED = 256;
+/// A ray that needs more steps gives up. It passes at most 32 cubes for each chunk it crosses in a building
+/// that has something in every brick.
+constant uint MOST_STEPS = 1023;
+
+struct RayNumbers { uint rays, volumes, places, chunks, bricks, spare0, spare1, spare2; };
+struct GridVolume { uint first, chunks_x, chunks_y, chunks_z; int3 low; int3 high; };
+struct Ray { packed_float3 origin; float t_max; packed_float3 direction; uint volume; };
+
+static uint2 ray_end(uint outcome, int3 at, uint side, uint steps) {
+    return uint2(uint(at.x) | uint(at.y) << 16, uint(at.z) | side << 16 | outcome << 20 | min(steps, 1023u) << 22);
+}
+
+/// 0, 1 or 2 for the axis whose plane comes first. Equal ones go in the order x, y, z.
+static uint nearest_axis(float3 t) {
+    return t.x <= t.y && t.x <= t.z ? 0 : t.y <= t.z ? 1 : 2;
+}
+
+static uint2 trace_ray(const Ray ray, constant RayNumbers& n, const device GridVolume* volumes, const device uint* places,
+                       const device uint* chunks, const device uint2* bricks) {
+    #pragma METAL fp math_mode(safe)
+    const GridVolume v = volumes[min(ray.volume, n.volumes - 1)];
+    const float3 o = ray.origin;
+    const float3 d = ray.direction;
+    // A direction of 0 counts as very small and positive.
+    const float3 inverse = select(1.0f / d, float3(1e30f), abs(d) < 1e-30f);
+    const bool3 ahead = inverse > 0.0f;
+    const int3 one = select(int3(-1), int3(1), ahead);
+    const float3 low = float3(v.low);
+    const float3 high = float3(v.high);
+    float t = 0;
+    uint side = 6;
+    int3 at = clamp(int3(floor(o)), v.low, v.high - 1);
+    if (!(all(o >= low) && all(o < high))) {
+        const float3 in = (select(high, low, ahead) - o) * inverse;
+        const float3 out = (select(low, high, ahead) - o) * inverse;
+        t = max(in.x, max(in.y, in.z));
+        if (!(t >= 0 && t <= ray.t_max && t < min(out.x, min(out.y, out.z)))) { return ray_end(0, int3(0), 0, 0); }
+        const uint axis = t == in.x ? 0 : t == in.y ? 1 : 2;
+        at = clamp(int3(floor(o + d * t)), v.low, v.high - 1);
+        at[axis] = ahead[axis] ? v.low[axis] : v.high[axis] - 1;
+        side = 2 * axis + (ahead[axis] ? 0 : 1);
+    }
+    uint step = 0;
+    while (step < MOST_STEPS) {
+        const int3 c = at >> 5;
+        const uint chunk = places[min(v.first + uint(c.x) + v.chunks_x * (uint(c.y) + v.chunks_y * uint(c.z)), n.places - 1)];
+        int shift = 5;
+        uint number = chunk;
+        if (chunk >= STORED) {
+            const int3 b = (at >> 3) & 3;
+            number = chunks[min(chunk - STORED, n.chunks - 1) * 64 + uint(b.x | b.y << 2 | b.z << 4)];
+            shift = 3;
+        }
+        if (number != 0 && number < STORED) { return ray_end(1, at, side, step); }
+        if (number >= STORED) {
+            // Voxel by voxel, until something is hit or the brick ends.
+            const uint brick = min(number - STORED, n.bricks - 1) * 8;
+            const int3 here = at >> 3;
+            bool left = false;
+            for (uint k = 0; k < 24 && !left; k++) {
+                const uint bit = uint((at.x & 7) | (at.y & 7) << 3);
+                if ((bricks[brick + uint(at.z & 7)][bit >> 5] >> (bit & 31) & 1) != 0) {
+                    return t > ray.t_max ? ray_end(0, int3(0), 0, step) : ray_end(1, at, side, step);
+                }
+                const float3 next = (float3(select(at, at + 1, ahead)) - o) * inverse;
+                const uint axis = nearest_axis(next);
+                t = next[axis];
+                at[axis] += one[axis];
+                side = 2 * axis + (ahead[axis] ? 0 : 1);
+                left = at[axis] >> 3 != here[axis];
+                step++;
+            }
+        } else {
+            // A cube of air at once.
+            const int size = 1 << shift;
+            const int3 from = (at >> shift) << shift;
+            const float3 next = (float3(select(from, from + size, ahead)) - o) * inverse;
+            const uint axis = nearest_axis(next);
+            t = next[axis];
+            // It never goes back, and it is still in the cube on the other axes.
+            const int3 reached = int3(floor(o + d * t));
+            const int3 beyond = select(from - 1, from + size, ahead);
+            at = select(clamp(reached, from, at), clamp(reached, at, from + size - 1), ahead);
+            at[axis] = beyond[axis];
+            side = 2 * axis + (ahead[axis] ? 0 : 1);
+            step++;
+        }
+        if (t > ray.t_max || any(at < v.low) || any(at >= v.high)) { return ray_end(0, int3(0), 0, step); }
+    }
+    return ray_end(2, int3(0), 0, step);
+}
+
+kernel void trace_rays(constant RayNumbers& n [[buffer(0)]], const device GridVolume* volumes [[buffer(1)]],
+                       const device uint* places [[buffer(2)]], const device uint* chunks [[buffer(3)]],
+                       const device uint2* bricks [[buffer(4)]], const device Ray* rays [[buffer(5)]],
+                       device uint2* ends [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n.rays) { return; }
+    ends[i] = trace_ray(rays[i], n, volumes, places, chunks, bricks);
+}
+"""
