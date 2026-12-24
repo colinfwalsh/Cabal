@@ -72,7 +72,6 @@ The first version meant for others. If you used an earlier state of the reposito
 - Many crashes from extreme numbers, broken files and deep nesting, found by the fuzzer.
 - On Linux, SIGTERM killed the HTTP server instead of stopping it cleanly.
 - `procedural_materials: false` did nothing in the software renderer. It now draws materials in their average colour, and `capture_preview_draft`, which asks for it, takes less than half the time in a picture full of materials.
-- A lamp close in front of voxels lights the room. Its shadow rays went on to the wall behind it, by up to 8 voxels, so the wall shadowed everything.
 
 ### Removed
 
