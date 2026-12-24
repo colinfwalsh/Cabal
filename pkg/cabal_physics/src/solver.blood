@@ -105,7 +105,13 @@ fn rounds_for(excess: f32) -> u32 {
 }
 
 /// Solves all contacts and joints of the step and moves the bodies.
-priv fn solve_step(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, parts: u32) needs { Hands } {
+priv fn solve_step(
+    mut pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    mut s: Scratch,
+    dt: f64,
+    parts: u32,
+) needs { Hands } {
     let h = dt / parts.to_f64()
     let z = std.mem.replace(mut s.solver, Solver {})
     z.setup.h = h
@@ -154,9 +160,9 @@ priv fn solve_step(mut pw: PhysicsWorld, mut s: Scratch, dt: f64, parts: u32) ne
     }
 
     store_joints(mut pw, z)
-    store_bodies(mut pw, s, z, h, parts)
-    pw.last_dt = h
     s.solver = move z
+    store_bodies(mut pw, mut s, voxels)
+    pw.last_dt = h
 }
 
 /// Fills all chunks, with the help of others.
@@ -450,41 +456,88 @@ priv struct Motion {
     w: Vec3f
 }
 
+/// What the step leaves of a body that takes part.
+@derive(Copy)
+struct Landing {
+    to: Motion
+    bounds: Aabb3f
+    /// False if the numbers got too large to compute with.
+    whole: bool
+    /// False for a body that nothing can move and that doesn't move by itself.
+    moves: bool
+}
+
 /// Moves the bodies to where the solver has brought them.
-priv fn store_bodies(mut pw: PhysicsWorld, s: Scratch, z: Solver, h: f64, parts: u32) {
-    for i in 0..s.active.len() {
-        let slot = s.active[i].to_u64()
-        pw.bodies[slot].grounded = false
-        let (x0, q0) = (pw.bodies[slot].position, pw.bodies[slot].rotation)
-        let end = if (z.bodies[i].flags & IS_MOVABLE) == 0 {
-            if !is_driven(pw.bodies[slot]) {
-                continue
-            }
-            // It follows its velocity exactly, whatever it touches.
-            let (v, w) = (pw.bodies[slot].velocity, pw.bodies[slot].angular_velocity)
-            let time = h * parts.to_f64()
-            Motion { x: x0.add(v.scale(time)), q: integrate_rotation(q0, w.scale(time)), v, w }
-        } else if (z.bodies[i].flags & IS_BOUND) != 0 {
-            let q = z.bodies[i].dq.double().mul(q0).normalized()
-            let w = carry_spin(pw.bodies[slot].inv_inertia, z.bodies[i].w.double(), q0, q)
-            Motion { x: x0.add(z.bodies[i].dp.double()), q, v: z.bodies[i].v.double(), w }
-        } else {
-            fly(pw.bodies[slot], pw.config.gravity, h, parts)
+priv fn store_bodies(mut pw: PhysicsWorld, mut s: Scratch, voxels: cabal_voxel.VoxelWorld) needs { Hands } {
+    let count = s.active.len()
+    if !Hands.can_help(count * LANDING_COST) {
+        for i in 0..count {
+            let landing = landing_of(pw, s, i)
+            land(mut pw.bodies[s.active[i].to_u64()], landing, s.solver.bodies[i].flags)
         }
-        let whole = end.x.is_finite() && end.q.is_finite() && end.v.is_finite() && end.w.is_finite()
-        if (z.bodies[i].flags & IS_MOVABLE) != 0 {
-            // Values too large to compute with stop the body where it was.
-            pw.bodies[slot].velocity = if whole { limit_length(end.v, MAX_LINEAR_SPEED) } else { Vec3f.ZERO }
-            pw.bodies[slot].angular_velocity = if whole { limit_length(end.w, MAX_ANGULAR_SPEED) } else { Vec3f.ZERO }
-            pw.bodies[slot].force_accum = Vec3f.ZERO
-            pw.bodies[slot].torque_accum = Vec3f.ZERO
+        return
+    }
+    let parts = std.mem.replace(mut s.parts, [])
+    let used = cut_evenly(mut parts, count, PART_LANDINGS)
+    Hands.share(.Land, pw, voxels, s, 0.0, used, mut parts)
+    for k in 0..used {
+        for i in parts[k].first..parts[k].end {
+            land(mut pw.bodies[s.active[i].to_u64()], parts[k].landings[i - parts[k].first], s.solver.bodies[i].flags)
         }
-        if whole {
-            pw.bodies[slot].position = end.x
-            pw.bodies[slot].rotation = end.q
-            let grid = grid_index(s.grids, pw.bodies[slot])
-            pw.bodies[slot].bounds = pose_bounds(s.grids, grid, end.x, end.q, pw.bodies[slot].shape)
+    }
+    s.parts = move parts
+}
+
+/// Where the body at place `i` of `s.active` is after the step.
+@inline(always)
+priv fn landing_of(pw: PhysicsWorld, s: Scratch, i: u64) -> Landing {
+    let slot = s.active[i].to_u64()
+    let hot = s.solver.bodies[i]
+    let (x0, q0) = (pw.bodies[slot].position, pw.bodies[slot].rotation)
+    let h = s.solver.setup.h
+    let parts = clamp_u32(pw.config.substeps, 1, MAX_SUBSTEPS)
+    let to = if (hot.flags & IS_MOVABLE) == 0 {
+        let (v, w) = (pw.bodies[slot].velocity, pw.bodies[slot].angular_velocity)
+        if !is_driven(pw.bodies[slot]) {
+            return Landing { to: Motion { x: x0, q: q0, v, w }, bounds: pw.bodies[slot].bounds, whole: false, moves: false }
         }
+        // It follows its velocity exactly, whatever it touches.
+        let time = h * parts.to_f64()
+        Motion { x: x0.add(v.scale(time)), q: integrate_rotation(q0, w.scale(time)), v, w }
+    } else if (hot.flags & IS_BOUND) != 0 {
+        let q = hot.dq.double().mul(q0).normalized()
+        let w = carry_spin(pw.bodies[slot].inv_inertia, hot.w.double(), q0, q)
+        Motion { x: x0.add(hot.dp.double()), q, v: hot.v.double(), w }
+    } else {
+        fly(pw.bodies[slot], pw.config.gravity, h, parts)
+    }
+    let whole = to.x.is_finite() && to.q.is_finite() && to.v.is_finite() && to.w.is_finite()
+    let bounds = if whole {
+        pose_bounds(s.grids, grid_index(s.grids, pw.bodies[slot]), to.x, to.q, pw.bodies[slot].shape)
+    } else {
+        pw.bodies[slot].bounds
+    }
+    Landing { to, bounds, whole, moves: true }
+}
+
+@inline(always)
+priv fn land(mut b: BodyState, landing: Landing, flags: u32) {
+    b.grounded = false
+    if !landing.moves {
+        return
+    }
+    let whole = landing.whole
+    if (flags & IS_MOVABLE) != 0 {
+        // Values too large to compute with stop the body where it was.
+        b.velocity = if whole { limit_length(landing.to.v, MAX_LINEAR_SPEED) } else { Vec3f.ZERO }
+        b.angular_velocity = if whole { limit_length(landing.to.w, MAX_ANGULAR_SPEED) } else { Vec3f.ZERO }
+        b.force_accum = Vec3f.ZERO
+        b.torque_accum = Vec3f.ZERO
+    }
+    if whole {
+        b.position = landing.to.x
+        b.rotation = landing.to.q
+        b.bounds = landing.bounds
     }
 }
 
