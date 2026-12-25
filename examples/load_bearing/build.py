@@ -515,7 +515,7 @@ def rules(voxels, ground_floor):
              when=[state("falling"), data("down", "==", True)]),
         rule("rest", "tick", [add_data("rest", 1)], when=[state("fallen")]),
         # Shot 5.
-        rule("back", pressed("back"), [*go("again"), *RISEN, {"action": "go_back", "moment": "last charge", "carry": ["name:Story"], "replay": True}],
+        rule("back", pressed("back"), [*go("again"), *RISEN, {"action": "go_back", "moment": "last charge", "backwards_sec": BACKWARDS, "carry": ["name:Story"], "replay": True}],
              when=[state("fallen")]),
         rule("the replay shows", "tick", [show("Replay", True), show("Hashes", True)], when=[state("again")]),
         rule("the same collapse", "tick", [{"action": "take_hash", "target": "name:Story", "key": "second"}],
@@ -528,7 +528,7 @@ def rules(voxels, ground_floor):
              when=[{"check": "data", "of": "name:Story", "key": "second", "value_of": "first", "negate": True}]),
         # Shot 6. The moment begins with the last charge lit, so that one is put out first.
         rule("back once more", pressed("back"), [*go("other"), *RISEN, set_data("open", "again"), set_data("pause", 0), add_data("charges", -1),
-                                                 {"action": "go_back", "moment": "last charge", "carry": ["name:Story"]}], when=[state("same")]),
+                                                 {"action": "go_back", "moment": "last charge", "backwards_sec": BACKWARDS, "carry": ["name:Story"]}], when=[state("same")]),
         rule("put it out", "tick", [set_data("lit", False, "self"), set_data("fuse", FUSE, "self"), put("self", "mesh_renderer", color=RED)],
              each="tag:charge", when=[state("other"), of_self("newest", True), of_self("lit", True)]),
         rule("the board again", "tick", [*board(True), show("Hashes", False), set_data("open", "yes")], when=[data("open", "==", "again")]),
@@ -538,7 +538,7 @@ def rules(voxels, ground_floor):
         rule("another hash", topic("ruin"), [set_data("verdict", "Another column, another collapse.")],
              when=[{"check": "data", "of": "name:Story", "key": "third", "value_of": "first", "negate": True}]),
         # Shot 7. The charges remember what the person did.
-        rule("back to the whole mill", pressed("back"), [*go("steel"), *RISEN, {"action": "go_back", "moment": "built", "carry": ["name:Story", "tag:charge"]}],
+        rule("back to the whole mill", pressed("back"), [*go("steel"), *RISEN, {"action": "go_back", "moment": "built", "backwards_sec": BACKWARDS, "carry": ["name:Story", "tag:charge"]}],
              when=[state("ruin")]),
         rule("steel", "tick", [set_data("steel", "going in"), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"},
                                {"action": "build", "target": "name:Mill", "key": "steel", "ticks": 300, "topic": "steel is in"}],
@@ -572,6 +572,7 @@ def rules(voxels, ground_floor):
 
 
 CHOOSING = ["fire", "other", "more"]
+BACKWARDS = 2  # Seconds in which the player sees the mill rise again.
 RED, BURNING = colour(0.5, 0.02, 0.02), colour(1, 0.3, 0.03)
 RISEN = [set_data("sink", 0), set_data("down", False)]
 
