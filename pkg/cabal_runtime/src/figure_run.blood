@@ -247,6 +247,11 @@ fn check_of_figure(engine: Engine, c: GameCheck, id: cabal_core.EntityId, anim: 
     evaluate_check(engine, c, .Some(id), .None, engine.game.tick_seq)
 }
 
+/// A limp state shows what was before for a moment longer, so that the limbs start from there and not from rest.
+priv fn MachineState.seconds_to_reach(s: MachineState, seconds: f64) -> f64 {
+    if s.limp ?? false { std.f64.max(seconds, USUAL_CHANGE_SECONDS) } else { seconds }
+}
+
 /// The first transition that happens now: the place of the state it leads to, and its seconds.
 priv fn due_transition(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, states: [MachineState], transitions: [MachineTransition], now: u64, over: bool) -> Option<(u64, f64)> {
     for t in transitions {
@@ -365,11 +370,12 @@ priv fn number_or_note(engine: Engine, id: cabal_core.EntityId, s: MachineState,
 }
 
 /// A figure with a machine, a tick later.
-priv fn run_machine(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, m: AnimatorMachine, model: cabal_anim.Model) -> FigureStep {
+priv fn run_machine(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, m: AnimatorMachine, model: cabal_anim.Model, hit: f64) -> FigureStep {
     let velocity = real_velocity(engine, id)
     let step = FigureStep { anim: anim.clone() }
     let pace = pace_of(engine, id, anim, velocity)
     let motion = motion_of(engine, id, anim, m, model, pace)
+    motion.hit = hit
     let mesh = mesh_of(engine.world, id)
 
     let now = state_place(m.states, m.start, anim.state)
@@ -413,10 +419,11 @@ priv fn run_machine(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.An
     // Checks see the figure as it is after this tick.
     step.anim.motion = .Some(motion.clone())
     if motion.changes.len() < MAX_CHANGES_AT_ONCE {
-        if due_transition(engine, id, step.anim, m.states, m.transitions, now, s.has_played(model, after)) is .Some((to, seconds)) {
+        let over = if s.limp ?? false { lies_still(engine, id) } else { s.has_played(model, after) }
+        if due_transition(engine, id, step.anim, m.states, m.transitions, now, over) is .Some((to, seconds)) {
             let next: view MachineState = m.states[to]
             let begun = begun_state(next, model, number_or_note(engine, id, next, pace, mut step.problems), pace, s, after)
-            change_body(mut step.anim, mut motion, move begun, change_ticks(seconds, pace.dt))
+            change_body(mut step.anim, mut motion, move begun, change_ticks(next.seconds_to_reach(seconds), pace.dt))
         }
     }
     for i in 0..m.layers.len() {
@@ -432,9 +439,14 @@ priv fn run_machine(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.An
     }
     // The feet go by what the body does now.
     let body_state: view MachineState = m.states[state_place(m.states, m.start, step.anim.state)]
+    if body_state.limp ?? false {
+        // They stay as they are until the limbs are bodies, which start from there.
+        step.anim.motion = .Some(motion)
+        return step
+    }
     let play = cabal_core.AnimatorPlay { state: body_state.name.clone(), time_ns: step.anim.time_ns, phase: motion.phase, rate: motion.rate, value: motion.value }
     motion.feet = run_feet(engine, id, m, model, body_state, play, motion.feet, is_aloft(engine, id), velocity)
-    motion.hips = hips_after(motion.hips, model, foot_goals(engine, id, model, motion.feet), pace.dt)
+    motion.hips = hips_after(motion.hips, model, foot_goals(engine, id, model, motion.feet, cabal_core.Vec3Data.zero()), pace.dt)
     step.anim.motion = .Some(motion)
     step
 }
@@ -503,8 +515,10 @@ fn FigureState.machine_names(s: FigureState) -> Vec<str> {
     out
 }
 
-/// Moves the figures on by a tick and puts what hangs on them where their joints are.
-fn run_figures(mut engine: Engine) {
+/// Moves the figures on by a tick and puts what hangs on them where their joints are. `contacts` are those of the tick.
+fn run_figures(mut engine: Engine, contacts: Vec<cabal_physics.Contact>) {
+    let hits = hits_on_figures(engine, contacts)
+    let falls: Vec<BegunFall> = []
     for id in cabal_core.query_playing_animators(engine.world) {
         let raw = id.to_u64()
         let .Some(anim) = cabal_core.get_animator(engine.world, id) else { continue }
@@ -516,15 +530,18 @@ fn run_figures(mut engine: Engine) {
             continue
         }
         let step = if engine.game.figures.machine_of(anim.machine) is .Some(at) {
-            run_machine(engine, id, anim, engine.game.figures.machines[at], figure_model(engine, mesh))
+            let hit = hit_on(engine, hits, id)
+            run_machine(engine, id, anim, engine.game.figures.machines[at], figure_model(engine, mesh), hit.change.length())
         } else {
             run_clip(engine, anim, figure_model(engine, mesh))
         }
         let FigureStep { anim: next, raised, problems } = step
+        if is_limp(engine, next) && !lies_down(engine, raw) { falls.push(BegunFall { id, before: anim, hit: hit_on(engine, hits, id) }) }
         let _ = try cabal_core.set_animator(mut engine.world, id, move next)
         for (topic, payload) in raised { engine.game.raise(topic, .Some(raw), payload) }
         for problem in problems { engine.note_problem(.Some(raw), "entity ${raw}: ${problem}") }
     }
+    run_falls(mut engine, move falls)
     place_followers(mut engine)
 }
 
@@ -568,13 +585,12 @@ fn set_figure_state(mut engine: Engine, id: cabal_core.EntityId, state: str, lay
         let motion = motion_of(engine, id, anim, m, model, pace)
         let now = state_place(m.states, m.start, anim.state)
         next.state = m.states[now].name.clone()
-        let of = change_ticks(seconds, pace.dt)
         if layer.is_empty() {
             if named_state(m.states, state) is .Some(to) {
                 if to == now { return .None }
                 let s: view MachineState = m.states[to]
                 let begun = begun_state(s, model, number_or_zero(engine, id, s, pace), pace, m.states[now], body_play(anim, .Some(m)))
-                change_body(mut next, mut motion, move begun, of)
+                change_body(mut next, mut motion, move begun, change_ticks(s.seconds_to_reach(seconds), pace.dt))
             } else {
                 problem = "the machine '${m.name}' has no state '$state'. ${known_names(state, state_names(m.states))}"
             }
@@ -585,7 +601,7 @@ fn set_figure_state(mut engine: Engine, id: cabal_core.EntityId, state: str, lay
                 if to == from { return .None }
                 let s: view MachineState = l.states[to]
                 let begun = begun_state(s, model, number_or_zero(engine, id, s, pace), pace, l.states[from], motion.layers[i].shown)
-                change_layer(mut motion.layers[i], s, move begun, of)
+                change_layer(mut motion.layers[i], s, move begun, change_ticks(seconds, pace.dt))
             } else {
                 problem = "the layer '$layer' of the machine '${m.name}' has no state '$state'. ${known_names(state, state_names(l.states))}"
             }
@@ -622,7 +638,7 @@ fn layer_names(m: AnimatorMachine) -> Vec<str> {
     out
 }
 
-fn is_figure_check(check: str) -> bool { check == "animating" || check == "clip_over" }
+fn is_figure_check(check: str) -> bool { check == "animating" || check == "clip_over" || check == "hit" }
 
 /// What a check about animation finds for an entity, before `negate`.
 fn figure_answer(engine: Engine, c: GameCheck, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp) -> CheckAnswer {
@@ -632,6 +648,7 @@ fn figure_answer(engine: Engine, c: GameCheck, id: cabal_core.EntityId, anim: ca
     let .Some(at) = engine.game.figures.machine_of(anim.machine) else {
         if !anim.machine.is_empty() { return CheckAnswer { holds: false, actual: "the game has no animation machine '${anim.machine}'" } }
         if !layer.is_empty() { return CheckAnswer { holds: false, actual: "entity ${raw} has no animation machine, so it has no layer '$layer'" } }
+        if c.check == "hit" { return CheckAnswer { holds: false, actual: "entity ${raw} has no animation machine, so nobody measures its hits. touch_began tells who touches it" } }
         if c.check == "animating" {
             let what = if anim.playing { "plays '${anim.clip_name}'" } else { "plays nothing" }
             return CheckAnswer { holds: anim.playing && anim.clip_name == c.name, actual: "entity ${raw} $what" }
@@ -644,7 +661,15 @@ fn figure_answer(engine: Engine, c: GameCheck, id: cabal_core.EntityId, anim: ca
     }
     let m: view AnimatorMachine = engine.game.figures.machines[at]
     let model: view cabal_anim.Model = figure_model(engine, mesh)
+    if c.check == "hit" {
+        let hit = if anim.motion is .Some(motion) { motion.hit } else { 0.0 }
+        return CheckAnswer { holds: compare_numbers(hit, c.op, wanted_number(c)), actual: "a blow changed the speed of entity ${raw} by $hit" }
+    }
     if layer.is_empty() {
+        if c.check == "clip_over" && (m.states[state_place(m.states, m.start, anim.state)].limp ?? false) {
+            let still = lies_still(engine, id)
+            return CheckAnswer { holds: still, actual: "entity ${raw} ${if still { "lies still" } else { "has fallen and still moves" }}" }
+        }
         return state_answer(c, model, m.states, m.states[state_place(m.states, m.start, anim.state)], body_play(anim, .Some(m)), "entity ${raw}")
     }
     let .Some(i) = layer_place(m, layer) else {

@@ -1,0 +1,483 @@
+namespace cabal_runtime
+
+// Figures that fall. In a limp state no clip moves a figure and the body that carried it is gone. Each limb is a body of
+// its own instead, an entity with the tag `limb`, and joints hold them together. They start where the limbs were and as
+// fast as they were, and the figure is drawn as they lie. Its entity goes along with the hips, so whatever looks for the
+// figure finds it. In any other state the limbs go, and the figure gets up from how it lay.
+
+priv const LIMB_TAG: str = "limb"
+
+/// A figure weighs as much as the body that carries it, or this many kilograms without one.
+priv const USUAL_WEIGHT: f64 = 70.0
+
+/// A limb moves at most this much faster than the figure when it starts, in m/s, and turns at most so fast, in radians
+/// a second. A clip that jumps to another place isn't a throw.
+priv const MOST_DRIFT: f64 = 10.0
+priv const MOST_SWING: f64 = 15.0
+
+/// The fastest turn that a blow gives to the whole figure, in radians a second.
+priv const MOST_SPIN: f64 = 8.0
+
+/// How strongly a joint brakes the limb that hangs on it, in N·m for each kilogram and each metre from its middle to its
+/// end. About 10 would hold the limb up against its weight.
+priv const LIMB_FRICTION: f64 = 2.5
+
+/// What blows did to a body in one tick.
+@derive(Copy)
+struct FigureBlow {
+    /// How they changed its velocity.
+    change: cabal_core.Vec3Data = cabal_core.Vec3Data.zero()
+    /// Where the strongest hit it, and how much that one changed.
+    at: cabal_core.Vec3Data = cabal_core.Vec3Data.zero()
+    most: f64 = 0.0
+}
+
+/// A figure that got into a limp state in this tick, and its animator as it was before.
+struct BegunFall {
+    id: cabal_core.EntityId
+    before: cabal_core.AnimatorComp
+    hit: FigureBlow
+}
+
+/// A limb as it starts to fall, and how it hangs on the one before.
+priv struct LimbBody {
+    name: str
+    on: u32
+    at: cabal_core.Vec3Data
+    turn: cabal_core.QuatData
+    velocity: cabal_core.Vec3Data
+    spin: cabal_core.Vec3Data
+    radius: f64
+    half: f64
+    mass: f64
+    /// The joint seen from the limb that it hangs on, and from this one.
+    from_above: cabal_core.Vec3Data
+    from_here: cabal_core.Vec3Data
+    bends: cabal_anim.LimbBend
+}
+
+// --- Blows ---
+
+/// What came at the bodies that carry figures, by body.
+fn hits_on_figures(engine: Engine, contacts: Vec<cabal_physics.Contact>) -> Map<u64, FigureBlow> {
+    let hits: Map<u64, FigureBlow> = Map.new()
+    if engine.game.figures.machines.is_empty() || contacts.is_empty() { return hits }
+    let carriers: Set<u64> = Set.new()
+    for id in cabal_core.query_playing_animators(engine.world) {
+        if carrying_body(engine.world, id) is .Some(carrier) { let _ = carriers.insert(carrier.to_u64()) }
+    }
+    for c in contacts {
+        if c.is_trigger || !(c.impulse > 0.0) { continue }
+        let normal = from_vec3f(c.normal)
+        if carriers.contains(c.entity_a) { add_blow(engine, mut hits, c.entity_a, c.entity_b, c, normal.scale_by(-1.0)) }
+        if carriers.contains(c.entity_b) { add_blow(engine, mut hits, c.entity_b, c.entity_a, c, normal) }
+    }
+    hits
+}
+
+/// What came at the body that carries a figure.
+fn hit_on(engine: Engine, hits: Map<u64, FigureBlow>, id: cabal_core.EntityId) -> FigureBlow {
+    if hits.is_empty() { return FigureBlow {} }
+    let .Some(carrier) = carrying_body(engine.world, id) else { return FigureBlow {} }
+    hits.lookup(carrier.to_u64()) ?? FigureBlow {}
+}
+
+/// Adds what the contact did to `on`, which it pushed along `way`. Of a blow between two that run into each other only
+/// the share of the other one counts: a figure that runs into a wall isn't hit by it.
+priv fn add_blow(engine: Engine, mut hits: Map<u64, FigureBlow>, on: u64, by: u64, c: cabal_physics.Contact, way: cabal_core.Vec3Data) {
+    let .Some(body) = engine.physics.get_body(on) else { return }
+    let .Some(other) = engine.physics.get_body(by) else { return }
+    if !(body.kind is .Dynamic) { return }
+    let at = from_vec3f(c.point)
+    let own = 0.0 - from_vec3f(body.velocity).dot(way) + c.impulse * body.inv_mass
+    let its = from_vec3f(other.velocity).add(from_vec3f(other.angular_velocity).cross(at.sub(from_vec3f(other.position))))
+    let comes = its.dot(way) + (if other.kind is .Dynamic { c.impulse * other.inv_mass } else { 0.0 })
+    if !(comes > 0.0) { return }
+    let by_it = c.impulse * body.inv_mass * comes / (comes + std.f64.max(own, 0.0))
+    let hit = hits.lookup(on) ?? FigureBlow {}
+    hit.change = hit.change.add(way.scale_by(by_it))
+    if by_it > hit.most {
+        hit.most = by_it
+        hit.at = at
+    }
+    let _ = hits.insert(on, hit)
+}
+
+// --- Who lies ---
+
+/// Whether the machine of an animator is in a limp state.
+fn is_limp(engine: Engine, anim: cabal_core.AnimatorComp) -> bool {
+    let .Some(at) = engine.game.figures.machine_of(anim.machine) else { return false }
+    let m: view AnimatorMachine = engine.game.figures.machines[at]
+    m.states[state_place(m.states, m.start, anim.state)].limp ?? false
+}
+
+/// The place in `FigureState.fallen` of a figure that falls, lies or gets up.
+priv fn fallen_place(engine: Engine, figure: u64) -> Option<u64> {
+    for i in 0..engine.game.figures.fallen.len() {
+        if engine.game.figures.fallen[i].figure == figure { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the limbs of a figure are bodies now.
+fn lies_down(engine: Engine, figure: u64) -> bool {
+    let .Some(i) = fallen_place(engine, figure) else { return false }
+    !engine.game.figures.fallen[i].limbs.is_empty()
+}
+
+/// Whether a figure has fallen and all of its limbs have come to rest.
+fn lies_still(engine: Engine, id: cabal_core.EntityId) -> bool {
+    let .Some(i) = fallen_place(engine, id.to_u64()) else { return false }
+    let there = false
+    for raw in engine.game.figures.fallen[i].limbs {
+        if engine.physics.get_body(raw) is .Some(body) {
+            if !body.sleeping { return false }
+            there = true
+        }
+    }
+    there
+}
+
+/// For physics: bodies that carry a figure which lies, and so are gone for a while, and for each limb the body whose
+/// things it doesn't touch.
+fn limbs_in_physics(engine: Engine, mut gone: Vec<u64>, mut kin: Map<u64, u64>) {
+    for f in engine.game.figures.fallen {
+        let id = cabal_core.EntityId.from_u64(f.figure)
+        if f.limbs.is_empty() || !cabal_core.is_alive(engine.world, id) { continue }
+        let carrier = f.figure
+        if carrying_body(engine.world, id) is .Some(c) {
+            carrier = c.to_u64()
+            gone.push(carrier)
+        }
+        for limb in f.limbs { let _ = kin.insert(limb, carrier) }
+    }
+}
+
+// --- A tick ---
+
+/// Lets the figures fall that begin to, moves the others along with their limbs, and helps those up that got into
+/// another state.
+fn run_falls(mut engine: Engine, move falls: Vec<BegunFall>) {
+    for fall in move falls {
+        let raw = fall.id.to_u64()
+        if fall_obstacle(engine, fall.id) is .Some(problem) {
+            engine.note_problem(.Some(raw), "entity ${raw} can't fall: $problem")
+        } else {
+            begin_fall(mut engine, fall)
+        }
+    }
+    if engine.game.figures.fallen.is_empty() { return }
+    let kept: Vec<FallenFigure> = []
+    for f in engine.game.figures.fallen.clone() {
+        if later(mut engine, f) is .Some(next) { kept.push(next.clone()) }
+    }
+    engine.game.figures.fallen = kept
+}
+
+priv fn later(mut engine: Engine, f: FallenFigure) -> Option<FallenFigure> {
+    let id = cabal_core.EntityId.from_u64(f.figure)
+    let anim: Option<cabal_core.AnimatorComp> = if cabal_core.is_alive(engine.world, id) { cabal_core.get_animator(engine.world, id) } else { .None }
+    let .Some(now) = anim else {
+        remove_limbs(mut engine, f.limbs)
+        return .None
+    }
+    if f.limbs.is_empty() {
+        let ticks = f.ticks.saturating_add(1)
+        return if ticks < f.of { .Some(FallenFigure { ticks, ..f.clone() }) } else { .None }
+    }
+    let same_model = figure_model(engine, mesh_of(engine.world, id)).limbs.len() == f.limbs.len()
+    if same_model && is_limp(engine, now) {
+        go_with_limbs(mut engine, id, f.limbs, false)
+        return .Some(f.clone())
+    }
+    go_with_limbs(mut engine, id, f.limbs, true)
+    let lay = if same_model { places_of_limbs(engine, id, f.limbs) } else { [] }
+    remove_limbs(mut engine, f.limbs)
+    let of = 0u32
+    if now.motion is .Some(motion) && !motion.changes.is_empty() { of = motion.changes[motion.changes.len() - 1].of }
+    if lay.is_empty() || of == 0 { .None } else { .Some(FallenFigure { figure: f.figure, lay, of }) }
+}
+
+priv fn remove_limbs(mut engine: Engine, limbs: Vec<u64>) {
+    for raw in limbs { let _ = try despawn_whole(mut engine, cabal_core.EntityId.from_u64(raw)) }
+}
+
+/// Moves the entity of a figure to where its hips are, down to its lowest limb. One that gets up stands on what is below
+/// its hips, though a leg may hang down from there.
+priv fn go_with_limbs(mut engine: Engine, id: cabal_core.EntityId, limbs: Vec<u64>, gets_up: bool) {
+    let first: Option<cabal_core.EntityId> = .None
+    let to = cabal_core.Vec3Data.zero()
+    for raw in limbs {
+        let limb = cabal_core.EntityId.from_u64(raw)
+        if !cabal_core.is_alive(engine.world, limb) || (gets_up && first is .Some(_)) { continue }
+        let place = cabal_core.compute_world_transform(engine.world, limb)
+        let below = 0.0
+        if cabal_core.get_collider(engine.world, limb) is .Some(c) && c.shape is .Capsule { radius, half_height } {
+            below = radius + half_height * place.rotation.normalized().rotate(cabal_core.Vec3Data.new(0.0, 1.0, 0.0)).y.abs()
+        }
+        let low = place.position.y - below
+        if first is .Some(_) {
+            to.y = std.f64.min(to.y, low)
+        } else {
+            first = .Some(limb)
+            to = cabal_core.Vec3Data { y: low, ..place.position }
+        }
+    }
+    let .Some(hips) = first else { return }
+    let carrier = carrying_body(engine.world, id) ?? id
+    let by = to.sub(cabal_core.compute_world_transform(engine.world, id).position)
+    let place = cabal_core.compute_world_transform(engine.world, carrier)
+    place.position = place.position.add(by)
+    if cabal_core.get_hierarchy(engine.world, carrier) is .Some(h) && h.parent is .Some(up) {
+        place = cabal_core.TransformComp.to_local(cabal_core.compute_world_transform(engine.world, up), place)
+    }
+    let was = cabal_core.get_transform(engine.world, carrier) ?? cabal_core.TransformComp.identity()
+    if place.position.is_finite() && place.position != was.position {
+        let _ = try cabal_core.set_transform(mut engine.world, carrier, cabal_core.TransformComp { position: place.position, ..was })
+    }
+    if cabal_core.get_rigid_body(engine.world, carrier) is .Some(rb) && cabal_core.get_rigid_body(engine.world, hips) is .Some(its) {
+        let next = cabal_core.RigidBodyComp { linear_vel: its.linear_vel, angular_vel: cabal_core.Vec3Data.zero(), ..rb }
+        if next != rb { let _ = try cabal_core.set_rigid_body(mut engine.world, carrier, next) }
+    }
+}
+
+// --- How a figure looks that lies ---
+
+/// Where the limbs are that are left, seen from the model.
+priv fn places_of_limbs(engine: Engine, id: cabal_core.EntityId, limbs: Vec<u64>) -> Vec<LimbPlace> {
+    let out: Vec<LimbPlace> = []
+    let .Some(frame) = figure_place(engine, id) else { return out }
+    for i in 0..limbs.len() {
+        let limb = cabal_core.EntityId.from_u64(limbs[i])
+        if !cabal_core.is_alive(engine.world, limb) { continue }
+        let place = cabal_core.compute_world_transform(engine.world, limb)
+        let at = frame.way_back(place.position.sub(frame.at))
+        out.push(LimbPlace {
+            limb: i.to_u32()
+            at: cabal_core.Vec3Data.new(at.x, at.y, at.z)
+            turn: frame.turn.conjugate().mul(place.rotation.normalized())
+        })
+    }
+    out
+}
+
+/// Puts the joints of a figure that falls, lies or gets up where they belong. They come in as the clips have them.
+fn lay_joints(engine: Engine, id: cabal_core.EntityId, model: cabal_anim.Model, mut joints: Vec<cabal_anim.Affine>) {
+    let .Some(i) = fallen_place(engine, id.to_u64()) else { return }
+    let f: view FallenFigure = engine.game.figures.fallen[i]
+    let at: Vec<Option<(cabal_anim.Vec3p, cabal_anim.Quatp)>> = Vec.filled(model.limbs.len(), .None)
+    for p in (if f.limbs.is_empty() { f.lay.clone() } else { places_of_limbs(engine, id, f.limbs) }) {
+        let k = p.limb.to_u64()
+        if k >= at.len() { continue }
+        at[k] = .Some((cabal_anim.Vec3p.new(p.at.x, p.at.y, p.at.z), quat_in_model(p.turn)))
+    }
+    if !f.limbs.is_empty() {
+        model.put_limbs(at, mut joints)
+        return
+    }
+    let lay = joints.clone()
+    model.put_limbs(at, mut lay)
+    model.rise(lay, soft(f.ticks.to_f64() / std.num.max(f.of, 1u32).to_f64()), mut joints)
+}
+
+priv fn quat_in_model(q: cabal_core.QuatData) -> cabal_anim.Quatp { cabal_anim.Quatp.new(q.x, q.y, q.z, q.w).normalize() }
+
+// --- How a fall begins ---
+
+/// Why the limbs of a figure can't become bodies.
+priv fn fall_obstacle(engine: Engine, id: cabal_core.EntityId) -> Option<str> {
+    if fallen_place(engine, id.to_u64()) is .None && engine.game.figures.fallen.len() >= MAX_FALLEN_FIGURES {
+        return .Some("$MAX_FALLEN_FIGURES figures lie already. Let some get up, or remove them")
+    }
+    let limbs = figure_model(engine, mesh_of(engine.world, id)).limbs.len()
+    if limbs == 0 { return .Some("its model has no limbs, because no joint moves a part of it") }
+    if cabal_core.entity_count(engine.world) + limbs > MAX_ENTITIES {
+        return .Some("its $limbs limbs would be entities, and the world has at most $MAX_ENTITIES")
+    }
+    let .Some(frame) = figure_place(engine, id) else { return .Some("its scale has to be more than 0") }
+    let s = frame.size
+    if (s.x - s.y).abs() > 0.001 * s.y || (s.z - s.y).abs() > 0.001 * s.y {
+        return .Some("bodies can't be stretched, and its scale is ${s.x}, ${s.y}, ${s.z}. Give x, y and z the same")
+    }
+    .None
+}
+
+/// Puts a body in the place of every limb.
+priv fn begin_fall(mut engine: Engine, fall: BegunFall) {
+    let raw = fall.id.to_u64()
+    let bodies = limbs_at_start(engine, fall)
+    spin_by_blow(mut bodies, fall.hit)
+
+    let from = cabal_core.get_name(engine.world, fall.id) ?? cabal_core.NameComp {}
+    let whose = if from.name.is_empty() || from.name.len() > LONGEST_PARENT_NAME { "" } else { "${from.name} " }
+    let carrier = carrying_body(engine.world, fall.id) ?? fall.id
+    let solid = cabal_core.get_collider(engine.world, carrier) ?? cabal_core.ColliderComp {}
+    let ids: Vec<cabal_core.EntityId> = []
+    for b in bodies {
+        let name = cabal_core.NameComp { name: "$whose${b.name}", tag: LIMB_TAG, layer: from.layer }
+        let id = cabal_core.spawn(mut engine.world, name.name)
+        let _ = try cabal_core.set_name(mut engine.world, id, name.clone())
+        let _ = try cabal_core.set_transform(mut engine.world, id, cabal_core.TransformComp { position: b.at, rotation: b.turn, ..cabal_core.TransformComp.identity() })
+        let _ = try cabal_core.set_collider(mut engine.world, id, cabal_core.ColliderComp {
+            shape: .Capsule { radius: b.radius, half_height: b.half }
+            group: solid.group
+            mask: solid.mask
+        })
+        let _ = try cabal_core.set_rigid_body(mut engine.world, id, cabal_core.RigidBodyComp {
+            mass: b.mass
+            linear_vel: b.velocity
+            angular_vel: b.spin
+            restitution: 0.0
+            friction: 0.7
+            linear_damping: 0.05
+            angular_damping: 1.0
+            ccd: true
+        })
+        if b.on.to_u64() < ids.len() {
+            let _ = try cabal_core.set_joint(mut engine.world, id, joint_of_limb(b, ids[b.on.to_u64()], id))
+        }
+        ids.push(id)
+    }
+    let next = FallenFigure { figure: raw }
+    for id in ids { next.limbs.push(id.to_u64()) }
+    if fallen_place(engine, raw) is .Some(i) {
+        engine.game.figures.fallen[i] = next
+    } else {
+        let i: u64 = 0
+        while i < engine.game.figures.fallen.len() && engine.game.figures.fallen[i].figure < raw { i += 1 }
+        let _ = try engine.game.figures.fallen.insert(i, next)
+    }
+    if cabal_core.get_animator(engine.world, fall.id) is .Some(old) && old.motion is .Some(motion) {
+        // From now on they are limbs like the others.
+        let kept = cabal_core.AnimatorMotion { feet: [], hips: 0.0, ..motion.clone() }
+        let _ = try cabal_core.set_animator(mut engine.world, fall.id, cabal_core.AnimatorComp { motion: .Some(kept), ..old.clone() })
+    }
+}
+
+priv fn joint_of_limb(b: LimbBody, above: cabal_core.EntityId, id: cabal_core.EntityId) -> cabal_core.JointComp {
+    let (axis, from) = (b.bends.axis, b.bends.from)
+    cabal_core.JointComp {
+        body_a: above
+        body_b: .Some(id)
+        kind: if b.bends.hinge { .Hinge } else { .Ball }
+        anchor_a: b.from_above
+        anchor_b: b.from_here
+        axis: cabal_core.Vec3Data.new(axis.x, axis.y, axis.z)
+        reference: .Some(cabal_core.QuatData.new(from.x, from.y, from.z, from.w))
+        limits_enabled: true
+        lower_limit: b.bends.low
+        upper_limit: b.bends.high
+        cone_limit: if b.bends.hinge { .None } else { .Some(b.bends.cone) }
+        // Without friction a hand would swing from its arm for a minute.
+        motor_enabled: true
+        motor_max_force: LIMB_FRICTION * b.mass * (b.half + b.radius)
+    }
+}
+
+/// The limbs where they are now. How fast each is follows from where it was a tick ago.
+priv fn limbs_at_start(engine: Engine, fall: BegunFall) -> Vec<LimbBody> {
+    let out: Vec<LimbBody> = []
+    let id = fall.id
+    let .Some(frame) = figure_place(engine, id) else { return out }
+    let model: view cabal_anim.Model = figure_model(engine, mesh_of(engine.world, id))
+    let joints = joints_or_rest(engine, id)
+    let velocity = real_velocity(engine, id)
+    let dt = engine.fixed_dt
+    let before = joints_shown(engine, id, fall.before, velocity.scale_by(dt))
+    let (places, old) = (model.limb_places(joints), model.limb_places(if before.is_empty() { joints.clone() } else { before }))
+
+    let (weight, spin, centre) = (USUAL_WEIGHT, cabal_core.Vec3Data.zero(), frame.at)
+    if carrying_body(engine.world, id) is .Some(carrier) {
+        if cabal_core.get_rigid_body(engine.world, carrier) is .Some(rb) && rb.mass > 0.0 { weight = rb.mass }
+        if engine.physics.get_body(carrier.to_u64()) is .Some(body) {
+            spin = from_vec3f(body.angular_velocity)
+            centre = from_vec3f(body.position)
+        }
+    }
+    let turns: Vec<cabal_anim.Quatp> = []
+    let (moved, whole) = (cabal_core.Vec3Data.zero(), 0.0f64)
+    for i in 0..model.limbs.len() {
+        let l: view cabal_anim.Limb = model.limbs[i]
+        let j = l.joint.to_u64()
+        // A joint without a size hides what hangs on it.
+        let (middle, q) = places[i] ?? (joints[j].origin(), cabal_anim.Quatp {})
+        turns.push(q)
+        let at = frame.point(middle)
+        let turn = frame.turn.mul(cabal_core.QuatData.new(q.x, q.y, q.z, q.w)).normalized()
+        let (drift, swing) = (cabal_core.Vec3Data.zero(), cabal_core.Vec3Data.zero())
+        if old[i] is .Some((was, turned)) {
+            drift = at_most(frame.way(middle.sub(was)).scale_by(1.0 / dt), MOST_DRIFT)
+            let d = q.mul(turned.back())
+            let k = (if d.w < 0.0 { -2.0f64 } else { 2.0f64 }) / dt
+            swing = at_most(frame.turn.rotate(cabal_core.Vec3Data.new(d.x * k, d.y * k, d.z * k)), MOST_SWING)
+        }
+        let hinge = frame.point(joints[j].origin())
+        let limb = LimbBody {
+            name: model.skeleton.names[j].clone()
+            on: l.on
+            at
+            turn
+            velocity: velocity.add(spin.cross(at.sub(centre))).add(drift)
+            spin: spin.add(swing)
+            radius: l.radius * frame.size.y
+            half: l.half * frame.size.y
+            mass: std.f64.max(l.share * weight, 0.001)
+            from_above: cabal_core.Vec3Data.zero()
+            from_here: turn.conjugate().rotate(hinge.sub(at))
+            bends: l.bends
+        }
+        let up = l.on.to_u64()
+        if up < i {
+            limb.from_above = out[up].turn.conjugate().rotate(hinge.sub(out[up].at))
+            limb.bends = l.bends.starting_at(turns[up].back().mul(q))
+        }
+        let mass = limb.mass
+        moved = moved.add(drift.scale_by(mass))
+        whole += mass
+        out.push(move limb)
+    }
+    // Arms and legs that swing don't change how fast the whole figure is.
+    let extra = moved.scale_by(1.0 / whole)
+    for i in 0..out.len() { out[i].velocity = out[i].velocity.sub(extra) }
+    out
+}
+
+priv fn at_most(v: cabal_core.Vec3Data, most: f64) -> cabal_core.Vec3Data {
+    let l = v.length()
+    if !std.f64.is_finite(l) { return cabal_core.Vec3Data.zero() }
+    if l > most { v.scale_by(most / l) } else { v }
+}
+
+/// The blow moved the whole figure alike, because the body that carries it doesn't turn. Limbs do: a figure that is hit
+/// high goes over backwards, and one that is hit low falls onto what hit it.
+priv fn spin_by_blow(mut bodies: Vec<LimbBody>, hit: FigureBlow) {
+    if !(hit.most > 0.0) { return }
+    let (mass, sum) = (0.0f64, cabal_core.Vec3Data.zero())
+    for b in bodies {
+        mass += b.mass
+        sum = sum.add(b.at.scale_by(b.mass))
+    }
+    let centre = sum.scale_by(1.0 / mass)
+    // How hard it is to turn: the sum of m(d²·1 − d·dᵀ), and a little for the limbs themselves.
+    let (xx, yy, zz, xy, xz, yz) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for b in bodies {
+        let d = b.at.sub(centre)
+        let own = 0.4 * (b.radius + b.half) * (b.radius + b.half)
+        xx += b.mass * (d.y * d.y + d.z * d.z + own)
+        yy += b.mass * (d.x * d.x + d.z * d.z + own)
+        zz += b.mass * (d.x * d.x + d.y * d.y + own)
+        xy -= b.mass * d.x * d.y
+        xz -= b.mass * d.x * d.z
+        yz -= b.mass * d.y * d.z
+    }
+    let turn = hit.at.sub(centre).cross(hit.change.scale_by(mass))
+    let (a, b, c) = (cabal_core.Vec3Data.new(xx, xy, xz), cabal_core.Vec3Data.new(xy, yy, yz), cabal_core.Vec3Data.new(xz, yz, zz))
+    let whole = a.dot(b.cross(c))
+    if !(whole > 1.0e-12) { return }
+    let spin = at_most(b.cross(c).scale_by(turn.x).add(c.cross(a).scale_by(turn.y)).add(a.cross(b).scale_by(turn.z)).scale_by(1.0 / whole), MOST_SPIN)
+    for i in 0..bodies.len() {
+        bodies[i].velocity = bodies[i].velocity.add(spin.cross(bodies[i].at.sub(centre)))
+        bodies[i].spin = bodies[i].spin.add(spin)
+    }
+}
