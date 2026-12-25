@@ -8,7 +8,7 @@ build/cabal_cli screenshot walker.game.json shot.png --ticks 300 --project examp
 build/cabal_cli play walker.game.json --project examples/walker                  # in a window, on a Mac
 ```
 
-W A S D or the arrow keys walk, Shift runs, Space jumps, 1 waves. The window doesn't bend the figure yet: it glides there with stiff limbs. Pictures from `screenshot` show it as it is.
+W A S D or the arrow keys walk, Shift runs, Space jumps, 1 waves. The code that bends the figure in a window has been compared with `screenshot` on the processor and has never run on a GPU.
 
 | File | What it is |
 | --- | --- |

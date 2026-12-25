@@ -1,6 +1,7 @@
 // Stands in for Metal's standard library, so that clang++ can read the shaders on a machine without Apple's Metal
-// compiler (scripts/check_shaders.sh). Nothing here is ever run: functions are only declared. It finds wrong names,
-// types, numbers of arguments and address spaces. It knows only what the shaders use; add what a new one needs.
+// compiler (scripts/check_shaders.sh). It finds wrong names, types, numbers of arguments and address spaces. It knows only
+// what the shaders use; add what a new one needs. Most functions are only declared, for nothing is run there. With CAN_RUN
+// those at the end get a body, so that scripts/check_skin_shader.py can run a few shaders on the processor.
 #include <stddef.h>
 #include <stdint.h>
 
@@ -44,16 +45,37 @@ template <> struct Parts<packed_float3> { static constexpr int n = 3; };
 #define constant const
 #endif
 #define thread
+#ifdef CAN_RUN
+// What nobody calls is then left out, and with it the calls of functions without a body.
+#define kernel static
+#define vertex static
+#define fragment static
+#else
 #define kernel
 #define vertex
 #define fragment
+#endif
+
+// Writes the numbers of `a` to `out`, from `at` on.
+template <class T, class A> static void put(T* out, int& at, A a) { out[at++] = T(a); }
+#define PUT(T, N) template <class U> static void put(U* out, int& at, T##N a) { for (int k = 0; k < N; k++) { out[at++] = U(a[k]); } }
+#define PUTS(T) PUT(T, 2) PUT(T, 3) PUT(T, 4)
+PUTS(float) PUTS(int) PUTS(uint) PUTS(bool)
+#ifndef WITH_ADDRESS_SPACES
+template <class U> static void put(U* out, int& at, packed_float3 a) { put(out, at, float3(a)); }
+#endif
 
 // `float3(a, b)` with vectors among the arguments isn't C++, so the names become those of functions.
 #define MAKE(T, N) \
     template <class... A> static T##N make_##T##N(A... a) { \
         constexpr int given = (Parts<A>::n + ...); \
         static_assert(given == N || (sizeof...(A) == 1 && given == 1), "a vector with a wrong number of parts"); \
-        return T##N{}; \
+        T parts[N < given ? given : N] = {}; \
+        int at = 0; \
+        (put(parts, at, a), ...); \
+        T##N out; \
+        for (int k = 0; k < N; k++) { out[k] = parts[given == 1 ? 0 : k]; } \
+        return out; \
     }
 MAKE(float, 2)
 MAKE(float, 3)
@@ -124,6 +146,30 @@ template <class T> struct depth2d_array {
     float sample(sampler, float2, uint) const; float read(uint2, uint, uint = 0) const;
     uint get_width(uint = 0) const; uint get_height(uint = 0) const; uint get_array_size() const;
 };
+
+#ifdef CAN_RUN
+// Calculates each part alone.
+#define EACH(NAME, V, N, ARGS, PART) static V NAME ARGS { V out; for (int k = 0; k < N; k++) { out[k] = PART; } return out; }
+#define RUN_ONE(NAME, BODY) \
+    static float NAME(float a) { return BODY; } \
+    EACH(NAME, float2, 2, (float2 a), NAME(a[k])) EACH(NAME, float3, 3, (float3 a), NAME(a[k])) EACH(NAME, float4, 4, (float4 a), NAME(a[k]))
+#define RUN_TWO(NAME, BODY) \
+    static float NAME(float a, float b) { return BODY; } \
+    EACH(NAME, float2, 2, (float2 a, float2 b), NAME(a[k], b[k])) EACH(NAME, float3, 3, (float3 a, float3 b), NAME(a[k], b[k])) \
+    EACH(NAME, float4, 4, (float4 a, float4 b), NAME(a[k], b[k])) EACH(NAME, float2, 2, (float2 a, float b), NAME(a[k], b)) \
+    EACH(NAME, float3, 3, (float3 a, float b), NAME(a[k], b)) EACH(NAME, float4, 4, (float4 a, float b), NAME(a[k], b)) \
+    static int NAME(int a, int b) { return BODY; } static uint NAME(uint a, uint b) { return BODY; }
+RUN_ONE(sqrt, __builtin_sqrtf(a)) RUN_ONE(floor, __builtin_floorf(a)) RUN_ONE(abs, __builtin_fabsf(a)) RUN_ONE(fabs, __builtin_fabsf(a))
+RUN_TWO(min, b < a ? b : a) RUN_TWO(max, a < b ? b : a)
+static float dot(float2 a, float2 b) { return a.x * b.x + a.y * b.y; }
+static float dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+static float3 cross(float3 a, float3 b) { return a.yzx * b.zxy - a.zxy * b.yzx; }
+static float length(float3 a) { return sqrt(dot(a, a)); }
+static float3 normalize(float3 a) { return a / length(a); }
+static uint clamp(uint a, uint low, uint high) { return min(max(a, low), high); }
+template <class T, class U> static T as_type(U a) { return __builtin_bit_cast(T, a); }
+#endif
 
 #ifdef WITH_ADDRESS_SPACES
 #define static_assert(...)

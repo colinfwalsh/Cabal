@@ -7,13 +7,13 @@ namespace cabal_metal
 // (docs/specs/gpu-renderer.md).
 //
 // The tables are described in `gpu_scene.blood`, `gpu_instances.blood`, `gpu_voxels.blood` and
-// `gpu_assets.blood`, `gpu_textures.blood` and `gpu_glass.blood` of `pkg/cabal_render`. A wrong index can stop the
+// `gpu_assets.blood`, `gpu_textures.blood`, `gpu_skins.blood` and `gpu_glass.blood` of `pkg/cabal_render`. A wrong index can stop the
 // GPU for every program on the computer. So every index into a buffer is held below its length, and every loop has
 // a fixed end.
 
 /// The whole text: the tables of the material model come from the software renderer.
 pub fn scene_shaders() -> str {
-    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}${cabal_render.dust_limits()}$TEXTURE_SHADERS$SCENE_SHADERS${cabal_render.shader_row_checks()}$DUST_SHADERS$INTERFACE_SHADERS"
+    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}${cabal_render.dust_limits()}$TEXTURE_SHADERS$SKIN_SHADERS$SCENE_SHADERS${cabal_render.shader_row_checks()}$DUST_SHADERS$INTERFACE_SHADERS"
 }
 
 priv const SCENE_SHADERS: str = """
@@ -45,6 +45,8 @@ struct Frame {
     // Words of all textures together, textures, materials with textures, vertices with places on pictures, words of
     // buildings as they were built, and draws of glass.
     uint texels, textures, surfaces, extras, built, glass;
+    // Vertices that joints can move, and matrices of links.
+    uint skins, poses;
 };
 
 struct Light {
@@ -80,7 +82,7 @@ struct Instance {
     uint flags;
     uint texture;       // layer of the shader texture, or NONE
     float radius;
-    uint spare;
+    uint pose;          // the row of its first link in the table of poses plus one, or 0 if it stands as in its file
 };
 
 struct Mesh {
@@ -88,6 +90,7 @@ struct Mesh {
     uint extras_from; // what to add to the number of a vertex to find its row in the table of extras
     packed_float3 half_size;
     uint has_extras;
+    uint skin_from;   // the same for the table of vertices that joints can move
 };
 
 struct Material {
@@ -241,7 +244,9 @@ struct Surface {
     // centroids of neighbouring pixels are not one pixel apart.
     float3 middle;
     float3 normal [[centroid_perspective]];
+    // Place and normal on the mesh as it stands in its file, also when its joints have moved: patterns lie there.
     float3 local [[centroid_perspective]];
+    float3 local_middle;
     float3 local_normal [[centroid_perspective]];
     // Places on pictures, the first set and the second, also at the middle of the pixel.
     float4 uv [[centroid_perspective]];
@@ -270,12 +275,34 @@ static uint2 seen(constant Frame& f, const device uint2* visible, uint iid) {
 
 // `which` holds the row of the instance and that of the material.
 static Surface surface_of(uint vid, uint2 which, constant Frame& f, constant View& view, const device Vertex* vertices,
-                          const device Instance* instances, const device Mesh* meshes, const device Extra* extras) {
+                          const device Instance* instances, const device Mesh* meshes, const device Extra* extras,
+                          const device SkinVertex* skins, const device LinkRow* poses) {
     const device Instance& i = instances[which.x];
     const device Vertex& v = vertices[min(vid, f.vertices - 1)];
+    const device Mesh& mesh = meshes[min(i.mesh, f.meshes - 1)];
     float3 p = v.position;
     float3 n = v.normal;
     Surface out;
+    out.local = p;
+    out.local_middle = p;
+    out.local_normal = n;
+    out.uv = float4(0.0);
+    out.along = float3(0.0);
+    out.hand = 0.0;
+    if (mesh.has_extras != 0) {
+        const device Extra& e = extras[min(vid + mesh.extras_from, f.extras - 1)];
+        out.uv = e.uv;
+        out.along = e.along;
+        out.hand = e.hand;
+    }
+    out.uv_middle = out.uv;
+    if (i.pose != 0) {
+        BentVertex bent = bent_vertex(skins[min(vid + mesh.skin_from, f.skins - 1)], poses, i.pose - 1, f.poses);
+        p = bent.position;
+        n = bent.normal;
+        out.along = bent.along;
+        out.hand = bent.hand;
+    }
     out.world = turned(i, p) + origin_of(f, i);
     out.middle = out.world;
     out.clip = project(view, out.world);
@@ -288,19 +315,6 @@ static Surface surface_of(uint vid, uint2 which, constant Frame& f, constant Vie
     float3 y = i.y.xyz * scale;
     float3 z = i.z.xyz * scale;
     out.normal = float3(dot(cross(y, z), n), dot(cross(z, x), n), dot(cross(x, y), n));
-    out.local = p;
-    out.local_normal = v.normal;
-    const device Mesh& mesh = meshes[min(i.mesh, f.meshes - 1)];
-    out.uv = float4(0.0);
-    out.along = float3(0.0);
-    out.hand = 0.0;
-    if (mesh.has_extras != 0) {
-        const device Extra& e = extras[min(vid + mesh.extras_from, f.extras - 1)];
-        out.uv = e.uv;
-        out.along = e.along;
-        out.hand = e.hand;
-    }
-    out.uv_middle = out.uv;
     out.index = which.x;
     out.material = which.y;
     return out;
@@ -313,8 +327,10 @@ vertex Surface scene_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             constant Frame& f [[buffer(3)]],
                             const device Mesh* meshes [[buffer(4)]],
                             constant View& view [[buffer(8)]],
-                            const device Extra* extras [[buffer(13)]]) {
-    return surface_of(vid, seen(f, visible, iid), f, view, vertices, instances, meshes, extras);
+                            const device Extra* extras [[buffer(13)]],
+                            const device SkinVertex* skins [[buffer(14)]],
+                            const device LinkRow* poses [[buffer(27)]]) {
+    return surface_of(vid, seen(f, visible, iid), f, view, vertices, instances, meshes, extras, skins, poses);
 }
 
 // Glass is drawn one thing after the other, from far to near. `glass` holds what `visible` does for the rest.
@@ -325,10 +341,22 @@ vertex Surface glass_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Mesh* meshes [[buffer(4)]],
                             constant View& view [[buffer(8)]],
                             const device uint2* glass [[buffer(12)]],
-                            const device Extra* extras [[buffer(13)]]) {
+                            const device Extra* extras [[buffer(13)]],
+                            const device SkinVertex* skins [[buffer(14)]],
+                            const device LinkRow* poses [[buffer(27)]]) {
     uint2 which = glass[min(iid, f.glass - 1)];
     which.x = min(which.x, f.instances - 1);
-    return surface_of(vid, which, f, view, vertices, instances, meshes, extras);
+    return surface_of(vid, which, f, view, vertices, instances, meshes, extras, skins, poses);
+}
+
+// Where a vertex is, as seen from the camera's place.
+static float3 place_of_vertex(uint vid, const device Instance& i, constant Frame& f, const device Vertex* vertices,
+                              const device Mesh* meshes, const device SkinVertex* skins, const device LinkRow* poses) {
+    float3 p = vertices[min(vid, f.vertices - 1)].position;
+    if (i.pose != 0) {
+        p = bent_place(skins[min(vid + meshes[min(i.mesh, f.meshes - 1)].skin_from, f.skins - 1)], poses, i.pose - 1, f.poses);
+    }
+    return turned(i, p) + origin_of(f, i);
 }
 
 vertex IdSurface id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -336,9 +364,12 @@ vertex IdSurface id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                            const device Instance* instances [[buffer(1)]],
                            const device uint2* visible [[buffer(2)]],
                            constant Frame& f [[buffer(3)]],
-                           constant View& view [[buffer(8)]]) {
+                           const device Mesh* meshes [[buffer(4)]],
+                           constant View& view [[buffer(8)]],
+                           const device SkinVertex* skins [[buffer(14)]],
+                           const device LinkRow* poses [[buffer(27)]]) {
     uint index = seen(f, visible, iid).x;
-    float3 world = turned(instances[index], vertices[min(vid, f.vertices - 1)].position) + origin_of(f, instances[index]);
+    float3 world = place_of_vertex(vid, instances[index], f, vertices, meshes, skins, poses);
     IdSurface out;
     out.clip = project(view, world);
     out.depth = out.clip.w;
@@ -352,9 +383,11 @@ vertex float4 shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Instance* instances [[buffer(1)]],
                             const device uint2* visible [[buffer(2)]],
                             constant Frame& f [[buffer(3)]],
-                            constant View& view [[buffer(8)]]) {
-    const device Instance& i = instances[seen(f, visible, iid).x];
-    return project(view, turned(i, vertices[min(vid, f.vertices - 1)].position) + origin_of(f, i));
+                            const device Mesh* meshes [[buffer(4)]],
+                            constant View& view [[buffer(8)]],
+                            const device SkinVertex* skins [[buffer(14)]],
+                            const device LinkRow* poses [[buffer(27)]]) {
+    return project(view, place_of_vertex(vid, instances[seen(f, visible, iid).x], f, vertices, meshes, skins, poses));
 }
 
 struct IdPixel {
@@ -575,20 +608,16 @@ static void add_detail(thread Skin& s, uint layer, float2 metres, float footprin
     s.metallic = mix(s.metallic, b.g, detail);
 }
 
-// How the place in the world and those on pictures change to the pixel on the right and to the one below. Derivatives
-// have to be taken before the first branch.
+// How the place in the world, that on the mesh as it stands in its file and those on pictures change to the pixel on the
+// right and to the one below. Derivatives have to be taken before the first branch.
 struct Steps {
     float3 right, down;
+    float3 local_right, local_down;
     float4 uv_right, uv_down;
 };
 
 static Steps steps_of(thread const Surface& in) {
-    return Steps { dfdx(in.middle), dfdy(in.middle), dfdx(in.uv_middle), dfdy(in.uv_middle) };
-}
-
-// A step in the world as metres along the axes of a thing.
-static float3 metres_along(const device Instance& i, float3 step) {
-    return (i.x.xyz * step.x + i.y.xyz * step.y + i.z.xyz * step.z) / max(float3(i.unit_m), 1e-30);
+    return Steps { dfdx(in.middle), dfdy(in.middle), dfdx(in.local_middle), dfdy(in.local_middle), dfdx(in.uv_middle), dfdy(in.uv_middle) };
 }
 
 // Where a pixel lies on the pictures of its material: `place_on_mesh` and `place_on_triangle` in `pkg/cabal_render`.
@@ -599,7 +628,8 @@ static TexturePlace place_of(thread const Surface& in, thread const Steps& steps
         float3 corner = float3(mesh.center) - half_size;
         if (side == 4) { corner.x += 2.0 * half_size.x; }
         if (side == 1 || side == 3) { corner.z += 2.0 * half_size.z; }
-        return lay_on_side(side, (in.local - corner) * float3(i.unit_m), metres_along(i, steps.right), metres_along(i, steps.down), repeat_m);
+        float3 unit_m = i.unit_m;
+        return lay_on_side(side, (in.local - corner) * unit_m, steps.local_right * unit_m, steps.local_down * unit_m, repeat_m);
     }
     TexturePlace place;
     place.at0 = in.uv.xy;
@@ -609,6 +639,12 @@ static TexturePlace place_of(thread const Surface& in, thread const Steps& steps
     return place;
 }
 
+// A step in the world in the space of a thing's mesh.
+static float3 step_on_mesh(const device Instance& i, float3 step) {
+    float3 unit_m = max(float3(i.unit_m), 1e-30);
+    return (i.x.xyz * step.x + i.y.xyz * step.y + i.z.xyz * step.z) / unit_m / unit_m;
+}
+
 // Leans a normal of the front as the normal map of a material says.
 static float3 mapped_normal(float3 normal, float3 lean, thread const Surface& in, thread const Steps& steps, const device Instance& i,
                             const device SurfaceRow& m, float repeat_m) {
@@ -616,7 +652,11 @@ static float3 mapped_normal(float3 normal, float3 lean, thread const Surface& in
     float3 along;
     float hand;
     if (repeat_m > 0.0) {
-        along = turned(i, right_on_side(side_toward(in.local_normal)));
+        along = right_on_side(side_toward(in.local_normal));
+        if (i.pose != 0) {
+            along = carried(along, steps.local_right, steps.local_down, step_on_mesh(i, steps.right), step_on_mesh(i, steps.down));
+        }
+        along = turned(i, along);
         hand = mirrored ? -1.0 : 1.0;
     } else if (in.hand != 0.0) {
         along = turned(i, in.along);
