@@ -255,7 +255,7 @@ A `SoftVolume` places a volume anywhere, at any angle.
 
 The engine updates this copy just before a picture (`show_voxels` in `voxel_picture.blood`), so a game that takes none builds no surface. The copy belongs to `Engine.meshes` and not to the state: undo, transactions and rewinding neither copy nor reset it. It compares contents, so the next picture is right whatever happened in between. After the last picture it stays in memory.
 
-What a material looks like is its `look` (`appearance.blood`), which agents give with `voxel.set_material`. It is stored with the material, so undo, saving, loading and the hash have it, and `cabal_voxel` itself does nothing with it. What a look leaves out comes from the material's name, or from a colour for its number (`voxel_picture.blood`). Bricks and boards are drawn by `voxel_pattern.blood`, in metres of the volume.
+What a material looks like is its `look` (`appearance.blood`), which agents give with `voxel.set_material`. It is stored with the material, so undo, saving, loading and the hash have it, and `cabal_voxel` itself does nothing with it. What a look leaves out comes from the material's name, or from a colour for its number (`voxel_picture.blood`). Bricks and boards are drawn by `voxel_pattern.blood`, in metres of the volume. Materials with pictures, also for the inside of what broke, have [a spec of their own](specs/textures.md).
 
 **Collapse.** With `voxel.set_collapse` on, or after a rule's action `set_collapse`, every tick lets buildings carry their weight, after physics and before the topics, so that rules hear of it in the same tick (`voxel_collapse.blood`). It is off at first, so that a building nobody checked doesn't fall down on its own.
 
