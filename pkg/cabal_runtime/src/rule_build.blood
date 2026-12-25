@@ -1,0 +1,175 @@
+namespace cabal_runtime
+
+// The rule action `build`: carries out a voxel recipe over many ticks, so that something rises, or changes,
+// while the game goes on. The recipe comes from the custom data of the entity with the voxels.
+
+/// Recipes that rules carry out at the same time.
+pub const MAX_BUILDS: u64 = 64
+/// Ticks that a rule may spread one recipe over: ten minutes.
+pub const MAX_BUILD_TICKS: u64 = 36_000
+
+/// A recipe under way. After `passed` of `ticks` ticks that share of its steps is done.
+struct BuildJob {
+    entity: u64
+    /// As JSON in the order of `Recipe`, for the hash and the file of the game.
+    recipe: str
+    steps: Vec<cabal_voxel.PlannedStep>
+    ticks: u64
+    passed: u64 = 0
+    /// Raised when the last step is done.
+    topic: str = ""
+}
+
+/// `BuildJob` in a game file. The steps follow from the recipe.
+@derive(Eq, std.Json)
+pub struct BuildFile {
+    pub entity_id: u64
+    pub recipe: cabal_voxel.Recipe
+    pub ticks: u64
+    pub passed: u64
+    @std.Json(omit_empty)
+    pub topic: str = ""
+}
+
+fn build_problem(a: GameAction) -> Option<str> {
+    if a.key.is_empty() {
+        return .Some("action build: `key` is missing; name the custom data of the target that holds the recipe, in the format of voxel.edit")
+    }
+    let ticks = a.ticks ?? 1
+    if ticks == 0 || ticks > MAX_BUILD_TICKS {
+        return .Some("action build: ticks is $ticks; use 1 to ${MAX_BUILD_TICKS}. The steps of the recipe are spread over them")
+    }
+    .None
+}
+
+priv fn planned(engine: Engine, id: cabal_core.EntityId, recipe: cabal_voxel.Recipe) -> Vec<cabal_voxel.PlannedStep> fails { jsonrpc.RpcError } {
+    let (_, _, spec, _) = entity_with_voxels(engine, id.to_u64())?
+    let plan = try { cabal_voxel.plan_recipe(engine.voxels, spec, recipe, cabal_voxel.WHOLE_VOLUME)? } catch { e => fail voxel_refusal(e) }
+    plan.steps
+}
+
+/// Begins to carry out the recipe that the entity has under `a.key`. Returns what is wrong, if anything is.
+fn begin_build(mut engine: Engine, a: GameAction, id: cabal_core.EntityId) -> Option<str> {
+    let raw = id.to_u64()
+    for job in engine.game.builds {
+        if job.entity == raw {
+            return .Some("build: entity $raw is still at an earlier recipe, at tick ${job.passed} of ${job.ticks}. Give that one a `topic`, and begin when it is raised")
+        }
+    }
+    if engine.game.builds.len() >= MAX_BUILDS {
+        return .Some("build: ${MAX_BUILDS} recipes are under way, which is the limit; begin when one of them has raised its topic")
+    }
+    let .Some(given) = cabal_core.get_data(engine.world, id, a.key) else {
+        return .Some("build: entity $raw has no custom data ${a.key}; put the recipe there with world.set_data, or as `data` in voxel.create")
+    }
+    let text = given.encode()
+    let recipe = match (try std.json.decode<cabal_voxel.Recipe>(text)) {
+        .Ok(r) => r,
+        .Err(e) => return .Some("build: the custom data ${a.key} of entity $raw is not a recipe: ${e.format_in(text)}"),
+    }
+    match move (try planned(engine, id, recipe)) {
+        .Ok(steps) => engine.game.builds.push(BuildJob { entity: raw, recipe: std.json.encode(recipe), steps, ticks: a.ticks ?? 1, topic: a.topic.clone() }),
+        .Err(e) => return .Some("build: ${e.message}"),
+    }
+    .None
+}
+
+/// The steps of one tick. False when there is nothing left to do.
+priv fn build_on(mut engine: Engine, mut job: BuildJob) -> bool {
+    let id = cabal_core.EntityId.from_u64(job.entity)
+    let .Some(volume) = volume_of(engine, id) else {
+        // The entity is gone, or it has lost its voxels.
+        return false
+    }
+    let all = job.steps.len()
+    let from = all * job.passed / job.ticks
+    job.passed += 1
+    let to = all * job.passed / job.ticks
+    if to > from {
+        let zero = cabal_voxel.Point { x: 0.0, y: 0.0, z: 0.0 }
+        let plan = cabal_voxel.RecipePlan { steps: job.steps.view_of()[from..to].to_vec(), outside: 0, chunks: 0, min: zero, max: zero }
+        if (try change_voxels(mut engine, .Edit { volume, plan }, true)) is .Err(e) {
+            engine.game.note_problem(engine.world.tick, .Some(job.entity), "build: ${e.message}. The rest of the recipe is left out")
+            return false
+        }
+    }
+    if job.passed < job.ticks {
+        return true
+    }
+    if !job.topic.is_empty() {
+        engine.game.raise(job.topic, .Some(job.entity), "")
+    }
+    false
+}
+
+/// Goes on with every recipe under way, in the order they began.
+fn run_builds(mut engine: Engine) {
+    if engine.game.builds.is_empty() {
+        return
+    }
+    let left: Vec<BuildJob> = []
+    let jobs = std.mem.replace(mut engine.game.builds, [])
+    for job in move jobs {
+        if build_on(mut engine, mut job) {
+            left.push(job)
+        }
+    }
+    engine.game.builds = left
+}
+
+/// What the hash of the game has to know of recipes under way. "" without any, so that other games keep theirs.
+fn builds_hash_text(jobs: Vec<BuildJob>) -> str {
+    let text = ""
+    for job in jobs {
+        text = "$text;build:${job.entity}:${job.passed}/${job.ticks}:${job.topic}:${job.recipe}"
+    }
+    text
+}
+
+fn builds_to_file(jobs: Vec<BuildJob>) -> Vec<BuildFile> {
+    let out: Vec<BuildFile> = []
+    for job in jobs {
+        // It was read from this text before.
+        if (try std.json.decode<cabal_voxel.Recipe>(job.recipe)) is .Ok(recipe) {
+            out.push(BuildFile { entity_id: job.entity, recipe, ticks: job.ticks, passed: job.passed, topic: job.topic.clone() })
+        }
+    }
+    out
+}
+
+/// Takes recipes under way from a file whose entities and voxels are loaded already.
+fn load_builds(mut engine: Engine, files: Vec<BuildFile>) fails { jsonrpc.RpcError } {
+    if files.len() > MAX_BUILDS {
+        fail limit_exceeded("recipes under way, `builds`", MAX_BUILDS)
+    }
+    for i in 0u64..files.len() {
+        let file = files[i]
+        if file.ticks == 0 || file.ticks > MAX_BUILD_TICKS || file.passed >= file.ticks {
+            fail invalid_scene("builds[$i]: ticks is ${file.ticks} and passed ${file.passed}; use 1 to ${MAX_BUILD_TICKS} ticks, of which fewer have passed")
+        }
+        for job in engine.game.builds {
+            if job.entity == file.entity_id {
+                fail invalid_scene("builds[$i]: entity ${file.entity_id} has a recipe under way already; list each entity once")
+            }
+        }
+        let steps = try {
+            planned(engine, cabal_core.EntityId.from_u64(file.entity_id), file.recipe)?
+        } catch {
+            e => fail invalid_scene("builds[$i]: ${e.message}"),
+        }
+        engine.game.builds.push(BuildJob {
+            entity: file.entity_id, recipe: std.json.encode(file.recipe), steps, ticks: file.ticks, passed: file.passed, topic: file.topic.clone()
+        })
+    }
+}
+
+fn builds_size(jobs: Vec<BuildJob>) -> u64 {
+    let bytes = list_size(jobs)
+    for job in jobs {
+        bytes += text_size(job.recipe) + text_size(job.topic) + list_size(job.steps)
+        for step in job.steps {
+            bytes += text_size(step.path)
+        }
+    }
+    bytes
+}

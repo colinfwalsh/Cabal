@@ -10,7 +10,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **HTTP server** for several agents in one world, with a token and named agents: `--http PORT`.
 - **Game rules as data:** triggers, checks and actions, with inputs and events.
 - **`sim.expect`** runs the game until conditions hold and explains what didn't.
-- **Play tests** in `*.test.json` files: `cabal test`.
+- **Play tests** in `*.test.json` files: `cabal test`. A test with `continues` goes on where the one above it ended.
 - **Recordings** that replay a session and compare the state after every call.
 - **Rewinding:** `sim.keep_states` keeps the game at every nth tick of the last 900, `sim.rewind` goes back to one of them, `sim.list_states` lists them. Recordings contain it.
 - **Project files:** save and load games below one folder.
@@ -34,10 +34,18 @@ The first version meant for others. If you used an earlier state of the reposito
   - Touches of pieces with each other and with buildings aren't in `sim.events`, where a collapse would push out everything else. Rules, `sim.step` and the check `touching` know them.
 - **Screenshots show voxels:** every picture, `render.pick`, the visibility report and the choice of a camera work with buildings, holes and pieces. The nine building materials look like what they are, brick with its courses and timber in boards, and other materials get a colour each. `voxel.set_material` takes a `look`: colour, `material_slug`, roughness, metal, pattern and the colour where it broke. Looks are part of undo, saved games, recordings and the world hash, and a world without them keeps its hash. The first picture builds the surface, so a game without pictures pays nothing.
 - **What lands or is hit breaks,** while the collapse is on: the place that was hit is crushed, a falling part cracks where it bends most, and a building gets worn joints and has its load calculated again. The topics `voxels_broke` and `voxels_loose` tell of it as after an explosion. Blows below 1 m/s do nothing, so what lies still stays whole, and while 128 pieces move faster than 0.1 m/s nothing breaks this way. In `cabal_voxel` this is `strike`; `cabal_physics` lists the blows of a step in `StepReport.blows`.
+- **Loose pieces break under what they carry,** while the collapse is on. A piece that rests is held where something pushes it up and bears what pushes it down, and its joints crack like those of a building. So a mill whose columns are gone no longer stands on as a stack of blocks: after 0 of 32 collapses more than half of its height is left, before it was 14 of 32. The new limit `voxel_load_work_per_tick` counts the bricks of voxels that one tick calculates. This changes how collapses go on, so 50 of the stored answers changed.
 - **The engine remembers what broke lately.** Explosions, blows, buildings that give way and crushed rubble leave small records, and a hard landing grinds some dust out of the ground: tick, place, material, how much, and where it went. At most 256 are kept, for up to 20 seconds, and those near each other are joined first. They are part of undo, rewinding and saved games, but not of the world hash. `engine.status` tells how much dust is in the air in `voxels.dust`, and the `look` of a material has `dust`, `dust_sec`, `dust_color` and `chips`. Of the stored answers in `tests/determinism`, 15 changed: `engine.status` and `scene.save` in games where something broke.
 - **Chips and dust in screenshots,** where something broke: chips fly off, land on what is there and lie about, and dust in the colour of the material hangs in the air, lit by the sun, and thins out. All of it follows from the records and the tick, so a picture after a rewind or from a saved game is the same to the byte, and one of a game in which nothing broke is the one from before. A picture in the thickest dust takes 11 to 27% longer. The passes for the GPU have never run on a GPU. See [the spec](docs/specs/effects-and-weather.md). Of the stored answers, three screenshots changed, all of a building after an explosion.
+- **Players who look around, strike and push:** the rule action `turn` turns an entity by an input, `drive` with `facing` goes where somebody looks, and `aim` in a rule finds what is in front. With `aimed`, `explode`, `impulse`, `spawn_prefab` and `play_sound` happen there. An `impulse` with `at` pushes at a point, in the world or beside its `target`, so a rack can be toppled. `teleport` with `to` puts things beside an entity. `sim.set_controls` knows the usual controls for `look_x` and `look_y`.
+- **Buildings that rise:** the rule action `build` carries out a voxel recipe from an entity's data, spread over as many ticks as it says, and raises a topic at the end. A recipe under way is part of undo, rewinding, saved games and the world hash.
+- **Games that go back in time:** the rule action `keep_moment` keeps the whole game under a name, and `go_back` returns to it, with the data that chosen entities had when the action ran. What later rules of that tick do is lost. With `replay` the game then plays the same inputs again and ends in the same state. Moments are part of undo, saved games and the world hash.
+- **Rules that measure:** `sense_load` writes on the blackboard of each target how loaded a building is near it, so a game can show the loads in colour. `take_hash` writes a short hash of all bodies and voxels into the data of its targets, and the checks `data` and `board` compare two keys with `value_of`.
+- **Plain colours:** a `mesh_renderer` can have a `color`. It is the colour of a thing without a material and tints one that has a material, and rules can change it. It is part of the scene that both renderers draw.
 - **Play tests for buildings:** the checks `height` and `voxels` tell what still stands, `sim.expect` with `twice` plays everything two times and compares the hashes, and rules switch the collapse with the action `set_collapse`.
-- **[The mill example](examples/mill/README.md):** charges bring a brick mill down onto its yard, a rewind puts it back up with its old hash, and a script reinforces it by following the advice of `voxel.check` until it survives.
+- **[The mill example](examples/mill/README.md):** charges bring a brick mill down onto its yard, a rewind puts it back up with its old hash, and a script reinforces it by following the advice of `voxel.check` until it survives. The reinforced mill in the repository is made with the new calculation of loads, with 657 t of steel instead of 995 t.
+- **[Load-bearing](examples/load_bearing/README.md), a game of seven shots in plain colours:** the mill rises around the player, who breaks light into it, topples racks, looks at the loads, brings it down, goes back in time for the same collapse and for another, and sees it hold with steel in it. `play.py` plays it like a person and writes its play tests. Their course joins `scripts/check_determinism.py`; none of the answers there before it changed.
+- **`scripts/check_demo.py`** plays that game with 1 and 8 threads, rewinds a collapse 100 times, lets 200 random players loose on it, and says for each line of the demo's definition of done whether it holds, fails or isn't checked.
 - **`cabal_sound`,** a mixer for recordings and for hits that are computed from material, size and strength, with the same samples on every computer. See [the architecture](docs/ARCHITECTURE.md#sound).
 - **Games sound.** `audio_source` plays, with `started_tick`, `group`, `priority` and `fade`. The rule actions `play_sound` and `stop_sound` and the methods `audio.play`, `stop`, `list`, `set_volumes`, `set_clip` and `remove_clip` do the rest. What plays is part of undo, rewinding, saved games, recordings and the world hash.
 - **Hits, slides and breaks sound without a recording.** They are computed from speed, impulse, size and material. What breaks as it lands is heard as a break, and only the part that stays whole as a hit. Voxels know their material, and other entities say it in their data as `sound_material`.
@@ -65,11 +73,14 @@ The first version meant for others. If you used an earlier state of the reposito
 - Physics sorts contacts into 32 groups that can be solved side by side, not 24. Where a body touches more than 20 others that move, as in the first tick of a collapse, the contacts are solved in another order, and the `physics_hash` is another one. The first tick with 5,000 new pieces takes a fifth less time with 8 threads.
 - A refused call or a failed batch changes nothing.
 - Unknown parameters, wrong types and values out of range are refused. They used to be ignored or replaced by defaults.
+- `logic.add_rule` and loading a game refuse a rule whose action would happen to `self` on an event that has none, such as `play_clip` without a `target` on `tick`. Such a rule never did anything.
 - `Vec3` parameters need `x`, `y` and `z`.
 - A rigid body without a collider falls.
 - A named agent's open transaction keeps other writers out.
 - `loom.*` leases apply to every method that writes.
+- **How something breaks is drawn from the tick and the place of the blow in the volume,** no longer from the number of the entity. So one more label or lamp in a game doesn't make a wall break differently. Of the stored answers, 65 changed, all from games in which something breaks.
 - A building that collapses alone gives way twice as fast. A tick always had two parts of a load calculation to give, but one building got only one of them. The mill comes apart 1.3 to 1.7 seconds sooner. The most that a tick calculates is the same as before. Of the stored answers, 38 changed, all from games in which a building gives way.
+- **A joint that carries twice its limit cracks at once.** It used to take two calculations at least, because the first could miss the balance that holds a building up. In a loose piece it still takes two: what pushes on it is known for one step only. The mill lets go about a second sooner. Of the stored answers, 55 changed, all of buildings that collapse.
 - `scene.load` checks the whole file before it replaces the world, and holds it to the same limits as calls.
 - `sim.events` refuses a cursor from the future.
 - `net.receive_input` reports refused packets as errors.
@@ -93,6 +104,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- What lies evenly on a building presses evenly. Several contacts in one cube of 8 voxels were added up at the one that was pushed the hardest, often a corner, so a joint could seem to carry up to four times its load.
 - Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
 - `procedural_materials: false` had no effect on the software renderer.
 - Recordings contained no calls.
@@ -101,7 +113,10 @@ The first version meant for others. If you used an earlier state of the reposito
 - A ball with restitution 1 rose above the height it was dropped from.
 - Tall stacks of boxes leaned to one side.
 - A body that fell asleep on another one went on pushing it, for `pushes_on`, after it had been woken or removed.
-- Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest.
+- Uneven pieces of voxels on uneven ground rocked for ever instead of coming to rest, or trembled where they touched the ground between their corners. A piece that something touches from two sides that face nearly the same way trembled as well, because only the deeper side was held; that changed 31 stored answers, all of a collapse.
+- `voxel.check` and the collapse called buildings overloaded that stand: the search for the way in which a building carries its loads found it and then lost it again, or put too much on one joint although others could spare it that. All 162 simple rooms of the tests get the right verdict now, before it was 149. Of 2,000 random buildings, 22 that fell stand now, and none the other way.
+- Loose pieces carried any load while 128 pieces moved. That is right for blows, but it stopped large collapses halfway for seconds.
+- After a game was loaded, joints between equal parts of a building were missing when its loads were calculated.
 - A piece of voxels that rocked on five or more corners got energy from it, because only four of them were held. It loses energy with every swing now. Games with loose voxels have another `physics_hash`.
 - A box or piece that tumbled through the air turned over up to eight times as often as it should, and its angular momentum was 38% off after 60 s. Both are right now. Every game in which something tumbles has another `physics_hash`.
 - A game that was saved after an entity had been removed forgot, when loaded, to report that its touches had ended.
@@ -117,6 +132,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - Pieces of voxels a hundred quadrillion metres away could never part, and searching them for contacts took up to 0.4 s per tick. Voxels touch nothing more than a million kilometres from the origin now (`voxel_touch_distance_m`).
 - A box as large as numbers go could touch another in a place that was no number, and the engine then refused the game that it had saved itself. Such a place is no contact now.
 - After `sim.rewind` or loading, a body that a rule pushed could get another `physics_hash` than when the game played on: the sign of a zero in its spin was lost. Physics now gets every zero without a sign. Some games have another `physics_hash` than before because of it, and `sim.replay` ends with `ok: false` for older recordings of them; `world_hash` and everything that moves are the same.
+- What a rule on a topic, a touch or a button moved went another way in one long `sim.step` than in many short ones, so a ball could fall through a lift in one of them and ride on it in the other. Physics now learns of it at the end of every tick, as it did at the end of every call. A kinematic body that such a rule moves jumps to its place; one that a rule on `tick` moves sweeps there and carries what stands on it.
+- `take_hash` read bodies in the middle of a tick, so the same collapse could get two hashes. It writes the hash at the end of the tick now.
 
 ### Removed
 

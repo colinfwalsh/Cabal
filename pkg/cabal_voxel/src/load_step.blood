@@ -24,13 +24,17 @@ namespace cabal_voxel
 /// Calls of `load_step` from the beginning of a calculation until its result takes effect, both counted.
 pub const VOXEL_LOAD_TICKS: u64 = 8
 
-/// The most that a joint wears in one calculation. A sound joint cracks at 255, so it takes two at least. The
-/// first may have missed the balance that holds a building up. Worn joints send the load another way, so the
-/// second finds it: about half of the simple rooms that seem to fall at first stand.
-priv const MOST_WEAR: u64 = 128
-/// Thousandths above the limit for one more step of wear, and how much that is.
+/// The most that a joint wears in one calculation: a sound one cracks at once if it carries twice its limit.
+priv const MOST_WEAR: u64 = CRACKED
+/// The same in a volume that something holds which isn't part of it (`set_holds`), like a loose piece. What pushes that
+/// is known for one step of physics and may be the jolt of a landing. Only what still loads a joint in the next
+/// calculation cracks it.
+priv const MOST_WEAR_HELD: u64 = CRACKED / 2 + 1
+/// Thousandths above the limit for one more step of wear, and how much that is. The less a joint is above its limit,
+/// the longer it holds, and worn joints send the load another way. So the next calculation may find a balance in
+/// which everything stands.
 priv const WEAR_STEP: u64 = 64
-priv const WEAR_PER_STEP: u64 = 8
+priv const WEAR_PER_STEP: u64 = 16
 
 /// Pieces of all calculations under way together that are kept from one call to the next. Beyond that a
 /// calculation is done in one go.
@@ -131,7 +135,8 @@ pub struct LoadStep {
 /// the call in which it happens. If that call is refused, the next one tries again.
 ///
 /// A volume in which nothing is above its limit never changes, and asking again costs nothing until somebody
-/// edits it or puts something else on it (`set_weights`). A volume that neither stands on the ground nor has a fixed voxel carries nothing.
+/// edits it or puts something else on it (`set_weights`). A volume that neither stands on the ground nor has a fixed voxel
+/// carries nothing, unless something else holds it (`set_holds`).
 pub fn load_step(mut w: VoxelWorld, volume: u32, options: SplitOptions) -> LoadStep fails { VoxelError } {
     check_options(options)?
     let slot = volume_slot(w, volume)?
@@ -141,7 +146,7 @@ pub fn load_step(mut w: VoxelWorld, volume: u32, options: SplitOptions) -> LoadS
         .Stands => LoadStep { settled: true, peak: memo.peak, split: SplitReport {} },
         .TooLarge => LoadStep { settled: true, too_large: true, split: SplitReport {} },
         .Nothing => {
-            if !w.is_held(node) {
+            if !w.carries(node) {
                 return LoadStep { settled: true, split: SplitReport {} }
             }
             let start = w.begin_loads(slot)
@@ -161,6 +166,19 @@ pub fn load_step(mut w: VoxelWorld, volume: u32, options: SplitOptions) -> LoadS
     }
 }
 
+/// Calls of `load_step` until the calculation under way takes effect, with that one: 0 if there is none. Only the last
+/// of them can change a voxel or fail for want of room.
+pub fn load_calls_left(w: VoxelWorld, volume: u32) -> u64 fails { VoxelError } {
+    let memo = w.store.volumes[volume_node(w, volume)?].load
+    if memo.know == .Running { VOXEL_LOAD_TICKS - memo.phase } else { 0 }
+}
+
+/// Is it known that nothing in a volume gives way? Then `load_step` has nothing to do.
+pub fn is_load_settled(w: VoxelWorld, volume: u32) -> bool fails { VoxelError } {
+    let know = w.store.volumes[volume_node(w, volume)?].load.know
+    know == .Stands || know == .TooLarge
+}
+
 /// Remembers the volume as it is for a calculation, and returns its entry in `Store.starts`.
 priv fn VoxelWorld.begin_loads(mut w: VoxelWorld, slot: u64) -> u64 {
     let node = w.now.volumes[slot]
@@ -178,7 +196,7 @@ priv fn VoxelWorld.begin_loads(mut w: VoxelWorld, slot: u64) -> u64 {
 priv fn VoxelWorld.hash_of_loads(w: VoxelWorld, node: u32, table: u32) -> Hash128 {
     let v = w.store.volumes[node]
     let h = w.hash_materials(v.spec.hash_into(Hash128 { a: 5, b: 1 }).with(v.content.a).with(v.content.b), table)
-    hash_weights(h, v.weights)
+    hash_holds(hash_weights(h, v.weights), v.holds)
 }
 
 /// In the first phases of a calculation it looks at the chunks, and in each of the others it does one part of
@@ -212,6 +230,7 @@ priv fn VoxelWorld.calculate(mut w: VoxelWorld, start: u64, phase: u64) {
             w.store.finish(start, LoadResult { too_large: true })
             return
         }
+        w.prop_up(volume, w.store.volumes[volume].holds.clone(), t, mut g)
         w.bear(volume, w.store.volumes[volume].weights.clone(), mut g)
         let pieces = g.nodes.len()
         if w.store.work_pieces + pieces > MAX_WORK_PIECES {
@@ -274,6 +293,7 @@ priv fn VoxelWorld.result_of(w: VoxelWorld, volume: u64, table: u64, mut g: Stru
         if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
     }
     let waits = g.find_waiting()
+    let most = if g.props > 0 { MOST_WEAR_HELD } else { MOST_WEAR }
     let h: u64 = 0
     while h < over.len() {
         // The worst contact of a joint counts.
@@ -287,7 +307,7 @@ priv fn VoxelWorld.result_of(w: VoxelWorld, volume: u64, table: u64, mut g: Stru
         if worst == NONE {
             continue
         }
-        let wear = wear_of_load(g.use_[worst].to_u64())
+        let wear = std.num.min(most, wear_of_load(g.use_[worst].to_u64()))
         // Only calculations wear joints, so one that will crack is known now.
         if g.joints[worst].wear.to_u64() + wear >= CRACKED && out.cracks.len() < MAX_VOXEL_LISTED_JOINTS {
             out.cracks.push(LoadCrack { wear: out.wear.len().to_u32(), joint: w.describe(volume, table, g, worst.to_u64()) })
@@ -297,7 +317,7 @@ priv fn VoxelWorld.result_of(w: VoxelWorld, volume: u64, table: u64, mut g: Stru
     out
 }
 
-/// Wear of a joint in one calculation.
+/// Wear of a joint in one calculation of a volume that stands by itself.
 priv fn wear_of_load(load: u64) -> u64 {
     std.num.min(MOST_WEAR, WEAR_PER_STEP * ((load - 1001) / WEAR_STEP + 1))
 }
@@ -333,6 +353,9 @@ priv fn VoxelWorld.take_effect(mut w: VoxelWorld, slot: u64, volume: u32, option
     w.calculate(start, LAST_PHASE)
     let result = w.store.starts[start].result.clone()
     let step = LoadStep { peak: result.peak, too_large: result.too_large, split: SplitReport {} }
+    // What hangs on a loose piece may stand on something else that the calculation knows nothing about.
+    let held = w.is_held(node.to_u64())
+    if !held { result.loose.clear() }
     if result.wear.len() == 0 && result.loose.len() == 0 {
         // That counts for later only if nobody has changed anything.
         let next = LoadMemo {}
@@ -343,7 +366,7 @@ priv fn VoxelWorld.take_effect(mut w: VoxelWorld, slot: u64, volume: u32, option
         w.set_load(slot, next)
         return step
     }
-    if !w.is_held(node.to_u64()) {
+    if !w.carries(node.to_u64()) {
         w.set_load(slot, LoadMemo {})
         return LoadStep { settled: true, split: SplitReport {} }
     }
@@ -367,6 +390,9 @@ priv fn VoxelWorld.take_effect(mut w: VoxelWorld, slot: u64, volume: u32, option
     match (try split_cracked(mut w, volume, near, options)) {
         .Ok(split) => {
             w.let_go(move before)
+            if !held && !(split.pieces.is_empty() && split.fragments.is_empty()) {
+                w.forget_neighbors(volume_slot(w, volume)?)
+            }
             step.split = split
             step
         },
@@ -375,6 +401,19 @@ priv fn VoxelWorld.take_effect(mut w: VoxelWorld, slot: u64, volume: u32, option
             fail e
         },
     }
+}
+
+/// What lay on a loose volume and what held it says nothing about the part that is left of it.
+priv fn VoxelWorld.forget_neighbors(mut w: VoxelWorld, slot: u64) {
+    let own = w.own_volume(slot)
+    w.store.volumes[own].weights = []
+    w.store.volumes[own].holds = []
+    w.store.volumes[own].load.forget()
+}
+
+/// Is there anything that a volume can pass its load on to?
+priv fn VoxelWorld.carries(mut w: VoxelWorld, node: u64) -> bool {
+    !w.store.volumes[node].holds.is_empty() || w.is_held(node)
 }
 
 /// Wears the joints of a list that are still there. Returns the chunks in which one cracked.
