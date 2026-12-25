@@ -6,10 +6,12 @@
     scripts/check_determinism.py build/cabal_cli --write    store new answers after an intended change
 
 It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles, terrain,
-inverse kinematics, the renderer, buildings of voxels, pictures of them, sounds and interfaces. Numbers are printed with all
+inverse kinematics, the renderer, buildings of voxels, pictures of them, sounds and interfaces. At the same time a second
+engine plays examples/load_bearing from the beginning to the end, as its play tests do. Numbers are printed with all
 their digits, so equal text means equal bits. The stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -22,6 +24,7 @@ HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 GOLDEN = os.path.join(HOME, "tests", "determinism", "golden.json")
 MILL = os.path.join(HOME, "examples", "mill")
 ORB_RUN = os.path.join(HOME, "examples", "orb_run")
+LOAD_BEARING = os.path.join(HOME, "examples", "load_bearing")
 NS = 1_000_000_000
 
 
@@ -402,8 +405,25 @@ def interface_session():
     ]
 
 
-def play(binary, threads):
-    calls = session()
+def course_session():
+    """All seven shots of examples/load_bearing in a row, with the recorded inputs of its play tests."""
+    def read(*names):
+        with open(os.path.join(LOAD_BEARING, *names)) as file:
+            return json.load(file)
+
+    shots = [("sim.expect", test["expect"]) for test in read("tests", "story.test.json")["tests"]]
+    story = ("world.query", {"name": "Story"})
+    return [("scene.load", {"scene": read("load_bearing.game.json")}),
+            *(call for shot in shots for call in (shot, ("engine.status", {}))), story]
+
+
+def play_all(binary, threads):
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        parts = [pool.submit(play, binary, threads, calls) for calls in (session(), course_session())]
+        return [answer for part in parts for answer in part.result()]
+
+
+def play(binary, threads, calls):
     lines = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n"
                     for i, (m, p) in enumerate(calls))
     done = subprocess.run([binary, "serve", *(["--threads", str(threads)] if threads else [])], input=lines, capture_output=True, text=True, timeout=120)
@@ -437,7 +457,7 @@ def main():
     parser.add_argument("--threads", type=int, help="how many threads work on physics and pictures")
     parser.add_argument("--write", action="store_true")
     given = parser.parse_args()
-    found = play(given.binary, given.threads)
+    found = play_all(given.binary, given.threads)
     digests = [[method, hashlib.sha256(text.encode()).hexdigest()[:16]] for method, text in found]
     if given.write:
         os.makedirs(os.path.dirname(GOLDEN), exist_ok=True)

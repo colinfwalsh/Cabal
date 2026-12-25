@@ -20,7 +20,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 
 - **System packages don't know each other.** `cabal_physics` has never heard of entities and `cabal_render` has never heard of physics. `cabal_runtime` translates between them, for example in `physics_sync.blood` and `render_extract.blood`.
 - **The benchmark stands beside the engine.** `cabal_bench` measures `cabal_physics` and `cabal_render` with the scenes in `cabal_physics_scenes` and `cabal_render_scenes`. Some packages also use the scenes in their tests, and nothing that ships depends on them. The clock is in the app, because no simulation package may have one.
-- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer, but not to physics yet, so nothing touches the voxels of an entity.
+- **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer and to physics.
 - **`cabal_sound` is a library too:** a mixer that makes samples from recordings and from hits. It knows no other package of the engine. `cabal_runtime` tells it what sounds, and `cabal_speakers` brings its samples to the sound card; only `cabal_cli` uses that one.
 - **`cabal_ui` is the third:** fonts, layout and a list of shapes, letters and pictures, in whole numbers. It knows no game. `cabal_runtime` fills in the values, and both renderers draw the list.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
@@ -69,9 +69,9 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays one session through every subsystem and compares 478 answers with stored ones. `scripts/check.sh same` does so with 1 and with 8 threads. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays one session through every subsystem and compares 512 answers with stored ones. `scripts/check.sh same` does so with 1 and with 8 threads. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 83 answers are about the interface. The 21 before them are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 34 answers are the course of [load_bearing](../examples/load_bearing/README.md), played by two engines at the same time. The 83 before them are about the interface. The 21 before those are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game contains what physics remembers only if the game has voxels. Without them a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
@@ -120,6 +120,7 @@ Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engi
 | --- | --- | --- |
 | Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
 | Rewind (`sim.keep_states`, `sim.rewind`) | the whole engine state at every nth tick of the last 900, up to 256 MB | going back and playing on from there |
+| Moment (rule actions `keep_moment`, `go_back`) | the whole engine state, up to 8 with 32 MB each | a game that goes back in time by its own rules |
 | Scene (`scene.save`) | entities, rules, controls, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
 | Recording (`sim.start_recording`) | a start state and every accepted call, with the hashes of the world and of physics after each `sim.step`, `sim.expect` and `sim.rewind` | bug reports, regression tests |
 
@@ -132,6 +133,8 @@ The rules for stored states (`rewind.blood`):
 - `sim.rewind` is refused while a transaction is open, because undoing it would need the future back, and while another agent holds a lease, because it changes everything.
 - Undoing a transaction or a batch also puts the stored states back. Those it would need are held until it ends, which can take another 256 MB each; `sim.list_states` shows them as `undo_bytes`.
 - A recording holds `sim.keep_states` and `sim.rewind` like any other call, so playback goes back too. It uses its own stored states and leaves those of the session alone.
+
+Moments (`moments.blood`) belong to the game, unlike stored states: they are saved, hashed and undone with it. A rule only notes what it wants; `look_after_moments` does it when the tick is over. The numbers of events go on, as nothing is undone for whoever reads them. For `replay` the engine remembers the changes of inputs and the presses of buttons since the last moment.
 
 **A captured state holds voxels by a mark.** `capture_state` copies everything else, but of the voxels it only remembers the version, so it takes as long with 100 MB of them as with none. Whoever drops a state has to give the mark back, or the bricks stay for ever. Three things see to that:
 
