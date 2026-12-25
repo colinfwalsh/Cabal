@@ -200,6 +200,6 @@ Measured on a Mac with an M-series processor while other programs ran (load aver
 | --- | --- |
 | `scripts/check_texture_shader.py` | the text of the shaders, run as C++, with the software renderer on the same places: colours at most 0.00006 apart, holes, sides and inside faces exactly alike |
 | `cabal_bench pictures --only textures`, `--only voxel-textures` | the software renderer with the path tracer |
-| `scripts/check_determinism.py` | 27 answers about textures and materials, with 1 and 8 threads; in CI also on Linux |
+| `scripts/check_determinism.py` | 27 answers about textures and materials, with 1 and 8 threads. CI also runs it on Linux, where these 27 are still to be confirmed |
 | "no broken texture file does harm", "no broken model with pictures does harm" in `cabal_render` | what the readers make of damaged files |
 | Khronos sample models | 14 were drawn and compared by eye with the pictures that come with them |
