@@ -71,6 +71,14 @@ The first version meant for others. If you used an earlier state of the reposito
 - A play test and `sim.expect` fail when something goes wrong in the game, such as a rule whose action can't happen. The answer names the tick, the rule and the sentence. `expect_problems` lists words of the problems that have to occur. `problems` in the answers of `sim.step` and `sim.expect` begins with the tick and has the problems of that run, also those that occurred before.
 - Physics sorts contacts into 32 groups that can be solved side by side, not 24. Where a body touches more than 20 others that move, as in the first tick of a collapse, the contacts are solved in another order, and the `physics_hash` is another one. The first tick with 5,000 new pieces takes a fifth less time with 8 threads.
 - The event log keeps the last 4,096 touches and 1,024 events of every other kind, so a collapse no longer pushes problems and topics out of it. `sim.events` counts in `dropped` only what was asked for, and `dropped_kinds` names each kind with the number up to which something is missing. The MCP tool `play` lists the problems of its ticks.
+- What used to go wrong in silence is said now:
+  - A blow whose `aim` meets nothing, or something else first, leaves an event of the new kind `missed` in `sim.events`, with what it met. A rule whose aim comes from nobody reports a problem.
+  - A rotation needs the length 1, in every call and in files; the error shows the rotation with that length. Up to 1 % off is allowed.
+  - `null` for a field of `world.set_mesh` and its relatives is refused if the field has another value than its default, because it could mean both. It used to keep the value.
+  - `engine.status` lists `warnings`: lamps in the dark of their own mesh, voxels of a material whose strength nobody has said while loads are calculated, and what is wrong with the texts and pictures of the interface. One of the stored answers changed by that.
+  - Braces in a data value that an element shows aren't filled in, and `ui.tree` says so in `problem`.
+  - `ui_fits` fails for two panels that lie partly on each other, and it and `ui_uncovered` name everything that is wrong, not only the first.
+  - `cabal describe NAME` shows one method or category. The name used to be passed over, as were stray words after `cabal demo` and `cabal version`.
 - A refused call or a failed batch changes nothing.
 - Unknown parameters, wrong types and values out of range are refused. They used to be ignored or replaced by defaults.
 - `logic.add_rule` and loading a game refuse a rule whose action would happen to `self` on an event that has none, such as `play_clip` without a `target` on `tick`. Such a rule never did anything.
