@@ -21,8 +21,13 @@ namespace cabal_runtime
 
 /// What the load calculations of one tick may take, those of buildings and of loose pieces together: bricks of 8 x 8 x
 /// 8 voxels in the volume, for each call of `load_step`. Buildings come first. Pieces take turns with what is left,
-/// and have at least one call. A piece of 10 bricks is calculated in 8 calls, so 100 of them take a tick.
+/// and have at least one call. A piece of 10 bricks is calculated in 8 calls after `MEETING_WORK`, so 40 of them take a
+/// tick.
 pub const MAX_VOXEL_LOAD_WORK_PER_TICK: u64 = 8192
+
+/// What it takes to find out what lies on a loose piece and what holds it, compared with the work on a brick. A
+/// calculation begins with that.
+priv const MEETING_WORK: u64 = 128
 
 /// Metres per second, and radians per second for what turns. What is slower rests, so that its contacts say what it
 /// carries.
@@ -139,10 +144,13 @@ priv fn forget_neighbors(mut engine: Engine, volume: u32) {
     }
 }
 
-/// Calculates loose bodies by turn. `spent` is the work that buildings took in this tick.
-fn run_loose_loads(mut engine: Engine, began: Vec<cabal_physics.TouchPair>, spent: u64) {
+/// Goes through the calls for loose bodies by turn, and only notes what they have to calculate. `spent` is the work
+/// that buildings took in this tick. Returns the volumes whose last call it was, with their owners: once everything is
+/// calculated, the result has to take effect.
+fn run_loose_loads(mut engine: Engine, began: Vec<cabal_physics.TouchPair>, spent: u64) -> Vec<(u32, cabal_core.EntityId)> {
+    let due: Vec<(u32, cabal_core.EntityId)> = []
     if engine.game.collapse.carrying.is_empty() {
-        return
+        return due
     }
     let owners: Vec<(u32, u64)> = []
     for id in cabal_core.list_voxel_volumes(engine.world) {
@@ -151,23 +159,50 @@ fn run_loose_loads(mut engine: Engine, began: Vec<cabal_physics.TouchPair>, spen
     owners.sort()
     let pushes = pushes_on_waiting(engine, owners)
     let work = spent
-    let calls: u64 = 0
+    let called = false
     while engine.game.collapse.carrying.len() > 0 {
         // The one that had the last turn goes on, unless it is done.
         let at = place_in(engine.game.collapse.carrying, engine.game.collapse.last_carrying) % engine.game.collapse.carrying.len()
         let volume = engine.game.collapse.carrying[at]
         let bricks = bricks_of(engine, volume)
-        if calls > 0 && work + bricks > MAX_VOXEL_LOAD_WORK_PER_TICK {
-            return
+        let each = std.num.max(bricks, 1)
+        if (try cabal_voxel.load_calls_left(engine.voxels, volume)) == .Ok(0) { work += MEETING_WORK }
+        let most: u64 = if work + bricks > MAX_VOXEL_LOAD_WORK_PER_TICK { 0 } else { (MAX_VOXEL_LOAD_WORK_PER_TICK - work - bricks) / each + 1 }
+        if !called { most = std.num.max(most, 1) }
+        if most == 0 {
+            return due
         }
-        calls += 1
-        work += std.num.max(bricks, 1)
+        called = true
         engine.game.collapse.last_carrying = volume
-        let goes_on = if owner_in(owners, volume) is .Some(raw) { carry_on(mut engine, cabal_core.EntityId.from_u64(raw), volume, began, pushes) } else { false }
-        if !goes_on {
+        let turn = LooseTurn {}
+        if owner_in(owners, volume) is .Some(raw) {
+            let owner = cabal_core.EntityId.from_u64(raw)
+            turn = carry_on(mut engine, owner, volume, began, pushes, most)
+            if turn.next == .TakeEffect { due.push((volume, owner)) }
+        }
+        work += turn.calls * each
+        if turn.next != .GoOn {
             engine.game.collapse.carrying.retain { v => v != volume }
         }
     }
+    due
+}
+
+/// Calls for a loose body one after another, and what comes after them.
+@derive(Copy)
+priv struct LooseTurn {
+    calls: u64 = 1
+    next: LooseNext = .Leave
+}
+
+@derive(Copy, Eq)
+priv enum LooseNext {
+    /// There is nothing to calculate.
+    Leave
+    /// The calculation goes on.
+    GoOn
+    /// The last call was the one with which the result takes effect.
+    TakeEffect
 }
 
 /// What pushes on bodies, found for all of them in one pass over the contacts.
@@ -224,27 +259,31 @@ priv fn owner_in(owners: Vec<(u32, u64)>, volume: u32) -> Option<u64> {
     if lo < owners.len() && owners[lo].0 == volume { .Some(owners[lo].1) } else { .None }
 }
 
-/// One call for one loose body. Returns whether its calculation goes on.
+/// Up to `most` calls for one loose body, but at least one.
 priv fn carry_on(
     mut engine: Engine,
     id: cabal_core.EntityId,
     volume: u32,
     began: Vec<cabal_physics.TouchPair>,
     known: KnownPushes,
-) -> bool {
+    most: u64,
+) -> LooseTurn {
     if !has_moving_body(engine.world, id) {
-        return false
+        return LooseTurn {}
     }
-    let .Ok(left) = try cabal_voxel.load_calls_left(engine.voxels, volume) else { return false }
+    let .Ok(left) = try cabal_voxel.load_calls_left(engine.voxels, volume) else { return LooseTurn {} }
     if left == 0 && !meet_neighbors(mut engine, id.to_u64(), volume, began, known.on(engine, id.to_u64())) {
-        return false
+        return LooseTurn {}
     }
-    if left != 1 {
-        // No voxel changes yet, so there is nothing to undo and nothing to tell.
-        return if (try cabal_voxel.load_step(mut engine.voxels, volume, split_options())) is .Ok(step) { !step.settled } else { false }
+    // No voxel changes in these, so there is nothing to undo and nothing to tell.
+    let .Ok(calls) = try cabal_voxel.put_off_load_steps(mut engine.voxels, volume, most) else { return LooseTurn {} }
+    if calls == most {
+        return LooseTurn { calls, next: .GoOn }
     }
-    let _settled = take_load(mut engine, id, .Load { volume })
-    false
+    if calls == 0 && left != 1 {
+        return LooseTurn {}
+    }
+    LooseTurn { calls: calls + 1, next: .TakeEffect }
 }
 
 /// Tells a volume what lies on its body and what holds it, as the last step of physics left it. Returns whether it
