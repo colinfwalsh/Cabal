@@ -8,6 +8,9 @@ namespace cabal_runtime
 //
 // Stills are for the eye only. They are in no hash, no captured state and no saved game, and the game that goes on
 // is the same whether anybody looked or not. Voxels aren't copied but marked, like those of a captured state.
+//
+// After a rollback and a failed batch people see what they would have seen without. So a `FilmMark` holds on to what
+// the film has let go of since, as a `RewindMark` does with stored states.
 
 /// Ticks between two stills.
 priv const TICKS_PER_STILL: u64 = 4
@@ -28,6 +31,8 @@ priv const PUFF_STIRS_SEC: f64 = 2.0
 
 /// What a picture showed at a tick.
 struct Still {
+    /// Rises with every still that is taken, so that a mark knows which ones came after it.
+    serial: u64
     tick: u64
     /// Without what nobody sees, what hangs on the camera, and the looks of the voxels.
     scene: cabal_render.RenderScene
@@ -43,6 +48,8 @@ struct Still {
 
 /// The way from where the game was to where it went back to.
 struct WayBack {
+    /// Rises with every one.
+    number: u64
     /// By rising tick. The first is where the game went, the last where it came from.
     stills: Vec<Still>
     /// The part of the time after which each still is reached, from 1 for the first to 0 for the last.
@@ -50,9 +57,26 @@ struct WayBack {
     seconds: f64
 }
 
+/// What it takes to put the film back as it was when a transaction or a batch began.
+struct FilmMark {
+    /// Stills with a lower number are older than the mark.
+    first_serial: u64
+    /// Ways back with a higher number came after it.
+    ways: u64
+    /// Number, stir and ticks of the stills of then. A still takes over those of its neighbour that goes.
+    stirs: Map<u64, (f64, u64)>
+    /// Stills of then that the film has let go of since.
+    dropped: Vec<Still> = []
+    /// The way back of then, if the film has let go of it since.
+    way: Option<WayBack> = .None
+    /// What was noted then, if it has changed since.
+    outlines: Option<Outlines> = .None
+}
+
 struct Film {
     /// By rising tick.
     stills: Vec<Still> = []
+    next_serial: u64 = 1
     bytes: u64 = 0
     /// The last way back, until there is another one.
     way: Option<WayBack> = .None
@@ -60,8 +84,8 @@ struct Film {
     ways: u64 = 0
     /// What moved in this run and in the one before it. See `outlines.blood`.
     outlines: Outlines = Outlines {}
-    /// Rises whenever a still comes or goes, or a place is noted.
-    changes: u64 = 0
+    /// One for the open transaction and one for the running batch.
+    undo: Vec<FilmMark> = []
 }
 
 /// The last way back, for whoever shows it.
@@ -83,12 +107,7 @@ fn backwards_problem(seconds: f64) -> Option<str> {
 // --- Marks ---
 
 /// How many marks the stills hold.
-fn Film.holds(film: Film) -> u64 {
-    match film.way {
-        .Some(way) => film.stills.len() + way.stills.len(),
-        .None => film.stills.len(),
-    }
-}
+fn Film.holds(film: Film) -> u64 { film.marks().len() }
 
 /// The marks of the stills, each as often as it is held.
 fn Film.marks(film: Film) -> Vec<u64> {
@@ -97,37 +116,123 @@ fn Film.marks(film: Film) -> Vec<u64> {
     if film.way is .Some(way) {
         for s in way.stills { out.push(s.voxels) }
     }
+    for i in 0..film.undo.len() {
+        for s in film.undo[i].dropped { out.push(s.voxels) }
+        if film.undo[i].way is .Some(way) {
+            for s in way.stills { out.push(s.voxels) }
+        }
+    }
     out
 }
 
-priv fn release_stills(mut engine: Engine, stills: [Still]) {
-    for s in stills { release_voxels(mut engine, s.voxels) }
+/// Every still that leaves the film comes through here. If a transaction may bring it back, the mark holds on to it.
+priv fn let_go_of_still(mut engine: Engine, move gone: Still) {
+    let marks = engine.film.undo.len()
+    if marks > 0 && gone.serial < engine.film.undo[marks - 1].first_serial {
+        engine.film.undo[marks - 1].dropped.push(gone)
+    } else {
+        release_voxels(mut engine, gone.voxels)
+    }
 }
 
-/// Forgets all stills: another game has taken the place of the one they show, or it is as if it had never run.
+priv fn let_go_of_way(mut engine: Engine, move gone: WayBack) {
+    let marks = engine.film.undo.len()
+    if marks > 0 && gone.number <= engine.film.undo[marks - 1].ways {
+        engine.film.undo[marks - 1].way = .Some(gone)
+        return
+    }
+    for s in move gone.stills { let_go_of_still(mut engine, move s) }
+}
+
+/// Another game has taken the place of the one that the stills show.
 fn forget_film(mut engine: Engine) {
+    keep_outlines(mut engine)
     engine.film.outlines = Outlines {}
     forget_stills(mut engine)
 }
 
 priv fn forget_stills(mut engine: Engine) {
     forget_way_back(mut engine)
-    let old = std.mem.replace(mut engine.film.stills, [])
     engine.film.bytes = 0
-    engine.film.changes += 1
-    release_stills(mut engine, old)
+    for s in move std.mem.replace(mut engine.film.stills, []) { let_go_of_still(mut engine, move s) }
 }
 
-/// The next one keeps its number, so that no window takes it for one it has shown.
+/// Forgets all stills, also those that a rollback would bring back.
+fn give_up_stills(mut engine: Engine) {
+    for i in 0..engine.film.undo.len() {
+        for s in move std.mem.replace(mut engine.film.undo[i].dropped, []) { release_voxels(mut engine, s.voxels) }
+        if std.mem.replace(mut engine.film.undo[i].way, .None) is .Some(way) {
+            for s in way.stills { release_voxels(mut engine, s.voxels) }
+        }
+    }
+    for s in move std.mem.replace(mut engine.film.stills, []) { release_voxels(mut engine, s.voxels) }
+    engine.film.bytes = 0
+    if std.mem.replace(mut engine.film.way, .None) is .Some(way) {
+        for s in way.stills { release_voxels(mut engine, s.voxels) }
+    }
+}
+
 priv fn forget_way_back(mut engine: Engine) {
-    if std.mem.replace(mut engine.film.way, .None) is .Some(old) { release_stills(mut engine, old.stills) }
+    if std.mem.replace(mut engine.film.way, .None) is .Some(old) { let_go_of_way(mut engine, old) }
 }
 
 priv fn drop_still(mut engine: Engine, at: u64) {
     if (try engine.film.stills.remove(at)) is .Ok(gone) {
         engine.film.bytes -= gone.bytes
-        release_voxels(mut engine, gone.voxels)
+        let_go_of_still(mut engine, gone)
     }
+}
+
+// --- Undoing ---
+
+/// A transaction or a batch begins.
+fn mark_film(mut film: Film) {
+    let stirs: Map<u64, (f64, u64)> = Map.new()
+    for s in film.stills { let _ = stirs.insert(s.serial, (s.stir, s.ticks)) }
+    film.undo.push(FilmMark { first_serial: film.next_serial, ways: film.ways, stirs })
+}
+
+/// Before anything that is noted changes.
+fn keep_outlines(mut engine: Engine) {
+    let marks = engine.film.undo.len()
+    if marks == 0 || engine.film.undo[marks - 1].outlines.is_some() { return }
+    engine.film.undo[marks - 1].outlines = .Some(engine.film.outlines.clone())
+}
+
+/// Ends the newest mark. With `undo` the film is again what it was when it began.
+fn end_film_mark(mut engine: Engine, undo: bool) {
+    let .Ok(mark) = try engine.film.undo.pop() else { return }
+    let FilmMark { first_serial, ways, stirs, dropped, way, outlines } = mark
+    if !undo {
+        // A transaction around a batch still needs what is older than itself.
+        for s in move dropped { let_go_of_still(mut engine, move s) }
+        if way is .Some(old) { let_go_of_way(mut engine, old) }
+        let outer = engine.film.undo.len()
+        if outer > 0 && engine.film.undo[outer - 1].outlines.is_none() { engine.film.undo[outer - 1].outlines = outlines }
+        return
+    }
+    let known = dropped
+    known.append_move(std.mem.replace(mut engine.film.stills, []))
+    let is_new = if engine.film.way is .Some(now) { now.number > ways } else { true }
+    if is_new {
+        // Older stills have become a part of the new way.
+        if std.mem.replace(mut engine.film.way, way) is .Some(new) { known.append_move(new.stills) }
+    }
+    known.sort_by { a, b => a.serial.cmp(b.serial) }
+    engine.film.bytes = 0
+    for s in move known {
+        if s.serial >= first_serial {
+            release_voxels(mut engine, s.voxels)
+            continue
+        }
+        if stirs.lookup(s.serial) is .Some((stir, ticks)) {
+            s.stir = stir
+            s.ticks = ticks
+        }
+        engine.film.bytes += s.bytes
+        engine.film.stills.push(s)
+    }
+    if outlines is .Some(old) { engine.film.outlines = old }
 }
 
 // --- Taking stills ---
@@ -198,7 +303,6 @@ priv fn add_still(mut engine: Engine, move still: Still) {
         still.ticks = ticks
     }
     engine.film.bytes += still.bytes
-    engine.film.changes += 1
     engine.film.stills.push(still)
     while engine.film.stills.len() > MAX_STILLS || engine.film.bytes > MAX_STILL_BYTES {
         if !thin_out(mut engine) { return }
@@ -237,7 +341,9 @@ priv fn take_still(mut engine: Engine) -> Still {
     }
     scene.instances.retain { x => x.visible && !held.contains(x.entity_id) }
     let bytes = 512 + 360 * scene.instances.len() + 96 * scene.volumes.len() + 160 * scene.lights.len() + 240 * scene.puffs.len()
-    Still { tick: engine.world.tick, scene, voxels: mark_voxels(mut engine), stir: 0.0, ticks: 0, bytes }
+    let serial = engine.film.next_serial
+    engine.film.next_serial += 1
+    Still { serial, tick: engine.world.tick, scene, voxels: mark_voxels(mut engine), stir: 0.0, ticks: 0, bytes }
 }
 
 /// Where everything is that a still shows.
@@ -279,7 +385,6 @@ fn begin_way_back(mut engine: Engine, seconds: Option<f64>) -> Option<Still> {
 /// `moment` is the number of the state of a moment, if it went to one.
 fn end_way_back(mut engine: Engine, move last: Option<Still>, seconds: Option<f64>, moment: Option<u64>) {
     if engine.rewind.resting { return }
-    engine.film.changes += 1
     end_outlined_run(mut engine)
     let to = engine.world.tick
     let newer: Vec<Still> = []
@@ -295,7 +400,7 @@ fn end_way_back(mut engine: Engine, move last: Option<Still>, seconds: Option<f6
         while !engine.film.stills.is_empty() { drop_still(mut engine, engine.film.stills.len() - 1) }
     }
     let .Some(final) = last else {
-        release_stills(mut engine, newer)
+        for s in move newer { let_go_of_still(mut engine, move s) }
         return
     }
     let stills: Vec<Still> = [take_still(mut engine)]
@@ -309,7 +414,7 @@ fn end_way_back(mut engine: Engine, move last: Option<Still>, seconds: Option<f6
     }
     forget_way_back(mut engine)
     engine.film.ways += 1
-    engine.film.way = .Some(WayBack { reached: when_reached(stills), stills, seconds: seconds ?? 0.0 })
+    engine.film.way = .Some(WayBack { number: engine.film.ways, reached: when_reached(stills), stills, seconds: seconds ?? 0.0 })
 }
 
 /// After which part of the time each still is reached. A collapse takes a second and what rolls on afterwards may take
@@ -338,7 +443,7 @@ priv fn when_reached(stills: [Still]) -> Vec<f64> {
 pub fn last_way_back(engine: Engine) -> Option<GoingBack> {
     let .Some(way) = engine.film.way else { return .None }
     .Some(GoingBack {
-        number: engine.film.ways
+        number: way.number
         seconds: way.seconds
         from_tick: way.stills[way.stills.len() - 1].tick
         to_tick: way.stills[0].tick
