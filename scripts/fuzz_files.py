@@ -211,17 +211,20 @@ def font_case(run, rnd):
 
 
 def game_case(run, rnd):
-    """A saved game whose textures and materials say something odd."""
+    """A saved game whose textures, materials, sky, haze or eye say something odd."""
     run.file("good.png", make_files.png(rnd))
     run.must("project.import_texture", {"path": "good.png", "name": "t"})
     run.must("material.set", {"name": "wall", "color_texture": "t", "glow": {"r": 2, "g": 1, "b": 0}, "alpha_mode": "mask"})
+    run.must("render.set_air", {"like": "hazy_evening", "haze": {"boxes": [
+        {"low": {"x": -2, "y": 0, "z": -2}, "high": {"x": 3, "y": 2, "z": 2}, "density": 0.2}]}})
+    run.must("render.set_post_fx", {"config": {"eye": {}}})
     run.must("project.save_game", {"path": "game.json"})
     with open(os.path.join(run.project, "game.json"), "rb") as file:
         text = file.read()
     if rnd.random() < 0.1:
         text = damage(rnd, text)
     else:
-        text = json.dumps(hurt(rnd, json.loads(text), ("surfaces",))).encode()
+        text = json.dumps(hurt(rnd, json.loads(text), ("surfaces", "air", "post_fx"))).encode()
     run.file("hurt.json", text)
     loaded = offer(run, "project.load_game", {"path": "hurt.json"})
     if loaded:
@@ -246,6 +249,7 @@ def begin(run):
     run.must("project.import_image", {"path": "i.png", "name": "i"})
     eye = run.must("world.spawn", {"name": "Eye", "position": {"x": 0.5, "y": 1, "z": 6}})
     run.must("world.set_camera", {"entity_id": eye["entity_u64"], "fov_deg": 60, "active": True})
+    run.must("world.spawn", {"name": "Sun", "components": {"light": {"kind": "Directional", "intensity": 2}}})
     run.must("world.spawn", {"name": "Wall", "position": {"x": 2.5, "y": 1, "z": 0}, "components": {"mesh_renderer": {"mesh_asset": "cube", "material_slug": "wall"}}})
     run.must("world.spawn", {"name": "Words", "components": {"ui": {"kind": "text", "text": "Hamburg fjord 0123 – ÄÖÜ ß"}}})
     run.must("world.spawn", {"name": "Picture", "components": {"ui": {"kind": "image", "image": "i"}}})
