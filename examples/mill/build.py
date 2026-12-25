@@ -166,6 +166,20 @@ TOWER_TOP = {"name": "Tower top", "components": {
     "collider": {"shape": {"Box": {"half_extents": at(4, 2.5, 4)}}, "is_trigger": True}}}
 
 
+def field(name, x, z, wide, long):
+    """A meadow beside the yard, as high as its gravel. What flies over the wall lands here."""
+    return {"name": f"Field {name}", "components": {
+        "transform": {"position": at(x, -1, z)},
+        "collider": {"shape": {"Box": {"half_extents": at(wide / 2, 1, long / 2)}}},
+        "mesh_renderer": {"mesh_asset": "box", "bounds_half_extents": at(wide / 2, 1, long / 2),
+                          "color": {"r": 0.2, "g": 0.22, "b": 0.16, "a": 1}, "cast_shadows": False}}}
+
+
+# Around the yard and not under it, or it would show in the craters.
+FIELDS = [field("south", 0, -70, 240, 100), field("north", 0, 70, 240, 100),
+          field("west", -70, 0, 100, 40), field("east", 70, 0, 100, 40)]
+
+
 def element(name, parent=None, tag=None, data=None, **ui):
     """A part of the interface. `parent` is the name of the element that holds it."""
     more = {"parent": parent, "tag": tag, "data": data}
@@ -279,7 +293,7 @@ def main(binary):
     for material in MATERIALS:
         call("voxel.set_material", **material)
     made = [call("voxel.create", **building) for building in BUILDINGS]
-    for entity in CHARGES + [SUN, TOWER_TOP]:
+    for entity in CHARGES + [SUN, TOWER_TOP] + FIELDS:
         call("world.spawn", **entity)
     # Last, so that the numbers of the other entities don't depend on them.
     ids = {}

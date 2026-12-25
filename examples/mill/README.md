@@ -1,6 +1,6 @@
 # Mill
 
-A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Timber floors lie on sixteen iron columns in each of its four storeys. Charges are strapped to the columns of the ground floor. Choose West or East in the menu, and eight of them go off one after the other: the mill gives way on that side, and what comes off falls onto the yard and breaks there. Rewind, and it stands again. A reinforced copy survives `west` with holes in it.
+A brick mill of 20 × 20 m with a clock tower, 24 m high, behind a yard wall. Timber floors lie on sixteen iron columns in each of its four storeys. Charges are strapped to the columns of the ground floor. Choose West or East in the menu, and eight of them go off one after the other: the mill gives way on that side, and what comes off falls onto the yard and breaks there. Rewind, and it stands again. A reinforced copy survives `west` with holes in it. Around the yard lie meadows, so what flies over the wall lands there.
 
 ```sh
 build/cabal_cli test --project examples/mill
