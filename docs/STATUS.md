@@ -13,7 +13,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
 | Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, textures, transparency, anti-aliasing |
 | Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | the shaders for textures and glass are written and have never run on a GPU. Morph targets, compressed textures, other formats |
-| Animation | clips, eases and springs on properties, inverse kinematics; models with joints and clips from `.glb`, posed by an `animator` and drawn in software | state machines, blends and transitions between clips, characters that walk; the GPU draws a model with joints at rest |
+| Animation | clips, eases and springs on properties, inverse kinematics; models with joints and clips from `.glb`, drawn in software; state machines with mixes, layers, markers and smooth transitions; entities that hang on a joint | feet that stay on uneven ground, figures that fall; the GPU draws a model with joints at rest |
 | Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
 | Input | keys, mouse and gamepad set a game's inputs, by a mapping in the game file | touch, more than one gamepad, changing the keys while playing |
 | [Interface in the game](specs/interface.md) | text with values of the game, bars, pictures, buttons and menus, laid out alike at every size; mouse, keys and gamepad in `cabal play`; `ui.tree` and `ui.press` for agents, checks for play tests | proof on a GPU and a display, fields to type in, lists that scroll, scripts such as Arabic and Hindi |
@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1622 unit and property tests | every package |
+| 1639 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 539 answers of three sessions, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |

@@ -23,6 +23,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 - **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer and to physics.
 - **`cabal_sound` is a library too:** a mixer that makes samples from recordings and from hits. It knows no other package of the engine. `cabal_runtime` tells it what sounds, and `cabal_speakers` brings its samples to the sound card; only `cabal_cli` uses that one.
 - **`cabal_ui` is the third:** fonts, layout and a list of shapes, letters and pictures, in whole numbers. It knows no game. `cabal_runtime` fills in the values, and both renderers draw the list.
+- **`cabal_anim` is the fourth:** joints, clips and the pose that a mix of clips gives, in arithmetic that has the same bits on every machine. It knows no entity and no file. `cabal_render` reads the joints from a `.glb`, and `cabal_runtime` decides in each tick what is played.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -51,7 +52,7 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 1. Leases that have run out are given up.
 2. Clips, springs and animators write their properties.
 3. Rules for start, tick, every and input run, then behavior trees, then the crowd.
-4. Physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities.
+4. Physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities. Then figures move on: their machines change state by the speed they really have, and what hangs on a joint follows it.
 5. Rules for touches run.
 6. Particles move.
 7. Rubble that bears too much is crushed. While a collapse is on, blows break what they hit, and the loads of buildings are calculated. If too many pieces move after that, the lightest turn to dust.
