@@ -60,6 +60,7 @@ def runs(stage):
             test("three frames are on their way at once", LAYERS),
             test("a hidden screen takes pictures", RESIZING),
             test("a small picture has the ball", LAYERS),
+            test("a small picture of voxels", LAYERS),
             # Before any game in which something breaks.
             test("a small picture of dust", LAYERS),
         ]
@@ -166,6 +167,7 @@ def one(run, number, pretend):
         environment["BLOOD_NO_VERDICT_CACHE"] = "1"
         if not pretend:
             environment["CABAL_GPU"] = "1"
+        environment["CABAL_PICTURES"] = OUT
     else:
         command = [CLI, *run["play"], "--volume", "0", "--bench", os.path.relpath(bench, ROOT)]
         if pretend:
