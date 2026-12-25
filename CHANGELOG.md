@@ -17,7 +17,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **`render.screenshot`** from a software renderer, with views for depth, normals and entity ids, and `render.pick`.
 - **`.glb` import** of geometry and material factors.
 - **Physics:** capsules, hinge, slider, ball, fixed and distance joints with limits and motors, continuous collision, sleeping, collision groups, sweeps.
-- **Descriptions of every method,** its parameters, limits and error codes: `engine.describe`.
+- **Descriptions of every method,** its parameters, limits and error codes, and what each check of a rule or a test asks: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with buildings of voxels, shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
 - **`cabal play GAME.json`** (Mac with Metal 4): a game in a window, with keys, mouse and gamepad, a free camera for games without a player, `--record` for `cabal replay`, and `--bench` for the times of every part of a picture. It is new and not yet tried on a display; see [the spec](docs/specs/gpu-renderer.md#the-player). `--no-gpu` works on every computer.
 - **A person and agents in the same game:** `cabal play GAME.json --http PORT` serves the API while somebody plays.
@@ -110,6 +110,8 @@ The first version meant for others. If you used an earlier state of the reposito
 
 - **`render.plan`** answers with the entities in view, the passes of a frame on a GPU and the bytes they need. `pass_name` and `draw_calls` are gone, and `visible_entities` is in the order of the ids.
 - **The experimental GPU renderer** (`cabal screenshot --gpu-experimental`) runs on a new driver for Metal 4 and needs macOS 26. It keeps meshes, materials and instances on the GPU and sends only what changed, and its highlights are as bright as those of the software renderer.
+- **Saved games leave out what a reader assumes anyway,** such as the camera that an entity doesn't have, and moments don't repeat the rules and controls of the running game. The files of the examples have a third to three fifths of their size, and a game saved in the middle of a collapse, with three moments, went from 4.5 to 2.6 MB. This holds for `scene.save`, `project.save_game` and recordings; `scene.load` gives the same game with the same hash. Older files load as before. A file whose moments share something has version 3, which older engines refuse.
+- `logic.list_rules` shows of every rule only what belongs to it, in the form that `logic.add_rule` takes, so a rule can be read, changed and sent back. It used to list every field of every action, and sending that back was refused.
 
 ### Fixed
 
@@ -143,6 +145,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - After `sim.rewind` or loading, a body that a rule pushed could get another `physics_hash` than when the game played on: the sign of a zero in its spin was lost. Physics now gets every zero without a sign. Some games have another `physics_hash` than before because of it, and `sim.replay` ends with `ok: false` for older recordings of them; `world_hash` and everything that moves are the same.
 - What a rule on a topic, a touch or a button moved went another way in one long `sim.step` than in many short ones, so a ball could fall through a lift in one of them and ride on it in the other. Physics now learns of it at the end of every tick, as it did at the end of every call. A kinematic body that such a rule moves jumps to its place; one that a rule on `tick` moves sweeps there and carries what stands on it.
 - `take_hash` read bodies in the middle of a tick, so the same collapse could get two hashes. It writes the hash at the end of the tick now.
+- The rule action `set_velocity` can leave out an axis, which then keeps what it was, as it always did in the engine; the API demanded all three. With none at all the rule is refused.
+- An error that shows an example of a missing value could show `1.0` where only a whole number is accepted.
 
 ### Removed
 

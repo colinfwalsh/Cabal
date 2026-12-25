@@ -41,7 +41,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 
 1. Describe it in `api_methods.blood` or `api_methods_services.blood`: name, summary, parameters, what it writes.
 2. Handle it in the matching `rpc_*.blood` file.
-3. If it adds engine state, add the state to `capture_state`, `restore_state` and the scene file, or undo and saving will lose it.
+3. If it adds engine state, add the state to `capture_state`, `restore_state` and the scene file, or undo and saving will lose it. Files leave out what a reader assumes anyway; a new type in them needs a line in `ShortForms.build` in `short_text.blood`, and a test names it if it is missing.
 4. Test it with the helpers in `rpc_test_tools.blood`, including one refused call.
 
 ## Time
