@@ -1,0 +1,179 @@
+namespace cabal_voxel
+
+// The part of the load calculations that isn't state, for one volume or for many at the same time.
+//
+// Most calls of `load_step` only calculate, and nobody sees how far they are. So a caller with many volumes can put
+// that off: `put_off_load_steps` notes the calls, `take_load_works` hands out what they have to calculate, any number
+// of threads run the works, each one of its own, and `put_back_load_works` stores what came out. The voxels only have
+// to be the same from taking the works to putting them back. Whatever is left out is done by the call that needs it, so
+// no result depends on any of this.
+
+/// Pieces of all calculations under way together that are kept from one call to the next. Beyond that a
+/// calculation is done in one go.
+priv const MAX_WORK_PIECES: u64 = 4 * MAX_VOXEL_LOAD_PIECES
+/// About how long a piece takes in one of the `LOAD_PARTS`, in nanoseconds. A building takes 100 to 200, and what has
+/// fewer than 200 pieces takes 500, because its search goes on for more steps.
+priv const PIECE_COST: u64 = 300
+
+/// A part of the calculation of one volume.
+pub struct LoadWork {
+    /// Entry in `Store.starts`, and what it began with.
+    start: u64
+    began: Hash128
+    volume: u64
+    table: u64
+    /// Phases that are done, and up to which one to go.
+    done: u64
+    to: u64
+    structure: Structure = Structure {}
+    /// Known after the last phase.
+    result: Option<LoadResult> = .None
+}
+
+/// Does the work. Any number of threads can do so at the same time, each with another work.
+pub fn LoadWork.run(mut work: LoadWork, w: VoxelWorld) {
+    while work.done < work.to {
+        work.structure.work(work.done - FRAME_PHASES)
+        work.done += 1
+    }
+    if work.done == LAST_PHASE && work.result is .None {
+        let result = w.result_of(work.volume, work.table, mut work.structure)
+        work.result = Option<LoadResult>.Some(move result)
+    }
+}
+
+/// About how long it takes, in nanoseconds.
+pub fn LoadWork.cost(work: LoadWork) -> u64 { work.structure.nodes.len() * (work.to - work.done) * PIECE_COST }
+
+/// Takes up to `most` calls of `load_step` that only calculate, and leaves the calculation for later. Returns how
+/// many: fewer if the next one lets the result take effect, and none if there is nothing to calculate.
+pub fn put_off_load_steps(mut w: VoxelWorld, volume: u32, most: u64) -> u64 fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    let memo = w.store.volumes[w.now.volumes[slot]].load
+    if most == 0 || memo.know == .Stands || memo.know == .TooLarge {
+        return 0
+    }
+    if memo.know == .Nothing {
+        if !w.carries(w.now.volumes[slot].to_u64()) {
+            return 0
+        }
+        let _start = w.begin_loads(slot)
+    }
+    // Nothing is a calculation that had no call yet.
+    let to = std.num.min(memo.phase + std.num.min(most, LAST_PHASE), LAST_PHASE)
+    let own = w.own_volume(slot)
+    w.store.volumes[own].load.phase = to
+    to - memo.phase
+}
+
+/// What there is to calculate for the calls of `load_step` so far, the longest first.
+pub fn take_load_works(mut w: VoxelWorld) -> Vec<LoadWork> {
+    let wanted: Vec<(u64, u64)> = []
+    for node in w.now.volumes {
+        let memo = w.store.volumes[node].load
+        if memo.know == .Running { wanted.push((memo.start.to_u64() - 1, memo.phase)) }
+    }
+    wanted.sort()
+    // All structures are made before one is handed out: until then they count for the limit.
+    let ready: Vec<(u64, u64)> = []
+    for (start, phase) in wanted {
+        // No other volume of the present has the same calculation, only older versions of this one.
+        if w.prepare(start, phase) is .Some(to) {
+            if w.store.work_pieces > MAX_WORK_PIECES { w.work_on(start, to) } else { ready.push((start, to)) }
+        }
+    }
+    let works: Vec<LoadWork> = Vec.with_capacity(ready.len())
+    for (start, to) in ready { works.push(w.hand_out(start, to)) }
+    works.sort_unstable_by { a, b => if a.cost() != b.cost() { b.cost().cmp(a.cost()) } else { a.start.cmp(b.start) } }
+    works
+}
+
+/// Stores what `take_load_works` handed out.
+pub fn put_back_load_works(mut w: VoxelWorld, move works: Vec<LoadWork>) {
+    for work in move works { w.store_work(move work) }
+}
+
+/// Brings a calculation at least as far as a phase, from wherever it is.
+fn VoxelWorld.calculate(mut w: VoxelWorld, start: u64, phase: u64) {
+    if w.prepare(start, phase) is .Some(to) { w.work_on(start, to) }
+}
+
+priv fn VoxelWorld.work_on(mut w: VoxelWorld, start: u64, to: u64) {
+    let work = w.hand_out(start, to)
+    work.run(w)
+    w.store_work(move work)
+}
+
+/// Does what has to change the store: it looks at the chunks and makes the structure of them. Returns up to which phase
+/// the structure has to be worked on, or nothing if all is done.
+priv fn VoxelWorld.prepare(mut w: VoxelWorld, start: u64, phase: u64) -> Option<u64> {
+    let s = w.store.starts[start]
+    if s.volume == 0 {
+        return .None
+    }
+    let done = s.done
+    let volume = s.volume.to_u64() - 1
+    let table = s.table.to_u64() - 1
+    if done <= FRAME_PHASES {
+        let t = w.load_table(table, w.store.volumes[volume].spec.voxel_mm)
+        while done < std.num.min(phase, FRAME_PHASES) {
+            w.renew_frames(volume, t, done, FRAME_PHASES)
+            done += 1
+        }
+        w.store.starts[start].done = done
+        if phase <= FRAME_PHASES {
+            return .None
+        }
+        let g = w.structure(volume, t)
+        if g.too_large {
+            w.store.finish(start, LoadResult { too_large: true })
+            return .None
+        }
+        w.prop_up(volume, w.store.volumes[volume].holds.clone(), t, mut g)
+        w.bear(volume, w.store.volumes[volume].weights.clone(), mut g)
+        let pieces = g.nodes.len()
+        if w.store.work_pieces + pieces > MAX_WORK_PIECES {
+            w.forget_unused_work()
+        }
+        let too_many = w.store.work_pieces + pieces > MAX_WORK_PIECES
+        w.store.work_pieces += pieces
+        w.store.starts[start].work = g
+        if too_many { return .Some(LAST_PHASE) }
+    }
+    if done < phase { .Some(phase) } else { .None }
+}
+
+/// Takes a structure out of the store. Until `store_work` it is as if it were lost.
+priv fn VoxelWorld.hand_out(mut w: VoxelWorld, start: u64, to: u64) -> LoadWork {
+    let s = w.store.starts[start]
+    let (began, volume, table, done) = (s.began, s.volume.to_u64() - 1, s.table.to_u64() - 1, s.done)
+    LoadWork { start, began, volume, table, done, to, structure: w.store.take_work(start) }
+}
+
+priv fn VoxelWorld.store_work(mut w: VoxelWorld, move work: LoadWork) {
+    let start = work.start
+    // It may have ended since, and another one may have its entry.
+    if start >= w.store.starts.len() || w.store.starts[start].volume == 0 || w.store.starts[start].began != work.began {
+        return
+    }
+    if std.mem.replace(mut work.result, .None) is .Some(result) {
+        w.store.finish(start, move result)
+        return
+    }
+    let _older = w.store.take_work(start)
+    w.store.work_pieces += work.structure.nodes.len()
+    w.store.starts[start].done = work.done
+    w.store.starts[start].work = std.mem.replace(mut work.structure, Structure {})
+}
+
+/// Drops what is half finished and only marks can come back to.
+priv fn VoxelWorld.forget_unused_work(mut w: VoxelWorld) {
+    let used: Vec<bool> = std.Vec.filled(w.store.starts.len(), false)
+    for node in w.now.volumes {
+        let start = w.store.volumes[node].load.start
+        if start != 0 { used[start - 1] = true }
+    }
+    for i in 0u64..used.len() {
+        if !used[i] { let _gone = w.store.take_work(i) }
+    }
+}

@@ -670,10 +670,13 @@ def rules(voxels, ground_floor):
         rule("back to the whole mill", pressed("back"), [*go("steel"), *RISEN, {"action": "go_back", "moment": "built", "backwards_sec": BACKWARDS, "carry": ["name:Story", "tag:charge"]}],
              when=[state("ruin")]),
         rule("steel", "tick", [set_data("steel", "going in"), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"},
+                               # As in shot 1 nothing gives way before all of it is there. A half-built beam draws load to it that it
+                               # can't carry on yet.
+                               {"action": "set_collapse", "on": False},
                                {"action": "build", "target": "name:Mill", "key": "steel", "ticks": 300, "topic": "steel is in"}],
              when=[state("steel"), data("steel", "==", "no")]),
         rule("the same charges", topic("shutters"), [put("self", "mesh_renderer", visible=True)], each="tag:charge", when=[state("steel"), of_self("kept", True)]),
-        rule("steel is in", topic("steel is in"), go("ready")),
+        rule("steel is in", topic("steel is in"), [*go("ready"), {"action": "set_collapse", "on": True}]),
         rule("the attack", pressed("back"), go("attack"), when=[state("ready")]),
         rule("the loads show", topic("attack"), [{"action": "raise", "topic": "measure"}, show("Loads", True)]),
         rule("the steel shows", topic("steel is in"), [show("Steel", True)]),

@@ -245,7 +245,7 @@ def the_same(p):
 def the_board(p):
     p.tap("back")
     p.wait_for("other")
-    p.step(5)
+    p.step(25)
     p.picture("6a-board")
 
 

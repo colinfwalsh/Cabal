@@ -27,6 +27,7 @@ SURFACES = [
 LOOKS = {
     "brick masonry": {"material_slug": "brickwork", "inside_material": "broken brickwork"},
     "timber": {"material_slug": "planks"},
+    "timber bay": {"material_slug": "planks"},
     "cast iron": {"material_slug": "rusty iron"},
 }
 

@@ -29,7 +29,34 @@ MATERIALS = [
     {"name": "gravel", "density_kg_m3": 1800, "hardness": 40, "ground": True},
     # Under the gravel, so that no charge blows a hole into the bottom of the world.
     {"name": "bedrock"},
+    # The same as timber. Beams and planks end over the columns, and their ends only lie beside each other: the panels
+    # between the columns are of the two in turn, like a chessboard, so a floor that comes down falls apart into them.
+    {"name": "timber bay", "density_kg_m3": 420, "hardness": 100, "tension_kpa": 14500, "compression_kpa": 21000, "shear_kpa": 4000,
+     "split_kpa": 400, "fragment_mm": 100, "fragment_stretch": 10, "bond_percent": 0},
 ]
+
+
+def bays(own, next_one, x, wide):
+    """What is between two rows of columns: panels of planks on four beams that run along x. A panel ends in the middle
+    of a beam. The beam belongs to the panel before it, the next panel only lies on it."""
+    def panels(material, z, deep):
+        return {"do": "fill", "material": material, "box": box((x, "-planks", z), (wide, "planks", deep))}
+    def beams(material, z):
+        return {"do": "repeat", "count": 2, "offset": at(0, 0, "2 * bay"), "steps": [
+            {"do": "fill", "material": material, "box": box((x, "-planks - beam", z), (wide, "beam", "thick"))}]}
+    return [panels(own, "wall / 2", "side - wall"),
+            {"do": "repeat", "count": 2, "offset": at(0, 0, "2 * bay"), "steps": [panels(next_one, "first + thick / 2", "bay")]},
+            beams(own, "first"), beams(next_one, "first + bay")]
+
+
+def roof_quarter(material, x, z):
+    """A quarter of the roof of the tower, which rises in three steps. (x, z) is its corner: 0 or the middle."""
+    def step(edge, y, high):
+        size = f"w / 2 - {edge}"
+        return {"do": "fill", "material": material, "box": box(
+            (x or edge, f"tower + {y}", z or edge), (size, high, size))}
+    return [step(0, 0, 0.4), step(0.8, 0.4, 0.4), step(1.6, 0.8, 0.2)]
+
 
 # Lengths are metres from the low corner of the volume, y up. The mill is 20 m wide and deep. Four storeys of 4 m
 # stand on each other, each with sixteen iron columns that stand on those below. The tower stands on the inner four.
@@ -44,11 +71,13 @@ MILL = {
         "row of windows": {"steps": [
             {"do": "repeat", "count": 5, "offset": at(4, 0, 0), "steps": [
                 {"do": "place", "module": "window", "at": at(1.2, 1, 0)}]}]},
-        # Planks on four beams that run along x and rest in the walls. (0, 0, 0) is the corner of the planks' top.
+        # It rests in the walls and on the columns. (0, 0, 0) is the corner of the planks' top.
         "floor": {"steps": [
-            {"do": "fill", "material": "timber", "box": box(("wall / 2", "-planks", "wall / 2"), ("side - wall", "planks", "side - wall"))},
-            {"do": "repeat", "count": 4, "offset": at(0, 0, "bay"), "steps": [
-                {"do": "fill", "material": "timber", "box": box(("wall / 2", "-planks - beam", "first"), ("side - wall", "beam", "thick"))}]}]},
+            *bays("timber", "timber bay", "wall / 2", "first + thick / 2 - wall / 2"),
+            {"do": "repeat", "count": 2, "offset": at("2 * bay", 0, 0),
+             "steps": bays("timber bay", "timber", "first + thick / 2", "bay")},
+            *bays("timber", "timber bay", "first + thick / 2 + bay", "bay"),
+            *bays("timber", "timber bay", "first + thick / 2 + 3 * bay", "side - wall / 2 - first - thick / 2 - 3 * bay")]},
         "column": {"steps": [
             {"do": "fill", "material": "cast iron", "box": box((0, 0, 0), ("thick", "storey - planks - beam", "thick"))}]},
         "storey": {"steps": [
@@ -71,9 +100,8 @@ MILL = {
             {"do": "carve", "box": box(("thick", "-planks - beam", "thick"), ("w - 2 * thick", "beam", "w - 2 * thick"))},
             {"do": "fill", "material": "brick masonry", "box": box((0, 0, 0), ("w", "tower", "w"))},
             {"do": "carve", "box": box(("thick", 0, "thick"), ("w - 2 * thick", "tower", "w - 2 * thick"))},
-            {"do": "fill", "material": "timber", "box": box((0, "tower", 0), ("w", 0.4, "w"))},
-            {"do": "fill", "material": "timber", "box": box((0.8, "tower + 0.4", 0.8), ("w - 1.6", 0.4, "w - 1.6"))},
-            {"do": "fill", "material": "timber", "box": box((1.6, "tower + 0.8", 1.6), ("w - 3.2", 0.2, "w - 3.2"))},
+            *roof_quarter("timber", 0, 0), *roof_quarter("timber bay", "w / 2", 0),
+            *roof_quarter("timber bay", 0, "w / 2"), *roof_quarter("timber", "w / 2", "w / 2"),
             {"do": "place", "module": "clock", "at": at("w / 2", "tower - 2", 0)},
             {"do": "place", "module": "clock", "at": at(0, "tower - 2", "w / 2"), "turn": 90},
             {"do": "place", "module": "clock", "at": at("w / 2", "tower - 2", "w"), "turn": 180},
@@ -136,6 +164,20 @@ def light(side):
 TOWER_TOP = {"name": "Tower top", "components": {
     "transform": {"position": at(0, 21.5, 0)},
     "collider": {"shape": {"Box": {"half_extents": at(4, 2.5, 4)}}, "is_trigger": True}}}
+
+
+def field(name, x, z, wide, long):
+    """A meadow beside the yard, as high as its gravel. What flies over the wall lands here."""
+    return {"name": f"Field {name}", "components": {
+        "transform": {"position": at(x, -1, z)},
+        "collider": {"shape": {"Box": {"half_extents": at(wide / 2, 1, long / 2)}}},
+        "mesh_renderer": {"mesh_asset": "box", "bounds_half_extents": at(wide / 2, 1, long / 2),
+                          "color": {"r": 0.2, "g": 0.22, "b": 0.16, "a": 1}, "cast_shadows": False}}}
+
+
+# Around the yard and not under it, or it would show in the craters.
+FIELDS = [field("south", 0, -70, 240, 100), field("north", 0, 70, 240, 100),
+          field("west", -70, 0, 100, 40), field("east", 70, 0, 100, 40)]
 
 
 def element(name, parent=None, tag=None, data=None, **ui):
@@ -251,7 +293,7 @@ def main(binary):
     for material in MATERIALS:
         call("voxel.set_material", **material)
     made = [call("voxel.create", **building) for building in BUILDINGS]
-    for entity in CHARGES + [SUN, TOWER_TOP]:
+    for entity in CHARGES + [SUN, TOWER_TOP] + FIELDS:
         call("world.spawn", **entity)
     # Last, so that the numbers of the other entities don't depend on them.
     ids = {}

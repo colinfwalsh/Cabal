@@ -110,9 +110,49 @@ struct Encounter {
     hi: Vec3f
     other_lo: Vec3f
     other_hi: Vec3f
-    /// How far the volume and the other body turn in the step: axis times angle, in the frame of the volume.
+    /// How far the other body turns against the volume in the step: axis times angle, in the frame of the volume.
     spin: Vec3f
-    other_spin: Vec3f
+    /// It turns around its own centre of mass, otherwise around that of the volume. See [[Drift]].
+    around_other: bool
+}
+
+/// How two bodies move against each other in a step.
+///
+/// They can only meet within the smaller one. So it is the movement there that counts, against the matter of the
+/// larger one at the same place. Two pieces of a tower that tip over together are at rest against each other,
+/// although their centres have different speeds.
+@derive(Copy)
+struct Drift {
+    /// How far B moves, seen from A, at the centre of the smaller body.
+    travel: Vec3f
+    /// How far B turns against A: axis times angle.
+    spin: Vec3f
+    /// How much further than `travel` any point of the smaller body can come because of the turning.
+    swing: f64
+    /// The smaller body is B.
+    small_b: bool
+}
+
+/// Two bodies that are where they are.
+const Drift.NONE: Drift = Drift { travel: Vec3f.ZERO, spin: Vec3f.ZERO, swing: 0.0, small_b: true }
+
+/// `offset` leads from A to B.
+fn drift_of(a: Mover, b: Mover, offset: Vec3f, dt: f64) -> Drift {
+    // Nothing is seen of the turning of a ball. A plane has no centre, and doesn't turn.
+    let wa = if turns(a.shape) { a.w } else { Vec3f.ZERO }
+    let wb = if turns(b.shape) { b.w } else { Vec3f.ZERO }
+    let small_b = !(b.shape is .Plane { .. }) && (a.shape is .Plane { .. } || b.reach < a.reach)
+    let carried = if small_b { wa.cross(offset) } else { wb.cross(offset) }
+    let spin = wb.sub(wa)
+    let reach = if small_b { b.reach } else { a.reach }
+    // The larger body carries that place along an arc, which `travel` takes as straight.
+    let arc = min_f64(if small_b { wa.length() * dt } else { wb.length() * dt }, 1.0)
+    Drift {
+        travel: b.v.sub(a.v).sub(carried).scale(dt),
+        spin: spin.scale(dt),
+        swing: min_f64(spin.length() * dt, 1.0) * reach + 0.5 * arc * arc * offset.length(),
+        small_b,
+    }
 }
 
 fn is_voxels(shape: Shape) -> bool {
@@ -131,7 +171,7 @@ priv fn volume_leads(grids: Vec<Grid>, a: Mover, b: Mover) -> bool {
 
 /// Sets up how `b` is seen from `a`, or the other way round, with the place of the other's centre.
 /// `offset` leads from A to B. None if a volume is gone.
-priv fn face_volume(grids: Vec<Grid>, a: Mover, b: Mover, offset: Vec3f, margin: f64, dt: f64) -> Option<(Encounter, Vec3f)> {
+priv fn face_volume(grids: Vec<Grid>, a: Mover, b: Mover, offset: Vec3f, margin: f64, drift: Drift) -> Option<(Encounter, Vec3f)> {
     let leads = volume_leads(grids, a, b)
     let (v, s) = if leads { (a, b) } else { (b, a) }
     let g = grids[v.grid.to_u64()]
@@ -179,8 +219,8 @@ priv fn face_volume(grids: Vec<Grid>, a: Mover, b: Mover, offset: Vec3f, margin:
     let f = Facing { view: g.view, size: g.size, other, other_size, turn: m, margin }
     let e = Encounter {
         f, leads, center: g.center, out, shape, way, own, middle, extent, lo: g.lo, hi: g.hi, other_lo, other_hi
-        spin: back.rotate(v.w).scale(dt)
-        other_spin: back.rotate(s.w).scale(dt)
+        spin: back.rotate(if leads { drift.spin } else { drift.spin.neg() })
+        around_other: drift.small_b == leads
     }
     .Some((e, at))
 }
@@ -414,12 +454,13 @@ priv fn Encounter.touch_blocks(e: Encounter, voxels: cabal_voxel.VoxelWorld, at:
             }
         }
         .Box { half_extents } => {
+            let ways = edge_ways(e.f.turn)
             let s = FacingBox { center: at, half: half_extents, own: Vec3f.ZERO, sides: ALL_SIDES_OPEN, brick: ONLY_CHILD }
             find_near(room.mine, e.f.size, at.sub(reach), at.add(reach), mut room.near)
             room.thin_near()
             for k in 0..room.near.len() {
                 let b = room.mine.blocks[room.near[k].to_u64()]
-                given_up = min_f64(given_up, touch_box(voxels, e.f, s, b, any_depth, mut room.buffers, mut room.touches))
+                given_up = min_f64(given_up, touch_box(voxels, e.f, ways, s, b, any_depth, mut room.buffers, mut room.touches))
             }
         }
     }
@@ -542,7 +583,7 @@ priv fn keep_groups(e: Encounter, mut room: VoxelRoom, at: Vec3f, travel: Vec3f,
 /// the bodies turn towards each other there: the far end of a box that falls on its side arrives in the same step.
 @inline
 priv fn Encounter.touch_weight(e: Encounter, t: VoxelTouch, normal: Vec3f, at: Vec3f) -> f64 {
-    let turned = e.other_spin.cross(t.at.sub(at)).sub(e.spin.cross(t.at.sub(e.center)))
+    let turned = e.spin.cross(t.at.sub(if e.around_other { at } else { e.center }))
     clamp_f64(1.0 - (t.separation + turned.dot(normal) - 0.002) * 200.0, 0.05, 1.0)
 }
 
@@ -932,11 +973,12 @@ priv fn meet_voxels(
     if !can_touch(a.x) || !can_touch(b.x) {
         return
     }
-    let reached = SPECULATIVE_MARGIN + swing(a, dt) + swing(b, dt)
-    let moved = b.v.sub(a.v).scale(dt)
-    let length = moved.length()
     let is_plane = a.shape is .Plane { .. } || b.shape is .Plane { .. }
     let offset = center_offset(a, b)
+    let drift = drift_of(a, b, offset, dt)
+    let reached = SPECULATIVE_MARGIN + drift.swing
+    let moved = drift.travel
+    let length = moved.length()
     let margin = if is_plane {
         reached + length
     } else if length > SHORT_TRAVEL {
@@ -945,7 +987,7 @@ priv fn meet_voxels(
     } else {
         reached
     }
-    let .Some((e, start)) = face_volume(grids, a, b, offset, margin, dt) else {
+    let .Some((e, start)) = face_volume(grids, a, b, offset, margin, drift) else {
         return
     }
     if is_plane || !(length > SHORT_TRAVEL) {
@@ -958,7 +1000,7 @@ priv fn meet_voxels(
         }
         e.touch_at(voxels, start, mut room)
         keep_groups(e, mut room, start, Vec3f.ZERO, false)
-        make_records(e, a, b, start, offset, mut room)
+        make_records(e, voxels, a, b, start, offset, mut room)
         return
     }
     let left = e.out.inv_rotate(if e.leads { moved } else { moved.neg() })
@@ -1006,11 +1048,11 @@ priv fn meet_voxels(
     }
     e.touch_once(voxels, at, mut looked, mut room)
     keep_groups(e, mut room, at, left, false)
-    make_records(e, a, b, start, offset, mut room)
+    make_records(e, voxels, a, b, start, offset, mut room)
 }
 
 /// Turns the chosen touches into contacts in world space.
-priv fn make_records(e: Encounter, a: Mover, b: Mover, start: Vec3f, offset: Vec3f, mut room: VoxelRoom) {
+priv fn make_records(e: Encounter, voxels: cabal_voxel.VoxelWorld, a: Mover, b: Mover, start: Vec3f, offset: Vec3f, mut room: VoxelRoom) {
     let radius_a = core_margin(a.shape)
     let radius_b = core_margin(b.shape)
     // Every direction comes before a second contact in one of them.
@@ -1043,6 +1085,7 @@ priv fn make_records(e: Encounter, a: Mover, b: Mover, start: Vec3f, offset: Vec
                 low = k
             }
         }
+        let ledge = e.ledge_of(voxels, g)
         let mine = g.points[low].brick << 2 | i.to_u32()
         let theirs = g.points[low].other
         let r = ContactRecord {
@@ -1053,6 +1096,7 @@ priv fn make_records(e: Encounter, a: Mover, b: Mover, start: Vec3f, offset: Vec
             count: g.count,
             touched: false,
             normal: normal.single(),
+            ledge: ledge.to_f32(),
             radius_a: radius_a.to_f32(),
             radius_b: radius_b.to_f32(),
             offset: between.single(),
@@ -1068,4 +1112,32 @@ priv fn make_records(e: Encounter, a: Mover, b: Mover, start: Vec3f, offset: Vec
         }
         room.records[place] = r
     }
+}
+
+/// How far a push can move from the points of a contact before the bodies roll over it, in metres.
+///
+/// Voxels have sharp edges, and a body that rocks on a sharp edge goes on for long: nothing takes its energy but the
+/// blow when it falls back. Broken masonry and concrete aren't sharp. Their edges are rough and crumble under the load,
+/// so they bear on a strip. How wide it is the voxels can't tell, because what is wider than one of them would show in
+/// their shape. So it is taken to be as wide as a voxel, half of it on each side. Timber and metal have clean edges. It
+/// is enough that one of the two bodies is rough.
+priv fn Encounter.ledge_of(e: Encounter, voxels: cabal_voxel.VoxelWorld, g: TouchGroup) -> f64 {
+    let ledge = 0.0f64
+    for k in 0..g.count.to_u64() {
+        let p = g.points[k]
+        if is_rough_at(voxels, e.f.view, p.at.sub(g.normal.scale(0.5 * e.f.size)), e.f.size) {
+            ledge = max_f64(ledge, 0.5 * e.f.size)
+        }
+        if e.f.other is .Some(view) {
+            let into = p.at.add(g.normal.scale(p.separation + 0.5 * e.f.other_size)).sub(g.at)
+            if is_rough_at(voxels, view, e.own.add(e.f.turn.tmul_vec(into)), e.f.other_size) {
+                ledge = max_f64(ledge, 0.5 * e.f.other_size)
+            }
+        }
+    }
+    ledge
+}
+
+priv fn is_rough_at(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, at: Vec3f, size: f64) -> bool {
+    view.is_brittle(voxels, (at.x / size).floor().to_i64(), (at.y / size).floor().to_i64(), (at.z / size).floor().to_i64())
 }

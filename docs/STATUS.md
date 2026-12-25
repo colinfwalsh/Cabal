@@ -28,9 +28,10 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1698 unit and property tests | every package |
+| 1751 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 539 answers of three sessions, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_saves.py` | 16 moments of a collapse: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -72,7 +73,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 0.8 ms * |
 | Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
 | The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 2.6 ms, 9 ms at worst, for 17 s; in the east 2.9 ms, 7.4 ms at worst, for 14 s. With 8 threads 1.6 and 1.7 ms, 6 ms at worst ** |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 3.9 ms, 7.8 ms at worst, for 14 s; in the east 3.7 ms, 8.6 ms at worst, for 18 s. With 8 threads 2.5 and 2.6 ms, 5.4 ms at worst ** |
 | The same with a state stored for `sim.rewind` at every tick | 0.2 ms more, and 1.7 to 2.0 MB each ** |
 | `sim.rewind` into the middle of it | 0.5 ms ** |
 | The mill standing, per tick | 0.03 ms, 3.5 ms once, when its loads are calculated for the first time ** |
@@ -288,13 +289,15 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - Long chains stretch when they swing or carry a weight, a ball with restitution 1 loses height, and a rare collision adds a little energy: see [the numbers](#correctness).
 - A body can't rest on others that are far lighter. A plate on four boxes holds with 100 times their mass; with 1,000 times it sinks in by 2 cm, or 12 cm after a fall of 4 m, and with 8,000 times it goes through them to the ground.
 - A very large slab of voxels is slow while it lands. A test in which one of 38 x 38 m hits the ground at an angle at 30 m/s takes 1.3 s for four ticks, with setting it up.
+- How fast a collapse runs through a building is a value taken from a study of blasting, not from a measurement: 7.5 m/s. And while several buildings give way at once, they share the calculations, so each of them collapses more slowly.
 - Buildings that stand on one another don't feel each other's weight when their loads are calculated, and none feels what pushes it sideways. Boxes and loose pieces that lie on it do count.
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction, as long as each bears what it carries.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
-- Rubble can take long to come to rest: pieces that lean on each other seesaw for seconds, because their edges don't crush, and some crack late. When a collapse rests depends on the tick in which it began: after 13 to 22 s in 32 runs of [the mill](../examples/mill/README.md), half of them within 16 s.
-- A loose piece that leans more than 14° or lies on its side doesn't break under what it carries, only from blows. And its cracks are flat cuts: a post that is crushed becomes two blocks that stand on each other, where real masonry would crumble.
-- `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 44 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
+- Rubble can take long to come to rest: small stacks and leaning walls topple late, and what they hit cracks. When a collapse rests depends on the tick in which it began: in 127 of 128 runs of [the mill](../examples/mill/README.md) after 13 to 23 s, half of them within 15.3 s, nine of ten within 18.1 s. In the last run a piece of 292 kg balances on a single voxel and turns on it for more than a minute, because a contact at one point has no friction against turning.
+- Much of a building is gone when its rubble lies still, 36 % of the mill's mass and 53 % of its voxels, because only so many bodies may move at once. The lightest turn to dust.
+- A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And a piece that is crushed doesn't crumble: it cracks in two, which lose a few voxels at the edges of the crack and stand on each other.
+- `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
 - Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.

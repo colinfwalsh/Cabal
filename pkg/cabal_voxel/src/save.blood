@@ -40,7 +40,7 @@ priv const PLANE_BYTES: u64 = 512
 priv const CHUNK_WORDS_BYTES: u64 = 256
 /// A word per brick, as in `CHUNK_WORDS_BYTES`, so that a piece holds a whole number of them.
 priv const WEAR_PLANE_BYTES: u64 = 256
-priv const SECTIONS: [str; 10] = ["bricks", "marked", "extras", "chunks", "worn", "wear", "map", "loads", "weights", "holds"]
+priv const SECTIONS: [str; 12] = ["bricks", "marked", "extras", "chunks", "worn", "wear", "map", "loads", "weights", "holds", "breaks", "late"]
 
 @derive(Eq, std.Json)
 pub struct SavedVolume {
@@ -365,7 +365,7 @@ pub fn save_world(mut w: VoxelWorld) -> VoxelSave {
         loads.pack()
         save.sections.push(SavedSection { name: loads.name, bytes: loads.bytes, pieces: loads.pieces })
     }
-    let lists: Vec<SectionWriter> = [w.saved_weights(), w.saved_holds()]
+    let lists: Vec<SectionWriter> = [w.saved_weights(), w.saved_holds(), w.saved_breaks(), w.saved_late()]
     for list in move lists {
         if list.bytes > 0 {
             list.pack()
@@ -422,16 +422,81 @@ priv fn VoxelWorld.saved_holds(w: VoxelWorld) -> SectionWriter {
     out
 }
 
+priv fn VoxelWorld.saved_breaks(w: VoxelWorld) -> SectionWriter {
+    let out = SectionWriter { name: "breaks" }
+    for i in 0u64..w.now.volumes.len() {
+        let v = w.store.volumes[w.now.volumes[i]]
+        if v.breaks.is_empty() {
+            continue
+        }
+        out.put_word(i.to_u32())
+        out.put_word(v.breaks.len().to_u32())
+        for b in v.breaks {
+            for word in [b.chunk, (b.bricks & 0xffff_ffff).to_u32(), (b.bricks >> 32).to_u32(), (b.fresh & 0xffff_ffff).to_u32(), (b.fresh >> 32).to_u32()] {
+                out.put_word(word)
+            }
+        }
+    }
+    out
+}
+
+priv fn VoxelWorld.saved_late(w: VoxelWorld) -> SectionWriter {
+    let out = SectionWriter { name: "late" }
+    for i in 0u64..w.now.volumes.len() {
+        let v = w.store.volumes[w.now.volumes[i]]
+        if v.late.is_empty() {
+            continue
+        }
+        out.put_word(i.to_u32())
+        out.put_word(v.late.len().to_u32())
+        for e in v.late {
+            for word in [e.chunk, word_of(e), e.load] {
+                out.put_word(word)
+            }
+        }
+    }
+    out
+}
+
+/// All but the chunk and the load of a joint in one number.
+priv fn word_of(e: LoadWear) -> u32 {
+    e.joint.to_u32() | (e.wear.to_u32() << 8) | (e.later.to_u32() << 16) | (number_of(e.kind).to_u32() << 24)
+}
+
+/// `None` if it has bits that mean nothing.
+priv fn wear_from(chunk: u32, word: u32, load: u32) -> Option<LoadWear> {
+    if word >> 26 != 0 {
+        return .None
+    }
+    .Some(LoadWear {
+        chunk
+        joint: (word & 255).to_u8()
+        wear: ((word >> 8) & 255).to_u8()
+        later: ((word >> 16) & 255).to_u8()
+        kind: kind_of((word >> 24).to_u8())
+        load
+    })
+}
+
 /// Numbers of 4 bytes in the section `weights`, if as many volumes as there can be have as many weights as they can.
 priv const MOST_WEIGHT_WORDS: u64 = MAX_VOXEL_VOLUMES * (2 + 4 * MAX_VOXEL_WEIGHTS)
 /// The same for the section `holds`.
 priv const MOST_HOLD_WORDS: u64 = MAX_VOXEL_VOLUMES * (2 + 3 * MAX_VOXEL_HOLDS)
 
+/// And for the section `breaks`.
+priv const MOST_BREAK_WORDS: u64 = MAX_VOXEL_VOLUMES * (2 + 5 * MAX_VOXEL_LOAD_BREAKS)
+/// And for the section `late`.
+priv const MOST_LATE_WORDS: u64 = MAX_VOXEL_VOLUMES * (2 + 3 * MAX_VOXEL_LATE_WEAR)
+
 priv const LOAD_WORDS: u64 = 11
 priv const CRACK_WORDS: u64 = 11
 
 priv fn words_of(state: LoadState) -> u64 {
-    LOAD_WORDS + 2 * state.wear.len() + CRACK_WORDS * state.cracks.len() + state.loose.len()
+    let words = LOAD_WORDS + 2 * state.wear.len()
+    for e in state.wear {
+        if e.later > 0 { words += 1 }
+    }
+    words + CRACK_WORDS * state.cracks.len() + state.loose.len()
 }
 
 /// The place of the volume in the file and what is known about its loads. A volume that isn't there has
@@ -446,7 +511,9 @@ priv fn SectionWriter.put_loads(mut out: SectionWriter, volume: u32, state: Load
     }
     for e in state.wear {
         words.push(e.chunk)
-        words.push(e.joint.to_u32() | (e.wear.to_u32() << 8))
+        words.push(word_of(e))
+        // What arrives at once needs no load, and files from before there was anything else have none.
+        if e.later > 0 { words.push(e.load) }
     }
     for c in state.cracks {
         let j = c.joint
@@ -458,7 +525,7 @@ priv fn SectionWriter.put_loads(mut out: SectionWriter, volume: u32, state: Load
         }
         words.push(j.material.to_u32())
         words.push(j.faces.to_u32())
-        words.push(match j.kind { .Tension => 0u32, .Compression => 1, .Shear => 2, .Bending => 3 })
+        words.push(number_of(j.kind).to_u32())
         words.push(j.load.to_u32())
     }
     for chunk in state.loose {
@@ -525,10 +592,11 @@ priv fn VoxelWorld.read_loads(mut w: VoxelWorld, save: VoxelSave) fails { VoxelE
         for _k in 0u64..wears {
             let chunk = r.next(save)?
             let word = r.next(save)?
-            if word > 65_535 {
-                fail bad_save("sections[$i]", "'loads' has $word for a joint of volume $slot; it is a joint plus 256 times its wear")
+            let load = if (word >> 16) & 255 != 0 { r.next(save)? } else { 0u32 }
+            let .Some(e) = wear_from(chunk, word, load) else {
+                fail bad_save("sections[$i]", "'loads' has $word for a joint of volume $slot; $JOINT_WORD")
             }
-            state.wear.push(LoadWear { chunk, joint: (word & 255).to_u8(), wear: (word >> 8).to_u8() })
+            state.wear.push(e)
         }
         for _k in 0u64..cracks {
             let f: [u32; 11] = [0u32; 11]
@@ -538,7 +606,7 @@ priv fn VoxelWorld.read_loads(mut w: VoxelWorld, save: VoxelSave) fails { VoxelE
             if f[7] > 255 || f[9] > 3 {
                 fail bad_save("sections[$i]", "'loads' has a crack in volume $slot with material ${f[7]} and kind ${f[9]}; they go up to 255 and 3")
             }
-            let kind: LoadKind = match f[9] { 0 => .Tension, 1 => .Compression, 2 => .Shear, _ => .Bending }
+            let kind = kind_of(f[9].to_u8())
             state.cracks.push(LoadCrack {
                 wear: f[0]
                 joint: VoxelJoint {
@@ -627,6 +695,87 @@ priv fn VoxelWorld.read_holds(mut w: VoxelWorld, save: VoxelSave) fails { VoxelE
         w.store.volumes[own].holds = list
     }
 }
+
+/// Gives the volumes what `saved_breaks` wrote.
+priv fn VoxelWorld.read_breaks(mut w: VoxelWorld, save: VoxelSave) fails { VoxelError } {
+    let (count, section) = section_of(save, "breaks", 4, MOST_BREAK_WORDS)?
+    let .Some(i) = section else {
+        return
+    }
+    let r = WordReader { section: i, left: count }
+    let next: u64 = 0
+    while r.left > 0 {
+        let slot = r.next(save)?.to_u64()
+        if slot < next || slot >= w.now.volumes.len() {
+            fail bad_save("sections[$i]", "'breaks' names volume $slot; they are places in volumes, which has ${w.now.volumes.len()}, and rise")
+        }
+        next = slot + 1
+        let breaks = r.next(save)?.to_u64()
+        if breaks == 0 || breaks > MAX_VOXEL_LOAD_BREAKS {
+            fail bad_save("sections[$i]", "'breaks' has $breaks chunks for volume $slot; it can be 1 to ${MAX_VOXEL_LOAD_BREAKS}")
+        }
+        let places = w.store.volumes[w.now.volumes[slot]].places()
+        let list: Vec<LoadBreak> = std.Vec.with_capacity(breaks)
+        for k in 0u64..breaks {
+            let chunk = r.next(save)?
+            let low = r.next(save)?.to_u64()
+            let bricks = low | (r.next(save)?.to_u64() << 32)
+            let low = r.next(save)?.to_u64()
+            let b = LoadBreak { chunk, bricks, fresh: low | (r.next(save)?.to_u64() << 32) }
+            if b.fresh & ~bricks != 0 {
+                fail bad_save("sections[$i], volume $slot", "break $k has the bricks ${b.fresh} since the last calculation began; they must be some of its bricks $bricks")
+            }
+            if chunk.to_u64() >= places || b.bricks == 0 || (k > 0 && list[k - 1].chunk >= chunk) {
+                fail bad_save("sections[$i], volume $slot", "break $k is in chunk $chunk with bricks ${b.bricks}; the chunks rise up to ${places - 1}, and each has at least one brick")
+            }
+            list.push(b)
+        }
+        let own = w.own_volume(slot)
+        w.store.volumes[own].breaks = list
+    }
+}
+
+/// Gives the volumes what `saved_late` wrote.
+priv fn VoxelWorld.read_late(mut w: VoxelWorld, save: VoxelSave) fails { VoxelError } {
+    let (count, section) = section_of(save, "late", 4, MOST_LATE_WORDS)?
+    let .Some(i) = section else {
+        return
+    }
+    let r = WordReader { section: i, left: count }
+    let next: u64 = 0
+    while r.left > 0 {
+        let slot = r.next(save)?.to_u64()
+        if slot < next || slot >= w.now.volumes.len() {
+            fail bad_save("sections[$i]", "'late' names volume $slot; they are places in volumes, which has ${w.now.volumes.len()}, and rise")
+        }
+        next = slot + 1
+        let joints = r.next(save)?.to_u64()
+        if joints == 0 || joints > MAX_VOXEL_LATE_WEAR {
+            fail bad_save("sections[$i]", "'late' has $joints joints for volume $slot; it can be 1 to ${MAX_VOXEL_LATE_WEAR}")
+        }
+        if 3 * joints > r.left {
+            fail bad_save("sections[$i]", "'late' ends in the middle of volume $slot; use another copy of the file")
+        }
+        let list: Vec<LoadWear> = std.Vec.with_capacity(joints)
+        for k in 0u64..joints {
+            let (chunk, word, load) = (r.next(save)?, r.next(save)?, r.next(save)?)
+            let .Some(e) = wear_from(chunk, word, load) else {
+                fail bad_save("sections[$i]", "'late' has $word for a joint of volume $slot; $JOINT_WORD")
+            }
+            if e.later == 0 {
+                fail bad_save("sections[$i], volume $slot", "wear[$k] is on its way for 0 calculations; use 1 to 255")
+            }
+            list.push(e)
+        }
+        if wrong_wear(list, w.store.volumes[w.now.volumes[slot]].places()) is .Some(detail) {
+            fail bad_save("sections[$i], volume $slot", detail)
+        }
+        let own = w.own_volume(slot)
+        w.store.volumes[own].late = list
+    }
+}
+
+priv const JOINT_WORD: str = "it is the joint, plus 256 times its wear, 65536 times the calculations until it arrives and 16777216 times the kind of load, up to 3"
 
 priv fn FullWriter.sections(move f: FullWriter) -> Vec<SavedSection> {
     let out: Vec<SavedSection> = []
@@ -743,6 +892,8 @@ pub fn load_world(mut w: VoxelWorld, save: VoxelSave) fails { VoxelError } {
     w.read_loads(save)?
     w.read_weights(save)?
     w.read_holds(save)?
+    w.read_breaks(save)?
+    w.read_late(save)?
     w.now.next_volume = save.next_volume
 }
 

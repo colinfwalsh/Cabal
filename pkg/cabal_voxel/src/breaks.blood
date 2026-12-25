@@ -1,0 +1,306 @@
+namespace cabal_voxel
+
+// How fast a load moves on.
+//
+// `load.blood` finds the balance of a structure at rest, and a balance knows no time: the moment a column is gone, the
+// wall at the far end carries more. In a real building something has to give way first. The floor above the hole sinks
+// until it hangs on the next column, that one is crushed, the next floor sinks. This takes about the same time for
+// each bay, so a collapse runs through a building at some speed (`SPEED`).
+//
+// So the volume remembers where it broke since it last stood, and what a calculation finds in a joint reaches the joint
+// as late as a collapse takes from the nearest break to it. All breaks count and not only the last ones: around the
+// first of them the building has sagged already.
+//
+// That goes for a load and for the relief from it. If the floor between the hole and the next column tears off, the
+// column has got the load all the same, a moment before. What is on its way arrives (`VolumeNode.late`). When joints far
+// away only held out longer, many a floor tore off in time to save them, and whether a mill fell down that had lost
+// two columns was a matter of chance.
+//
+// The first metre counts like any other. When the bricks beside a break had their load at once, the floor around a hole
+// could tear off before the next column felt anything, and the hole stayed as it was.
+//
+// Only the horizontal distance counts. Down a column a load goes at the speed of sound.
+//
+// If a volume never stood, nobody knows where its load comes from, and everything arrives at once until a joint cracks.
+// So it does in a loose piece that something else holds: what loads it is its landing, and not a break.
+
+/// Chunks in which a volume remembers breaks. If there are more, it broke everywhere.
+pub const MAX_VOXEL_LOAD_BREAKS: u64 = 1024
+/// Columns of bricks with overloaded joints that are told apart. If there are more, neighbors count as one.
+priv const MAX_FRONT_COLUMNS: u64 = 1024
+
+/// Millimetres per second. Nobody seems to have measured how fast a collapse runs through a building. The nearest thing
+/// found is a study of blasting a concrete frame with rows of columns 6 m apart (Applied Sciences 2023, 13, 6765): with
+/// 0.4 to 0.8 s from row to row, the beams between them have time to bend and turn. That is 7.5 to 15 m/s, and this is
+/// its slow end. The slower a collapse runs, the better one sees where it began: in the mill of the examples the far
+/// wall follows the blown one by 113 ticks at 5 m/s, by 50 at 7.5 and by 35 at 10.
+priv const SPEED: u64 = 7_500
+/// In a game a building that is awake alone gets so many calculations per second.
+priv const LOADS_PER_SECOND: u64 = 15
+
+/// Bricks of a chunk that an edit changed, or of which a joint cracked.
+@derive(Copy, Eq, Show)
+struct LoadBreak {
+    chunk: u32
+    bricks: u64
+    /// Those of them since the last calculation began. It doesn't know of these, so finding that the volume stands doesn't
+    /// settle them.
+    fresh: u64 = 0
+}
+
+/// After an edit of these bricks nobody knows whether the volume stands. A calculation under way goes on.
+fn VolumeNode.edited(mut v: VolumeNode, place: u64, bricks: u64) {
+    let stood = v.load.know == .Stands
+    v.load.forget()
+    // Without a break the whole volume counts as one, unless it stood until now.
+    if stood || !v.breaks.is_empty() { v.note_break(place, bricks) }
+}
+
+/// Adds bricks to where the volume broke.
+fn VolumeNode.note_break(mut v: VolumeNode, place: u64, bricks: u64) {
+    if bricks == 0 {
+        return
+    }
+    // Edits and cracks come by rising chunk, so this seldom looks at more than the last one.
+    let at = v.breaks.len()
+    while at > 0 && v.breaks[at - 1].chunk.to_u64() > place { at -= 1 }
+    if at > 0 && v.breaks[at - 1].chunk.to_u64() == place {
+        v.breaks[at - 1].bricks |= bricks
+        v.breaks[at - 1].fresh |= bricks
+        return
+    }
+    if v.breaks.len() == MAX_VOXEL_LOAD_BREAKS {
+        v.breaks = []
+        return
+    }
+    v.breaks.push(LoadBreak { chunk: place.to_u32(), bricks, fresh: bricks })
+    let i = v.breaks.len() - 1
+    while i > at {
+        v.breaks.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// A calculation begins and knows of all breaks until now.
+fn VolumeNode.begin_breaks(mut v: VolumeNode) {
+    for k in 0u64..v.breaks.len() { v.breaks[k].fresh = 0 }
+}
+
+/// The volume stood when the last calculation began. If somebody goes on building or digging, that is all one ever learns.
+fn VolumeNode.keep_fresh_breaks(mut v: VolumeNode) {
+    for k in 0u64..v.breaks.len() { v.breaks[k].bricks = v.breaks[k].fresh }
+    v.breaks.retain { b => b.bricks != 0 }
+}
+
+/// Adds the breaks to what names the loads of a volume. Without any it stays the same.
+fn hash_breaks(before: Hash128, breaks: Vec<LoadBreak>) -> Hash128 {
+    let h = before
+    for b in breaks {
+        h = h.with(b.chunk.to_u64() | if b.fresh != 0 { FRESH_TAG } else { 0 }).with(b.bricks)
+        if b.fresh != 0 { h = h.with(b.fresh) }
+    }
+    if breaks.is_empty() { h } else { h.with(BREAKS_TAG + breaks.len()) }
+}
+
+/// See `LOAD_TAG`.
+priv const BREAKS_TAG: u64 = 1u64 << 43
+/// No chunk has such a number.
+priv const FRESH_TAG: u64 = 1u64 << 32
+
+/// Joints with wear on its way that a volume remembers. If there are more, it reaches the last ones at once.
+pub const MAX_VOXEL_LATE_WEAR: u64 = 65_536
+
+/// Wear that reaches a joint now.
+struct Arrival {
+    wear: LoadWear
+    /// Its place in what the calculation found, or `std.u64.MAX` if it was on its way.
+    found: u64
+}
+
+/// Adds what a calculation found to what is on its way, and takes out what arrives. All by chunk and joint.
+fn pass_on(mut late: Vec<LoadWear>, found: Vec<LoadWear>) -> Vec<Arrival> {
+    let now: Vec<Arrival> = []
+    let before = std.mem.replace(mut late, [])
+    let (a, b) = (0u64, 0u64)
+    while a < before.len() || b < found.len() {
+        let order: std.Ordering = if a == before.len() { .Greater } else if b == found.len() { .Less } else { before[a].compare_place(found[b]) }
+        let place = std.u64.MAX
+        let one = if order == .Greater { found[b] } else { before[a] }
+        if order != .Greater {
+            one.later -= 1
+            a += 1
+        }
+        if order != .Less {
+            let more = found[b]
+            place = b
+            b += 1
+            if order == .Equal {
+                one.wear = std.num.min(CRACKED, one.wear.to_u64() + more.wear.to_u64()).to_u8()
+                one.later = std.num.min(one.later, more.later)
+                if more.load > one.load {
+                    one.load = more.load
+                    one.kind = more.kind
+                }
+            }
+        }
+        if one.later == 0 || late.len() == MAX_VOXEL_LATE_WEAR {
+            now.push(Arrival { wear: one, found: place })
+        } else {
+            late.push(one)
+        }
+    }
+    now
+}
+
+/// Drops what is on its way to joints of a chunk: those of the bricks in `joints[0]` towards x, and so on.
+fn VolumeNode.forget_late(mut v: VolumeNode, place: u64, joints: [u64; 3]) {
+    let (from, to) = (0u64, v.late.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if v.late[middle].chunk.to_u64() < place { from = middle + 1 } else { to = middle }
+    }
+    let kept = from
+    let k = from
+    while k < v.late.len() && v.late[k].chunk.to_u64() == place {
+        let number = v.late[k].joint.to_u64()
+        if (joints[number % 3] >> (number / 3)) & 1 == 0 {
+            v.late[kept] = v.late[k]
+            kept += 1
+        }
+        k += 1
+    }
+    if kept == k {
+        return
+    }
+    while k < v.late.len() {
+        v.late[kept] = v.late[k]
+        kept += 1
+        k += 1
+    }
+    v.late.truncate(kept)
+}
+
+fn LoadWear.compare_place(a: LoadWear, b: LoadWear) -> std.Ordering {
+    if a.chunk != b.chunk { a.chunk.cmp(b.chunk) } else { a.joint.cmp(b.joint) }
+}
+
+/// Adds what is on its way to the hash of a world. Without anything it stays the same.
+fn hash_late(before: Hash128, late: Vec<LoadWear>) -> Hash128 {
+    let h = before
+    for e in late {
+        let what = e.joint.to_u64() | (e.wear.to_u64() << 8) | (e.later.to_u64() << 16) | (number_of(e.kind).to_u64() << 24)
+        h = h.with(e.chunk.to_u64() | (e.load.to_u64() << 32)).with(what)
+    }
+    if late.is_empty() { h } else { h.with(LATE_TAG + late.len()) }
+}
+
+/// See `LOAD_TAG`.
+priv const LATE_TAG: u64 = 1u64 << 44
+
+/// How long a collapse takes to the overloaded joints of a volume.
+struct LoadFront {
+    /// Half bricks along one side of a column.
+    wide: u32 = 1
+    /// By z, then x. None if everything arrives at once.
+    columns: Vec<FrontColumn> = []
+}
+
+@derive(Copy)
+struct FrontColumn {
+    x: u32
+    z: u32
+    /// Calculations until a load gets there, after the one that found it.
+    later: u8 = 0
+}
+
+/// `joints` are the overloaded ones: the number in the chunk and its place.
+fn VoxelWorld.load_front(w: VoxelWorld, volume: u64, joints: Vec<(u64, u64)>) -> LoadFront {
+    let v = w.store.volumes[volume]
+    let front = LoadFront {}
+    if v.breaks.is_empty() || joints.is_empty() {
+        return front
+    }
+    let all: Vec<FrontColumn> = std.Vec.with_capacity(joints.len())
+    for (number, place) in joints {
+        let (x, z) = middle_from_above(v.spec, place, number)
+        all.push(FrontColumn { x, z })
+    }
+    while true {
+        all.sort_unstable_by { a, b => if a.z != b.z { a.z.cmp(b.z) } else { a.x.cmp(b.x) } }
+        let kept: u64 = 0
+        for k in 0u64..all.len() {
+            if kept == 0 || all[k].x != all[kept - 1].x || all[k].z != all[kept - 1].z {
+                all[kept] = all[k]
+                kept += 1
+            }
+        }
+        all.truncate(kept)
+        if kept <= MAX_FRONT_COLUMNS {
+            break
+        }
+        front.wide *= 2
+        for k in 0u64..all.len() {
+            all[k].x /= 2
+            all[k].z /= 2
+        }
+    }
+
+    let boxes: Vec<([i64; 2], [i64; 2])> = []
+    for b in v.breaks {
+        let lo: [i64; 2] = [std.i64.MAX, std.i64.MAX]
+        let hi: [i64; 2] = [0i64, 0]
+        let rest = b.bricks
+        while rest != 0 {
+            // A joint towards y lies in the middle of its brick.
+            let (x, z) = middle_from_above(v.spec, b.chunk.to_u64(), 3 * rest.trailing_zeros() + 1)
+            rest = rest.clear_lowest()
+            let at: [i64; 2] = [(x / front.wide).to_i64(), (z / front.wide).to_i64()]
+            for k in 0u64..2 {
+                lo[k] = std.num.min(lo[k], at[k])
+                hi[k] = std.num.max(hi[k], at[k])
+            }
+        }
+        boxes.push((lo, hi))
+    }
+    let brick = (BRICK_VOXELS * v.spec.voxel_mm.to_u64()).to_f64()
+    for k in 0u64..all.len() {
+        let c = all[k]
+        let far = std.i64.MAX
+        for (lo, hi) in boxes {
+            let dx = std.num.max(0i64, std.num.max(lo[0] - c.x.to_i64(), c.x.to_i64() - hi[0]))
+            let dz = std.num.max(0i64, std.num.max(lo[1] - c.z.to_i64(), c.z.to_i64() - hi[1]))
+            far = std.num.min(far, dx * dx + dz * dz)
+        }
+        let mm = (far.to_f64().sqrt() * front.wide.to_f64() * brick / 2.0).to_u64()
+        // The calculation that finds the load has taken its time as well.
+        let calls = std.num.max(1u64, (mm * LOADS_PER_SECOND + SPEED - 1) / SPEED)
+        all[k].later = std.num.min(calls - 1, std.u8.MAX.to_u64()).to_u8()
+    }
+    front.columns = all
+    front
+}
+
+/// Where the middle of a joint is from above, in half bricks from the middle of the first brick.
+priv fn middle_from_above(spec: VolumeSpec, place: u64, number: u64) -> (u32, u32) {
+    let (nx, ny) = (spec.chunks_x.to_u64(), spec.chunks_y.to_u64())
+    let (i, axis) = (number / 3, number % 3)
+    let x = 2 * (4 * (place % nx) + (i & 3)) + if axis == 0 { 1 } else { 0 }
+    let z = 2 * (4 * (place / (nx * ny)) + (i >> 4)) + if axis == 2 { 1 } else { 0 }
+    (x.to_u32(), z.to_u32())
+}
+
+/// Calculations until the load of an overloaded joint gets there, after the one that found it.
+fn LoadFront.later_at(front: LoadFront, spec: VolumeSpec, place: u64, number: u64) -> u8 {
+    if front.columns.is_empty() {
+        return 0
+    }
+    let (x, z) = middle_from_above(spec, place, number)
+    let (x, z) = (x / front.wide, z / front.wide)
+    let (from, to) = (0u64, front.columns.len())
+    while from + 1 < to {
+        let middle = (from + to) / 2
+        let c = front.columns[middle]
+        if c.z < z || (c.z == z && c.x <= x) { from = middle } else { to = middle }
+    }
+    front.columns[from].later
+}

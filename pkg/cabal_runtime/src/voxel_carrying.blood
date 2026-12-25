@@ -4,50 +4,74 @@ namespace cabal_runtime
 // to where something holds them. Without this, walls that came off a building would stand on each other for ever,
 // whatever they carry.
 //
-// While collapse is on, each such body that rests and stands upright is looked at once in
-// `cabal_voxel.VOXEL_LOAD_TICKS` ticks. It waits in `CollapseState.carrying` until it is its turn. Then what pushed
-// it in the last step of physics says what lies on it and what holds it. Only if that isn't what it was calculated
-// with before, or if a joint wore since, is it calculated again.
+// While collapse is on, each such body is looked at once in `cabal_voxel.VOXEL_LOAD_TICKS` ticks. What it carries
+// follows from what pushed it in the last step of physics, in one of two ways:
 //
-// One that sleeps and is known to hold costs nothing. The calculation takes gravity to be along the y axis of the
-// volume, so a body that lies on its side or leans a lot isn't calculated.
+// - One that rests upright is calculated like a building, by `load_step`, which takes gravity to be along the y axis
+//   of the volume. It waits in `CollapseState.carrying` until it is its turn. Only if something else lies on it or
+//   holds it than when it was calculated before, or if a joint wore since, is it calculated again.
+// - One that lies on its side, leans or topples slowly is a beam that these pushes and its inertia bend, in whatever
+//   direction (`cabal_voxel.bend`). That takes one pass over its bricks, so nobody has to wait.
+//
+// What moves faster than a blow has to be isn't bent, and neither is what was stopped in the last step. What pushes it
+// is a blow that lasts one step, and `voxel_blows.blood` lets it break what its energy is enough for. When such pushes
+// bent bodies as well, half of the mill turned to dust.
+//
+// One that sleeps and is known to hold costs nothing.
 
 /// What the load calculations of one tick may take, those of buildings and of loose pieces together: bricks of 8 x 8 x
 /// 8 voxels in the volume, for each call of `load_step`. Buildings come first. Pieces take turns with what is left,
-/// and have at least one call. A piece of 10 bricks is calculated in 8 calls, so 100 of them take a tick.
+/// and have at least one call. A piece of 10 bricks is calculated in 8 calls after `MEETING_WORK`, so 40 of them take a
+/// tick.
 pub const MAX_VOXEL_LOAD_WORK_PER_TICK: u64 = 8192
 
-/// Metres per second. What is slower nearly rests, so that its contacts say what it carries.
+/// What it takes to find out what lies on a loose piece and what holds it, compared with the work on a brick. A
+/// calculation begins with that.
+priv const MEETING_WORK: u64 = 128
+
+/// Metres per second, and radians per second for what turns. What is slower rests, so that its contacts say what it
+/// carries.
 priv const NEARLY_STILL: f64 = 0.5
-/// The same for what turns, in radians per second.
-priv const HARDLY_TURNS: f64 = 0.5
+/// The same for what is bent. Slower blows than this break nothing, so what a body meets either bends or strikes it.
+priv const TOO_SLOW_TO_STRIKE: f64 = cabal_voxel.VOXEL_BLOW_SPEED.to_f64() / 1000.0
 /// Cosine of 14 degrees. The weight of what leans less acts nearly along the y axis of the volume.
 priv const UPRIGHT: f64 = 0.97
 /// Part of the whole load that has to arrive from below. With less the body still falls, or something throws it up.
 priv const HELD_PART: f64 = 0.75
+/// A body rests in its pushes if they and its weight cancel out but for this part of all that pushes. One that lands
+/// is pushed up only, by several times its weight.
+priv const UNBALANCED_PART: f64 = 0.25
+
 /// One in so many bricks that are held may change without a new calculation.
 priv const UNNOTICED_HOLDS: u64 = 8
 
+priv fn is_slower(body: cabal_physics.BodyState, limit: f64) -> bool {
+    body.velocity.length() < limit && body.angular_velocity.length() < limit
+}
+
 priv fn rests_upright(body: cabal_physics.BodyState) -> bool {
-    body.velocity.length() < NEARLY_STILL
-        && body.angular_velocity.length() < HARDLY_TURNS
-        && body.rotation.rotate(cabal_physics.Vec3f.UNIT_Y).y > UPRIGHT
+    is_slower(body, NEARLY_STILL) && body.rotation.rotate(cabal_physics.Vec3f.UNIT_Y).y > UPRIGHT
 }
 
 /// Notes the loose bodies whose loads are to be looked at after a step of physics.
 fn watch_loose_bodies(mut engine: Engine) {
     let moved: Vec<u32> = []
+    // Those of them that are awake and slow.
+    let bent: Vec<u64> = []
     for i in 0u64..engine.physics.bodies.len() {
         let .Voxels { volume } = engine.physics.bodies[i].shape else { continue }
         if !(engine.physics.bodies[i].kind is .Dynamic) || (engine.world.tick + volume.to_u64()) % cabal_voxel.VOXEL_LOAD_TICKS != 0 {
             continue
         }
+        // What turned to dust or was removed by a rule since the step has a body until the next one.
+        let .Ok(settled) = try cabal_voxel.is_load_settled(engine.voxels, volume) else { continue }
         if !rests_upright(engine.physics.bodies[i]) {
             moved.push(volume)
+            if !engine.physics.bodies[i].sleeping && is_slower(engine.physics.bodies[i], TOO_SLOW_TO_STRIKE) {
+                bent.push(engine.physics.bodies[i].entity_id)
+            }
             continue
         }
-        // A rule may have removed the volume since the step.
-        let .Ok(settled) = try cabal_voxel.is_load_settled(engine.voxels, volume) else { continue }
         if !(settled && engine.physics.bodies[i].sleeping) {
             let at = place_in(engine.game.collapse.carrying, volume)
             if at == engine.game.collapse.carrying.len() || engine.game.collapse.carrying[at] != volume {
@@ -58,6 +82,57 @@ fn watch_loose_bodies(mut engine: Engine) {
     for volume in moved {
         forget_neighbors(mut engine, volume)
     }
+    bent.sort()
+    bend_bodies(mut engine, bent)
+}
+
+/// Cracks the loose bodies that are strained beyond their strength by what pushed them in the last step. `ids` rises.
+priv fn bend_bodies(mut engine: Engine, ids: Vec<u64>) {
+    let pushes = engine.physics.pushes_on_each(ids)
+    let from: u64 = 0
+    while from < pushes.len() {
+        let id = pushes[from].0
+        let to = from
+        while to < pushes.len() && pushes[to].0 == id { to += 1 }
+        if engine.physics.get_body(id) is .Some(body) && body.shape is .Voxels { volume } && to - from <= cabal_voxel.MAX_VOXEL_PRESSURES {
+            let forces: Vec<cabal_voxel.VoxelPressure> = Vec.with_capacity(to - from)
+            for k in from..to {
+                if pressure_of(pushes[k].1, volume_mm(engine, volume)) is .Some(f) { forces.push(f) }
+            }
+            // One force alone doesn't bend a body between two places.
+            if forces.len() > 1 && is_in_balance(engine, body, pushes, from, to) {
+                let _settled = take_load(mut engine, cabal_core.EntityId.from_u64(id), .Bend { volume, forces })
+            }
+        }
+        from = to
+    }
+}
+
+/// Does what pushes a body, the entries from `from` to before `to`, hold it in balance with its weight?
+priv fn is_in_balance(engine: Engine, body: cabal_physics.BodyState, pushes: Vec<(u64, cabal_physics.VoxelPush)>, from: u64, to: u64) -> bool {
+    let pull = if body.use_gravity { engine.physics.config.gravity.scale(body.mass * body.gravity_scale) } else { cabal_physics.Vec3f.ZERO }
+    let (net, all) = (body.rotation.conjugate().rotate(pull), 0.0f64)
+    for k in from..to {
+        net = net.add(pushes[k].1.force)
+        all += pushes[k].1.force.length()
+    }
+    net.length() < UNBALANCED_PART * all
+}
+
+/// A push at a voxel. `.None` if it is too weak for a whole newton.
+priv fn pressure_of(push: cabal_physics.VoxelPush, voxel_mm: u32) -> Option<cabal_voxel.VoxelPressure> {
+    let newtons = push.force.length()
+    if !(newtons >= 1.0) {
+        return .None
+    }
+    // The place is on the surface, and the voxel begins there.
+    let at = push.at.scale(1000.0 / voxel_mm.to_f64()).add(push.force.scale(0.25 / newtons))
+    .Some(cabal_voxel.VoxelPressure {
+        at: cabal_voxel.VoxelOffset { x: whole_i32(at.x.floor()), y: whole_i32(at.y.floor()), z: whole_i32(at.z.floor()) }
+        push_x: whole_i32(push.force.x.round())
+        push_y: whole_i32(push.force.y.round())
+        push_z: whole_i32(push.force.z.round())
+    })
 }
 
 /// What a body knows of others isn't true any more once it moves.
@@ -69,34 +144,105 @@ priv fn forget_neighbors(mut engine: Engine, volume: u32) {
     }
 }
 
-/// Calculates loose bodies by turn. `spent` is the work that buildings took in this tick.
-fn run_loose_loads(mut engine: Engine, began: Vec<cabal_physics.TouchPair>, spent: u64) {
+/// Goes through the calls for loose bodies by turn, and only notes what they have to calculate. `spent` is the work
+/// that buildings took in this tick. Returns the volumes whose last call it was, with their owners: once everything is
+/// calculated, the result has to take effect.
+fn run_loose_loads(mut engine: Engine, began: Vec<cabal_physics.TouchPair>, spent: u64) -> Vec<(u32, cabal_core.EntityId)> {
+    let due: Vec<(u32, cabal_core.EntityId)> = []
     if engine.game.collapse.carrying.is_empty() {
-        return
+        return due
     }
     let owners: Vec<(u32, u64)> = []
     for id in cabal_core.list_voxel_volumes(engine.world) {
         if volume_of(engine, id) is .Some(volume) { owners.push((volume, id.to_u64())) }
     }
     owners.sort()
+    let pushes = pushes_on_waiting(engine, owners)
     let work = spent
-    let calls: u64 = 0
+    let called = false
     while engine.game.collapse.carrying.len() > 0 {
         // The one that had the last turn goes on, unless it is done.
         let at = place_in(engine.game.collapse.carrying, engine.game.collapse.last_carrying) % engine.game.collapse.carrying.len()
         let volume = engine.game.collapse.carrying[at]
         let bricks = bricks_of(engine, volume)
-        if calls > 0 && work + bricks > MAX_VOXEL_LOAD_WORK_PER_TICK {
-            return
+        let each = std.num.max(bricks, 1)
+        if (try cabal_voxel.load_calls_left(engine.voxels, volume)) == .Ok(0) { work += MEETING_WORK }
+        let most: u64 = if work + bricks > MAX_VOXEL_LOAD_WORK_PER_TICK { 0 } else { (MAX_VOXEL_LOAD_WORK_PER_TICK - work - bricks) / each + 1 }
+        if !called { most = std.num.max(most, 1) }
+        if most == 0 {
+            return due
         }
-        calls += 1
-        work += std.num.max(bricks, 1)
+        called = true
         engine.game.collapse.last_carrying = volume
-        let goes_on = if owner_in(owners, volume) is .Some(raw) { carry_on(mut engine, cabal_core.EntityId.from_u64(raw), volume, began) } else { false }
-        if !goes_on {
+        let turn = LooseTurn {}
+        if owner_in(owners, volume) is .Some(raw) {
+            let owner = cabal_core.EntityId.from_u64(raw)
+            turn = carry_on(mut engine, owner, volume, began, pushes, most)
+            if turn.next == .TakeEffect { due.push((volume, owner)) }
+        }
+        work += turn.calls * each
+        if turn.next != .GoOn {
             engine.game.collapse.carrying.retain { v => v != volume }
         }
     }
+    due
+}
+
+/// Calls for a loose body one after another, and what comes after them.
+@derive(Copy)
+priv struct LooseTurn {
+    calls: u64 = 1
+    next: LooseNext = .Leave
+}
+
+@derive(Copy, Eq)
+priv enum LooseNext {
+    /// There is nothing to calculate.
+    Leave
+    /// The calculation goes on.
+    GoOn
+    /// The last call was the one with which the result takes effect.
+    TakeEffect
+}
+
+/// What pushes on bodies, found for all of them in one pass over the contacts.
+struct KnownPushes {
+    /// The bodies that were asked for. Their numbers rise.
+    bodies: Vec<u64> = []
+    /// In the order of `bodies`.
+    pushes: Vec<(u64, cabal_physics.VoxelPush)> = []
+}
+
+/// The pushes on all queued bodies whose calculation begins. No contact changes while loads are calculated.
+priv fn pushes_on_waiting(engine: Engine, owners: Vec<(u32, u64)>) -> KnownPushes {
+    let known = KnownPushes {}
+    for volume in engine.game.collapse.carrying {
+        if owner_in(owners, volume) is .Some(raw) && (try cabal_voxel.load_calls_left(engine.voxels, volume)) is .Ok(left) && left == 0 {
+            known.bodies.push(raw)
+        }
+    }
+    known.bodies.sort()
+    known.bodies.dedup()
+    known.pushes = engine.physics.pushes_on_each(known.bodies)
+    known
+}
+
+/// What pushes on one body, as `pushes_on` lists it.
+priv fn KnownPushes.on(known: KnownPushes, engine: Engine, entity: u64) -> Vec<cabal_physics.VoxelPush> {
+    let list: Vec<cabal_physics.VoxelPush> = []
+    if !known.bodies.contains(entity) {
+        return if (try engine.physics.pushes_on(entity)) is .Ok(found) { found } else { list }
+    }
+    let (lo, hi) = (0u64, known.pushes.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if known.pushes[middle].0 < entity { lo = middle + 1 } else { hi = middle }
+    }
+    while lo < known.pushes.len() && known.pushes[lo].0 == entity {
+        list.push(known.pushes[lo].1)
+        lo += 1
+    }
+    list
 }
 
 /// What one call of `load_step` counts for a volume.
@@ -113,31 +259,46 @@ priv fn owner_in(owners: Vec<(u32, u64)>, volume: u32) -> Option<u64> {
     if lo < owners.len() && owners[lo].0 == volume { .Some(owners[lo].1) } else { .None }
 }
 
-/// One call for one loose body. Returns whether its calculation goes on.
-priv fn carry_on(mut engine: Engine, id: cabal_core.EntityId, volume: u32, began: Vec<cabal_physics.TouchPair>) -> bool {
+/// Up to `most` calls for one loose body, but at least one.
+priv fn carry_on(
+    mut engine: Engine,
+    id: cabal_core.EntityId,
+    volume: u32,
+    began: Vec<cabal_physics.TouchPair>,
+    known: KnownPushes,
+    most: u64,
+) -> LooseTurn {
     if !has_moving_body(engine.world, id) {
-        return false
+        return LooseTurn {}
     }
-    let .Ok(left) = try cabal_voxel.load_calls_left(engine.voxels, volume) else { return false }
-    if left == 0 && !meet_neighbors(mut engine, id.to_u64(), volume, began) {
-        return false
+    let .Ok(left) = try cabal_voxel.load_calls_left(engine.voxels, volume) else { return LooseTurn {} }
+    if left == 0 && !meet_neighbors(mut engine, id.to_u64(), volume, began, known.on(engine, id.to_u64())) {
+        return LooseTurn {}
     }
-    if left != 1 {
-        // No voxel changes yet, so there is nothing to undo and nothing to tell.
-        return if (try cabal_voxel.load_step(mut engine.voxels, volume, split_options())) is .Ok(step) { !step.settled } else { false }
+    // No voxel changes in these, so there is nothing to undo and nothing to tell.
+    let .Ok(calls) = try cabal_voxel.put_off_load_steps(mut engine.voxels, volume, most) else { return LooseTurn {} }
+    if calls == most {
+        return LooseTurn { calls, next: .GoOn }
     }
-    let _settled = take_load(mut engine, id, .Load { volume })
-    false
+    if calls == 0 && left != 1 {
+        return LooseTurn {}
+    }
+    LooseTurn { calls: calls + 1, next: .TakeEffect }
 }
 
 /// Tells a volume what lies on its body and what holds it, as the last step of physics left it. Returns whether it
 /// has to be calculated with that.
-priv fn meet_neighbors(mut engine: Engine, entity: u64, volume: u32, began: Vec<cabal_physics.TouchPair>) -> bool {
+priv fn meet_neighbors(
+    mut engine: Engine,
+    entity: u64,
+    volume: u32,
+    began: Vec<cabal_physics.TouchPair>,
+    pushes: Vec<cabal_physics.VoxelPush>,
+) -> bool {
     let .Some(body) = engine.physics.get_body(entity) else { return false }
     if !rests_upright(body) {
         return false
     }
-    let .Ok(pushes) = try engine.physics.pushes_on(entity) else { return false }
     let (up, down) = (0.0f64, 0.0f64)
     for push in pushes {
         if push.force.y > 0.0 { up += push.force.y } else { down -= push.force.y }
