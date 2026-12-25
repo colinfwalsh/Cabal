@@ -4,13 +4,20 @@ namespace cabal_runtime
 // to where something holds them. Without this, walls that came off a building would stand on each other for ever,
 // whatever they carry.
 //
-// While collapse is on, each such body that rests and stands upright is looked at once in
-// `cabal_voxel.VOXEL_LOAD_TICKS` ticks. It waits in `CollapseState.carrying` until it is its turn. Then what pushed
-// it in the last step of physics says what lies on it and what holds it. Only if that isn't what it was calculated
-// with before, or if a joint wore since, is it calculated again.
+// While collapse is on, each such body is looked at once in `cabal_voxel.VOXEL_LOAD_TICKS` ticks. What it carries
+// follows from what pushed it in the last step of physics, in one of two ways:
 //
-// One that sleeps and is known to hold costs nothing. The calculation takes gravity to be along the y axis of the
-// volume, so a body that lies on its side or leans a lot isn't calculated.
+// - One that rests upright is calculated like a building, by `load_step`, which takes gravity to be along the y axis
+//   of the volume. It waits in `CollapseState.carrying` until it is its turn. Only if something else lies on it or
+//   holds it than when it was calculated before, or if a joint wore since, is it calculated again.
+// - One that rests on its side or leans is a beam that these pushes and its inertia bend, in whatever direction
+//   (`cabal_voxel.bend`). That takes one pass over its bricks, so nobody has to wait.
+//
+// What moves faster isn't bent, and neither is what was stopped in the last step. What pushes it is a blow that lasts
+// one step, and `voxel_blows.blood` lets it break what its energy is enough for. When such pushes bent bodies as well,
+// half of the mill turned to dust.
+//
+// One that sleeps and is known to hold costs nothing.
 
 /// What the load calculations of one tick may take, those of buildings and of loose pieces together: bricks of 8 x 8 x
 /// 8 voxels in the volume, for each call of `load_step`. Buildings come first. Pieces take turns with what is left,
@@ -25,18 +32,26 @@ priv const HARDLY_TURNS: f64 = 0.5
 priv const UPRIGHT: f64 = 0.97
 /// Part of the whole load that has to arrive from below. With less the body still falls, or something throws it up.
 priv const HELD_PART: f64 = 0.75
+/// A body rests in its pushes if they and its weight cancel out but for this part of all that pushes. One that lands
+/// is pushed up only, by several times its weight.
+priv const UNBALANCED_PART: f64 = 0.25
+
 /// One in so many bricks that are held may change without a new calculation.
 priv const UNNOTICED_HOLDS: u64 = 8
 
+priv fn nearly_rests(body: cabal_physics.BodyState) -> bool {
+    body.velocity.length() < NEARLY_STILL && body.angular_velocity.length() < HARDLY_TURNS
+}
+
 priv fn rests_upright(body: cabal_physics.BodyState) -> bool {
-    body.velocity.length() < NEARLY_STILL
-        && body.angular_velocity.length() < HARDLY_TURNS
-        && body.rotation.rotate(cabal_physics.Vec3f.UNIT_Y).y > UPRIGHT
+    nearly_rests(body) && body.rotation.rotate(cabal_physics.Vec3f.UNIT_Y).y > UPRIGHT
 }
 
 /// Notes the loose bodies whose loads are to be looked at after a step of physics.
 fn watch_loose_bodies(mut engine: Engine) {
     let moved: Vec<u32> = []
+    // Those of them that nearly rest and are awake.
+    let bent: Vec<u64> = []
     for i in 0u64..engine.physics.bodies.len() {
         let .Voxels { volume } = engine.physics.bodies[i].shape else { continue }
         if !(engine.physics.bodies[i].kind is .Dynamic) || (engine.world.tick + volume.to_u64()) % cabal_voxel.VOXEL_LOAD_TICKS != 0 {
@@ -44,6 +59,9 @@ fn watch_loose_bodies(mut engine: Engine) {
         }
         if !rests_upright(engine.physics.bodies[i]) {
             moved.push(volume)
+            if !engine.physics.bodies[i].sleeping && nearly_rests(engine.physics.bodies[i]) {
+                bent.push(engine.physics.bodies[i].entity_id)
+            }
             continue
         }
         // A rule may have removed the volume since the step.
@@ -58,6 +76,57 @@ fn watch_loose_bodies(mut engine: Engine) {
     for volume in moved {
         forget_neighbors(mut engine, volume)
     }
+    bent.sort()
+    bend_bodies(mut engine, bent)
+}
+
+/// Cracks the loose bodies that are strained beyond their strength by what pushed them in the last step. `ids` rises.
+priv fn bend_bodies(mut engine: Engine, ids: Vec<u64>) {
+    let pushes = engine.physics.pushes_on_each(ids)
+    let from: u64 = 0
+    while from < pushes.len() {
+        let id = pushes[from].0
+        let to = from
+        while to < pushes.len() && pushes[to].0 == id { to += 1 }
+        if engine.physics.get_body(id) is .Some(body) && body.shape is .Voxels { volume } && to - from <= cabal_voxel.MAX_VOXEL_PRESSURES {
+            let forces: Vec<cabal_voxel.VoxelPressure> = Vec.with_capacity(to - from)
+            for k in from..to {
+                if pressure_of(pushes[k].1, volume_mm(engine, volume)) is .Some(f) { forces.push(f) }
+            }
+            // One force alone doesn't bend a body between two places.
+            if forces.len() > 1 && is_in_balance(engine, body, pushes, from, to) {
+                let _settled = take_load(mut engine, cabal_core.EntityId.from_u64(id), .Bend { volume, forces })
+            }
+        }
+        from = to
+    }
+}
+
+/// Does what pushes a body, the entries from `from` to before `to`, hold it in balance with its weight?
+priv fn is_in_balance(engine: Engine, body: cabal_physics.BodyState, pushes: Vec<(u64, cabal_physics.VoxelPush)>, from: u64, to: u64) -> bool {
+    let pull = if body.use_gravity { engine.physics.config.gravity.scale(body.mass * body.gravity_scale) } else { cabal_physics.Vec3f.ZERO }
+    let (net, all) = (body.rotation.conjugate().rotate(pull), 0.0f64)
+    for k in from..to {
+        net = net.add(pushes[k].1.force)
+        all += pushes[k].1.force.length()
+    }
+    net.length() < UNBALANCED_PART * all
+}
+
+/// A push at a voxel. `.None` if it is too weak for a whole newton.
+priv fn pressure_of(push: cabal_physics.VoxelPush, voxel_mm: u32) -> Option<cabal_voxel.VoxelPressure> {
+    let newtons = push.force.length()
+    if !(newtons >= 1.0) {
+        return .None
+    }
+    // The place is on the surface, and the voxel begins there.
+    let at = push.at.scale(1000.0 / voxel_mm.to_f64()).add(push.force.scale(0.25 / newtons))
+    .Some(cabal_voxel.VoxelPressure {
+        at: cabal_voxel.VoxelOffset { x: whole_i32(at.x.floor()), y: whole_i32(at.y.floor()), z: whole_i32(at.z.floor()) }
+        push_x: whole_i32(push.force.x.round())
+        push_y: whole_i32(push.force.y.round())
+        push_z: whole_i32(push.force.z.round())
+    })
 }
 
 /// What a body knows of others isn't true any more once it moves.
