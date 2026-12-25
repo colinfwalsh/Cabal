@@ -69,6 +69,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 - A play test and `sim.expect` fail when something goes wrong in the game, such as a rule whose action can't happen. The answer names the tick, the rule and the sentence. `expect_problems` lists words of the problems that have to occur. `problems` in the answers of `sim.step` and `sim.expect` begins with the tick and has the problems of that run, also those that occurred before.
 - Physics sorts contacts into 32 groups that can be solved side by side, not 24. Where a body touches more than 20 others that move, as in the first tick of a collapse, the contacts are solved in another order, and the `physics_hash` is another one. The first tick with 5,000 new pieces takes a fifth less time with 8 threads.
+- The event log keeps the last 4,096 touches and 1,024 events of every other kind, so a collapse no longer pushes problems and topics out of it. `sim.events` counts in `dropped` only what was asked for, and `dropped_kinds` names each kind with the number up to which something is missing. The MCP tool `play` lists the problems of its ticks.
 - A refused call or a failed batch changes nothing.
 - Unknown parameters, wrong types and values out of range are refused. They used to be ignored or replaced by defaults.
 - `logic.add_rule` and loading a game refuse a rule whose action would happen to `self` on an event that has none, such as `play_clip` without a `target` on `tick`. Such a rule never did anything.
