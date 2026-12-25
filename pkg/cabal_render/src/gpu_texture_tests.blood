@@ -1,0 +1,350 @@
+/// Textures, holes and glass in what goes to the GPU. The tests read only what the recorder was sent, as shaders would.
+namespace cabal_render
+
+/// Row `row` of a table as it was sent.
+priv fn sent_row(s: Shown, t: GpuTable, row: u64) -> Vec<u32> {
+    s.recorder.words(t.id)[row * t.width..(row + 1) * t.width].to_vec()
+}
+
+/// Follows every material that has a row to its textures and their texels, and compares them with the store.
+/// Answers how many textures it met.
+priv fn textures_sent(s: Shown, store: TextureStore) -> u64 {
+    let t: view GpuTextures = s.scene.assets.textures
+    let texels = s.recorder.words(t.texel_id)
+    assert texels.len() == std.num.max(t.capacity, 4)
+    let met: u64 = 0
+    for number in 0..t.wanted.len() {
+        if !t.wanted[number] || number >= store.materials.len() { continue }
+        let row = sent_row(s, t.surfaces, number)
+        let m = store.materials[number]
+        assert real(row[0]) == m.base.r.to_f32().to_f64() && real(row[8]) == m.roughness.to_f32().to_f64()
+        let maps = [m.color_map, m.normal_map, m.metal_map, m.occlusion_map, m.emissive_map]
+        for k in 0..5u64 {
+            let .Some(use) = maps[k] else {
+                assert row[16 + 8 * k] == NO_ROW
+                continue
+            }
+            assert row[16 + 8 * k] == use.texture
+            let texture: view Texture = store.textures[use.texture.to_u64()]
+            let there = sent_row(s, t.rows, use.texture.to_u64())
+            assert there[0] == (texture.levels[0].width | texture.levels[0].height << 16).to_u32()
+            assert there[1] & 255 == texture.levels.len().to_u32() && there[1] >> 8 == role_number(texture.role)
+            let words = texel_words(texture)
+            for l in 0..texture.levels.len() {
+                let level = texture.levels[l]
+                let (from, to) = (level.offset / 4, there[3 + l].to_u64())
+                let count = level.width * level.height
+                assert texels[to..to + count].to_vec() == words[from..from + count].to_vec()
+            }
+            met += 1
+        }
+    }
+    met
+}
+
+/// A picture of `side` x `side` whose texels depend on `seed`.
+priv fn seeded_picture(side: u64, seed: u64) -> PictureFile {
+    let rgba: Vec<u8> = Vec.with_capacity(side * side * 4)
+    let state = seed.wrapping_mul(2654435761).wrapping_add(17)
+    for _ in 0..side * side * 4 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        rgba.push((state >> 56).to_u8())
+    }
+    PictureFile { width: side.to_u32(), height: side.to_u32(), rgba }
+}
+
+priv fn pictured(texture: u32) -> SurfaceMaterial { SurfaceMaterial { color_map: .Some(TextureUse { texture }) } }
+
+test "gpu textures: a material that is shown brings its textures once, and only those" {
+    let library = MeshLibrary.new()
+    let unused = library.keep_texture(seeded_picture(8, 1), .Color)?
+    // The first material, so that the number of the other one isn't 0 as in empty rows.
+    let _ = library.name_material("unused", pictured(unused))
+    name_coat(mut library, 2, 2, four_colors(), SurfaceMaterial { roughness: 0.25 })?
+    let s = new_shown()
+    let scene = SoftScene { camera: facing(4, Quatr {}), instances: [coated("box")] }
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert textures_sent(s, library.store) == 1
+    // 2 x 2 texels and the one of the next level.
+    assert s.scene.assets.textures.live == 5
+    // The instance names a row of materials, which names the material of the game and the metres of a repeat.
+    let instance = sent_row(s, s.scene.instances.table, 0)
+    let named = library.material_named("coat") ?? NO_ROW
+    let rows = s.recorder.words(s.scene.assets.materials.id)
+    let coats: Vec<u64> = []
+    for k in 0..rows.len() / 12 { if rows[12 * k + 10] == named && s.scene.assets.coats.len() == 1 { coats.push(k) } }
+    assert coats == [s.scene.assets.coats[0].row.to_u64()].to_vec()
+    assert real(rows[12 * coats[0] + 11]) == 1.0
+    assert instance.contains(coats[0].to_u32())
+    let (_, again) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert again.kept_upload_bytes == 0
+    // A second thing with the same material sends rows of its own and no texel.
+    scene.instances.push(SoftInstance { entity_id: 2, position: Vec3r.new(3.0, 0.0, 0.0), ..coated("sphere") })
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert s.scene.assets.textures.live == 5 && textures_sent(s, library.store) == 1
+}
+
+test "gpu textures: after any changes the GPU has the textures of the materials that are shown" {
+    let library = MeshLibrary.new()
+    let s = new_shown()
+    let names = ["a", "b", "c", "d"]
+    let scene = SoftScene { camera: facing(4, Quatr {}) }
+    for k in 0..4u64 {
+        scene.instances.push(SoftInstance { entity_id: k + 1, position: Vec3r.new(3.0 * k.to_f64(), 0.0, 0.0), material_slug: names[k].clone(), ..coated("box") })
+    }
+    let held: [Option<u32>; 4] = [.None, .None, .None, .None]
+    let state: u64 = 11
+    let (met, moved): (u64, u64) = (0, 0)
+    for turn in 0..60u64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let dice = state >> 33
+        let k = dice % 4
+        match dice / 4 % 4 {
+            // Sizes from 1 to 256, so that the buffer has gaps, is packed and grows.
+            0 | 1 => {
+                let texture = library.keep_texture(seeded_picture(1u64 << (dice / 16 % 9), turn), .Color)?
+                let _ = library.name_material(names[k], pictured(texture))
+                if held[k] is .Some(old) { library.drop_texture(old) }
+                held[k] = .Some(texture)
+            }
+            2 => { let _ = library.name_material(names[k], SurfaceMaterial { roughness: (dice % 100).to_f64() * 0.01, ..(if held[k] is .Some(t) { pictured(t) } else { SurfaceMaterial {} }) }) }
+            _ => {
+                library.unname_material(names[k])
+                if held[k] is .Some(old) { library.drop_texture(old) }
+                held[k] = .None
+            }
+        }
+        let before = s.scene.assets.textures.texel_id
+        let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+        if s.scene.assets.textures.texel_id != before { moved += 1 }
+        met += textures_sent(s, library.store)
+        // What nothing shows any more has given its room back.
+        let live: u64 = 0
+        for run in s.scene.assets.textures.placed { live += run.words }
+        assert s.scene.assets.textures.live == live && s.scene.assets.textures.end >= live
+    }
+    assert met > 60 && moved > 2
+    assert s.recorder.kept_count() == 17
+}
+
+test "gpu textures: gaps are closed before the buffer grows" {
+    let library = MeshLibrary.new()
+    let s = new_shown()
+    let scene = SoftScene { camera: facing(4, Quatr {}) }
+    // Three pictures of 128 x 128 with their levels fill all but one word of the first buffer.
+    let first: u32 = 0
+    for k in 0..3u64 {
+        let texture = library.keep_texture(seeded_picture(128, k), .Color)?
+        if k == 0 { first = texture }
+        let _ = library.name_material("$k", pictured(texture))
+        scene.instances.push(SoftInstance { entity_id: k + 1, material_slug: "$k", ..coated("box") })
+    }
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    let (buffer, full) = (s.scene.assets.textures.texel_id, s.scene.assets.textures.end)
+    assert full == 65_535 && textures_sent(s, library.store) == 3
+    // Another one instead of the first: the two others move up.
+    library.drop_texture(first)
+    let other = library.keep_texture(seeded_picture(128, 9), .Color)?
+    let _ = library.name_material("0", pictured(other))
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert textures_sent(s, library.store) == 3
+    assert (s.scene.assets.textures.texel_id, s.scene.assets.textures.end) == (buffer, full)
+}
+
+test "gpu textures: a texture without room is left out and named" {
+    let library = coated_with(2, 2, four_colors(), SurfaceMaterial {})?
+    let t = new_gpu_textures()
+    let numbers = GpuNumbers {}
+    t.live = MAX_GPU_TEXEL_WORDS - 4
+    let named = library.material_named("coat") ?? NO_ROW
+    assert gpu_surface_row(mut t, mut numbers, library.store, named) == named
+    assert t.surfaces.words[named.to_u64() * SURFACE_WORDS + 16] == NO_ROW
+    assert t.live == MAX_GPU_TEXEL_WORDS - 4 && t.pending.is_empty()
+    assert texture_complaints(t).len() == 1
+    // It gets its place when others have gone and something changes.
+    t.live = 0
+    let _ = library.name_material("coat", library.store.materials[named.to_u64()])
+    assert follow_textures(mut t, mut numbers, library.store)
+    assert t.surfaces.words[named.to_u64() * SURFACE_WORDS + 16] != NO_ROW
+    assert texture_complaints(t).is_empty() && t.live == 5
+}
+
+test "gpu textures: a model brings its places on pictures and its tangents" {
+    let library = MeshLibrary.new()
+    let picture = png_of(2, 2, four_colors())?
+    let material = r#"{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}"#
+    library.register_glb_with("square", square_glb(material, [picture.clone()], SquareParts {}), GlbImportBudget {})?
+    // Tangents are kept only for a picture of normals.
+    let bumpy = r#"{"normalTexture":{"index":0}}"#
+    let turned = SquareParts { attributes: r#","TANGENT":5"#, mirrored: true }
+    library.register_glb_with("turned", square_glb(bumpy, [picture], turned), GlbImportBudget {})?
+    let s = new_shown()
+    // Another mesh with places goes first, so that the numbers of vertices and rows differ.
+    let scene = SoftScene { camera: before_square(), instances: [ball(1, 5.0), SoftInstance { entity_id: 2, mesh_asset: "square" }, SoftInstance { entity_id: 3, mesh_asset: "turned" }] }
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    let a: view GpuAssets = s.scene.assets
+    let extras = s.recorder.words(a.textures.extras.id)
+    let (compared, with_tangents): (u64, u64) = (0, 0)
+    for k in 0..a.slots.len() {
+        let mesh: view SoftMesh = library.meshes[a.slots[k].mesh]
+        let row = sent_row(s, a.meshes, k)
+        assert row[7] == (if mesh.uvs.is_empty() { 0u32 } else { 1u32 })
+        if mesh.uvs.is_empty() { continue }
+        for v in 0..mesh.positions.len() / 3 {
+            let at = EXTRA_WORDS * row[3].wrapping_add((a.slots[k].first_vertex + v).to_u32()).to_u64()
+            let (u, w) = uv_of(mesh.uvs, v)
+            let (u1, w1) = uv_of(mesh.uvs_1, v)
+            assert (real(extras[at]), real(extras[at + 1]), real(extras[at + 2]), real(extras[at + 3])) == (u, w, u1, w1)
+            if !mesh.tangents.is_empty() {
+                for n in 0..4u64 { assert extras[at + 4 + n] == mesh.tangents[4 * v + n].to_bits() }
+                with_tangents += 1
+            }
+            compared += 1
+        }
+    }
+    assert compared >= 8 && with_tangents >= 4 && textures_sent(s, library.store) == 2
+}
+
+/// The pipelines of a pass and how often each draws.
+priv fn draws_of(f: GpuFrame, pass: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for p in f.list.passes {
+        if !p.name.starts_with(pass) { continue }
+        for d in p.draws {
+            let name = f.list.pipelines[d.pipeline].name.clone()
+            let before = out.lookup(name) ?? 0
+            let _ = out.insert(name, before + 1)
+        }
+    }
+    out
+}
+
+priv fn cut_out(mode: str) -> Vec<u8> fails { image.Error } {
+    let material = joined([r#"{"alphaMode":""#, "$mode", r#"","doubleSided":true,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}"#])
+    square_glb(material, [chequered(255, 0)?], SquareParts {})
+}
+
+test "gpu textures: only what may have holes is drawn by the shader that looks for them" {
+    let library = MeshLibrary.new()
+    library.register_glb_with("fence", cut_out("MASK")?, GlbImportBudget {})?
+    library.register_glb_with("wall", cut_out("OPAQUE")?, GlbImportBudget {})?
+    let s = new_shown()
+    let sun = SoftLight { kind: .Directional, direction: Vec3r.new(1.5, -1.0, 0.0), intensity: 2.0 }
+    let scene = SoftScene { camera: before_square(), lights: [sun], instances: [ball(1, 0.0), lying(2, "wall", 1.0)] }
+    let (plain, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    for p in plain.list.pipelines { assert p.id < 30 || p.id > 33 }
+    scene.instances.push(lying(3, "fence", 2.0))
+    let (f, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    let shadow = draws_of(f, "shadow map")
+    assert (shadow.lookup("shadow with holes") ?? 0) > 0 && (shadow.lookup("shadow") ?? 0) > 0
+    let drawn = draws_of(f, "scene")
+    assert (drawn.lookup("surface with holes") ?? 0) == 1 && (drawn.lookup("glass") ?? 0) == 0
+    let holed: Vec<u64> = []
+    for k in 0..s.scene.instances.camera_draws.len() { if s.scene.instances.camera_draws[k].holes { holed.push(k) } }
+    assert holed.len() == 1 && s.scene.instances.shadow_holes.len() == s.scene.instances.shadow_draws
+    // What covers it has no holes, built in or of the game. An unknown name covers nothing.
+    let _ = library.name_material("paint", SurfaceMaterial {})
+    for (slug, holes) in [("oak_quartersawn", false), ("unobtainium", true), ("paint", false)] {
+        scene.instances[2].material_slug = slug.clone()
+        let (g, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+        assert "$slug ${g.list.pipelines.any { p => p.id == 31 }}" == "$slug $holes"
+    }
+}
+
+test "gpu textures: glass is drawn after everything solid, the farthest first" {
+    let library = MeshLibrary.new()
+    let s = new_shown()
+    let scene = panes(mut library, [(0.1, 0.0, 0.0, 0.5), (0.0, 0.2, 0.0, 0.5), (0.0, 0.0, 0.3, 0.5), (0.4, 0.0, 0.0, 0.5), (1.0, 1.0, 1.0, 1.0)])?
+    let (f, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    let words = staged(f, "glass")
+    assert words.len() == 8
+    let order: Vec<u64> = []
+    for k in 0..4u64 { order.push(s.scene.entity(words[2 * k] + 1)) }
+    // Entity 1 is the nearest pane.
+    assert order == [4u64, 3, 2, 1].to_vec()
+    let last: Vec<str> = []
+    for p in f.list.passes {
+        if !(p.draws.any { d => f.list.pipelines[d.pipeline].name == "glass" }) { continue }
+        for d in p.draws { last.push(f.list.pipelines[d.pipeline].name.clone()) }
+    }
+    assert last.len() > 4 && last[last.len() - 4..].to_vec() == ["glass", "glass", "glass", "glass"].to_vec()
+    assert last[..last.len() - 4].to_vec().all { name => name != "glass" }
+    for p in f.list.pipelines {
+        if p.name == "glass" { assert p.lays_over && p.keeps_alpha }
+    }
+    // Other views see through it.
+    let (n, _) = frame_of(mut s, scene, library, SoftRenderOptions { view: .Normals })?
+    assert staged(n, "glass").is_empty() && draws_of(n, "").lookup("glass") == .None
+    // From the other side the order is the other one.
+    scene.camera = SoftCamera.looking_at(Vec3r.new(0.0, 0.0, -3.0), Vec3r {}, Vec3r.new(0.0, 1.0, 0.0))
+    let (back, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert s.scene.entity(staged(back, "glass")[0] + 1) == 1
+}
+
+test "gpu textures: glass beyond the limit is left out from behind, and both sides count" {
+    let library = MeshLibrary.new()
+    library.register_glb_with("glass", cut_out("BLEND")?, GlbImportBudget {})?
+    let s = new_shown()
+    let scene = SoftScene { camera: before_square() }
+    for k in 0..6u64 { scene.instances.push(SoftInstance { entity_id: k + 1, mesh_asset: "glass", position: Vec3r.new(0.0, 0.0, -0.5 * k.to_f64()) }) }
+    let (f, _) = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert draws_of(f, "").lookup("glass") == .Some(12)
+    // A picture that is clear in one place and solid in another is drawn by both.
+    assert draws_of(f, "scene").lookup("surface with holes") == .Some(1)
+    let camera = camera_frame(scene.camera)?
+    let p = new_projection(320, 200, scene.camera.fov_y_deg, 0.1, 100.0)
+    let (all, none) = glass_in_view(s.scene.instances, camera, p, 6)
+    let (near, left) = glass_in_view(s.scene.instances, camera, p, 2)
+    assert all.len() == 6 && none == 0 && near.len() == 2 && left == 4
+    assert near[0].row == all[4].row && near[1].row == all[5].row
+    for k in 0..2u64 {
+        let draws = glass_work(s.scene.instances, all, 0, 0)
+        assert draws[2 * k].cull == FaceCull.CounterClockwise && draws[2 * k + 1].cull == FaceCull.Clockwise
+        assert draws[2 * k].first_instance == k.to_u32() && draws[2 * k + 1].first_instance == k.to_u32()
+    }
+    // One behind the camera isn't sent.
+    scene.instances[0].position.z = 9.0
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert glass_in_view(s.scene.instances, camera, p, 6).0.len() == 5
+}
+
+test "gpu textures: a building sends how it was built, and its looks the materials of the game" {
+    let w = cabal_voxel.VoxelWorld.new()
+    three_materials(mut w)?
+    let id = cabal_voxel.add_volume(mut w, cabal_voxel.VolumeSpec { voxel_mm: 100, chunks_x: 2, chunks_y: 1, chunks_z: 1, grounded: false })?
+    let wall = cabal_voxel.Shape.Box { min: cabal_voxel.Point.new(0.0, 0.0, 0.0), max: cabal_voxel.Point.new(4.0, 3.0, 0.9) }
+    let _ = cabal_voxel.fill(mut w, id, wall, 1)?
+    let library = library_of(w)?
+    name_coat(mut library, 2, 2, four_colors(), SurfaceMaterial { roughness: 0.5 })?
+    let _ = library.name_material("raw", SurfaceMaterial { base: RgbColor.new(0.2, 0.4, 0.8), repeat_m: .Some(0.5) })
+    let look = VoxelLook { material_slug: "coat", inside_slug: "raw", repeat_m: .Some(0.25) }
+    let s = new_shown()
+    let scene = SoftScene { volumes: [volume(5, 0, Vec3r.new(-2.0, -1.5, -5.0))], voxel_looks: [look] }
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert sent_row(s, s.scene.voxels.volumes, 0)[17] == NO_ROW
+    let row = sent_row(s, s.scene.voxels.looks, 1)
+    let coat = library.material_named("coat") ?? NO_ROW
+    let raw = library.material_named("raw") ?? NO_ROW
+    let places: Vec<u64> = []
+    for k in 0..row.len() - 3 { if row[k] == coat && row[k + 1] == raw { places.push(k) } }
+    assert places.len() == 1
+    assert (real(row[places[0] + 2]), real(row[places[0] + 3])) == (0.25, 0.25)
+    assert textures_sent(s, library.store) == 1
+
+    cabal_voxel.begin_break(mut w, true)
+    let _ = cabal_voxel.explode(mut w, id, cabal_voxel.Blast { center: cabal_voxel.Point.new(2.0, 1.5, 1.0), radius: 1.0, power: 9000 })?
+    cabal_voxel.end_break(mut w)
+    library.voxels.update(w)?
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    let volume_row = sent_row(s, s.scene.voxels.volumes, 0)
+    let from = volume_row[17].to_u64()
+    let shape: view cabal_voxel.BuiltShape = library.voxels.builts[0]
+    assert s.recorder.words(s.scene.voxels.built.id)[from..from + shape.words.len()].to_vec() == shape.words
+    assert volume_row[20..23].to_vec() == [0u32, 0, 0].to_vec()
+    // A frame that didn't run is made up for.
+    s.scene.failed(s.scene.frame(scene, 320, 200, SoftRenderOptions {}, GpuWanted {})?)
+    let _ = frame_of(mut s, scene, library, SoftRenderOptions {})?
+    assert textures_sent(s, library.store) == 1
+    let from = sent_row(s, s.scene.voxels.volumes, 0)[17].to_u64()
+    assert s.recorder.words(s.scene.voxels.built.id)[from..from + shape.words.len()].to_vec() == shape.words
+}

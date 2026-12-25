@@ -1,0 +1,352 @@
+namespace cabal_voxel
+
+// Volumes as they were built. A picture shows another material where something broke, so it has to know which faces
+// a break uncovered. Damage doesn't say: an explosion takes away everything that it is stronger than, and most of
+// what stays right behind that has hardly any. So a volume remembers what it was before it first broke, and a face is
+// an inside one exactly if the voxel in front of it was solid then. That holds for explosions, blows and cracks
+// alike, and for pieces of pieces, because a piece refers to the building that it came from and knows its place in it.
+//
+// It costs next to nothing: what a volume was is an entry of the store like the one that a mark holds, and shares
+// with the present all bricks that are still the same. Only pictures read it, so the physics can't depend on it. It is
+// part of the state all the same, because two worlds with one hash must look alike.
+
+/// Until `end_break`, the first change to a volume makes the world remember the volume as it was. Whoever calls
+/// something that breaks says so, because carving by hand is building. Does nothing unless a material names one for
+/// its inside, or `always` is true.
+pub fn begin_break(mut w: VoxelWorld, always: bool) {
+    let wanted = always
+    for m in w.store.tables[w.now.table].list {
+        if m.look is .Some(look) {
+            wanted = wanted || look.inside_material.is_some()
+        }
+    }
+    // Pieces that come off meanwhile have higher ids. They get what their volume remembers.
+    w.breaking = if wanted { w.now.next_volume } else { 0 }
+}
+
+/// The materials that looks name for the outside of voxels.
+pub fn outside_materials(w: VoxelWorld) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in w.store.tables[w.now.table].list {
+        if m.look is .Some(look) && look.material_slug is .Some(slug) { out.push(slug.clone()) }
+    }
+    out
+}
+
+pub fn end_break(mut w: VoxelWorld) {
+    w.breaking = 0
+}
+
+/// Whether the volume remembers what it was before it broke.
+pub fn remembers_built(w: VoxelWorld, id: u32) -> bool fails { VoxelError } {
+    w.store.volumes[volume_node(w, id)?].built != 0
+}
+
+/// Comes before every change to the volume at `slot`.
+@inline
+fn VoxelWorld.keep_built(mut w: VoxelWorld, slot: u64) {
+    let node = w.now.volumes[slot]
+    if w.store.volumes[node].id < w.breaking && w.store.volumes[node].built == 0 {
+        w.remember_built(slot)
+    }
+}
+
+@inline(never)
+priv fn VoxelWorld.remember_built(mut w: VoxelWorld, slot: u64) {
+    let node = w.now.volumes[slot]
+    if w.built_places(node) > MAX_VOXEL_WORLD_CHUNKS {
+        return
+    }
+    // The present goes on with a copy, which shares all pages.
+    w.store.volumes[node].refs += 1
+    let own = w.own_volume(slot)
+    w.store.volumes[own].built = node + 1
+}
+
+/// Places for chunks in everything that is remembered, and in `more`.
+priv fn VoxelWorld.built_places(w: VoxelWorld, more: u32) -> u64 {
+    let seen: std.Set<u32> = []
+    let sum = w.store.volumes[more].places()
+    for node in w.now.volumes {
+        let built = w.store.volumes[node].built
+        if built != 0 && seen.insert(built) {
+            sum += w.store.volumes[built - 1].places()
+        }
+    }
+    sum
+}
+
+/// The new volume at `slot` is a piece of the one at `from`, which begins at `offset` there, in voxels.
+fn VoxelWorld.inherit_built(mut w: VoxelWorld, slot: u64, from: u64, offset: [u32; 3]) {
+    let built = w.store.volumes[from].built
+    if built == 0 {
+        return
+    }
+    let origin = w.store.volumes[from].origin
+    let own = w.own_volume(slot)
+    w.store.volumes[built - 1].refs += 1
+    w.store.volumes[own].built = built
+    w.store.volumes[own].origin = [origin[0] + offset[0], origin[1] + offset[1], origin[2] + offset[2]]
+}
+
+/// Bytes that the volumes of `old` remember and `new` doesn't hold. See `bytes_between`.
+fn VoxelWorld.built_bytes_between(w: VoxelWorld, old: Version, new: Version) -> u64 {
+    let counted: std.Set<u32> = []
+    let bytes: u64 = 0
+    for node in old.volumes {
+        let built = w.store.volumes[node].built
+        if built == 0 || !counted.insert(built) || w.store.holds(new, built - 1) {
+            continue
+        }
+        // Next to a volume of the same size, only what has changed since counts.
+        let same_size = w.store.volumes[node].spec.same_size(w.store.volumes[built - 1].spec)
+        bytes += w.store.volume_bytes_beyond(built - 1, if same_size { .Some(node) } else { .None })
+    }
+    bytes
+}
+
+/// Does the version need this entry, as a volume or as what one of them was?
+fn Store.holds(s: Store, v: Version, entry: u32) -> bool {
+    for node in v.volumes {
+        if node == entry || s.volumes[node].built == entry + 1 {
+            return true
+        }
+    }
+    false
+}
+
+/// What the volume `node` was, if the version still needs that and the two have the same chunks.
+fn Store.built_held_by(s: Store, v: Version, node: u32) -> Option<u32> {
+    let built = s.volumes[node].built
+    if built != 0 && s.volumes[built - 1].spec.same_size(s.volumes[node].spec) && s.holds(v, built - 1) {
+        return .Some(built - 1)
+    }
+    .None
+}
+
+// The copy for renderers
+
+/// Solid voxels of volumes as they were built, for `VoxelGeometry.was_solid`. It never changes.
+///
+/// `words` begins with the chunks along x, y and z and a number for each chunk: 0 for air, 1 for a chunk that is solid
+/// all through, or the place in `words` where the same numbers of its 64 bricks begin. A brick's number leads to 16
+/// words with a bit for each voxel: `x + 8 y + 64 z` counts them.
+pub struct BuiltShape {
+    content: Hash128
+    spec: VolumeSpec
+    pub words: Vec<u32>
+    bricks: u64
+    /// `VoxelGeometry.edit` when it came.
+    pub edit: u64 = 0
+}
+
+/// What `VoxelGeometry.builts` will be.
+struct BuiltPlan {
+    /// Places in the list of now, or new ones.
+    shapes: Vec<BuiltSource>
+    /// For each volume of the world 0, or the place in `shapes` plus 1.
+    of: Vec<u32>
+}
+
+enum BuiltSource {
+    Old(u64)
+    New(BuiltShape)
+}
+
+/// Is `at` a voxel that was solid when the building stood? `at` counts from the low corner of the volume with number
+/// `volume`, which may be a piece of that building, and may lie outside. False if the volume never broke.
+@inline
+pub fn VoxelGeometry.was_solid(g: VoxelGeometry, volume: u64, at: [i64; 3]) -> bool {
+    let v: view VolumeGeometry = g.volumes[volume]
+    if v.built == 0 {
+        return false
+    }
+    let words: view Vec<u32> = g.builts[v.built - 1].words
+    let x = at[0] + v.origin[0].to_i64()
+    let y = at[1] + v.origin[1].to_i64()
+    let z = at[2] + v.origin[2].to_i64()
+    let nx = words[0].to_i64()
+    let ny = words[1].to_i64()
+    if x < 0 || y < 0 || z < 0 || x >> 5 >= nx || y >> 5 >= ny || z >> 5 >= words[2].to_i64() {
+        return false
+    }
+    let chunk = words[(3 + (x >> 5) + nx * ((y >> 5) + ny * (z >> 5))).to_u64()]
+    if chunk < 2 {
+        return chunk == 1
+    }
+    let brick = words[chunk.to_u64() + (((x >> 3) & 3) | (((y >> 3) & 3) << 2) | (((z >> 3) & 3) << 4)).to_u64()]
+    if brick < 2 {
+        return brick == 1
+    }
+    let bit = ((x & 7) | ((y & 7) << 3) | ((z & 7) << 6)).to_u32()
+    (words[brick + (bit >> 5)] >> (bit & 31)) & 1 != 0
+}
+
+/// Finds out which shapes the world needs, and refuses it if they have more than `max_bricks` bricks.
+fn VoxelGeometry.plan_built(g: VoxelGeometry, w: VoxelWorld, max_bricks: u64) -> BuiltPlan fails { VoxelError } {
+    let plan = BuiltPlan { shapes: [], of: [] }
+    // By entry in the store, and by content: equal buildings share a shape.
+    let by_entry: std.Map<u32, u32> = []
+    let by_content: std.Map<Hash128, u32> = []
+    let bricks: u64 = 0
+    for node in w.now.volumes {
+        let built = w.store.volumes[node].built
+        if built == 0 {
+            plan.of.push(0)
+            continue
+        }
+        if by_entry.lookup(built) is .Some(known) {
+            plan.of.push(known)
+            continue
+        }
+        let was: view VolumeNode = w.store.volumes[built - 1]
+        let number = plan.shapes.len().to_u32() + 1
+        if by_content.lookup(was.content) is .Some(equal) {
+            if plan.spec_of(g, equal - 1).same_size(was.spec) {
+                by_entry.insert(built, equal)
+                plan.of.push(equal)
+                continue
+            }
+        } else {
+            by_content.insert(was.content, number)
+        }
+        if g.shape_like(was.content, was.spec) is .Some(old) {
+            bricks += g.builts[old].bricks
+            plan.shapes.push(BuiltSource.Old(old))
+        } else {
+            let shape = shape_of(w, built - 1, max_bricks - bricks)?
+            bricks += shape.bricks
+            plan.shapes.push(BuiltSource.New(move shape))
+        }
+        if bricks > max_bricks {
+            fail too_many_built(max_bricks)
+        }
+        by_entry.insert(built, number)
+        plan.of.push(number)
+    }
+    plan
+}
+
+priv fn too_many_built(max_bricks: u64) -> VoxelError {
+    VoxelError.BadQuery { detail: "the volumes, as they were before they broke, have more than $max_bricks bricks that are neither air nor solid, too many to draw; remove some of them" }
+}
+
+priv fn BuiltPlan.spec_of(p: BuiltPlan, g: VoxelGeometry, number: u32) -> VolumeSpec {
+    match p.shapes[number] {
+        .Old(i) => g.builts[i].spec,
+        .New(shape) => shape.spec,
+    }
+}
+
+priv fn VoxelGeometry.shape_like(g: VoxelGeometry, content: Hash128, spec: VolumeSpec) -> Option<u64> {
+    for i in 0u64..g.builts.len() {
+        if g.builts[i].content == content && g.builts[i].spec.same_size(spec) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads the solid voxels of an entry in the store.
+priv fn shape_of(w: VoxelWorld, node: u32, max_bricks: u64) -> BuiltShape fails { VoxelError } {
+    let s: view Store = w.store
+    let spec = s.volumes[node].spec
+    let places = s.volumes[node].places()
+    let words: Vec<u32> = std.Vec.with_capacity(3 + places)
+    words.push(spec.chunks_x)
+    words.push(spec.chunks_y)
+    words.push(spec.chunks_z)
+    let bricks: u64 = 0
+    for place in 0u64..places {
+        words.push(std.num.min(s.chunk_at(node.to_u64(), place), 1))
+    }
+    for place in 0u64..places {
+        let chunk = s.chunk_at(node.to_u64(), place)
+        if chunk < STORED {
+            continue
+        }
+        let at = words.len()
+        words[3 + place] = at.to_u32()
+        for k in 0u64..64 {
+            words.push(std.num.min(s.brick_of(chunk, k), 1))
+        }
+        for k in 0u64..64 {
+            let brick = s.brick_of(chunk, k)
+            if brick < STORED {
+                continue
+            }
+            bricks += 1
+            if bricks > max_bricks {
+                fail too_many_built(MAX_VOXEL_GEOMETRY_BRICKS)
+            }
+            words[at + k] = words.len().to_u32()
+            let rows = s.rows[brick - STORED]
+            for z in 0u64..8 {
+                let solid: u64 = 0
+                for y in 0u64..8 {
+                    solid |= filled_byte(rows[y + 8 * z]) << (8 * y)
+                }
+                words.push((solid & 0xffff_ffff).to_u32())
+                words.push((solid >> 32).to_u32())
+            }
+        }
+    }
+    BuiltShape { content: s.volumes[node].content, spec, words, bricks }
+}
+
+/// Bit x is set if byte x isn't 0.
+priv fn filled_byte(row: u64) -> u64 {
+    let out: u64 = 0
+    for x in 0u64..8 {
+        if (row >> (8 * x)) & 255 != 0 {
+            out |= 1u64 << x
+        }
+    }
+    out
+}
+
+/// Puts a plan into effect. `changed` says that this update has raised `edit` already.
+fn VoxelGeometry.keep_shapes(mut g: VoxelGeometry, w: VoxelWorld, move plan: BuiltPlan, changed: bool) {
+    let raised = changed
+    let same = plan.shapes.len() == g.builts.len()
+    let next: u64 = 0
+    for source in plan.shapes {
+        same = same && source is .Old(i) && i == next
+        next += 1
+    }
+    if !same {
+        if !raised {
+            g.edit += 1
+            raised = true
+        }
+        let old: Vec<Option<BuiltShape>> = []
+        for shape in move std.mem.replace(mut g.builts, []) {
+            old.push(.Some(move shape))
+        }
+        for source in move plan.shapes {
+            match move source {
+                .New(shape) => {
+                    shape.edit = g.edit
+                    g.builts.push(move shape)
+                },
+                // Each old one is named once at most: a second volume with it finds the first.
+                .Old(i) => if move (std.mem.replace(mut old[i], .None)) is .Some(shape) {
+                    g.builts.push(move shape)
+                },
+            }
+        }
+    }
+    for i in 0u64..g.volumes.len() {
+        let origin = w.store.volumes[w.now.volumes[i]].origin
+        if g.volumes[i].built == plan.of[i] && g.volumes[i].origin == origin {
+            continue
+        }
+        if !raised {
+            g.edit += 1
+            raised = true
+        }
+        g.volumes[i].built = plan.of[i]
+        g.volumes[i].origin = origin
+        g.volumes[i].edit = g.edit
+    }
+}

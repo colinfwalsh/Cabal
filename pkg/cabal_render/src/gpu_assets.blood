@@ -29,6 +29,20 @@ priv struct GpuMeshSlot {
     indices: u64
     /// The row in `materials` of each submesh.
     materials: Vec<u32>
+    /// The same without the textures of the file, for objects that something else covers.
+    covered: Vec<u32>
+}
+
+/// A material of the game over whole objects, for meshes of one kind.
+@derive(Copy)
+priv struct GpuCoat {
+    /// Place in `TextureStore.materials`.
+    material: u32
+    no_uvs: bool
+    flat: bool
+    /// The row in `materials`.
+    row: u32
+    two_sided: bool = false
 }
 
 priv struct GpuAssets {
@@ -37,7 +51,7 @@ priv struct GpuAssets {
     vertex_count: u64 = 0
     indices: GpuTable
     index_count: u64 = 0
-    /// Middle, whether the shape is a built-in one, half size: `Mesh` in the shaders.
+    /// Middle, where the places on pictures begin, half size, whether there are such places: `Mesh` in the shaders.
     meshes: GpuTable
     slots: Vec<GpuMeshSlot> = []
     /// The slot of each mesh of the library as it is, or `NO_ROW`.
@@ -45,9 +59,13 @@ priv struct GpuAssets {
     /// Slots of capsules by mesh and length of the shaft.
     stretched: Map<str, u32>
 
-    /// Colour and roughness, emission and metallic, ambient occlusion and baked layer: `Material`.
+    /// Colour and roughness, emission and metallic, ambient occlusion and baked layer, the row of its textures and
+    /// the metres of a repeat: `Material`.
     materials: GpuTable
     material_rows: Map<str, u32>
+    textures: GpuTextures
+    coats: Vec<GpuCoat> = []
+    coat_of: Map<str, u64>
 
     surfaces: SurfaceCache
     /// Row of each entry of `surfaces.recipes`.
@@ -82,6 +100,8 @@ priv fn new_gpu_assets() -> GpuAssets {
         stretched: Map.new()
         materials: new_table("materials", 12, 64, MAX_GPU_MATERIALS)
         material_rows: Map.new()
+        textures: new_gpu_textures()
+        coat_of: Map.new()
         surfaces: new_surface_cache(true)
         shader_layers: Map.new()
     }
@@ -118,44 +138,84 @@ priv fn gpu_mesh_slot(mut a: GpuAssets, mut numbers: GpuNumbers, library: MeshLi
     }
     for i in 0..mesh.indices.len() { set_row(mut a.indices, a.index_count + i, [mesh.indices[i]]) }
     let half = mesh.bounds_max.sub(mesh.bounds_min).scale(0.5)
+    let extras = add_extras(mut a.textures, mut numbers, mesh, a.vertex_count)
     set_row(mut a.meshes, slot, [
-        mesh.center.x.to_f32().to_bits(), mesh.center.y.to_f32().to_bits(), mesh.center.z.to_f32().to_bits(), 0
-        half.x.to_f32().to_bits(), (half.y + shaft).to_f32().to_bits(), half.z.to_f32().to_bits(), 0
+        mesh.center.x.to_f32().to_bits(), mesh.center.y.to_f32().to_bits(), mesh.center.z.to_f32().to_bits(), extras ?? 0u32
+        half.x.to_f32().to_bits(), (half.y + shaft).to_f32().to_bits(), half.z.to_f32().to_bits(), if extras.is_some() { 1 } else { 0 }
     ])
-    let made = GpuMeshSlot { mesh: mesh_index, first_vertex: a.vertex_count, first_index: a.index_count, indices: mesh.indices.len(), materials: [] }
+    let made = GpuMeshSlot { mesh: mesh_index, first_vertex: a.vertex_count, first_index: a.index_count, indices: mesh.indices.len(), materials: [], covered: [] }
     a.vertex_count += count
     a.index_count += mesh.indices.len()
     for sub in mesh.submeshes {
         let m = sub.material
         let base = RgbColor { r: m.base_r, g: m.base_g, b: m.base_b }
         let s = SurfaceSample { color: base, roughness: m.roughness, metallic: m.metallic, ao: 1.0 }
-        made.materials.push(gpu_material_row(mut a, mut numbers, s, sub.emissive))
+        let plain = gpu_material_row(mut a, mut numbers, s, sub.emissive, NO_ROW, 0.0)
+        made.covered.push(plain)
+        let .Some(k) = sub.surface else {
+            made.materials.push(plain)
+            continue
+        }
+        let surface = gpu_surface_row(mut a.textures, mut numbers, library.store, k)
+        made.materials.push(if surface == NO_ROW { plain } else { gpu_material_row(mut a, mut numbers, s, sub.emissive, surface, 0.0) })
     }
     a.slots.push(move made)
     if shaft == 0.0 { a.plain[mesh_index] = slot.to_u32() } else { a.stretched.insert(key, slot.to_u32()) }
     .Ok(slot.to_u32())
 }
 
-priv fn material_words(s: SurfaceSample, emissive: RgbColor, layer: u32) -> Vec<u32> {
+priv fn material_words(s: SurfaceSample, emissive: RgbColor, layer: u32, surface: u32, repeat_m: f64) -> Vec<u32> {
     let words: Vec<u32> = []
     for x in [s.color.r, s.color.g, s.color.b, s.roughness, emissive.r, emissive.g, emissive.b, s.metallic, s.ao] {
         words.push(x.to_f32().to_bits())
     }
-    for x in [layer, 0u32, 0u32] { words.push(x) }
+    for x in [layer, surface, bits(repeat_m)] { words.push(x) }
     words
 }
 
-/// The row of a material without baked detail; equal ones share it. Beyond the limit everything has the
-/// first one's, which a picture of 65,536 different materials hides well.
-priv fn gpu_material_row(mut a: GpuAssets, mut numbers: GpuNumbers, s: SurfaceSample, emissive: RgbColor) -> u32 {
-    let words = material_words(s, emissive, NO_ROW)
+/// The row of a material without baked detail; equal ones share it. `surface` is the row of its textures, if it has
+/// some. Beyond the limit everything has the first one's, which a picture of 65,536 different materials hides well.
+priv fn gpu_material_row(mut a: GpuAssets, mut numbers: GpuNumbers, s: SurfaceSample, emissive: RgbColor, surface: u32, repeat_m: f64) -> u32 {
+    let words = material_words(s, emissive, NO_ROW, surface, repeat_m)
     let key = "$words"
     if a.material_rows.lookup(key) is .Some(found) { return found }
-    let row = a.material_rows.len() + a.recipe_rows.len()
+    let row = a.material_rows.len() + a.recipe_rows.len() + a.coats.len()
     if !reserve_rows(mut a.materials, mut numbers, row + 1) { return 0 }
     set_row(mut a.materials, row, words)
     a.material_rows.insert(key, row.to_u32())
     row.to_u32()
+}
+
+/// The number of a coat among `coats`, or `None` when the table of materials is full.
+priv fn gpu_coat(mut a: GpuAssets, mut numbers: GpuNumbers, library: MeshLibrary, coat: Coat, mesh: SoftMesh) -> Option<u64> {
+    let (no_uvs, flat) = (mesh.uvs.is_empty(), is_flat(mesh))
+    let key = "${coat.material}/$no_uvs/$flat"
+    if a.coat_of.lookup(key) is .Some(found) { return .Some(found) }
+    let row = a.material_rows.len() + a.recipe_rows.len() + a.coats.len()
+    if !reserve_rows(mut a.materials, mut numbers, row + 1) { return .None }
+    let number = a.coats.len()
+    a.coats.push(GpuCoat { material: coat.material, no_uvs, flat, row: row.to_u32() })
+    a.coat_of.insert(key, number)
+    a.write_coat(mut numbers, library, number)
+    .Some(number)
+}
+
+/// Writes the row of a coat as its material is now.
+priv fn GpuAssets.write_coat(mut a: GpuAssets, mut numbers: GpuNumbers, library: MeshLibrary, number: u64) {
+    let c = a.coats[number]
+    let now = coat_over(library.store.materials[c.material.to_u64()], c.material, c.no_uvs, c.flat)
+    a.coats[number].two_sided = now.two_sided
+    let surface = gpu_surface_row(mut a.textures, mut numbers, library.store, c.material)
+    let white = SurfaceSample { color: RgbColor.new(1.0, 1.0, 1.0), roughness: 1.0, metallic: 0.0, ao: 1.0 }
+    set_row(mut a.materials, c.row.to_u64(), material_words(white, RgbColor {}, NO_ROW, surface, now.repeat_m))
+}
+
+/// Follows what changed about textures and materials. True if something did: then instances, voxels and dust may have
+/// others than before.
+priv fn follow_materials(mut a: GpuAssets, mut numbers: GpuNumbers, library: MeshLibrary) -> bool {
+    if !follow_textures(mut a.textures, mut numbers, library.store) { return false }
+    for k in 0..a.coats.len() { a.write_coat(mut numbers, library, k) }
+    true
 }
 
 priv fn to_unorm16(v: f64) -> u32 {
@@ -188,9 +248,9 @@ priv fn gpu_recipe_row(mut a: GpuAssets, mut numbers: GpuNumbers, slug: str) -> 
             layer = a.baked.to_u32()
             bake_recipe(mut a, made.recipe)
         }
-        let row = a.material_rows.len() + k
+        let row = a.material_rows.len() + k + a.coats.len()
         if reserve_rows(mut a.materials, mut numbers, row + 1) {
-            set_row(mut a.materials, row, material_words(made.mean, RgbColor {}, layer))
+            set_row(mut a.materials, row, material_words(made.mean, RgbColor {}, layer, NO_ROW, 0.0))
         } else {
             row = 0
         }
@@ -221,6 +281,7 @@ priv struct GpuAssetPlaces {
     recipe_color: u64
     recipe_surface: u64
     shader_texture: u64
+    textures: GpuTexturePlaces
 }
 
 /// Uploads whole layers, `words` for each, to a texture that stays.
@@ -301,5 +362,6 @@ priv fn add_gpu_assets(mut a: GpuAssets, mut numbers: GpuNumbers, mut list: Fram
         recipe_color: color
         recipe_surface: surface
         shader_texture: texture
+        textures: add_gpu_textures(mut a.textures, mut numbers, mut list)
     }
 }

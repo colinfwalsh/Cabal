@@ -24,9 +24,23 @@ At most 256 pieces move at once. When more come off, the smallest turn to dust, 
 | --- | --- |
 | `mill.game.json` | the game. The mill takes little room in it: the recipe is saved, not the voxels |
 | `mill_reinforced.game.json` | the same game after `reinforce.py`. Its mill was changed after it was built, so its voxels are saved, packed, and not the recipe |
-| `tests/mill.test.json` | plays both |
+| `mill_textured.game.json` | the same game with pictures on its surfaces, made by `textured.py` |
+| `tests/mill.test.json` | plays all three |
 | `build.py` | builds the game through the API and saves it. `MILL` is the recipe, with a module for each part: window, floor, column, storey, clock, tower |
 | `reinforce.py` | makes a building survive an attack. It works for any game file, building and input |
+| `make_textures.py` | draws the eight pictures in `textures/` from formulas and a seed, 1 MB in all |
+| `textured.py` | brings the pictures into the game, makes a material for each surface, and names them in the looks of brick, timber and iron |
+
+## Its surfaces
+
+`mill_textured.game.json` shows brickwork, planks and cast iron. The pictures lie along the voxels, so every piece keeps its part of the pattern while it falls and turns. Where a wall broke you see broken brick, which is a material of its own. Broken timber has none, so its ends show the mean colour of the planks, a little paler.
+
+```sh
+python3 examples/mill/make_textures.py                 # only if you change how the pictures are drawn
+python3 examples/mill/textured.py build/cabal_cli      # makes mill_textured.game.json from mill.game.json
+```
+
+A look is only for the eye: the mill stands and falls exactly as without it, piece by piece.
 
 ## The interface
 
@@ -63,6 +77,7 @@ The end card comes when the tower has sunk to the roof, or after ten seconds if 
 | East in the menu | does what the input does |
 | clock | after 90 ticks it shows 0:01.50 |
 | any shape, twice | at 16:9, 4:3 and 9:16, at 640 × 360 and 3840 × 2160 nothing of the interface is cut off or covered, neither with the menu nor with the end card |
+| textured, west | with pictures on its walls the mill comes down as well |
 | reinforced, West in the menu | the card says that the tower still stands |
 | reinforced, west | the tower's top stays above 20 m, and some voxels are gone |
 

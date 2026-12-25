@@ -72,8 +72,11 @@ need_cli() { [ -x "$OUT/cabal_cli" ] || { echo "build/cabal_cli is missing: run 
 
 shaders() { scripts/check_shaders.sh "$OUT/cabal_bench"; }
 
-# The second one compares the shader of the interface with the software renderer, without a GPU.
-smoke() { need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench"; }
+# The second and the third compare shaders with the software renderer, without a GPU.
+smoke() {
+  need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench" &&
+    python3 scripts/check_texture_shader.py "$OUT/cabal_bench"
+}
 
 # The number of threads must not change a bit.
 same() {

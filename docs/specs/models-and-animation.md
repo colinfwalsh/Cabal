@@ -1,6 +1,6 @@
 # Spec: models and animation
 
-**Status:** proposed. **Why:** without skins, textures and animation there are no characters.
+**Status:** [textures](textures.md) are done, skins and animation are proposed. **Why:** without them there are no characters.
 
 ## Decisions
 
@@ -11,7 +11,7 @@
 
 ## Work
 
-1. Images: PNG and JPEG through Blood's `image`, with size limits; base color, normal, metal/roughness and emission maps in both renderers.
+1. Images: *done, see [the spec](textures.md).*
 2. Skins: up to 4 joints per vertex and 256 joints per skeleton.
 3. Clips: step, linear and cubic keys; loop, blend and additive layers.
 4. Component `animator`: state, time, parameters. Rule actions `set_animation` and `raise` on clip markers.

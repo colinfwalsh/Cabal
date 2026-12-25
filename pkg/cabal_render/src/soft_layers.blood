@@ -1,0 +1,154 @@
+namespace cabal_render
+
+// Surfaces that let light through. The nearest solid surface of a pixel is in the visibility buffer; what lies in
+// front of it and shows it is kept here, in a short list for each pixel, nearest first. The light of these layers
+// is calculated like that of any surface and laid over the picture from the farthest to the nearest.
+
+/// Layers that one pixel shows. Of more, the farthest are left out.
+priv const MAX_LAYERS: u64 = 8
+
+/// Layers that a band holds for each of its pixels on average, so that no scene takes endless memory.
+priv const MAX_MEAN_LAYERS: u64 = 4
+
+priv const NO_LAYER: u32 = u32.MAX
+
+/// A surface in front of the solid one.
+@derive(Copy)
+priv struct GlassLayer {
+    inv_depth: f64
+    /// As in `RasterBand`.
+    item: u32
+    triangle: u32
+    /// The one behind it.
+    next: u32
+}
+
+/// Files a layer behind all that are as near or nearer.
+@overflow(wrap)
+priv fn add_layer(mut band: RasterBand, pixel: u64, inv_depth: f64, item: u32, triangle: u32) {
+    if band.first_layer.len() == 0 { band.first_layer = Vec.filled(band.item.len(), NO_LAYER) }
+    let before = NO_LAYER
+    let next = band.first_layer[pixel]
+    let count: u64 = 0
+    while next != NO_LAYER && band.layers[next.to_u64()].inv_depth >= inv_depth {
+        before = next
+        next = band.layers[next.to_u64()].next
+        count += 1
+    }
+    if count >= MAX_LAYERS { return }
+    // The last one makes room if the pixel or the band is full.
+    let last = next
+    let one_before = before
+    let total = count
+    while last != NO_LAYER {
+        total += 1
+        if band.layers[last.to_u64()].next == NO_LAYER { break }
+        one_before = last
+        last = band.layers[last.to_u64()].next
+    }
+    let place = band.layers.len().to_u32()
+    if total >= MAX_LAYERS || band.layers.len() >= band.item.len() * MAX_MEAN_LAYERS {
+        if last == NO_LAYER { return }
+        place = last
+        if one_before == NO_LAYER { band.first_layer[pixel] = NO_LAYER } else { band.layers[one_before.to_u64()].next = NO_LAYER }
+        if next == last { next = NO_LAYER }
+        band.layers[place.to_u64()] = GlassLayer { inv_depth, item, triangle, next }
+    } else {
+        band.layers.push(GlassLayer { inv_depth, item, triangle, next })
+    }
+    if before == NO_LAYER { band.first_layer[pixel] = place } else { band.layers[before.to_u64()].next = place }
+}
+
+/// Counts the entities that the layers of a band show, once for each pixel. `first_row` is the band's.
+@overflow(wrap)
+priv fn count_layers(f: PreparedFrame, band: RasterBand, first_row: u64, mut tallies: Vec<EntityTally>) {
+    let w = f.projection.width
+    for i in 0..band.first_layer.len() {
+        let at = band.first_layer[i]
+        let solid = if band.item[i] == 0u32 { u64.MAX } else { f.rays.items[item_of_tag(f, band.item[i])].entity }
+        while at != NO_LAYER {
+            let layer = band.layers[at.to_u64()]
+            let entity = f.rays.items[item_of_tag(f, layer.item)].entity
+            let known = entity == solid
+            let other = band.first_layer[i]
+            while other != at {
+                if f.rays.items[item_of_tag(f, band.layers[other.to_u64()].item)].entity == entity { known = true }
+                other = band.layers[other.to_u64()].next
+            }
+            if !known {
+                let t = tallies[entity]
+                let x = i % w
+                let y = first_row + i / w
+                t.visible += 1
+                t.depth_sum += 1.0 / layer.inv_depth
+                t.min_x = std.num.min(t.min_x, x)
+                t.max_x = std.num.max(t.max_x, x)
+                t.min_y = std.num.min(t.min_y, y)
+                t.max_y = std.num.max(t.max_y, y)
+                tallies[entity] = t
+            }
+            at = layer.next
+        }
+    }
+}
+
+/// Lays the layers of tile `(tx, ty)` over its light, which begins at pixel `first`.
+@overflow(wrap)
+priv fn shade_layers(
+    scene: SoftScene,
+    library: MeshLibrary,
+    f: PreparedFrame,
+    field: LightField,
+    options: SoftRenderOptions,
+    part: LightPart,
+    tx: u64,
+    ty: u64,
+    mut tri: TriangleFrame,
+    mut tile: TileScratch,
+    mut light: Vec<f64>,
+) {
+    let w = f.projection.width
+    let first = ty * TILE_SIDE * w
+    let band: view RasterBand = f.target.bands[ty * TILE_SIDE / BAND_ROWS]
+    let band_first = ty * TILE_SIDE / BAND_ROWS * BAND_ROWS * w
+    let list: [[u32; 8]; 64] = [[NO_LAYER; 8]; 64]
+    let deepest: u64 = 0
+    for k in 0..TILE_SIDE * TILE_SIDE {
+        let px = tx * TILE_SIDE + k % TILE_SIDE
+        let py = ty * TILE_SIDE + k / TILE_SIDE
+        if px >= w || py >= f.projection.height { continue }
+        let at = band.first_layer[py * w + px - band_first]
+        let depth: u64 = 0
+        while at != NO_LAYER {
+            list[k][depth] = at
+            depth += 1
+            at = band.layers[at.to_u64()].next
+        }
+        deepest = std.num.max(deepest, depth)
+    }
+    while deepest > 0 {
+        deepest -= 1
+        tile.hits.truncate(0)
+        tile.places.truncate(0)
+        for k in 0..TILE_SIDE * TILE_SIDE {
+            let at = list[k][deepest]
+            if at == NO_LAYER {
+                tile.places.push(NO_HIT)
+                continue
+            }
+            let layer = band.layers[at.to_u64()]
+            tile.places.push(tile.hits.len().to_u32())
+            let front = Front { item: layer.item, triangle: layer.triangle, inv_depth: layer.inv_depth }
+            tile.hits.push(surface_at(f, library, mut tri, tx * TILE_SIDE + k % TILE_SIDE, ty * TILE_SIDE + k / TILE_SIDE, front))
+        }
+        let is_lit = options.view == SoftViewMode.Shaded
+        if is_lit { light_hits(scene, library, f, field, options, part, mut tile) }
+        for k in 0..tile.hits.len() {
+            let hit: view SurfaceHit = tile.hits[k]
+            let own = if is_lit { tile.lit[k] } else { add_color(hit.base, hit.emissive) }
+            let o = (hit.pixel - first) * 3
+            let behind = RgbColor { r: light[o], g: light[o + 1], b: light[o + 2] }
+            set_light(mut light, hit.pixel - first, mix_color(behind, own, lesser(hit.alpha, 1.0)))
+        }
+    }
+}

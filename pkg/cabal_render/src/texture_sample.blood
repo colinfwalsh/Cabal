@@ -1,0 +1,187 @@
+namespace cabal_render
+
+// Reading a texture for a pixel.
+//
+// A pixel covers an ellipse of texels: `plan_texture` finds how long and wide it is, picks the copies of the
+// picture whose texels are about as large as its short side, and lays up to `MAX_PROBES` readings along the long
+// one. That keeps a floor sharp that is seen at a flat angle, and still doesn't shimmer.
+
+/// Readings along the long side of a pixel. Past this, the picture gets softer instead of slower.
+priv const MAX_PROBES: u64 = 8
+
+/// What happens beyond the edge of a picture.
+@derive(Copy, Eq, Show)
+pub enum TextureWrap { Repeat, Mirror, Clamp }
+
+@derive(Copy, Eq, Show)
+pub struct TextureSampler {
+    pub wrap_u: TextureWrap = .Repeat
+    pub wrap_v: TextureWrap = .Repeat
+    /// Shows the texels as squares when the camera is close. Smaller copies are always blended.
+    pub nearest: bool = false
+}
+
+/// How far the coordinates move from a pixel to the one at its right and to the one below.
+@derive(Copy)
+priv struct TextureStep {
+    u_right: f64
+    v_right: f64
+    u_down: f64
+    v_down: f64
+}
+
+/// How a pixel reads textures of one size.
+@derive(Copy)
+priv struct TexturePlan {
+    /// The larger of the two copies that are blended, and how much of the next one.
+    level: u64
+    blend: f32
+    probes: u64
+    /// From one reading to the next.
+    u_step: f64
+    v_step: f64
+}
+
+priv const ONE_READING: TexturePlan = TexturePlan { level: 0, blend: 0.0, probes: 1, u_step: 0.0, v_step: 0.0 }
+
+priv fn plan_texture(texture: Texture, step: TextureStep) -> TexturePlan {
+    let width = texture.levels[0].width.to_f64()
+    let height = texture.levels[0].height.to_f64()
+    let ax = step.u_right * width
+    let ay = step.v_right * height
+    let bx = step.u_down * width
+    let by = step.v_down * height
+    // The axes of the ellipse are the eigenvectors of [[xx, xy], [xy, yy]].
+    let xx = ax * ax + bx * bx
+    let yy = ay * ay + by * by
+    let xy = ax * ay + bx * by
+    let mean = 0.5 * (xx + yy)
+    // Also catches numbers that are no numbers.
+    if !(mean > 0.0 && mean < 1.0e24) {
+        return if mean > 0.0 { TexturePlan { level: texture.levels.len() - 1, ..ONE_READING } } else { ONE_READING }
+    }
+    let half = 0.5 * (xx - yy)
+    let spread = std.f64.sqrt(half * half + xy * xy)
+    let long = std.f64.sqrt(mean + spread)
+    if long <= 1.0 { return ONE_READING }
+    let short = std.f64.sqrt(greater(mean - spread, 0.0))
+    let ratio = long / greater(short, 1.0)
+    let probes = if ratio >= MAX_PROBES.to_f64() { MAX_PROBES } else { greater(ratio + 0.5, 1.0).to_u64() }
+    let size = greater(greater(short, long / probes.to_f64()), 1.0)
+    let plan = TexturePlan { probes, ..ONE_READING }
+    if probes > 1 {
+        // The direction of the long side, from whichever of the two forms loses no digits.
+        let dx = if half >= 0.0 { half + spread } else { xy }
+        let dy = if half >= 0.0 { xy } else { spread - half }
+        let scale = long / (std.f64.sqrt(dx * dx + dy * dy) * probes.to_f64())
+        plan.u_step = dx * scale / width
+        plan.v_step = dy * scale / height
+    }
+    // Between two powers of two the blend grows evenly with the size. The parts of the number say both.
+    let bits = std.f64.to_bits(size)
+    let level = (bits >> 52) - 1023
+    if level + 1 >= texture.levels.len() {
+        plan.level = texture.levels.len() - 1
+    } else {
+        plan.level = level
+        plan.blend = (std.f64.from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000) - 1.0).to_f32()
+    }
+    plan
+}
+
+/// The numbers of a texture at a place, by its role:
+/// colours: light in red, green and blue, then alpha. Data: four shares from 0 to 1.
+/// Normals: a direction whose length means nothing, then the length that was lost.
+priv fn sample_texture(texture: Texture, sampler: TextureSampler, plan: TexturePlan, u: f64, v: f64) -> simd<f32, 4> {
+    match texture.role {
+        .Color | .ColorAlpha => sample_as(.Color, texture, sampler, plan, u, v),
+        .Data => sample_as(.Data, texture, sampler, plan, u, v),
+        .Normal => sample_as(.Normal, texture, sampler, plan, u, v),
+    }
+}
+
+@inline(always)
+priv fn sample_as(role: TextureRole, texture: Texture, sampler: TextureSampler, plan: TexturePlan, u: f64, v: f64) -> simd<f32, 4> {
+    let bytes = texture.bytes.view_of()
+    let large = texture.levels[plan.level]
+    if plan.probes == 1 && plan.blend == 0.0 {
+        if sampler.nearest && plan.level == 0 { return nearest_texel(role, bytes, large, sampler, u, v) }
+        return blended_texels(role, bytes, large, sampler, u, v)
+    }
+    let small = texture.levels[if plan.blend > 0.0 { plan.level + 1 } else { plan.level }]
+    let blend = std.simd.f32x4.splat(plan.blend)
+    let sum = std.simd.f32x4.splat(0.0)
+    let start = 0.5 - 0.5 * plan.probes.to_f64()
+    for i in 0..plan.probes {
+        let along = start + i.to_f64()
+        let pu = u + along * plan.u_step
+        let pv = v + along * plan.v_step
+        let near = blended_texels(role, bytes, large, sampler, pu, pv)
+        let far = blended_texels(role, bytes, small, sampler, pu, pv)
+        sum = sum + near + (far - near) * blend
+    }
+    sum * std.simd.f32x4.splat(1.0f32 / plan.probes.to_f32())
+}
+
+/// Brings a coordinate between 0 and 1, as the edge rule says.
+@inline(always)
+priv fn folded(wrap: TextureWrap, x: f64) -> f64 {
+    let inside = match wrap {
+        .Repeat => x - std.f64.floor(x),
+        .Mirror => {
+            let half = x * 0.5
+            let twice = 2.0 * (half - std.f64.floor(half))
+            if twice > 1.0 { 2.0 - twice } else { twice }
+        },
+        .Clamp => x,
+    }
+    // Also turns what is no number into 0.
+    if inside > 0.0 { lesser(inside, 1.0) } else { 0.0 }
+}
+
+/// The two texels at the sides of a place, and the share of the second.
+@inline(always)
+priv fn neighbours(wrap: TextureWrap, x: f64, side: u64) -> (u64, u64, f32) {
+    let at = folded(wrap, x) * side.to_f64() + 0.5
+    let right = at.to_u64()
+    let share = (at - right.to_f64()).to_f32()
+    let before = if right > 0 { right - 1 } else if wrap == .Repeat { side - 1 } else { 0u64 }
+    let after = if right < side { right } else if wrap == .Repeat { 0u64 } else { side - 1 }
+    (before, after, share)
+}
+
+@inline(always)
+priv fn blended_texels(role: TextureRole, bytes: [u8], level: TextureLevel, sampler: TextureSampler, u: f64, v: f64) -> simd<f32, 4> {
+    let (x0, x1, fx) = neighbours(sampler.wrap_u, u, level.width)
+    let (y0, y1, fy) = neighbours(sampler.wrap_v, v, level.height)
+    let across = std.simd.f32x4.splat(fx)
+    let a = texel(role, bytes, texel_at(level, x0, y0))
+    let b = texel(role, bytes, texel_at(level, x1, y0))
+    let c = texel(role, bytes, texel_at(level, x0, y1))
+    let d = texel(role, bytes, texel_at(level, x1, y1))
+    let top = a + (b - a) * across
+    let low = c + (d - c) * across
+    top + (low - top) * std.simd.f32x4.splat(fy)
+}
+
+@inline(always)
+priv fn nearest_texel(role: TextureRole, bytes: [u8], level: TextureLevel, sampler: TextureSampler, u: f64, v: f64) -> simd<f32, 4> {
+    let x = (folded(sampler.wrap_u, u) * level.width.to_f64()).to_u64()
+    let y = (folded(sampler.wrap_v, v) * level.height.to_f64()).to_u64()
+    texel(role, bytes, texel_at(level, if x < level.width { x } else { level.width - 1 }, if y < level.height { y } else { level.height - 1 }))
+}
+
+/// One texel as numbers.
+@inline(always)
+priv fn texel(role: TextureRole, bytes: [u8], at: u64) -> simd<f32, 4> {
+    let t = std.bytes.load_u32_le(bytes, at)
+    let r = (t & 255).to_u64()
+    let g = ((t >> 8) & 255).to_u64()
+    let b = ((t >> 16) & 255).to_u64()
+    let a = (t >> 24).to_u64()
+    match role {
+        .Color | .ColorAlpha => std.simd.f32x4.from_array([LIGHT_OF_BYTE[r], LIGHT_OF_BYTE[g], LIGHT_OF_BYTE[b], SHARE_OF_BYTE[a]]),
+        .Data => std.simd.f32x4.from_array([SHARE_OF_BYTE[r], SHARE_OF_BYTE[g], SHARE_OF_BYTE[b], SHARE_OF_BYTE[a]]),
+        .Normal => std.simd.f32x4.from_array([SIGNED_OF_BYTE[r], SIGNED_OF_BYTE[g], SIGNED_OF_BYTE[b], SQUARE_OF_BYTE[a]]),
+    }
+}

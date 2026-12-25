@@ -27,10 +27,17 @@ priv struct GpuMember {
     casts: bool
 }
 
-/// Instances that share a mesh and handedness.
+/// What covers the instances of a group: the materials of the mesh with their textures, something else that takes no
+/// notice of those, or a material of the game. From `COATED` on it is the number of the coat.
+priv const OWN_SURFACE: u64 = 0
+priv const COVERED: u64 = 1
+priv const COATED: u64 = 2
+
+/// Instances that share a mesh, handedness and what covers them.
 priv struct GpuGroup {
     slot: u64
     mirrored: bool
+    cover: u64
     /// Its run in the table of members.
     first: u64 = 0
     room: u64 = 0
@@ -43,6 +50,31 @@ priv struct GpuDraw {
     double_sided: bool
     mirrored: bool
     triangles: u64
+    /// Whether the shader has to look for holes.
+    holes: bool = false
+}
+
+/// How a part of a mesh is drawn, as its material says: what is solid everywhere, what may have holes, what lets the
+/// background through. A part with a picture of its transparency can have all three.
+@derive(Copy, Eq, Show)
+priv struct PartLook {
+    solid: bool = false
+    holes: bool = false
+    glass: bool = false
+    /// Whether it stops light, and whether that depends on the place.
+    shades: bool = false
+    shades_by_place: bool = false
+}
+
+/// A part of a mesh that lets the background through, for all instances of a group.
+@derive(Copy)
+priv struct GpuGlass {
+    group: u64
+    first_index: u32
+    count: u32
+    first_vertex: u32
+    material: u32
+    double_sided: bool
 }
 
 priv struct GpuInstances {
@@ -62,7 +94,7 @@ priv struct GpuInstances {
     complaints: Map<u64, Vec<str>>
 
     groups: Vec<GpuGroup> = []
-    /// By twice the mesh slot, and one more for mirrored ones.
+    /// By twice the mesh slot, one more for mirrored ones, and what covers them above that.
     group_of: Map<u64, u64>
     runs: GpuRuns
     /// Instance rows, group after group.
@@ -77,6 +109,9 @@ priv struct GpuInstances {
     draws: GpuTable
     camera_draws: Vec<GpuDraw> = []
     shadow_draws: u64 = 0
+    /// Whether each draw of a shadow map has to look for holes.
+    shadow_holes: Vec<bool> = []
+    glass: Vec<GpuGlass> = []
     /// The draw of each pair of a draw and one of its batches.
     pairs: GpuTable
     camera_pairs: u64 = 0
@@ -133,12 +168,12 @@ priv fn GpuInstances.leave_group(mut g: GpuInstances, row: u64) {
     g.regrouped = true
 }
 
-priv fn GpuInstances.join_group(mut g: GpuInstances, mut numbers: GpuNumbers, row: u64, slot: u64, mirrored: bool) -> bool {
-    let key = slot * 2 + (if mirrored { 1u64 } else { 0u64 })
+priv fn GpuInstances.join_group(mut g: GpuInstances, mut numbers: GpuNumbers, row: u64, slot: u64, mirrored: bool, cover: u64) -> bool {
+    let key = slot * 2 + (if mirrored { 1u64 } else { 0u64 }) + cover * (2 * MAX_GPU_MESH_SLOTS)
     let group = g.group_of.lookup(key) ?? g.groups.len()
     if group == g.groups.len() {
         g.group_of.insert(key, group)
-        g.groups.push(GpuGroup { slot, mirrored })
+        g.groups.push(GpuGroup { slot, mirrored, cover })
     }
     let count = g.groups[group].count
     if count == g.groups[group].room {
@@ -186,7 +221,7 @@ priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
         return true
     }
     let (mesh_index, source) = resolve_mesh_index(library, inst.mesh_asset)
-    let item = place_instance(inst, mesh_index, library.meshes[mesh_index], world_frame(), 0, NO_SURFACE_SLOT, NO_SURFACE_SLOT)
+    let item = place_instance(inst, mesh_index, library.meshes[mesh_index], world_frame(), 0, NO_SURFACE_SLOT, NO_SURFACE_SLOT, .None)
     if item is .None {
         g.clear(row)
         g.complain(row, "entity ${inst.entity_id} has an unusable transform")
@@ -210,8 +245,22 @@ priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
     let (y, y_rest) = halves(w.ty)
     let (z, z_rest) = halves(w.tz)
     let flags = (if inst.cast_shadows { CASTS_SHADOW } else { 0u32 }) | (if d.mirrored { MIRRORED } else { 0u32 })
-    let recipe = gpu_recipe_row(mut assets, mut numbers, inst.material_slug)
     let texture = gpu_shader_layer(mut assets, inst.shader_id)
+    // As in `render_soft_scene`: a shader goes first, then a material of the game, then a built-in one.
+    let mesh: view SoftMesh = library.meshes[mesh_index]
+    let coat: Option<Coat> = if texture == NO_ROW { coat_of(library, inst.material_slug, mesh) } else { .None }
+    let recipe = if library.material_named(inst.material_slug).is_some() { NO_ROW } else { gpu_recipe_row(mut assets, mut numbers, inst.material_slug) }
+    let cover = if recipe == NO_ROW && texture == NO_ROW { OWN_SURFACE } else { COVERED }
+    if coat is .Some(c) {
+        let .Some(number) = gpu_coat(mut assets, mut numbers, library, c, mesh) else {
+            g.clear(row)
+            g.complain(row, "entity ${inst.entity_id} is not drawn: the table of materials is full")
+            return false
+        }
+        cover = COATED + number
+    }
+    // Without textures nothing has to be covered, and one group is enough.
+    if cover == COVERED && !(mesh.submeshes.any { s => s.surface.is_some() }) { cover = OWN_SURFACE }
     set_row(mut g.table, row, [
         bits(w.xx), bits(w.xy), bits(w.xz), x
         bits(w.yx), bits(w.yy), bits(w.yz), y
@@ -229,11 +278,11 @@ priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
     g.spheres[4 * row + 3] = d.radius
 
     let m = g.member_of[row]
-    let stays = m.group != NOWHERE && g.groups[m.group].slot == slot && g.groups[m.group].mirrored == d.mirrored
+    let stays = m.group != NOWHERE && g.groups[m.group].slot == slot && g.groups[m.group].mirrored == d.mirrored && g.groups[m.group].cover == cover
     if stays && m.casts == inst.cast_shadows { return true }
     if !stays {
         g.leave_group(row)
-        if !g.join_group(mut numbers, row, slot, d.mirrored) {
+        if !g.join_group(mut numbers, row, slot, d.mirrored, cover) {
             g.clear(row)
             g.complain(row, "entity ${inst.entity_id} is not drawn: the table of instances is full")
             return false
@@ -291,8 +340,8 @@ priv fn GpuInstances.match_rows(mut g: GpuInstances, mut numbers: GpuNumbers, in
     is_new
 }
 
-/// Brings the rows up to date with a scene. False when a mesh had no room.
-priv fn show_instances(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets: GpuAssets, library: MeshLibrary, instances: [SoftInstance]) -> bool {
+/// Brings the rows up to date with a scene, or writes `all` of them again. False when a mesh had no room.
+priv fn show_instances(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets: GpuAssets, library: MeshLibrary, instances: [SoftInstance], all: bool) -> bool {
     let count = std.num.min(instances.len(), MAX_GPU_INSTANCES)
     let same = count == g.order.len()
     let i: u64 = 0
@@ -304,7 +353,7 @@ priv fn show_instances(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
         if before.entity_id != now.entity_id {
             same = false
         } else {
-            if before != now { all_fit = write_instance(mut g, mut numbers, mut assets, library, row, now) && all_fit }
+            if all || before != now { all_fit = write_instance(mut g, mut numbers, mut assets, library, row, now) && all_fit }
             i += 1
         }
     }
@@ -312,7 +361,7 @@ priv fn show_instances(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
     let is_new = g.match_rows(mut numbers, instances, count)
     for k in 0..count {
         let row = g.order[k]
-        if is_new[k] || g.seen[row] != instances[k] {
+        if all || is_new[k] || g.seen[row] != instances[k] {
             all_fit = write_instance(mut g, mut numbers, mut assets, library, row, instances[k]) && all_fit
         }
     }
@@ -331,6 +380,61 @@ priv fn GpuInstances.add_draw(mut g: GpuInstances, mut numbers: GpuNumbers, move
     for k in 0..count { set_row(mut g.pairs, first_pair + k, [draw.to_u32()]) }
 }
 
+/// How a part with material `number` of the store is drawn.
+priv fn part_look(store: TextureStore, number: Option<u32>) -> PartLook {
+    let solid = PartLook { solid: true, shades: true }
+    let .Some(k) = number else { return solid }
+    let m: view SurfaceMaterial = store.materials[k.to_u64()]
+    let by_place = m.color_map.is_some()
+    match m.alpha_mode {
+        .Opaque => solid
+        .Mask => {
+            if by_place { return PartLook { holes: true, shades: true, shades_by_place: true } }
+            if m.alpha >= m.alpha_cutoff { solid } else { PartLook {} }
+        }
+        .Blend => {
+            if by_place { return PartLook { holes: true, glass: true, shades: true, shades_by_place: true } }
+            if m.alpha >= SOLID_ALPHA { solid } else { PartLook { glass: true, shades: m.alpha >= 0.5 } }
+        }
+    }
+}
+
+/// A stretch of a group's triangles with one material.
+@derive(Copy)
+priv struct GroupPart {
+    first_index: u64
+    triangles: u64
+    material: u32
+    double_sided: bool
+    look: PartLook
+}
+
+/// The parts of a group: those of its mesh, or one for all if a material of the game covers it.
+priv fn parts_of(group: GpuGroup, assets: GpuAssets, library: MeshLibrary) -> Vec<GroupPart> {
+    let slot: view GpuMeshSlot = assets.slots[group.slot]
+    if group.cover >= COATED {
+        let c = assets.coats[group.cover - COATED]
+        return [GroupPart {
+            first_index: slot.first_index, triangles: slot.indices / 3, material: c.row
+            double_sided: c.two_sided, look: part_look(library.store, .Some(c.material))
+        }]
+    }
+    let parts: Vec<GroupPart> = []
+    let submeshes: view Vec<SoftSubmesh> = library.meshes[slot.mesh].submeshes
+    for s in 0..submeshes.len() {
+        // Without a row of its own the part shows only the mean of its material.
+        let plain = group.cover == COVERED || slot.materials[s] == slot.covered[s]
+        parts.push(GroupPart {
+            first_index: slot.first_index + submeshes[s].first_triangle * 3
+            triangles: submeshes[s].triangle_count
+            material: if plain { slot.covered[s] } else { slot.materials[s] }
+            double_sided: submeshes[s].double_sided
+            look: part_look(library.store, if plain { .None } else { submeshes[s].surface })
+        })
+    }
+    parts
+}
+
 /// Lists batches and draws again after groups changed.
 priv fn arrange_draws(mut g: GpuInstances, mut numbers: GpuNumbers, assets: GpuAssets, library: MeshLibrary) {
     if !g.regrouped { return }
@@ -338,6 +442,8 @@ priv fn arrange_draws(mut g: GpuInstances, mut numbers: GpuNumbers, assets: GpuA
     g.batch_count = 0
     g.camera_draws.clear()
     g.shadow_draws = 0
+    g.shadow_holes.clear()
+    g.glass.clear()
     g.camera_pairs = 0
     g.shadow_pairs = 0
     g.camera_room = 0
@@ -361,18 +467,23 @@ priv fn arrange_draws(mut g: GpuInstances, mut numbers: GpuNumbers, assets: GpuA
         let count = g.groups[i].count
         if count == 0 { continue }
         let batches = (count + BATCH_SIZE - 1) / BATCH_SIZE
-        let slot: view GpuMeshSlot = assets.slots[g.groups[i].slot]
-        let submeshes: view Vec<SoftSubmesh> = library.meshes[slot.mesh].submeshes
-        for s in 0..submeshes.len() {
-            let triangles = submeshes[s].triangle_count
+        let first_vertex = assets.slots[g.groups[i].slot].first_vertex.to_u32()
+        for part in parts_of(g.groups[i], assets, library) {
+            let triangles = part.triangles
             if triangles == 0 { continue }
+            if part.look.glass {
+                g.glass.push(GpuGlass {
+                    group: i, first_index: part.first_index.to_u32(), count: (triangles * 3).to_u32(), first_vertex
+                    material: part.material, double_sided: part.double_sided
+                })
+            }
+            if !part.look.solid && !part.look.holes { continue }
             if g.camera_draws.len() == MAX_GPU_DRAWS || (g.camera_pairs + batches) * 2 > MAX_GPU_INSTANCES {
                 g.draws_left_out += 1
                 continue
             }
-            let first = slot.first_index + submeshes[s].first_triangle * 3
-            g.add_draw(mut numbers, [(triangles * 3).to_u32(), first.to_u32(), slot.first_vertex.to_u32(), slot.materials[s]], first_batch[i], i, g.camera_room)
-            g.camera_draws.push(GpuDraw { double_sided: submeshes[s].double_sided, mirrored: g.groups[i].mirrored, triangles })
+            g.add_draw(mut numbers, [(triangles * 3).to_u32(), part.first_index.to_u32(), first_vertex, part.material], first_batch[i], i, g.camera_room)
+            g.camera_draws.push(GpuDraw { double_sided: part.double_sided, mirrored: g.groups[i].mirrored, triangles, holes: part.look.holes })
             g.camera_pairs += batches
             g.camera_room += count
         }
@@ -383,14 +494,23 @@ priv fn arrange_draws(mut g: GpuInstances, mut numbers: GpuNumbers, assets: GpuA
         let slot: view GpuMeshSlot = assets.slots[g.groups[i].slot]
         if slot.indices == 0 { continue }
         let batches = (count + BATCH_SIZE - 1) / BATCH_SIZE
-        if g.shadow_draws == MAX_GPU_DRAWS || g.camera_pairs + g.shadow_pairs + batches > MAX_GPU_INSTANCES {
-            g.draws_left_out += 1
-            continue
+        // Where every part stops light everywhere, one draw does for all of them.
+        let parts = parts_of(g.groups[i], assets, library)
+        if (parts.all { p => p.look.shades && !p.look.shades_by_place }) {
+            parts = [GroupPart { first_index: slot.first_index, triangles: slot.indices / 3, material: 0, double_sided: true, look: part_look(library.store, .None) }]
         }
-        g.add_draw(mut numbers, [slot.indices.to_u32(), slot.first_index.to_u32(), slot.first_vertex.to_u32(), 0], first_batch[i], i, g.shadow_room)
-        g.shadow_draws += 1
-        g.shadow_pairs += batches
-        g.shadow_room += count
+        for part in parts {
+            if part.triangles == 0 || !part.look.shades { continue }
+            if g.shadow_draws == MAX_GPU_DRAWS || g.camera_pairs + g.shadow_pairs + batches > MAX_GPU_INSTANCES {
+                g.draws_left_out += 1
+                continue
+            }
+            g.add_draw(mut numbers, [(part.triangles * 3).to_u32(), part.first_index.to_u32(), slot.first_vertex.to_u32(), part.material], first_batch[i], i, g.shadow_room)
+            g.shadow_draws += 1
+            g.shadow_holes.push(part.look.shades_by_place)
+            g.shadow_pairs += batches
+            g.shadow_room += count
+        }
     }
 }
 

@@ -22,6 +22,8 @@ pub enum MeshImportError {
     NonFiniteData { detail: str }
     NoGeometry { detail: str }
     UnsupportedExtension { name: str }
+    /// A picture inside of the file. `detail` goes on after its name.
+    BadPicture { name: str, detail: str }
     BudgetExceeded { what: str, limit: u64, actual: u64 }
 }
 
@@ -35,7 +37,8 @@ pub fn MeshImportError.message(e: MeshImportError) -> str {
         .OutOfBounds { detail } => "glTF reference out of bounds: $detail"
         .NonFiniteData { detail } => "glTF data is not finite: $detail"
         .NoGeometry { detail } => "glTF has nothing to draw: $detail"
-        .UnsupportedExtension { name } => "glTF requires unsupported extension $name"
+        .UnsupportedExtension { name } => "glTF requires the extension $name, which the engine doesn't know. Export the model without it"
+        .BadPicture { name, detail } => "picture $name of the model $detail"
         .BudgetExceeded { what, limit, actual } => "glTF exceeds the $what budget: $actual > $limit"
     }
 }
@@ -87,25 +90,13 @@ priv struct GltfAccessor {
     sparse: Option<GltfSparse>
 }
 
-/// Material exactly as the file declares it, with glTF 2.0 defaults for everything it omits.
-priv struct GltfMaterial {
-    name: str
-    base_color: RgbColor
-    base_alpha: f64
-    has_base_color: bool
-    metallic: f64
-    roughness: f64
-    has_roughness: bool
-    emissive: RgbColor
-    double_sided: bool
-    transmissive: bool
-    textured: bool
-}
-
 priv struct GltfPrimitive {
     mode: u64
     position: Option<u64>
     normal: Option<u64>
+    tangent: Option<u64>
+    /// The two sets of coordinates on pictures.
+    uvs: [Option<u64>; 2]
     indices: Option<u64>
     material: Option<u64>
 }
@@ -130,7 +121,7 @@ priv struct GltfPlacement {
 priv struct GltfModel {
     views: Vec<GltfBufferView>
     accessors: Vec<GltfAccessor>
-    materials: Vec<GltfMaterial>
+    surfaces: GltfSurfaces
     meshes: Vec<GltfMesh>
     placements: Vec<GltfPlacement>
     allow_quantized: bool
@@ -138,8 +129,8 @@ priv struct GltfModel {
 
 /// Accessors decoded so far. Each accessor is decoded at most once however many primitives share it.
 priv struct AccessorCache {
-    vec3_slot: Vec<u64>
-    vec3_data: Vec<Vec<f32>>
+    float_slot: Vec<u64>
+    float_data: Vec<Vec<f32>>
     index_slot: Vec<u64>
     index_data: Vec<Vec<u32>>
 }
@@ -155,8 +146,8 @@ priv struct ImportLedger {
 
 priv struct ImportedGlb {
     asset: MeshAsset
-    materials: Vec<GltfMaterial>
-    /// Index into `materials` for each entry of `asset.primitives`.
+    surfaces: GltfSurfaces
+    /// Index into `surfaces.materials` for each entry of `asset.primitives`.
     primitive_material: Vec<Option<u64>>
     warnings: Vec<str>
     decoded_bytes: u64
@@ -268,47 +259,6 @@ priv fn split_glb_chunks(bytes: [u8]) -> (u64, u64, u64) fails { MeshImportError
     }
 }
 
-/// Extensions that change how vertex data is stored or placed cannot be ignored. Material and
-/// texture extensions can: the importer reads only the core PBR factors.
-priv fn is_ignorable_extension(name: str) -> bool {
-    name == "KHR_mesh_quantization"
-        || name == "KHR_texture_transform"
-        || name == "KHR_texture_basisu"
-        || name == "KHR_lights_punctual"
-        || name == "KHR_xmp_json_ld"
-        || name == "EXT_texture_webp"
-        || name == "EXT_texture_avif"
-        || name.starts_with("KHR_materials_")
-}
-
-/// Refuses files whose required extensions the importer cannot honour, and returns whether the file
-/// declares `KHR_mesh_quantization` (which allows integer POSITION and NORMAL accessors).
-priv fn read_extensions(root: std.json.Cursor) -> bool fails { MeshImportError } {
-    let required: Vec<str> = []
-    let quantized = false
-    try {
-        if root.opt_field("extensionsUsed")? is .Some(arr) {
-            while arr.next_elem()? is .Some(el) {
-                if el.as_str()? == "KHR_mesh_quantization" { quantized = true }
-            }
-        }
-        if root.opt_field("extensionsRequired")? is .Some(arr) {
-            while arr.next_elem()? is .Some(el) {
-                required.push(el.as_str()?)
-            }
-        }
-    } catch {
-        e => fail MeshImportError.MalformedJson { detail: "extensions: ${e.format()}" }
-    }
-    for name in required {
-        if !is_ignorable_extension(name) {
-            fail MeshImportError.UnsupportedExtension { name: name.clone() }
-        }
-        if name == "KHR_mesh_quantization" { quantized = true }
-    }
-    quantized
-}
-
 priv fn parse_buffer_views(root: std.json.Cursor) -> Vec<GltfBufferView> fails { MeshImportError } {
     let out: Vec<GltfBufferView> = []
     try {
@@ -376,62 +326,6 @@ priv fn read_f64_array(c: std.json.Cursor, max_len: u64) -> Vec<f64> fails { std
     vals
 }
 
-priv fn parse_materials(root: std.json.Cursor) -> Vec<GltfMaterial> fails { MeshImportError } {
-    let out: Vec<GltfMaterial> = []
-    try {
-        if root.opt_field("materials")? is .Some(arr) {
-            while arr.next_elem()? is .Some(m) {
-                let mat = GltfMaterial {
-                    name: m.str_or("name", "")?
-                    base_color: RgbColor.new(1.0, 1.0, 1.0)
-                    base_alpha: 1.0
-                    has_base_color: false
-                    metallic: 1.0
-                    roughness: 1.0
-                    has_roughness: false
-                    emissive: RgbColor {}
-                    double_sided: m.bool_or("doubleSided", false)?
-                    transmissive: false
-                    textured: false
-                }
-                if m.opt_field("pbrMetallicRoughness")? is .Some(pbr) {
-                    if pbr.opt_field("baseColorFactor")? is .Some(col) {
-                        let v = read_f64_array(col, 4)?
-                        if v.len() >= 3u64 {
-                            mat.base_color = RgbColor.new(v[0], v[1], v[2]).clamp01()
-                            mat.has_base_color = true
-                        }
-                        if v.len() >= 4u64 { mat.base_alpha = std.f64.clamp(v[3], 0.0, 1.0) }
-                    }
-                    if pbr.opt_f64("metallicFactor")? is .Some(mf) {
-                        mat.metallic = std.f64.clamp(mf, 0.0, 1.0)
-                    }
-                    if pbr.opt_f64("roughnessFactor")? is .Some(rf) {
-                        mat.roughness = std.f64.clamp(rf, 0.0, 1.0)
-                        mat.has_roughness = true
-                    }
-                    if pbr.opt_field("baseColorTexture")? is .Some(_) { mat.textured = true }
-                }
-                if m.opt_field("emissiveFactor")? is .Some(em) {
-                    let v = read_f64_array(em, 3)?
-                    if v.len() == 3u64 { mat.emissive = RgbColor.new(v[0], v[1], v[2]).clamp01() }
-                }
-                if m.opt_field("extensions")? is .Some(ext) {
-                    if ext.opt_field("KHR_materials_transmission")? is .Some(_) { mat.transmissive = true }
-                    if ext.opt_field("KHR_materials_emissive_strength")? is .Some(es) {
-                        let k = std.f64.clamp(es.f64_or("emissiveStrength", 1.0)?, 0.0, 1.0e4)
-                        mat.emissive = RgbColor.new(mat.emissive.r * k, mat.emissive.g * k, mat.emissive.b * k)
-                    }
-                }
-                out.push(mat)
-            }
-        }
-    } catch {
-        e => fail MeshImportError.MalformedJson { detail: "materials: ${e.format()}" }
-    }
-    out
-}
-
 priv fn parse_meshes(root: std.json.Cursor) -> Vec<GltfMesh> fails { MeshImportError } {
     let meshes: Vec<GltfMesh> = []
     try {
@@ -445,6 +339,8 @@ priv fn parse_meshes(root: std.json.Cursor) -> Vec<GltfMesh> fails { MeshImportE
                             mode: p.u64_or("mode", GLTF_MODE_TRIANGLES)?
                             position: attrs.opt_u64("POSITION")?
                             normal: attrs.opt_u64("NORMAL")?
+                            tangent: attrs.opt_u64("TANGENT")?
+                            uvs: [attrs.opt_u64("TEXCOORD_0")?, attrs.opt_u64("TEXCOORD_1")?]
                             indices: p.opt_u64("indices")?
                             material: p.opt_u64("material")?
                         })
@@ -726,39 +622,40 @@ priv fn read_sparse_positions(
     out
 }
 
-/// Decodes a VEC3 accessor (dense, sparse, or both) and returns its cache slot.
-priv fn cached_vec3_slot(
+/// Decodes an accessor of `width` numbers per vertex (dense, sparse, or both) and returns its cache slot.
+priv fn cached_float_slot(
     model: GltfModel,
     bin: [u8],
     accessor: u64,
     label: str,
+    width: u64,
     mut cache: AccessorCache,
     mut ledger: ImportLedger,
 ) -> u64 fails { MeshImportError } {
     if accessor >= model.accessors.len() {
         fail MeshImportError.OutOfBounds { detail: "$label accessor index out of range" }
     }
-    if cache.vec3_slot[accessor] != NO_SLOT { return cache.vec3_slot[accessor] }
     let acc: view GltfAccessor = model.accessors[accessor]
     let comp = acc.component_type
     let quantized_ok = model.allow_quantized
         && (comp == GLTF_COMP_I8 || comp == GLTF_COMP_U8 || comp == GLTF_COMP_I16 || comp == GLTF_COMP_U16)
-    if acc.accessor_type != "VEC3" || (comp != GLTF_COMP_F32 && !quantized_ok) {
-        fail MeshImportError.UnsupportedFormat { detail: "$label must be FLOAT (5126) VEC3" }
+    // Coordinates on pictures may always be whole numbers that stand for 0 to 1.
+    let shares_ok = width == 2 && acc.normalized && (comp == GLTF_COMP_U8 || comp == GLTF_COMP_U16)
+    if acc.accessor_type != "VEC$width" || (comp != GLTF_COMP_F32 && !quantized_ok && !shares_ok) {
+        fail MeshImportError.UnsupportedFormat { detail: "$label must be FLOAT (5126) VEC$width" }
     }
-    charge_decoded_bytes(mut ledger, checked_mul_u64(acc.count, 12u64, "$label decoded size")?)?
+    if cache.float_slot[accessor] != NO_SLOT { return cache.float_slot[accessor] }
+    charge_decoded_bytes(mut ledger, checked_mul_u64(acc.count, width * 4, "$label decoded size")?)?
     let size = component_size(comp)
     let data: Vec<f32> = match acc.view_index {
         .Some(vi) => {
             let (base, stride) = element_range(
-                model.views, bin.len(), vi, acc.byte_offset, acc.count, size * 3u64, label,
+                model.views, bin.len(), vi, acc.byte_offset, acc.count, size * width, label,
             )?
-            let dense: Vec<f32> = Vec.with_capacity(acc.count * 3u64)
+            let dense: Vec<f32> = Vec.with_capacity(acc.count * width)
             for i in 0..acc.count {
                 let off = base + i * stride
-                dense.push(read_component(bin, off, comp, acc.normalized))
-                dense.push(read_component(bin, off + size, comp, acc.normalized))
-                dense.push(read_component(bin, off + size * 2u64, comp, acc.normalized))
+                for k in 0..width { dense.push(read_component(bin, off + size * k, comp, acc.normalized)) }
             }
             dense
         }
@@ -766,26 +663,24 @@ priv fn cached_vec3_slot(
             if acc.sparse.is_none() {
                 fail MeshImportError.UnsupportedFormat { detail: "$label accessor missing bufferView" }
             }
-            Vec.filled(acc.count * 3u64, 0.0f32)
+            Vec.filled(acc.count * width, 0.0f32)
         }
     }
     if acc.sparse is .Some(sp) {
         let at = read_sparse_positions(model, bin, sp, acc.count, label)?
         let (base, stride) = element_range(
-            model.views, bin.len(), sp.value_view, sp.value_offset, sp.count, size * 3u64,
+            model.views, bin.len(), sp.value_view, sp.value_offset, sp.count, size * width,
             "$label sparse values",
         )?
         for i in 0..sp.count {
             let off = base + i * stride
-            let dst = at[i].to_u64() * 3u64
-            data[dst] = read_component(bin, off, comp, acc.normalized)
-            data[dst + 1u64] = read_component(bin, off + size, comp, acc.normalized)
-            data[dst + 2u64] = read_component(bin, off + size * 2u64, comp, acc.normalized)
+            let dst = at[i].to_u64() * width
+            for k in 0..width { data[dst + k] = read_component(bin, off + size * k, comp, acc.normalized) }
         }
     }
-    let slot = cache.vec3_data.len()
-    cache.vec3_data.push(data)
-    cache.vec3_slot[accessor] = slot
+    let slot = cache.float_data.len()
+    cache.float_data.push(data)
+    cache.float_slot[accessor] = slot
     slot
 }
 
@@ -918,10 +813,14 @@ priv fn face_normal(a: Vec3r, b: Vec3r, c: Vec3r) -> Vec3r {
 }
 
 /// Emits one placed primitive: only the vertices its triangles use, in world space, with wound-out
-/// normals. Missing normals become flat face normals, as glTF 2.0 requires.
+/// normals. Missing normals become flat face normals, as glTF 2.0 requires. Coordinates on pictures and
+/// tangents come along where the file has them; `uvs`, `uvs_1` and `tangents` are empty where it hasn't.
 priv fn emit_primitive(
     positions: [f32],
     normals: [f32],
+    uvs: [f32],
+    uvs_1: [f32],
+    tangents: [f32],
     stream: [u32],
     corner_count: u64,
     mode: u64,
@@ -941,9 +840,12 @@ priv fn emit_primitive(
     }
     scratch.pass += 1u32
 
-    let out_pos: Vec<f32> = []
-    let out_nrm: Vec<f32> = []
-    let out_idx: Vec<u32> = Vec.with_capacity(tri_count * 3u64)
+    let out = MeshPrimitive {
+        positions: []
+        normals: []
+        indices: Vec.with_capacity(tri_count * 3u64)
+        material: PbrMaterial {}
+    }
     let next: u32 = 0
     for t in 0..tri_count {
         let (c0, c1, c2) = triangle_corners(mode, t)
@@ -970,20 +872,28 @@ priv fn emit_primitive(
                     let n = affine_vector(normal_world, vec3_at(normals, v))
                     let len = n.length()
                     let usable = len > 1.0e-30 && std.f64.is_finite(len)
-                    push_vec3(mut out_pos, p)
-                    push_vec3(mut out_nrm, if usable { n.scale(1.0 / len) } else { face_normal(p0, p1, p2) })
+                    let normal = if usable { n.scale(1.0 / len) } else { face_normal(p0, p1, p2) }
+                    push_vec3(mut out.positions, p)
+                    push_vec3(mut out.normals, normal)
+                    push_uv(mut out.uvs, uvs, v, "TEXCOORD_0")?
+                    push_uv(mut out.uvs_1, uvs_1, v, "TEXCOORD_1")?
+                    if tangents.len() > 0 { push_tangent(mut out.tangents, world, normal, tangents, v, mirrored) }
                     grow_bounds(mut bounds, p)
                 }
-                out_idx.push(scratch.remap[v])
+                out.indices.push(scratch.remap[v])
             }
         } else {
             let n = face_normal(p0, p1, p2)
-            push_vec3(mut out_pos, p0)
-            push_vec3(mut out_pos, p1)
-            push_vec3(mut out_pos, p2)
+            push_vec3(mut out.positions, p0)
+            push_vec3(mut out.positions, p1)
+            push_vec3(mut out.positions, p2)
+            for v in [i0, i1, i2] {
+                push_uv(mut out.uvs, uvs, v, "TEXCOORD_0")?
+                push_uv(mut out.uvs_1, uvs_1, v, "TEXCOORD_1")?
+            }
             for k in 0u32..3u32 {
-                push_vec3(mut out_nrm, n)
-                out_idx.push(next + k)
+                push_vec3(mut out.normals, n)
+                out.indices.push(next + k)
             }
             next += 3u32
             grow_bounds(mut bounds, p0)
@@ -991,12 +901,27 @@ priv fn emit_primitive(
             grow_bounds(mut bounds, p2)
         }
     }
-    MeshPrimitive {
-        positions: out_pos
-        normals: out_nrm
-        indices: out_idx
-        material: PbrMaterial {}
+    out
+}
+
+/// Copies a vertex's place on the picture, if the file has any.
+priv fn push_uv(mut out: Vec<f32>, uvs: [f32], vertex: u64, label: str) fails { MeshImportError } {
+    if uvs.len() == 0 { return }
+    let u = uvs[vertex * 2]
+    let v = uvs[vertex * 2 + 1]
+    if !(u.to_f64().abs() < 1.0e9) || !(v.to_f64().abs() < 1.0e9) {
+        fail MeshImportError.NonFiniteData { detail: "$label $vertex is not a usable coordinate" }
     }
+    out.push(u)
+    out.push(v)
+}
+
+/// Turns a tangent with the model. A mirroring transform also mirrors the picture.
+priv fn push_tangent(mut out: Vec<f32>, world: Affine3, normal: Vec3r, tangents: [f32], vertex: u64, mirrored: bool) {
+    let o = vertex * 4
+    let given = Vec3r { x: tangents[o].to_f64(), y: tangents[o + 1].to_f64(), z: tangents[o + 2].to_f64() }
+    push_vec3(mut out, unit_beside(normal, affine_vector(world, given)))
+    out.push(if (tangents[o + 3] < 0.0f32) != mirrored { -1.0f32 } else { 1.0f32 })
 }
 
 priv fn pbr_from_gltf(m: GltfMaterial) -> PbrMaterial {
@@ -1023,13 +948,14 @@ priv struct ImportRun {
 }
 
 /// Charges `tri_count` triangles, plus an upper bound on what `emit_primitive` allocates for them:
-/// 12 index bytes per triangle and 24 bytes per vertex, where shared vertices are emitted once and
-/// flat-shaded ones once per corner.
+/// 12 index bytes per triangle and `vertex_bytes` per vertex, where shared vertices are emitted once and
+/// flat-shaded ones once per corner. Calculated tangents may double shared vertices.
 priv fn charge_primitive(
     mut ledger: ImportLedger,
     tri_count: u64,
     source_vertices: u64,
     shares_vertices: bool,
+    vertex_bytes: u64,
 ) fails { MeshImportError } {
     // Emitted indices are u32, so a budget above what they can address is lowered to that.
     let max_triangles = std.num.min(ledger.budget.max_triangles, 1000000000u64)
@@ -1043,7 +969,7 @@ priv fn charge_primitive(
     }
     let corners = tri_count * 3u64
     let max_verts = if shares_vertices { std.num.min(corners, source_vertices) } else { corners }
-    charge_decoded_bytes(mut ledger, tri_count * 12u64 + max_verts * 24u64)?
+    charge_decoded_bytes(mut ledger, tri_count * 12u64 + max_verts * vertex_bytes)?
 }
 
 /// Decodes and emits one placed primitive, or records why it was skipped.
@@ -1073,27 +999,51 @@ priv fn import_primitive(
         push_warning(mut run.warnings, "skipped a primitive without POSITION")
         return
     }
-    if prim.material is .Some(mi) && mi >= model.materials.len() {
+    if prim.material is .Some(mi) && mi >= model.surfaces.materials.len() {
         fail MeshImportError.OutOfBounds { detail: "material index out of range" }
     }
 
-    let pos_slot = cached_vec3_slot(model, bin, pos_accessor, "POSITION", mut run.cache, mut run.ledger)?
+    let pos_slot = cached_float_slot(model, bin, pos_accessor, "POSITION", 3, mut run.cache, mut run.ledger)?
     let nrm_slot = match prim.normal {
-        .Some(n) => cached_vec3_slot(model, bin, n, "NORMAL", mut run.cache, mut run.ledger)?
+        .Some(n) => cached_float_slot(model, bin, n, "NORMAL", 3, mut run.cache, mut run.ledger)?
         .None => NO_SLOT
     }
     let idx_slot = match prim.indices {
         .Some(i) => cached_index_slot(model, bin, i, mut run.cache, mut run.ledger)?
         .None => NO_SLOT
     }
-    let no_normals: Vec<f32> = []
-    let no_indices: Vec<u32> = []
-    let positions = run.cache.vec3_data[pos_slot].view_of()
-    let normals = if nrm_slot != NO_SLOT {
-        run.cache.vec3_data[nrm_slot].view_of()
-    } else {
-        no_normals.view_of()
+    // The normal map decides about tangents, and any map about the second set of coordinates.
+    let normal_use: Option<TextureUse> = match prim.material {
+        .Some(mi) => model.surfaces.materials[mi].maps[NORMAL_MAP]
+        .None => .None
     }
+    let needs_second = false
+    if prim.material is .Some(mi) {
+        let gm: view GltfMaterial = model.surfaces.materials[mi]
+        needs_second = reads_second_set(gm)
+    }
+    let uv_slot = match prim.uvs[0] {
+        .Some(a) => cached_float_slot(model, bin, a, "TEXCOORD_0", 2, mut run.cache, mut run.ledger)?
+        .None => NO_SLOT
+    }
+    let uv_1_slot = match prim.uvs[1] {
+        .Some(a) if needs_second => cached_float_slot(model, bin, a, "TEXCOORD_1", 2, mut run.cache, mut run.ledger)?
+        _ => NO_SLOT
+    }
+    // Without normals of its own a mesh is drawn flat, and glTF asks to ignore its tangents.
+    let tangent_slot = match prim.tangent {
+        .Some(a) if normal_use.is_some() && nrm_slot != NO_SLOT => {
+            cached_float_slot(model, bin, a, "TANGENT", 4, mut run.cache, mut run.ledger)?
+        }
+        _ => NO_SLOT
+    }
+    let no_floats: Vec<f32> = []
+    let no_indices: Vec<u32> = []
+    let positions = run.cache.float_data[pos_slot].view_of()
+    let normals = if nrm_slot != NO_SLOT { run.cache.float_data[nrm_slot].view_of() } else { no_floats.view_of() }
+    let uvs = if uv_slot != NO_SLOT { run.cache.float_data[uv_slot].view_of() } else { no_floats.view_of() }
+    let uvs_1 = if uv_1_slot != NO_SLOT { run.cache.float_data[uv_1_slot].view_of() } else { no_floats.view_of() }
+    let tangents = if tangent_slot != NO_SLOT { run.cache.float_data[tangent_slot].view_of() } else { no_floats.view_of() }
     let stream = if idx_slot != NO_SLOT {
         run.cache.index_data[idx_slot].view_of()
     } else {
@@ -1101,6 +1051,13 @@ priv fn import_primitive(
     }
     if nrm_slot != NO_SLOT && normals.len() != positions.len() {
         fail MeshImportError.OutOfBounds { detail: "NORMAL count does not match POSITION count" }
+    }
+    let vertices = positions.len() / 3
+    if (uv_slot != NO_SLOT && uvs.len() != vertices * 2) || (uv_1_slot != NO_SLOT && uvs_1.len() != vertices * 2) {
+        fail MeshImportError.OutOfBounds { detail: "TEXCOORD count does not match POSITION count" }
+    }
+    if tangent_slot != NO_SLOT && tangents.len() != vertices * 4 {
+        fail MeshImportError.OutOfBounds { detail: "TANGENT count does not match POSITION count" }
     }
     let corner_count = if idx_slot != NO_SLOT { stream.len() } else { positions.len() / 3u64 }
     let tri_count = triangle_count_for_mode(prim.mode, corner_count)
@@ -1111,24 +1068,27 @@ priv fn import_primitive(
     if prim.mode == GLTF_MODE_TRIANGLES && corner_count % 3u64 != 0u64 {
         push_warning(mut run.warnings, "ignored trailing indices that do not complete a triangle")
     }
-    charge_primitive(mut run.ledger, tri_count, positions.len() / 3u64, nrm_slot != NO_SLOT)?
+    let vertex_bytes = 24 + std.num.min(uvs.len(), 1) * 8 + std.num.min(uvs_1.len(), 1) * 8 + if normal_use.is_some() { 16u64 } else { 0 }
+    let calculated = normal_use.is_some() && tangent_slot == NO_SLOT && uv_slot != NO_SLOT
+    charge_primitive(mut run.ledger, tri_count, if calculated { vertices * 2 } else { vertices }, nrm_slot != NO_SLOT, vertex_bytes)?
 
     let out = emit_primitive(
-        positions, normals, stream, corner_count, prim.mode, world,
+        positions, normals, uvs, uvs_1, tangents, stream, corner_count, prim.mode, world,
         mut run.scratch, mut run.bounds,
     )?
     if prim.material is .Some(mi) {
-        let gm: view GltfMaterial = model.materials[mi]
+        let gm: view GltfMaterial = model.surfaces.materials[mi]
         out.material = pbr_from_gltf(gm)
         out.material_name = gm.name.clone()
         out.emissive = gm.emissive
         out.double_sided = gm.double_sided
-        if gm.textured {
-            push_warning(
-                mut run.warnings,
-                "material '${gm.name}' has a baseColorTexture; only its baseColorFactor is used",
-            )
+        if has_maps(gm) && out.uvs.len() == 0 {
+            push_warning(mut run.warnings, "a part with the material '${gm.name}' has no texture coordinates; its pictures are laid along three axes, a metre for each repeat")
+        } else if needs_second && out.uvs_1.len() == 0 {
+            push_warning(mut run.warnings, "a part with the material '${gm.name}' lacks TEXCOORD_1; TEXCOORD_0 is used")
+            out.uvs_1 = out.uvs.clone()
         }
+        if calculated && normal_use is .Some(use) { calculate_tangents(mut out, use) }
     } else {
         // glTF's default material: white, fully metallic, fully rough.
         out.material = PbrMaterial { metallic: 1.0, roughness: 1.0 }
@@ -1157,22 +1117,23 @@ priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedG
         fail MeshImportError.MalformedJson { detail: "GLB JSON root must be an object" }
     }
 
-    let allow_quantized = read_extensions(root)?
+    let warnings: Vec<str> = []
+    let allow_quantized = read_extensions(root, mut warnings)?
     let views = parse_buffer_views(root)?
     let accessors = parse_accessors(root)?
-    let materials = parse_materials(root)?
+    let surfaces = parse_surfaces(root, mut warnings)?
+    locate_pictures(mut surfaces.pictures, views, bin_start, bin.len())?
     let meshes = parse_meshes(root)?
     let nodes = parse_nodes(root, budget.max_nodes)?
     let roots = parse_scene_roots(root, nodes)?
-    let warnings: Vec<str> = []
     let placements = place_meshes(nodes, roots, meshes.len(), mut warnings)?
 
     let accessor_count = accessors.len()
     let mesh_count = meshes.len()
     let run = ImportRun {
         cache: AccessorCache {
-            vec3_slot: Vec.filled(accessor_count, NO_SLOT)
-            vec3_data: []
+            float_slot: Vec.filled(accessor_count, NO_SLOT)
+            float_data: []
             index_slot: Vec.filled(accessor_count, NO_SLOT)
             index_data: []
         }
@@ -1183,7 +1144,7 @@ priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedG
         primitive_material: []
         warnings
     }
-    let model = GltfModel { views, accessors, materials, meshes, placements, allow_quantized }
+    let model = GltfModel { views, accessors, surfaces, meshes, placements, allow_quantized }
     for place in model.placements {
         let mesh: view GltfMesh = model.meshes[place.mesh]
         for prim in mesh.primitives { import_primitive(model, bin, prim, place.world, mut run)? }
@@ -1194,7 +1155,7 @@ priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedG
         }
     }
 
-    let GltfModel { materials: model_materials, .. } = model
+    let GltfModel { surfaces: model_surfaces, .. } = model
     let ImportRun { primitives, primitive_material, warnings: run_warnings, ledger, bounds, .. } = run
     ImportedGlb {
         asset: MeshAsset {
@@ -1204,7 +1165,7 @@ priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedG
             bounds_min: bounds.min
             bounds_max: bounds.max
         }
-        materials: model_materials
+        surfaces: model_surfaces
         primitive_material
         warnings: run_warnings
         decoded_bytes: ledger.decoded_bytes
