@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 174 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 176 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -170,6 +170,8 @@ Walls hold back the light of the sky, and surfaces light each other. Everything 
 3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
 
 What broke lately throws chips and hangs in the air as dust. The engine remembers small records of it (`break_records.blood`), and `soft_chips.blood` and `soft_dust.blood` calculate every place from those and the tick: see [the spec](specs/effects-and-weather.md).
+
+A game can have a sky (`soft_sky.blood`), haze with sunbeams (`soft_air.blood`, `sun_map.blood`, `air_grid.blood`) and an eye that gets used to the light (`soft_eye.blood`); [the same spec](specs/effects-and-weather.md#the-air-of-a-game) describes them. The air is state of the game. What an eye has seen isn't: it belongs to whoever asks for the picture.
 
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
