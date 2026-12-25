@@ -1,16 +1,19 @@
 namespace cabal_metal
 
 // The Metal shaders. The lighting is that of `pkg/cabal_render/src/soft_surface.blood` and
-// `path_material.blood`, and voxels look as in `soft_voxel.blood`, function by function: change both or neither. Shadows are not: there they are
-// rays, here they are maps, because tracing rays locked up the GPU (docs/specs/gpu-renderer.md).
+// `path_material.blood`, voxels look as in `soft_voxel.blood`, and textures are laid and read as in
+// `soft_mapped.blood`, `soft_coat.blood` and `voxel_coat.blood`, function by function: change both or neither.
+// Shadows are different: there they are rays, here they are maps, because tracing rays locked up the GPU
+// (docs/specs/gpu-renderer.md).
 //
 // The tables are described in `gpu_scene.blood`, `gpu_instances.blood`, `gpu_voxels.blood` and
-// `gpu_assets.blood` of `pkg/cabal_render`. A wrong index can stop the GPU for every program on the computer. So every index
-// into a buffer is held below its length, and every loop has a fixed end.
+// `gpu_assets.blood`, `gpu_textures.blood` and `gpu_glass.blood` of `pkg/cabal_render`. A wrong index can stop the
+// GPU for every program on the computer. So every index into a buffer is held below its length, and every loop has
+// a fixed end.
 
 /// The whole text: the tables of the material model come from the software renderer.
 pub fn scene_shaders() -> str {
-    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}${cabal_render.dust_limits()}$SCENE_SHADERS$DUST_SHADERS$INTERFACE_SHADERS"
+    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}${cabal_render.dust_limits()}$TEXTURE_SHADERS$SCENE_SHADERS${cabal_render.shader_row_checks()}$DUST_SHADERS$INTERFACE_SHADERS"
 }
 
 priv const SCENE_SHADERS: str = """
@@ -18,6 +21,7 @@ constant uint NONE = 0xFFFFFFFFu;
 constant uint BATCH = 64;
 constant uint CASTS_SHADOW = 1;
 constant uint MIRRORED = 2;
+constant uint UNLIT = 8; // of a material with textures
 
 struct Frame {
     float4 right;    // w: tangent of half the horizontal view angle
@@ -37,7 +41,10 @@ struct Frame {
     uint camera_pairs, shadow_pairs, camera_room, shadow_room;
     // Clusters of voxels in the scene and in the table, volumes, groups of 64 clusters, chunks, bricks.
     uint shown, clusters, volumes, voxel_batches;
-    uint chunks, worn, spare0, spare1;
+    uint chunks, worn;
+    // Words of all textures together, textures, materials with textures, vertices with places on pictures, words of
+    // buildings as they were built, and draws of glass.
+    uint texels, textures, surfaces, extras, built, glass;
 };
 
 struct Light {
@@ -77,8 +84,10 @@ struct Instance {
 };
 
 struct Mesh {
-    float4 center;
-    float4 half_size;
+    packed_float3 center;
+    uint extras_from; // what to add to the number of a vertex to find its row in the table of extras
+    packed_float3 half_size;
+    uint has_extras;
 };
 
 struct Material {
@@ -86,12 +95,20 @@ struct Material {
     float4 emissive; // w: metallic
     float ao;
     uint layer;      // of the baked detail, or NONE
-    uint spare0, spare1;
+    uint surface;    // a material with textures that takes the place of the numbers above, or NONE
+    float repeat_m;  // its pictures lie along the axes and repeat after so much, or 0 if the mesh says where they lie
 };
 
 struct Vertex {
     packed_float3 position;
     packed_float3 normal;
+};
+
+// More about a vertex of a mesh with textures: `gpu_textures.blood` writes it.
+struct Extra {
+    float4 uv;           // the first set of places on pictures, and the second
+    packed_float3 along; // where u grows on the surface
+    float hand;          // 1 or -1 as in glTF, or 0 if nobody knows
 };
 
 struct Batch {
@@ -140,7 +157,7 @@ kernel void find_visible(uint t [[thread_position_in_grid]],
         if (k >= b.count) { break; }
         const device Instance& i = instances[min(members[min(b.first + k, f.members - 1)], f.instances - 1)];
         if (view > 0 && (i.flags & CASTS_SHADOW) == 0) { continue; }
-        float3 c = turned(i, meshes[min(i.mesh, f.meshes - 1)].center.xyz) + origin_of(f, i);
+        float3 c = turned(i, float3(meshes[min(i.mesh, f.meshes - 1)].center)) + origin_of(f, i);
         bool inside = true;
         for (uint p = 0; p < 6; p++) { inside = inside && dot(v.planes[p].xyz, c) + v.planes[p].w >= -i.radius; }
         if (inside) { mask[k / 32] |= 1u << (k % 32); }
@@ -226,6 +243,11 @@ struct Surface {
     float3 normal [[centroid_perspective]];
     float3 local [[centroid_perspective]];
     float3 local_normal [[centroid_perspective]];
+    // Places on pictures, the first set and the second, also at the middle of the pixel.
+    float4 uv [[centroid_perspective]];
+    float4 uv_middle;
+    float3 along [[centroid_perspective]];
+    float hand [[flat]];
     uint index [[flat]];
     uint material [[flat]];
 };
@@ -246,13 +268,9 @@ static uint2 seen(constant Frame& f, const device uint2* visible, uint iid) {
     return uint2(min(v.x, f.instances - 1), v.y);
 }
 
-vertex Surface scene_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
-                            const device Vertex* vertices [[buffer(0)]],
-                            const device Instance* instances [[buffer(1)]],
-                            const device uint2* visible [[buffer(2)]],
-                            constant Frame& f [[buffer(3)]],
-                            constant View& view [[buffer(8)]]) {
-    uint2 which = seen(f, visible, iid);
+// `which` holds the row of the instance and that of the material.
+static Surface surface_of(uint vid, uint2 which, constant Frame& f, constant View& view, const device Vertex* vertices,
+                          const device Instance* instances, const device Mesh* meshes, const device Extra* extras) {
     const device Instance& i = instances[which.x];
     const device Vertex& v = vertices[min(vid, f.vertices - 1)];
     float3 p = v.position;
@@ -272,9 +290,45 @@ vertex Surface scene_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     out.normal = float3(dot(cross(y, z), n), dot(cross(z, x), n), dot(cross(x, y), n));
     out.local = p;
     out.local_normal = v.normal;
+    const device Mesh& mesh = meshes[min(i.mesh, f.meshes - 1)];
+    out.uv = float4(0.0);
+    out.along = float3(0.0);
+    out.hand = 0.0;
+    if (mesh.has_extras != 0) {
+        const device Extra& e = extras[min(vid + mesh.extras_from, f.extras - 1)];
+        out.uv = e.uv;
+        out.along = e.along;
+        out.hand = e.hand;
+    }
+    out.uv_middle = out.uv;
     out.index = which.x;
     out.material = which.y;
     return out;
+}
+
+vertex Surface scene_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                            const device Vertex* vertices [[buffer(0)]],
+                            const device Instance* instances [[buffer(1)]],
+                            const device uint2* visible [[buffer(2)]],
+                            constant Frame& f [[buffer(3)]],
+                            const device Mesh* meshes [[buffer(4)]],
+                            constant View& view [[buffer(8)]],
+                            const device Extra* extras [[buffer(13)]]) {
+    return surface_of(vid, seen(f, visible, iid), f, view, vertices, instances, meshes, extras);
+}
+
+// Glass is drawn one thing after the other, from far to near. `glass` holds what `visible` does for the rest.
+vertex Surface glass_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                            const device Vertex* vertices [[buffer(0)]],
+                            const device Instance* instances [[buffer(1)]],
+                            constant Frame& f [[buffer(3)]],
+                            const device Mesh* meshes [[buffer(4)]],
+                            constant View& view [[buffer(8)]],
+                            const device uint2* glass [[buffer(12)]],
+                            const device Extra* extras [[buffer(13)]]) {
+    uint2 which = glass[min(iid, f.glass - 1)];
+    which.x = min(which.x, f.instances - 1);
+    return surface_of(vid, which, f, view, vertices, instances, meshes, extras);
 }
 
 vertex IdSurface id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -521,37 +575,108 @@ static void add_detail(thread Skin& s, uint layer, float2 metres, float footprin
     s.metallic = mix(s.metallic, b.g, detail);
 }
 
-fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facing]],
-                               const device Instance* instances [[buffer(1)]],
-                               constant Frame& f [[buffer(3)]],
-                               const device Mesh* meshes [[buffer(4)]],
-                               const device Material* materials [[buffer(5)]],
-                               constant Light* lights [[buffer(6)]],
-                               constant View* views [[buffer(7)]],
-                               texture2d_array<float> recipe_color [[texture(0)]],
-                               texture2d_array<float> recipe_surface [[texture(1)]],
-                               texture2d_array<float> shader_texture [[texture(2)]],
-                               depth2d_array<float> shadow_maps [[texture(3)]]) {
+// How the place in the world and those on pictures change to the pixel on the right and to the one below. Derivatives
+// have to be taken before the first branch.
+struct Steps {
+    float3 right, down;
+    float4 uv_right, uv_down;
+};
+
+static Steps steps_of(thread const Surface& in) {
+    return Steps { dfdx(in.middle), dfdy(in.middle), dfdx(in.uv_middle), dfdy(in.uv_middle) };
+}
+
+// A step in the world as metres along the axes of a thing.
+static float3 metres_along(const device Instance& i, float3 step) {
+    return (i.x.xyz * step.x + i.y.xyz * step.y + i.z.xyz * step.z) / max(float3(i.unit_m), 1e-30);
+}
+
+// Where a pixel lies on the pictures of its material: `place_on_mesh` and `place_on_triangle` in `pkg/cabal_render`.
+static TexturePlace place_of(thread const Surface& in, thread const Steps& steps, const device Instance& i, const device Mesh& mesh, float repeat_m) {
+    if (repeat_m > 0.0) {
+        uint side = side_toward(in.local_normal);
+        float3 half_size = mesh.half_size;
+        float3 corner = float3(mesh.center) - half_size;
+        if (side == 4) { corner.x += 2.0 * half_size.x; }
+        if (side == 1 || side == 3) { corner.z += 2.0 * half_size.z; }
+        return lay_on_side(side, (in.local - corner) * float3(i.unit_m), metres_along(i, steps.right), metres_along(i, steps.down), repeat_m);
+    }
+    TexturePlace place;
+    place.at0 = in.uv.xy;
+    place.at1 = in.uv.zw;
+    place.step0 = TextureStep { steps.uv_right.x, steps.uv_right.y, steps.uv_down.x, steps.uv_down.y };
+    place.step1 = TextureStep { steps.uv_right.z, steps.uv_right.w, steps.uv_down.z, steps.uv_down.w };
+    return place;
+}
+
+// Leans a normal of the front as the normal map of a material says.
+static float3 mapped_normal(float3 normal, float3 lean, thread const Surface& in, thread const Steps& steps, const device Instance& i,
+                            const device SurfaceRow& m, float repeat_m) {
+    bool mirrored = (i.flags & MIRRORED) != 0;
+    float3 along;
+    float hand;
+    if (repeat_m > 0.0) {
+        along = turned(i, right_on_side(side_toward(in.local_normal)));
+        hand = mirrored ? -1.0 : 1.0;
+    } else if (in.hand != 0.0) {
+        along = turned(i, in.along);
+        hand = mirrored ? -in.hand : in.hand;
+    } else {
+        // Nobody knows the tangents. What the derivatives say already lies in the world, mirrored or not.
+        bool second = (m.normal.how >> 8 & 1) != 0;
+        float2 uv_right = second ? steps.uv_right.zw : steps.uv_right.xy;
+        float2 uv_down = second ? steps.uv_down.zw : steps.uv_down.xy;
+        float4 found = direction_of_u(normal, steps.right, steps.down, uv_right, uv_down, m.normal);
+        along = found.xyz;
+        hand = found.w;
+    }
+    return lean_normal(normal, along, hand, lean);
+}
+
+// What a pixel of a thing gives off, and in alpha how much it covers.
+static float4 look_of(thread const Surface& in, bool front, thread const Steps& steps, constant Frame& f,
+                      const device Instance* instances, const device Mesh* meshes, const device Material* materials,
+                      constant Light* lights, constant View* views, TextureData data, const device SurfaceRow* surfaces,
+                      texture2d_array<float> recipe_color, texture2d_array<float> recipe_surface,
+                      texture2d_array<float> shader_texture, depth2d_array<float> shadow_maps) {
     const device Instance& i = instances[min(in.index, f.instances - 1)];
-    float3 step_x = dfdx(in.middle);
-    float3 step_y = dfdy(in.middle);
     float3 to_viewer = -normalize(in.world);
-    float3 face = cross(step_x, step_y);
+    float3 face = cross(steps.right, steps.down);
     float face_length = length(face);
     face = face_length > 0.0 ? face / face_length : to_viewer;
     if (dot(face, to_viewer) < 0.0) { face = -face; }
     float3 normal = length_squared(in.normal) > 1e-30 ? normalize(in.normal) : face;
     // Mirroring turns triangles over.
-    if (front == ((i.flags & MIRRORED) != 0)) { normal = -normal; }
+    bool from_behind = front == ((i.flags & MIRRORED) != 0);
 
     const device Material& own = materials[min(in.material, f.materials - 1)];
+    if (own.surface != NONE) {
+        const device SurfaceRow& surface = surfaces[min(own.surface, f.surfaces - 1)];
+        Mapped s = read_material(data, surface, place_of(in, steps, i, meshes[min(i.mesh, f.meshes - 1)], own.repeat_m));
+        if (surface.normal.texture != NONE) { normal = mapped_normal(normal, s.lean, in, steps, i, surface, own.repeat_m); }
+        if (from_behind) { normal = -normal; }
+        Skin skin = Skin { s.base * i.tint.rgb, i.tint.w >= 0.0 ? i.tint.w : s.roughness, i.emissive.w >= 0.0 ? i.emissive.w : s.metallic, s.ao };
+        float3 glow = s.glow;
+        if ((surface.flags & UNLIT) != 0) {
+            // It shows its colour as it is. Black metal gives nothing back.
+            glow = skin.color;
+            skin = Skin { float3(0.0), 1.0, 1.0, 1.0 };
+        }
+        glow += i.emissive.rgb;
+        float covers = (surface.flags & 3) == 2 ? s.alpha : 1.0;
+        if (f.view == 2) { return float4(normal * 0.5 + 0.5, covers); }
+        if (f.view == 1) { return float4(skin.color + glow, covers); }
+        Lobes l = lobes(normal, to_viewer, skin.color, skin.metallic, skin.roughness);
+        return float4(shade(l, in.world, face, skin.ao, f, lights, views, shadow_maps) + glow, covers);
+    }
+    if (from_behind) { normal = -normal; }
     const device Material& m = i.recipe == NONE ? own : materials[min(i.recipe, f.materials - 1)];
     Skin skin = Skin { m.base.rgb, m.base.w, m.emissive.w, m.ao };
     if (m.layer != NONE || i.texture != NONE) {
         const device Mesh& mesh = meshes[min(i.mesh, f.meshes - 1)];
         float3 n = abs(in.local_normal);
-        float3 c = in.local - mesh.center.xyz;
-        float3 h = mesh.half_size.xyz;
+        float3 c = in.local - float3(mesh.center);
+        float3 h = mesh.half_size;
         float3 unit = i.unit_m;
         float2 cc, hh, mm;
         if (n.x > n.y && n.x > n.z) {
@@ -575,7 +700,122 @@ fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facin
     if (f.view == 2) { return float4(normal * 0.5 + 0.5, 1.0); }
     if (f.view == 1) { return float4(base + emissive, 1.0); }
     Lobes s = lobes(normal, to_viewer, base, i.emissive.w >= 0.0 ? i.emissive.w : skin.metallic, i.tint.w >= 0.0 ? i.tint.w : skin.roughness);
-    return float4(shade(s, in.world, face, skin.ao, f, lights, views, shadow_maps) + emissive, nearness_of(f, in.world));
+    return float4(shade(s, in.world, face, skin.ao, f, lights, views, shadow_maps) + emissive, 1.0);
+}
+
+static float4 with_nearness(float4 look, constant Frame& f, float3 world) {
+    return float4(look.rgb, f.view == 0 ? nearness_of(f, world) : 1.0);
+}
+
+// Things without holes. A pipeline that may throw pixels away can't leave out what is hidden before it is shaded, so
+// those with holes have the next one.
+fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facing]],
+                               const device Instance* instances [[buffer(1)]],
+                               constant Frame& f [[buffer(3)]],
+                               const device Mesh* meshes [[buffer(4)]],
+                               const device Material* materials [[buffer(5)]],
+                               constant Light* lights [[buffer(6)]],
+                               constant View* views [[buffer(7)]],
+                               const device uint* texels [[buffer(9)]],
+                               const device TextureRow* textures [[buffer(10)]],
+                               const device SurfaceRow* surfaces [[buffer(11)]],
+                               texture2d_array<float> recipe_color [[texture(0)]],
+                               texture2d_array<float> recipe_surface [[texture(1)]],
+                               texture2d_array<float> shader_texture [[texture(2)]],
+                               depth2d_array<float> shadow_maps [[texture(3)]]) {
+    Steps steps = steps_of(in);
+    TextureData data = TextureData { texels, textures, f.texels, f.textures };
+    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces,
+                                 recipe_color, recipe_surface, shader_texture, shadow_maps), f, in.world);
+}
+
+// What the camera finds at a pixel: 0 a hole, 1 glass, 2 something solid.
+static uint opening_of(thread const Surface& in, thread const Steps& steps, constant Frame& f, const device Instance* instances,
+                       const device Mesh* meshes, const device Material* materials, TextureData data, const device SurfaceRow* surfaces) {
+    const device Material& own = materials[min(in.material, f.materials - 1)];
+    if (own.surface == NONE) { return 2; }
+    const device Instance& i = instances[min(in.index, f.instances - 1)];
+    return opening_at(data, surfaces[min(own.surface, f.surfaces - 1)], place_of(in, steps, i, meshes[min(i.mesh, f.meshes - 1)], own.repeat_m));
+}
+
+// The solid parts of things with holes and of those that are partly glass.
+fragment float4 holes_fragment(Surface in [[stage_in]], bool front [[front_facing]],
+                               const device Instance* instances [[buffer(1)]],
+                               constant Frame& f [[buffer(3)]],
+                               const device Mesh* meshes [[buffer(4)]],
+                               const device Material* materials [[buffer(5)]],
+                               constant Light* lights [[buffer(6)]],
+                               constant View* views [[buffer(7)]],
+                               const device uint* texels [[buffer(9)]],
+                               const device TextureRow* textures [[buffer(10)]],
+                               const device SurfaceRow* surfaces [[buffer(11)]],
+                               texture2d_array<float> recipe_color [[texture(0)]],
+                               texture2d_array<float> recipe_surface [[texture(1)]],
+                               texture2d_array<float> shader_texture [[texture(2)]],
+                               depth2d_array<float> shadow_maps [[texture(3)]]) {
+    Steps steps = steps_of(in);
+    TextureData data = TextureData { texels, textures, f.texels, f.textures };
+    if (opening_of(in, steps, f, instances, meshes, materials, data, surfaces) != 2) { discard_fragment(); return float4(0.0); }
+    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces,
+                                 recipe_color, recipe_surface, shader_texture, shadow_maps), f, in.world);
+}
+
+// The parts that show what is behind them. The colour is multiplied with what they cover, and the pipeline leaves the
+// alpha of the picture as it is.
+fragment float4 glass_fragment(Surface in [[stage_in]], bool front [[front_facing]],
+                               const device Instance* instances [[buffer(1)]],
+                               constant Frame& f [[buffer(3)]],
+                               const device Mesh* meshes [[buffer(4)]],
+                               const device Material* materials [[buffer(5)]],
+                               constant Light* lights [[buffer(6)]],
+                               constant View* views [[buffer(7)]],
+                               const device uint* texels [[buffer(9)]],
+                               const device TextureRow* textures [[buffer(10)]],
+                               const device SurfaceRow* surfaces [[buffer(11)]],
+                               texture2d_array<float> recipe_color [[texture(0)]],
+                               texture2d_array<float> recipe_surface [[texture(1)]],
+                               texture2d_array<float> shader_texture [[texture(2)]],
+                               depth2d_array<float> shadow_maps [[texture(3)]]) {
+    Steps steps = steps_of(in);
+    TextureData data = TextureData { texels, textures, f.texels, f.textures };
+    if (opening_of(in, steps, f, instances, meshes, materials, data, surfaces) != 1) { discard_fragment(); return float4(0.0); }
+    float4 look = look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces,
+                          recipe_color, recipe_surface, shader_texture, shadow_maps);
+    float covers = saturate(look.w);
+    return float4(look.rgb * covers, covers);
+}
+
+// Which entity has a pixel, for things with holes.
+fragment IdPixel holes_id_fragment(Surface in [[stage_in]],
+                                   const device Instance* instances [[buffer(1)]],
+                                   constant Frame& f [[buffer(3)]],
+                                   const device Mesh* meshes [[buffer(4)]],
+                                   const device Material* materials [[buffer(5)]],
+                                   const device uint* texels [[buffer(9)]],
+                                   const device TextureRow* textures [[buffer(10)]],
+                                   const device SurfaceRow* surfaces [[buffer(11)]]) {
+    Steps steps = steps_of(in);
+    TextureData data = TextureData { texels, textures, f.texels, f.textures };
+    if (opening_of(in, steps, f, instances, meshes, materials, data, surfaces) != 2) { discard_fragment(); }
+    return IdPixel { in.index + 1, dot(in.middle, f.forward.xyz) };
+}
+
+// What a light sees of them: only the depth counts, where they stop light.
+fragment void holes_shadow_fragment(Surface in [[stage_in]],
+                                    const device Instance* instances [[buffer(1)]],
+                                    constant Frame& f [[buffer(3)]],
+                                    const device Mesh* meshes [[buffer(4)]],
+                                    const device Material* materials [[buffer(5)]],
+                                    const device uint* texels [[buffer(9)]],
+                                    const device TextureRow* textures [[buffer(10)]],
+                                    const device SurfaceRow* surfaces [[buffer(11)]]) {
+    Steps steps = steps_of(in);
+    TextureData data = TextureData { texels, textures, f.texels, f.textures };
+    const device Material& own = materials[min(in.material, f.materials - 1)];
+    if (own.surface == NONE) { return; }
+    const device Instance& i = instances[min(in.index, f.instances - 1)];
+    TexturePlace place = place_of(in, steps, i, meshes[min(i.mesh, f.meshes - 1)], own.repeat_m);
+    if (!blocks_light(data, surfaces[min(own.surface, f.surfaces - 1)], place)) { discard_fragment(); }
 }
 
 // --------------------------------------------------------------------------------------------- voxels
@@ -591,7 +831,10 @@ struct Cluster {
 struct Volume {
     float4 x, y, z; // rows of the matrix from voxels to the world
     float4 rest;    // what is lost of its place in those numbers; w: metres per voxel
-    uint flags, spare0, spare1, spare2;
+    uint flags;
+    uint built;     // first word of the building it broke off from, as that was when it was whole, or NONE
+    uint spare0, spare1;
+    uint4 origin;   // its corner in that building, in voxels
 };
 
 struct Look {
@@ -601,6 +844,14 @@ struct Look {
     float inside_metallic;
     uint recipe;   // material, or NONE
     uint pattern;  // 0 none, 1 bricks, 2 boards
+    uint surface;        // a material with textures that takes the place of all this, or NONE
+    uint inside_surface; // the same for broken voxels
+    float repeat_m, inside_repeat_m;
+    float4 coat_tint;    // what the material with textures is multiplied with; w: roughness, or -1
+    float4 inside_tint;  // the same for broken voxels, also for the recipe there
+    float coat_metallic, inside_coat_metallic; // or -1
+    uint inside_recipe;  // material, or NONE
+    uint spare;
 };
 
 constant uint CLUSTER_FACES = 64;
@@ -785,6 +1036,8 @@ struct VoxelPoint {
     float4 clip [[position]];
     float3 world [[centroid_perspective]];
     float3 cell [[centroid_perspective]];
+    // The same place at the middle of the pixel, for derivatives.
+    float3 cell_middle;
     uint2 face [[flat]];
     uint cluster [[flat]];
     uint volume [[flat]];
@@ -798,7 +1051,7 @@ vertex VoxelPoint voxel_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                                const device Volume* volumes [[buffer(19)]],
                                const device uint2* visible [[buffer(24)]]) {
     Corner c = corner_of(vid, iid, f, view, visible, clusters, faces, volumes);
-    return VoxelPoint { c.clip, c.world, c.cell, c.face, c.cluster, c.volume };
+    return VoxelPoint { c.clip, c.world, c.cell, c.cell, c.face, c.cluster, c.volume };
 }
 
 vertex float4 voxel_shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -888,14 +1141,20 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
                                const device Material* materials [[buffer(5)]],
                                constant Light* lights [[buffer(6)]],
                                constant View* views [[buffer(7)]],
+                               const device uint* texels [[buffer(9)]],
+                               const device TextureRow* textures [[buffer(10)]],
+                               const device SurfaceRow* surfaces [[buffer(11)]],
                                const device Cluster* clusters [[buffer(17)]],
                                const device Volume* volumes [[buffer(19)]],
                                const device Look* looks [[buffer(20)]],
+                               const device uint* built [[buffer(21)]],
                                const device uint* worn [[buffer(25)]],
                                const device uint* chunks [[buffer(26)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
                                texture2d_array<float> recipe_surface [[texture(1)]],
                                depth2d_array<float> shadow_maps [[texture(3)]]) {
+    float3 cell_right = dfdx(in.cell_middle);
+    float3 cell_down = dfdy(in.cell_middle);
     const device Volume& o = volumes[min(in.volume, f.volumes - 1)];
     const device Cluster& c = clusters[min(in.cluster, f.clusters - 1)];
     uint side = in.face.x >> 15 & 7;
@@ -918,14 +1177,52 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
     const device Look& look = looks[in.face.y & 255];
     float voxel_m = o.rest.w;
     float footprint = dot(in.world, f.forward.xyz) * f.flags.w;
-    bool broken = is_worn(f, chunks, worn, c.bricks, voxel);
+    uint3 whole = uint3(c.chunk & 1023, c.chunk >> 10 & 1023, c.chunk >> 20 & 1023) * 32 + voxel;
+    // A face is broken open when the voxel that lay in front of it was there in the whole building. Where nobody kept
+    // how that was, the damage has to tell.
+    bool broken;
+    if (o.built == NONE) {
+        broken = is_worn(f, chunks, worn, c.bricks, voxel);
+    } else {
+        int3 beside = int3(whole + o.origin.xyz);
+        beside[a] += (side & 1) != 0 ? 1 : -1;
+        broken = was_solid(built, f.built, o.built, beside.x, beside.y, beside.z);
+    }
+    // Pictures and patterns are laid on the whole building, so a piece keeps those that it had.
+    float3 inside = (float3(o.origin.xyz) + chunk_of(c.chunk) + at) * voxel_m;
+    uint coat = broken ? look.inside_surface : look.surface;
+    if (coat != NONE) {
+        const device SurfaceRow& surface = surfaces[min(coat, f.surfaces - 1)];
+        TextureData data = TextureData { texels, textures, f.texels, f.textures };
+        TexturePlace place = lay_on_side(side, inside, cell_right * voxel_m, cell_down * voxel_m, broken ? look.inside_repeat_m : look.repeat_m);
+        Mapped m = read_material(data, surface, place);
+        float3 leaned = normal;
+        if (surface.normal.texture != NONE) { leaned = lean_normal(normal, turned(o, right_on_side(side)), 1.0, m.lean); }
+        float4 tint = broken ? look.inside_tint : look.coat_tint;
+        float metallic = broken ? look.inside_coat_metallic : look.coat_metallic;
+        Skin skin = Skin { m.base * tint.rgb, tint.w >= 0.0 ? tint.w : m.roughness, metallic >= 0.0 ? metallic : m.metallic, m.ao };
+        float3 glow = m.glow;
+        if ((surface.flags & UNLIT) != 0) {
+            glow = skin.color;
+            skin = Skin { float3(0.0), 1.0, 1.0, 1.0 };
+        }
+        if (f.view == 2) { return float4(leaned * 0.5 + 0.5, 1.0); }
+        if (f.view == 1) { return float4(skin.color + glow, 1.0); }
+        Lobes l = lobes(leaned, -normalize(in.world), skin.color, skin.metallic, skin.roughness);
+        return float4(shade(l, in.world, normal, skin.ao, f, lights, views, shadow_maps) + glow, nearness_of(f, in.world));
+    }
+    float2 metres = float2(a == 0 ? inside.z : inside.x, a == 1 ? inside.z : inside.y);
     Skin s;
     if (broken) {
         s = Skin { look.inside.rgb, look.inside.w, look.inside_metallic, 1.0 };
+        if (look.inside_recipe != NONE) {
+            const device Material& m = materials[min(look.inside_recipe, f.materials - 1)];
+            s = Skin { m.base.rgb, m.base.w, m.emissive.w, m.ao };
+            if (m.layer != NONE) { add_detail(s, m.layer, metres, footprint, recipe_color, recipe_surface); }
+            s.color *= look.inside_tint.rgb;
+        }
     } else {
         s = Skin { float3(1.0), 0.9, 0.0, 1.0 };
-        float3 inside = chunk_of(c.chunk) + at;
-        float2 metres = float2(a == 0 ? inside.z : inside.x, a == 1 ? inside.z : inside.y) * voxel_m;
         if (look.recipe != NONE) {
             const device Material& m = materials[min(look.recipe, f.materials - 1)];
             s = Skin { m.base.rgb, m.base.w, m.emissive.w, m.ao };
@@ -939,7 +1236,6 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
     }
     if (broken || look.pattern == 0) {
         // No two voxels are quite the same. From far away the differences would only flicker.
-        uint3 whole = uint3(c.chunk & 1023, c.chunk >> 10 & 1023, c.chunk >> 20 & 1023) * 32 + voxel;
         s.color *= 1.0 + voxel_chance(whole.x, whole.y, whole.z) * near(footprint, voxel_m) * (broken ? 0.15 : 0.06);
     }
     if (f.view == 2) { return float4(normal * 0.5 + 0.5, 1.0); }

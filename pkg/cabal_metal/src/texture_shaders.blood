@@ -1,0 +1,355 @@
+namespace cabal_metal
+
+// Textures and the materials that use them, in the shaders. The arithmetic is that of `texture_sample.blood`,
+// `surface_material.blood`, `soft_coat.blood` and `cabal_voxel.VoxelGeometry.was_solid`, function by function:
+// change both or neither. The tables are described in `gpu_textures.blood`.
+//
+// This text is also valid C++. `scripts/check_texture_shader.py` runs it on the processor and compares it with
+// the software renderer, so keep to what that script knows of Metal's types.
+
+priv const TEXTURE_SHADERS: str = """
+constant uint NO_TEXTURE = 0xFFFFFFFFu;
+
+struct TextureRow {
+    uint size;
+    uint kind;
+    uint spare;
+    uint first[13];
+};
+
+struct UseRow {
+    uint texture;
+    uint how;
+    float uu, uv, u0, vu, vv, v0;
+};
+
+struct SurfaceRow {
+    float base_r, base_g, base_b, alpha;
+    float glow_r, glow_g, glow_b, metallic;
+    float roughness, normal_scale, occlusion, cutoff;
+    uint flags;
+    float repeat_m;
+    uint spare0, spare1;
+    UseRow color, normal, metal, shadow, glow;
+    float cutoffs[13];
+    uint spare2, spare3, spare4;
+};
+
+struct TextureData {
+    device const uint* texels;
+    device const TextureRow* rows;
+    uint texel_count, row_count;
+};
+
+// How a place on a picture changes to the pixel on the right and to the one below.
+struct TextureStep { float u_right, v_right, u_down, v_down; };
+
+// Both places that a vertex can have.
+struct TexturePlace { float2 at0, at1; TextureStep step0, step1; };
+
+struct TexturePlan { uint copy; float blend; uint probes; float u_step, v_step; };
+
+struct Mapped {
+    float3 base;
+    float alpha, metallic, roughness, ao;
+    float3 glow;
+    float3 lean;
+};
+
+float folded(uint wrap, float x) {
+    float inside = x;
+    if (wrap == 0u) {
+        inside = x - floor(x);
+    } else if (wrap == 1u) {
+        float once = x * 0.5f;
+        float twice = 2.0f * (once - floor(once));
+        inside = twice > 1.0f ? 2.0f - twice : twice;
+    }
+    return inside > 0.0f ? min(inside, 1.0f) : 0.0f;
+}
+
+float4 texel_at(TextureData t, uint at, uint role) {
+    uint c = t.texels[min(at, max(t.texel_count, 1u) - 1u)];
+    uint r = c & 255u, g = (c >> 8) & 255u, b = (c >> 16) & 255u, a = c >> 24;
+    if (role < 2u) return float4(LIGHT_OF_BYTE[r], LIGHT_OF_BYTE[g], LIGHT_OF_BYTE[b], float(a) / 255.0f);
+    if (role == 2u) return float4(float(r) / 255.0f, float(g) / 255.0f, float(b) / 255.0f, float(a) / 255.0f);
+    return float4(float(r) / 127.5f - 1.0f, float(g) / 127.5f - 1.0f, float(b) / 127.5f - 1.0f, float(a * a) / 65025.0f);
+}
+
+// The two texels beside a place, and how far it is from the first to the second.
+struct Neighbours { uint before, after; float share; };
+
+Neighbours neighbours(uint wrap, float x, uint side) {
+    float at = folded(wrap, x) * float(side) + 0.5f;
+    uint right = min(uint(at), side);
+    Neighbours n;
+    n.share = at - float(right);
+    n.before = right > 0u ? right - 1u : (wrap == 0u ? side - 1u : 0u);
+    n.after = right < side ? right : (wrap == 0u ? 0u : side - 1u);
+    return n;
+}
+
+float4 blended_texels(TextureData t, device const TextureRow& row, uint copy, uint how, float2 at) {
+    uint k = min(copy, 12u);
+    uint width = max((row.size & 0xFFFFu) >> k, 1u), height = max((row.size >> 16) >> k, 1u);
+    uint role = (row.kind >> 8) & 255u;
+    Neighbours x = neighbours(how & 3u, at.x, width);
+    Neighbours y = neighbours((how >> 2) & 3u, at.y, height);
+    uint top = row.first[k] + y.before * width, low = row.first[k] + y.after * width;
+    float4 a = texel_at(t, top + x.before, role), b = texel_at(t, top + x.after, role);
+    float4 c = texel_at(t, low + x.before, role), d = texel_at(t, low + x.after, role);
+    float4 above = a + (b - a) * x.share;
+    float4 below = c + (d - c) * x.share;
+    return above + (below - above) * y.share;
+}
+
+float4 nearest_texel(TextureData t, device const TextureRow& row, uint how, float2 at) {
+    uint width = max(row.size & 0xFFFFu, 1u), height = max(row.size >> 16, 1u);
+    uint x = min(uint(folded(how & 3u, at.x) * float(width)), width - 1u);
+    uint y = min(uint(folded((how >> 2) & 3u, at.y) * float(height)), height - 1u);
+    return texel_at(t, row.first[0] + y * width + x, (row.kind >> 8) & 255u);
+}
+
+// Which copies a pixel reads, and at how many places along its longer axis.
+TexturePlan plan_texture(device const TextureRow& row, TextureStep s) {
+    TexturePlan plan;
+    plan.copy = 0u;
+    plan.blend = 0.0f;
+    plan.probes = 1u;
+    plan.u_step = 0.0f;
+    plan.v_step = 0.0f;
+    uint copies = clamp(row.kind & 255u, 1u, 13u);
+    float width = float(max(row.size & 0xFFFFu, 1u)), height = float(max(row.size >> 16, 1u));
+    float ax = s.u_right * width, ay = s.v_right * height, bx = s.u_down * width, by = s.v_down * height;
+    float xx = ax * ax + bx * bx, yy = ay * ay + by * by, xy = ax * ay + bx * by;
+    float mean = (xx + yy) * 0.5f;
+    if (!(mean > 0.0f)) return plan;
+    // Squares of larger numbers don't fit into 32 bits. Such a step covers the whole picture many times.
+    if (!(mean < 1.0e10f)) { plan.copy = copies - 1u; return plan; }
+    float middle = (xx - yy) * 0.5f;
+    float spread = sqrt(middle * middle + xy * xy);
+    float longer = sqrt(mean + spread);
+    if (!(longer > 1.0f)) return plan;
+    float shorter = sqrt(max(mean - spread, 0.0f));
+    float ratio = longer / max(shorter, 1.0f);
+    plan.probes = ratio >= 8.0f ? 8u : uint(max(ratio + 0.5f, 1.0f));
+    float size = max(max(shorter, longer / float(plan.probes)), 1.0f);
+    if (plan.probes > 1u) {
+        float dx = middle >= 0.0f ? middle + spread : xy;
+        float dy = middle >= 0.0f ? xy : spread - middle;
+        float scale = longer / (sqrt(dx * dx + dy * dy) * float(plan.probes));
+        plan.u_step = dx * scale / width;
+        plan.v_step = dy * scale / height;
+    }
+    uint word = as_type<uint>(size);
+    uint copy = (word >> 23) - 127u;
+    if (copy + 1u >= copies) {
+        plan.copy = copies - 1u;
+    } else {
+        plan.copy = copy;
+        plan.blend = as_type<float>((word & 0x7FFFFFu) | 0x3F800000u) - 1.0f;
+    }
+    return plan;
+}
+
+float4 read_texture(TextureData t, device const TextureRow& row, uint how, TexturePlan plan, float2 at) {
+    if (plan.probes <= 1u && plan.blend == 0.0f) {
+        if ((how & 16u) != 0u && plan.copy == 0u) return nearest_texel(t, row, how, at);
+        return blended_texels(t, row, plan.copy, how, at);
+    }
+    float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float start = 0.5f - 0.5f * float(plan.probes);
+    for (uint k = 0u; k < 8u; k++) {
+        if (k >= plan.probes) break;
+        float along = start + float(k);
+        float2 place = float2(at.x + along * plan.u_step, at.y + along * plan.v_step);
+        float4 fine = blended_texels(t, row, plan.copy, how, place);
+        if (plan.blend > 0.0f) fine = fine + (blended_texels(t, row, plan.copy + 1u, how, place) - fine) * plan.blend;
+        sum = sum + fine;
+    }
+    return sum * (1.0f / float(plan.probes));
+}
+
+// A texture that a material names, at the place of a pixel.
+struct TextureRead { float4 value; TexturePlan plan; };
+
+TextureRead read_use(TextureData t, device const UseRow& use, TexturePlace place) {
+    device const TextureRow& row = t.rows[min(use.texture, max(t.row_count, 1u) - 1u)];
+    bool second = ((use.how >> 8) & 255u) != 0u;
+    float2 at = second ? place.at1 : place.at0;
+    TextureStep s = second ? place.step1 : place.step0;
+    TextureStep moved;
+    moved.u_right = use.uu * s.u_right + use.uv * s.v_right;
+    moved.v_right = use.vu * s.u_right + use.vv * s.v_right;
+    moved.u_down = use.uu * s.u_down + use.uv * s.v_down;
+    moved.v_down = use.vu * s.u_down + use.vv * s.v_down;
+    float2 to = float2(use.uu * at.x + use.uv * at.y + use.u0, use.vu * at.x + use.vv * at.y + use.v0);
+    TextureRead r;
+    r.plan = plan_texture(row, moved);
+    r.value = read_texture(t, row, use.how, r.plan, to);
+    return r;
+}
+
+// The normals that a pixel covers lean apart; `kept` is the length of their mean.
+float roughness_with_spread(float roughness, float kept) {
+    float a = roughness * roughness;
+    float wide = a * a + 2.0f * (1.0f - kept * kept) / (3.0f * kept - kept * kept * kept);
+    return sqrt(sqrt(min(wide, 1.0f)));
+}
+
+Mapped read_material(TextureData t, device const SurfaceRow& m, TexturePlace place) {
+    Mapped s;
+    s.base = float3(m.base_r, m.base_g, m.base_b);
+    s.alpha = m.alpha;
+    s.metallic = m.metallic;
+    s.roughness = m.roughness;
+    s.ao = 1.0f;
+    s.glow = float3(m.glow_r, m.glow_g, m.glow_b);
+    s.lean = float3(0.0f, 0.0f, 1.0f);
+    float lost = 0.0f;
+    if (m.color.texture != NO_TEXTURE) {
+        float4 c = read_use(t, m.color, place).value;
+        s.base = float3(s.base.x * c.x, s.base.y * c.y, s.base.z * c.z);
+        s.alpha = s.alpha * c.w;
+    }
+    if (m.normal.texture != NO_TEXTURE) {
+        float4 n = read_use(t, m.normal, place).value;
+        s.lean = float3(n.x * m.normal_scale, n.y * m.normal_scale, n.z);
+        lost = min(n.w * m.normal_scale * m.normal_scale, 0.99f);
+    }
+    if (m.metal.texture != NO_TEXTURE) {
+        float4 c = read_use(t, m.metal, place).value;
+        s.roughness = s.roughness * c.y;
+        s.metallic = s.metallic * c.z;
+    }
+    if (m.shadow.texture != NO_TEXTURE) {
+        float red = read_use(t, m.shadow, place).value.x;
+        s.ao = 1.0f + m.occlusion * (red - 1.0f);
+    }
+    if (m.glow.texture != NO_TEXTURE) {
+        float4 c = read_use(t, m.glow, place).value;
+        s.glow = float3(s.glow.x * c.x, s.glow.y * c.y, s.glow.z * c.z);
+    }
+    if (lost > 0.0f) s.roughness = roughness_with_spread(s.roughness, 1.0f - lost);
+    return s;
+}
+
+// Whether a material lets light through at a place. Something that is blended does where it covers less than half.
+bool blocks_light(TextureData t, device const SurfaceRow& m, TexturePlace place) {
+    uint mode = m.flags & 3u;
+    if (mode == 0u) return true;
+    if (m.color.texture == NO_TEXTURE) return m.alpha >= (mode == 1u ? m.cutoff : 0.5f);
+    TextureRead r = read_use(t, m.color, place);
+    if (mode == 2u) return m.alpha * r.value.w >= 0.5f;
+    uint k = min(r.plan.copy, 12u);
+    float cutoff = m.cutoffs[k];
+    if (r.plan.blend > 0.0f) cutoff = cutoff + (m.cutoffs[min(k + 1u, 12u)] - cutoff) * r.plan.blend;
+    return r.value.w >= cutoff;
+}
+
+// What the camera finds at a place: 0 a hole, 1 glass, 2 something solid.
+uint opening_at(TextureData t, device const SurfaceRow& m, TexturePlace place) {
+    uint mode = m.flags & 3u;
+    if (mode == 0u) return 2u;
+    if (mode == 1u) return blocks_light(t, m, place) ? 2u : 0u;
+    float alpha = m.alpha;
+    if (m.color.texture != NO_TEXTURE) alpha = alpha * read_use(t, m.color, place).value.w;
+    return alpha >= 0.998f ? 2u : (alpha > 0.0f ? 1u : 0u);
+}
+
+// Pictures that are laid from six sides: 0 and 1 look along x, 2 and 3 along y, 4 and 5 along z; odd ones to the
+// positive end.
+uint side_toward(float3 n) {
+    float x = fabs(n.x), y = fabs(n.y), z = fabs(n.z);
+    if (x > y && x > z) return n.x > 0.0f ? 1u : 0u;
+    if (y > z) return n.y > 0.0f ? 3u : 2u;
+    return n.z < 0.0f ? 4u : 5u;
+}
+
+float2 along_side(uint side, float3 p) {
+    if (side == 0u) return float2(p.z, -p.y);
+    if (side == 1u) return float2(-p.z, -p.y);
+    if (side == 2u) return float2(p.x, -p.z);
+    if (side == 3u) return float2(p.x, p.z);
+    if (side == 4u) return float2(-p.x, -p.y);
+    return float2(p.x, -p.y);
+}
+
+float3 right_on_side(uint side) {
+    if (side == 0u) return float3(0.0f, 0.0f, 1.0f);
+    if (side == 1u) return float3(0.0f, 0.0f, -1.0f);
+    if (side == 4u) return float3(-1.0f, 0.0f, 0.0f);
+    return float3(1.0f, 0.0f, 0.0f);
+}
+
+// `at` is a place in metres, `right` and `down` lead from it to the neighbouring pixels.
+TexturePlace lay_on_side(uint side, float3 at, float3 right, float3 down, float repeat_m) {
+    float share = 1.0f / max(repeat_m, 1.0e-6f);
+    float2 p = along_side(side, at), r = along_side(side, right), d = along_side(side, down);
+    TexturePlace place;
+    place.at0 = float2(p.x * share, p.y * share + 1.0f);
+    place.at1 = place.at0;
+    place.step0.u_right = r.x * share;
+    place.step0.v_right = r.y * share;
+    place.step0.u_down = d.x * share;
+    place.step0.v_down = d.y * share;
+    place.step1 = place.step0;
+    return place;
+}
+
+// The part of `v` that lies in the surface, with length 1, or nothing.
+float3 flat_unit(float3 normal, float3 v) {
+    float3 rest = v - normal * dot(normal, v);
+    float size = sqrt(dot(rest, rest));
+    return size > 1.0e-18f && size < 1.0e18f ? rest * (1.0f / size) : float3(0.0f, 0.0f, 0.0f);
+}
+
+float3 unit_beside(float3 normal, float3 v) {
+    float3 first = flat_unit(normal, v);
+    if (dot(first, first) > 0.5f) return first;
+    float3 other = fabs(normal.x) < 0.9f ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f);
+    float3 second = flat_unit(normal, other);
+    return dot(second, second) > 0.5f ? second : other;
+}
+
+// Bends a normal as a normal map says. `along` is where u grows, `hand` whether v grows to the right of it or left.
+float3 lean_normal(float3 normal, float3 along, float hand, float3 lean) {
+    float3 t = unit_beside(normal, along);
+    float3 b = cross(normal, t) * hand;
+    float3 to = t * lean.x + b * lean.y + normal * lean.z;
+    float size = sqrt(dot(to, to));
+    return size > 1.0e-12f && size < 1.0e18f ? to * (1.0f / size) : normal;
+}
+
+// Where u grows on a surface, and the hand of its picture, for a mesh without tangents. `right` and `down` lead to
+// the neighbouring pixels, `uv_right` and `uv_down` say how the place on the picture changes with them.
+float4 direction_of_u(float3 normal, float3 right, float3 down, float2 uv_right, float2 uv_down, device const UseRow& use) {
+    float a1 = use.uu * uv_right.x + use.uv * uv_right.y, b1 = use.vu * uv_right.x + use.vv * uv_right.y;
+    float a2 = use.uu * uv_down.x + use.uv * uv_down.y, b2 = use.vu * uv_down.x + use.vv * uv_down.y;
+    float area = a1 * b2 - a2 * b1;
+    float turn = area < 0.0f ? -1.0f : 1.0f;
+    float3 along = right * (b2 * turn) - down * (b1 * turn);
+    float size = sqrt(dot(along, along));
+    if (!(size > 1.0e-18f) || area == 0.0f) return float4(1.0f, 0.0f, 0.0f, 1.0f);
+    bool faces = dot(cross(right, down), normal) > 0.0f;
+    along = along * (1.0f / size);
+    return float4(along.x, along.y, along.z, (area > 0.0f) == faces ? -1.0f : 1.0f);
+}
+
+// Whether a voxel was there when the building was whole. `at` counts from the corner of the building.
+bool was_solid(device const uint* built, uint count, uint from, int x, int y, int z) {
+    if (x < 0 || y < 0 || z < 0) return false;
+    uint last = max(count, 1u) - 1u;
+    uint nx = built[min(from, last)], ny = built[min(from + 1u, last)], nz = built[min(from + 2u, last)];
+    uint ux = uint(x), uy = uint(y), uz = uint(z);
+    uint cx = ux >> 5, cy = uy >> 5, cz = uz >> 5;
+    if (cx >= nx || cy >= ny || cz >= nz) return false;
+    uint chunk = built[min(from + 3u + cx + nx * (cy + ny * cz), last)];
+    if (chunk < 2u) return chunk == 1u;
+    uint place = ((ux >> 3) & 3u) | (((uy >> 3) & 3u) << 2) | (((uz >> 3) & 3u) << 4);
+    uint brick = built[min(from + chunk + place, last)];
+    if (brick < 2u) return brick == 1u;
+    uint bit = (ux & 7u) | ((uy & 7u) << 3) | ((uz & 7u) << 6);
+    return ((built[min(from + brick + (bit >> 5), last)] >> (bit & 31u)) & 1u) != 0u;
+}
+"""
