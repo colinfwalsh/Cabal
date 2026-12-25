@@ -14,7 +14,7 @@
 1. **Offscreen on Metal.** Instanced opaque meshes, depth, metal/roughness shading, sky light, up to 32 lights, tone mapping. *Done.*
 2. **Shadows and anti-aliasing.** 4× multisampling and [shadow maps](#shadows). *Done.*
 3. **[The player](#the-player).** *Written, not yet seen on a display.*
-4. **Textures and transparency,** together with [models](models-and-animation.md).
+4. **[Textures and transparency](textures.md#on-the-gpu).** *Written, has never run on a GPU.*
 5. **Linux and browsers** through WebGPU. The shaders move to one source at that point.
 
 ## A frame is a list
@@ -32,7 +32,7 @@
 
 `GpuScene` (`gpu_scene.blood`) keeps meshes, materials and instances on the GPU. `show` compares a scene with what is there and sends the difference: an unchanged scene sends 0 bytes, a thing that moves sends its row of 128 bytes. Things that turn up twice, such as equal meshes and materials, are there once. Positions are split into two numbers of 32 bits, so that something 4,700 km from the middle of the world is still drawn in its place.
 
-[The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. It has never run on a GPU. `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor.
+[The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. It has never run on a GPU. `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor, and `scripts/check_texture_shader.py` does so for [textures](textures.md). `scripts/check_shaders.sh` compiles every shader with Apple's compiler. Where that is missing, clang++ reads them with a stand-in for Metal's library, which finds wrong names and types but proves nothing about a GPU.
 
 Which things a view sees is decided on the GPU, for the camera and for each shadow map: one pass finds the visible instances in groups of 64, one counts them, one lists them, and the draws take their counts from that list.
 
@@ -43,7 +43,7 @@ Which things a view sees is decided on the GPU, for the camera and for each shad
 | Meshes, and parts of them with a material of their own | 8,192 |
 | Lights | 32 |
 | Passes of a frame | 256 |
-
+| Texels, parts of glass in one picture, and voxels as built | 512 MiB, 4,096 and 256 MiB |
 | Clusters of voxel faces that are kept, and in one picture | 524,288 and 131,072 |
 
 What is beyond a limit is left out, and a warning in the picture's result says what.

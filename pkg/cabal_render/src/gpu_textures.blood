@@ -1,0 +1,268 @@
+namespace cabal_render
+
+// Textures on the GPU, and the materials that use them.
+//
+// The texels of all textures lie in one buffer. The shaders filter them by hand, with the arithmetic of
+// `texture_sample.blood`: a sampler of the hardware has its own rounding and its own rule for slanted
+// surfaces, which no one here can compare with the software renderer. A buffer also has room for textures of
+// any size, while a pass binds only 31 of the hardware's. The price is up to 64 reads for a texture that is
+// seen at a slant. `Texture.format` is in the table, so that compressed blocks can follow.
+//
+// Only what the materials of shown things need is sent.
+
+/// Memory for the textures of one GPU picture. What doesn't fit is drawn with the plain values of its material.
+pub const MAX_GPU_TEXEL_BYTES: u64 = 536_870_912
+
+priv const MAX_GPU_TEXEL_WORDS: u64 = MAX_GPU_TEXEL_BYTES / 4
+/// `TextureRow` in the shaders: width and height, copies and meaning and format, room, where each copy begins.
+priv const TEXTURE_WORDS: u64 = 16
+/// `SurfaceRow` in the shaders; `surface_words` lists the words.
+priv const SURFACE_WORDS: u64 = 72
+/// Both places on pictures, and the tangent.
+priv const EXTRA_WORDS: u64 = 8
+
+priv const SURFACE_DOUBLE_SIDED: u32 = 4
+priv const SURFACE_UNLIT: u32 = 8
+
+/// Where the texels of a texture lie. No words: it isn't there.
+@derive(Copy)
+priv struct TexelRun {
+    stamp: u64 = 0
+    first: u64 = 0
+    words: u64 = 0
+}
+
+priv struct TexelUpload {
+    to_word: u64
+    words: Vec<u32>
+}
+
+priv struct GpuTextures {
+    /// The buffer of texels: its number at the driver, and its length.
+    texel_id: u64 = 0
+    capacity: u64 = 0
+    /// Where the free end begins, and how much before it is in use.
+    end: u64 = 0
+    live: u64 = 0
+    /// By the number of the texture in the store.
+    placed: Vec<TexelRun> = []
+    pending: Vec<TexelUpload> = []
+    /// Textures without a place.
+    left_out: Vec<u32> = []
+    rows: GpuTable
+    /// A row for each material of the store, written for those that something shows.
+    surfaces: GpuTable
+    wanted: Vec<bool> = []
+    /// What a vertex of a mesh with pictures has beside its place and normal.
+    extras: GpuTable
+    extra_count: u64 = 0
+    /// `TextureStore.edit` when the rows were written.
+    seen_edit: u64 = 0
+}
+
+priv fn new_gpu_textures() -> GpuTextures {
+    GpuTextures {
+        rows: new_table("textures", TEXTURE_WORDS, 16, MAX_STORED_TEXTURES)
+        surfaces: new_table("surfaces", SURFACE_WORDS, 16, MAX_STORED_MATERIALS)
+        extras: new_table("extras", EXTRA_WORDS, 16, MAX_GPU_VERTICES)
+    }
+}
+
+/// Numbers at the driver, for those who throw the tables away.
+priv fn texture_table_ids(t: GpuTextures) -> [u64; 4] { [t.texel_id, t.rows.id, t.surfaces.id, t.extras.id] }
+
+priv fn texel_words(texture: Texture) -> Vec<u32> {
+    let bytes = texture.bytes.view_of()
+    let out: Vec<u32> = Vec.with_capacity(bytes.len() / 4)
+    for k in 0..bytes.len() / 4 { out.push(std.bytes.load_u32_le(bytes, 4 * k)) }
+    out
+}
+
+/// The numbers that the shaders know.
+priv fn role_number(role: TextureRole) -> u32 {
+    match role { .Color => 0, .ColorAlpha => 1, .Data => 2, .Normal => 3 }
+}
+
+priv fn wrap_number(wrap: TextureWrap) -> u32 {
+    match wrap { .Repeat => 0, .Mirror => 1, .Clamp => 2 }
+}
+
+priv fn texture_words(texture: Texture, first: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(TEXTURE_WORDS)
+    let whole = texture.levels[0]
+    let format: u32 = match texture.format { .Rgba8 => 0 }
+    out.push(whole.width.to_u32() | whole.height.to_u32() << 16)
+    out.push(texture.levels.len().to_u32() | role_number(texture.role) << 8 | format << 16)
+    out.push(0)
+    for l in texture.levels { out.push((first + l.offset / 4).to_u32()) }
+    while out.len() < TEXTURE_WORDS { out.push(0) }
+    out
+}
+
+/// Sends all texels that have a place, for a buffer that is new or was packed.
+priv fn GpuTextures.send_texels(mut t: GpuTextures, store: TextureStore) {
+    t.pending.clear()
+    for k in 0..t.placed.len() {
+        let run = t.placed[k]
+        if run.words == 0 || store.texture_stamps[k] != run.stamp { continue }
+        t.pending.push(TexelUpload { to_word: run.first, words: texel_words(store.textures[k]) })
+        set_row(mut t.rows, k, texture_words(store.textures[k], run.first))
+    }
+}
+
+/// Finds a place for so many texels. Gaps are closed before the buffer grows.
+priv fn GpuTextures.find_room(mut t: GpuTextures, mut numbers: GpuNumbers, store: TextureStore, words: u64) -> Option<u64> {
+    if t.live + words > MAX_GPU_TEXEL_WORDS { return .None }
+    if t.end + words > t.capacity {
+        let at: u64 = 0
+        for k in 0..t.placed.len() {
+            if t.placed[k].words == 0 { continue }
+            t.placed[k].first = at
+            at += t.placed[k].words
+        }
+        t.end = at
+        if at + words > t.capacity {
+            let size = std.num.max(t.capacity, 65_536)
+            while size < at + words { size *= 2 }
+            t.capacity = std.num.min(size, MAX_GPU_TEXEL_WORDS)
+            give_up_number(mut numbers, t.texel_id)
+            t.texel_id = 0
+        }
+        t.send_texels(store)
+    }
+    t.end += words
+    .Some(t.end - words)
+}
+
+/// Brings a texture to the GPU, unless it is there. False if there is no such texture or no room for it.
+priv fn GpuTextures.place_texture(mut t: GpuTextures, mut numbers: GpuNumbers, store: TextureStore, texture: u32) -> bool {
+    let at = texture.to_u64()
+    if at >= store.textures.len() || store.textures[at].levels.is_empty() { return false }
+    while t.placed.len() <= at { t.placed.push(TexelRun {}) }
+    let stamp = store.texture_stamps[at]
+    if t.placed[at].stamp == stamp { return t.placed[at].words > 0 }
+    let words = store.textures[at].bytes.len() / 4
+    t.live -= t.placed[at].words
+    t.placed[at] = TexelRun { stamp }
+    if !reserve_rows(mut t.rows, mut numbers, at + 1) { return false }
+    let .Some(first) = t.find_room(mut numbers, store, words) else {
+        t.left_out.push(texture)
+        return false
+    }
+    t.placed[at] = TexelRun { stamp, first, words }
+    t.live += words
+    t.pending.push(TexelUpload { to_word: first, words: texel_words(store.textures[at]) })
+    set_row(mut t.rows, at, texture_words(store.textures[at], first))
+    true
+}
+
+/// One of the five textures of a material: which, how it is read, and what is done to a place first.
+priv fn GpuTextures.use_words(mut t: GpuTextures, mut numbers: GpuNumbers, store: TextureStore, map: Option<TextureUse>) -> [u32; 8] {
+    let .Some(m) = map else { return [NO_ROW, 0, 0, 0, 0, 0, 0, 0] }
+    if !t.place_texture(mut numbers, store, m.texture) { return [NO_ROW, 0, 0, 0, 0, 0, 0, 0] }
+    let how = wrap_number(m.sampler.wrap_u) | wrap_number(m.sampler.wrap_v) << 2 | (if m.sampler.nearest { 16u32 } else { 0u32 })
+    [m.texture, how | m.uv_set << 8, bits(m.uu), bits(m.uv), bits(m.u0), bits(m.vu), bits(m.vv), bits(m.v0)]
+}
+
+priv fn GpuTextures.write_surface(mut t: GpuTextures, mut numbers: GpuNumbers, store: TextureStore, material: u64) {
+    let m = store.materials[material]
+    let words: Vec<u32> = Vec.with_capacity(SURFACE_WORDS)
+    for x in [
+        m.base.r, m.base.g, m.base.b, m.alpha
+        m.emissive.r, m.emissive.g, m.emissive.b, m.metallic
+        m.roughness, m.normal_scale, m.occlusion_strength, m.alpha_cutoff
+    ] { words.push(bits(x)) }
+    let mode: u32 = match m.alpha_mode { .Opaque => 0, .Mask => 1, .Blend => 2 }
+    words.push(mode | (if m.double_sided { SURFACE_DOUBLE_SIDED } else { 0u32 }) | (if m.unlit { SURFACE_UNLIT } else { 0u32 }))
+    for x in [bits(m.repeat_m ?? 0.0), 0u32, 0u32] { words.push(x) }
+    for map in [m.color_map, m.normal_map, m.metal_map, m.occlusion_map, m.emissive_map] {
+        for x in t.use_words(mut numbers, store, map) { words.push(x) }
+    }
+    for x in m.cutoffs { words.push(x.to_bits()) }
+    while words.len() < SURFACE_WORDS { words.push(0) }
+    set_row(mut t.surfaces, material, words)
+}
+
+/// The row of a material of the store in the table of surfaces, or `NO_ROW` if there is no such material.
+priv fn gpu_surface_row(mut t: GpuTextures, mut numbers: GpuNumbers, store: TextureStore, material: u32) -> u32 {
+    let at = material.to_u64()
+    if at >= store.materials.len() || store.material_users[at] == 0u32 { return NO_ROW }
+    while t.wanted.len() <= at { t.wanted.push(false) }
+    if t.wanted[at] { return material }
+    if !reserve_rows(mut t.surfaces, mut numbers, at + 1) { return NO_ROW }
+    t.wanted[at] = true
+    t.write_surface(mut numbers, store, at)
+    material
+}
+
+/// Follows what changed in the store. False if nothing did.
+priv fn follow_textures(mut t: GpuTextures, mut numbers: GpuNumbers, store: TextureStore) -> bool {
+    if t.seen_edit == store.edit() { return false }
+    t.seen_edit = store.edit()
+    // Those that are gone or replaced give their room back; those that had none may have some now.
+    t.left_out.clear()
+    for k in 0..t.placed.len() {
+        let run = t.placed[k]
+        let is_there = k < store.textures.len() && !store.textures[k].levels.is_empty()
+        if run.words > 0 && is_there && run.stamp == store.texture_stamps[k] { continue }
+        t.live -= run.words
+        t.placed[k] = TexelRun {}
+    }
+    for k in 0..t.wanted.len() {
+        // A material that was taken away must not bring the textures of others that got its numbers.
+        if k >= store.materials.len() || store.material_users[k] == 0u32 { t.wanted[k] = false }
+        if t.wanted[k] { t.write_surface(mut numbers, store, k) }
+    }
+    true
+}
+
+/// Keeps the places on pictures and the tangents of a mesh. Answers what to add to the number of a vertex to
+/// find its row, or `None` if the mesh has no such places.
+@overflow(wrap)
+priv fn add_extras(mut t: GpuTextures, mut numbers: GpuNumbers, mesh: SoftMesh, first_vertex: u64) -> Option<u32> {
+    if mesh.uvs.is_empty() { return .None }
+    let count = mesh.positions.len() / 3
+    if !reserve_rows(mut t.extras, mut numbers, t.extra_count + count) { return .None }
+    for v in 0..count {
+        let (u, w) = uv_of(mesh.uvs, v)
+        let (u1, w1) = uv_of(mesh.uvs_1, v)
+        let words = [bits(u), bits(w), bits(u1), bits(w1), 0u32, 0, 0, 0]
+        if !mesh.tangents.is_empty() {
+            for k in 0..4u64 { words[4 + k] = mesh.tangents[4 * v + k].to_bits() }
+        }
+        set_row(mut t.extras, t.extra_count + v, words)
+    }
+    let from = t.extra_count.to_u32() - first_vertex.to_u32()
+    t.extra_count += count
+    .Some(from)
+}
+
+@derive(Copy)
+priv struct GpuTexturePlaces {
+    texels: u64
+    textures: u64
+    surfaces: u64
+    extras: u64
+}
+
+priv fn add_gpu_textures(mut t: GpuTextures, mut numbers: GpuNumbers, mut list: FrameList) -> GpuTexturePlaces {
+    let is_new = t.texel_id == 0
+    if is_new { t.texel_id = new_number(mut numbers) }
+    let texels = list.add(FrameResource { name: "texels", shape: .Buffer(std.num.max(t.capacity, 4) * 4), id: t.texel_id, filled: !is_new })
+    // Shaders want a buffer also when there is no texture.
+    if t.capacity == 0 && is_new { list.upload(texels, 0, [0, 0, 0, 0]) }
+    for p in t.pending { list.upload(texels, p.to_word * 4, p.words) }
+    t.pending.clear()
+    GpuTexturePlaces {
+        texels
+        textures: add_table(mut t.rows, mut numbers, mut list)
+        surfaces: add_table(mut t.surfaces, mut numbers, mut list)
+        extras: add_table(mut t.extras, mut numbers, mut list)
+    }
+}
+
+/// Sentences about textures that have no room.
+priv fn texture_complaints(t: GpuTextures) -> Vec<str> {
+    if t.left_out.is_empty() { return [] }
+    ["${t.left_out.len()} textures are not shown: a picture on the GPU has room for $MAX_GPU_TEXEL_BYTES bytes of them. Use smaller pictures, or fewer materials"]
+}

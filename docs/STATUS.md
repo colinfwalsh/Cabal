@@ -6,13 +6,13 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 167 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 174 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
 | Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, textures, transparency, anti-aliasing |
-| Models | `.glb` geometry and material factors | skins, animation, textures, other formats |
+| Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | the shaders for textures and glass are written and have never run on a GPU. Skins, animation, compressed textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
 | Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
 | Input | keys, mouse and gamepad set a game's inputs, by a mapping in the game file | touch, more than one gamepad, changing the keys while playing |
@@ -28,9 +28,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1430 unit and property tests | every package |
+| 1558 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 512 answers of one session, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_determinism.py` | 539 answers of three sessions, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -255,7 +255,7 @@ In the two rooms with a hole, chance in the reference alone gives a FLIP value o
 
 The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.
 
-Most of the time goes into lighting. At 1280 × 720 and with one thread, most scenes take 55 to 100 ms, 145 to 205 ms with voxels or textured materials, 230 ms with a million triangles, and 440 ms with 4,096 lamps. 8 threads are 5.5 to 7 times as fast. Of what is left, shading usually takes half to two thirds and the search for light a tenth to a third, and more than half with a lot of metal.
+Most of the time goes into lighting. At 1280 × 720 and with one thread, most scenes take 55 to 100 ms, 145 to 205 ms with voxels or textured materials, 230 ms with a million triangles, and 440 ms with 4,096 lamps. Pictures on the walls of the mill make it take 10 to 37% longer. 8 threads are 5.5 to 7 times as fast. Of what is left, shading usually takes half to two thirds and the search for light a tenth to a third, and more than half with a lot of metal.
 
 **The PNG file is packed in parts,** one for every 90 rows at 1280 × 720, by the same threads. That takes 2 to 3.5 ms with 8 threads. With one thread it takes 10 to 18 ms, up to 5 ms more than packing in one piece. The files of the 23 scenes are 2 % smaller in all, and the worst is 1.2 % bigger. A whole `render.screenshot` of the powder house, seen by the client, in the middle of 30:
 

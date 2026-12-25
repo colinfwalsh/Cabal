@@ -7,8 +7,9 @@
 
 It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles, terrain,
 inverse kinematics, the renderer, buildings of voxels, pictures of them, sounds and interfaces. At the same time a second
-engine plays examples/load_bearing from the beginning to the end, as its play tests do. Numbers are printed with all
-their digits, so equal text means equal bits. The stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
+engine plays examples/load_bearing from the beginning to the end, as its play tests do, and a third one shows the mill
+with its textures, whole and broken. Numbers are printed with all their digits, so equal text means equal bits. The
+stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
 """
 import argparse
 import concurrent.futures
@@ -405,6 +406,37 @@ def interface_session():
     ]
 
 
+def surface_session():
+    """Pictures as materials: the mill in brick, planks and iron, whole and broken, and shapes with the same surfaces."""
+    with open(os.path.join(MILL, "mill_textured.game.json")) as file:
+        mill = ("scene.load", {"scene": json.load(file)})
+
+    def look(position, target, kind="shaded"):
+        return "render.screenshot", {"width": 240, "height": 136, "view": kind, "image": False, "ui": False,
+                                     "from": {"position": position, "target": target}}
+
+    front, inside = (at(34, 14, 38), at(4, 8, 0)), (at(6, 3, 6), at(-4, 2.2, -4))
+    shapes = [spawn(mesh, at(-30 + 2 * i, 2, 0), rotation={"x": 0.6, "y": 0, "z": 0, "w": 0.8},
+                    components={"mesh_renderer": {"mesh_asset": mesh, "material_slug": surface}})
+              for i, (mesh, surface) in enumerate([("cube", "brickwork"), ("sphere", "rusty iron"), ("cylinder", "planks"),
+                                                   ("cube", "poster")])]
+    return [
+        mill, ("material.list", {}), ("texture.list", {}), ("voxel.materials", {}),
+        look(*front), look(*inside), look(*front, "unlit"), look(*front, "normals"),
+        ("sim.keep_states", {"every": 100}),
+        ("sim.set_input", {"name": "west", "value": 1}), ("sim.step", {"ticks": 200}),
+        look(*front), look(*inside), ("scene.save", {"voxels": True}), ("engine.status", {}),
+        ("sim.rewind", {"tick": 0}), look(*front),
+        # Half seen through and glowing, then a mirror whose dull places a texture tells.
+        ("material.set", {"name": "poster", "color_texture": "iron", "alpha": 0.5, "alpha_mode": "blend", "repeat_m": 0.7,
+                          "wrap": "mirror", "glow": {"r": 0.2, "g": 0.1, "b": 0}}),
+        *shapes, look(at(-27, 3, 7), at(-27, 2, 0)), look(at(-27, 3, 7), at(-27, 2, 0), "normals"),
+        ("material.set", {"name": "poster", "sharp": True, "alpha": None, "alpha_mode": None, "glow": None, "metallic": 1,
+                          "roughness": 0.4, "roughness_texture": "iron_rough_metal"}),
+        look(at(-27, 3, 7), at(-27, 2, 0)), ("engine.status", {}),
+    ]
+
+
 def course_session():
     """All seven shots of examples/load_bearing in a row, with the recorded inputs of its play tests."""
     def read(*names):
@@ -419,14 +451,17 @@ def course_session():
 
 def play_all(binary, threads):
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        parts = [pool.submit(play, binary, threads, calls) for calls in (session(), course_session())]
+        # The last one needs the folder of the mill, where its textures are.
+        parts = [pool.submit(play, binary, threads, *what)
+                 for what in ((session(),), (course_session(),), (surface_session(), ("--project", MILL)))]
         return [answer for part in parts for answer in part.result()]
 
 
-def play(binary, threads, calls):
+def play(binary, threads, calls, options=()):
     lines = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n"
                     for i, (m, p) in enumerate(calls))
-    done = subprocess.run([binary, "serve", *(["--threads", str(threads)] if threads else [])], input=lines, capture_output=True, text=True, timeout=120)
+    done = subprocess.run([binary, "serve", *options, *(["--threads", str(threads)] if threads else [])], input=lines,
+                          capture_output=True, text=True, timeout=120)
     answers = [json.loads(line) for line in done.stdout.splitlines()]
     if len(answers) != len(calls):
         sys.exit(f"the engine answered {len(answers)} of {len(calls)} calls\n{done.stderr[-2000:]}")

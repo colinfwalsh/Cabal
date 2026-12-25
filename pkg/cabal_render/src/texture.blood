@@ -1,0 +1,347 @@
+namespace cabal_render
+
+// Pictures on surfaces: how they are kept, and their smaller copies.
+//
+// Far away, one pixel covers hundreds of texels. Reading one of them makes a picture that shimmers when the
+// camera moves, so every texture carries copies of half the size, a quarter and so on down to one texel. How a
+// texel is averaged depends on what it means (`TextureRole`): colours as light, directions as directions.
+//
+// Powers and logarithms differ in their last bits between machines, so none is used here. A step of 8 bits is
+// larger than any difference in rounding, but the same bits everywhere need no such argument.
+
+/// The copies of a texture with `MAX_TEXTURE_SIDE` texels on a side: 4096, 2048, … 1.
+priv const MAX_TEXTURE_LEVELS: u64 = 13
+
+/// How the texels are packed. Compressed blocks (BC7, BC5) can be added here: only `texel` and
+/// `make_texture` know what the bytes mean.
+@derive(Copy, Eq, Show)
+pub enum TextureFormat {
+    /// Four bytes for each texel, row by row from the top.
+    Rgba8
+}
+
+/// What the numbers in a texture mean, which decides how they are averaged and read.
+@derive(Copy, Eq, Show)
+pub enum TextureRole {
+    /// Colours in sRGB, averaged as light. The fourth byte means nothing.
+    Color
+    /// The same with alpha. A clear texel gives none of its colour to the smaller copies.
+    ColorAlpha
+    /// Plain numbers: roughness, metal, occlusion.
+    Data
+    /// Directions, as glTF stores them. The fourth byte is the engine's own: the square root of the length that
+    /// is lost by averaging directions that differ.
+    Normal
+}
+
+/// One copy of the picture.
+@derive(Copy, Eq, Show)
+pub struct TextureLevel {
+    pub width: u64
+    pub height: u64
+    /// Where its bytes begin.
+    pub offset: u64
+}
+
+pub struct Texture {
+    pub format: TextureFormat
+    pub role: TextureRole
+    /// From the whole picture to a single texel.
+    pub levels: Vec<TextureLevel>
+    pub bytes: Vec<u8>
+    /// Only for `ColorAlpha`. For each copy, how many texels have an alpha of at least 0, 1, … and 256.
+    pub coverage: Vec<u32>
+    /// Only for `Data`: the smallest green of all texels, which tells without reading it how smooth a surface may be.
+    pub smoothest: u8 = 0
+}
+
+priv const COVERAGE_STEPS: u64 = 257
+
+/// Bytes of a texture and all its copies. The sides must be within `MAX_TEXTURE_SIDE`.
+pub fn texture_bytes(width: u64, height: u64) -> u64 {
+    let w = width
+    let h = height
+    let sum = w * h * 4
+    while w > 1 || h > 1 {
+        w = half_side(w)
+        h = half_side(h)
+        sum += w * h * 4
+    }
+    sum
+}
+
+/// The next copy's side. An odd side loses half a texel, as in Metal, Vulkan and Direct3D.
+priv fn half_side(side: u64) -> u64 {
+    if side > 1 { side / 2 } else { 1 }
+}
+
+/// Makes a texture with all its copies.
+pub fn make_texture(move picture: PictureFile, role: TextureRole) -> Texture {
+    let width = picture.width.to_u64()
+    let height = picture.height.to_u64()
+    let bytes = move picture.rgba
+    bytes.reserve(texture_bytes(width, height) - bytes.len())
+    if role == .Normal {
+        // Nothing is averaged yet, and a file may hold anything there.
+        for i in 0..width * height { bytes[i * 4 + 3] = 0 }
+    }
+    let levels: Vec<TextureLevel> = [TextureLevel { width, height, offset: 0 }]
+    while levels[levels.len() - 1].width > 1 || levels[levels.len() - 1].height > 1 {
+        let from = levels[levels.len() - 1]
+        let to = TextureLevel { width: half_side(from.width), height: half_side(from.height), offset: bytes.len() }
+        push_smaller(role, from, to, mut bytes)
+        levels.push(to)
+    }
+    if role == .Normal {
+        for i in 1..levels.len() { keep_wide_losses(levels[i], mut bytes) }
+    }
+    let coverage = if role == .ColorAlpha { count_coverage(bytes, levels) } else { [] }
+    let smoothest: u8 = 0
+    if role == .Data {
+        smoothest = 255
+        // The smaller copies are averages of the first, so none of them has less.
+        for i in 0..width * height { smoothest = std.num.min(smoothest, bytes[i * 4 + 1]) }
+    }
+    Texture { format: .Rgba8, role, levels, bytes, coverage, smoothest }
+}
+
+priv fn count_coverage(bytes: [u8], levels: [TextureLevel]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(levels.len() * COVERAGE_STEPS)
+    for level in levels {
+        let first = out.len()
+        for _ in 0..COVERAGE_STEPS { out.push(0) }
+        for i in 0..level.width * level.height { out[first + bytes[level.offset + i * 4 + 3].to_u64()] += 1 }
+        for k in 0..COVERAGE_STEPS - 1 {
+            let at = first + COVERAGE_STEPS - 2 - k
+            out[at] += out[at + 1]
+        }
+    }
+    out
+}
+
+/// The texels of a row or column that one texel of the next copy covers, and how much of each.
+@derive(Copy)
+priv struct Shares {
+    first: u64
+    count: u64
+    weights: [f64; 3]
+}
+
+/// An even side halves cleanly. An odd one, 2n + 1 texels onto n, gives each texel 2 + 1/n of them: the middle
+/// one whole and a changing part of its neighbours.
+priv fn shares_of(from: u64, to: u64, i: u64) -> Shares {
+    if from == 1 { return Shares { first: 0, count: 1, weights: [1.0, 0.0, 0.0] } }
+    if from % 2 == 0 { return Shares { first: 2 * i, count: 2, weights: [0.5, 0.5, 0.0] } }
+    let n = to.to_f64()
+    let whole = 2.0 * n + 1.0
+    Shares { first: 2 * i, count: 3, weights: [(n - i.to_f64()) / whole, n / whole, (i.to_f64() + 1.0) / whole] }
+}
+
+priv fn push_smaller(role: TextureRole, from: TextureLevel, to: TextureLevel, mut bytes: Vec<u8>) {
+    let columns: Vec<Shares> = Vec.with_capacity(to.width)
+    for x in 0..to.width { columns.push(shares_of(from.width, to.width, x)) }
+    for y in 0..to.height {
+        let rows = shares_of(from.height, to.height, y)
+        for x in 0..to.width {
+            let small = match role {
+                .Color => smaller_color(bytes, from, columns[x], rows),
+                .ColorAlpha => smaller_color_alpha(bytes, from, columns[x], rows),
+                .Data => smaller_data(bytes, from, columns[x], rows),
+                .Normal => smaller_normal(bytes, from, columns[x], rows),
+            }
+            for value in small { bytes.push(value) }
+        }
+    }
+}
+
+@inline(always)
+priv fn texel_at(level: TextureLevel, x: u64, y: u64) -> u64 {
+    level.offset + (y * level.width + x) * 4
+}
+
+priv fn smaller_color(bytes: [u8], from: TextureLevel, columns: Shares, rows: Shares) -> [u8; 4] {
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    for j in 0..rows.count {
+        for i in 0..columns.count {
+            let at = texel_at(from, columns.first + i, rows.first + j)
+            let share = columns.weights[i] * rows.weights[j]
+            for c in 0..3u64 { sum[c] += share * LIGHT_OF_BYTE[bytes[at + c].to_u64()].to_f64() }
+        }
+    }
+    [byte_of_light(sum[0]), byte_of_light(sum[1]), byte_of_light(sum[2]), 255]
+}
+
+priv fn smaller_color_alpha(bytes: [u8], from: TextureLevel, columns: Shares, rows: Shares) -> [u8; 4] {
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    let plain: [f64; 3] = [0.0, 0.0, 0.0]
+    let alpha = 0.0
+    for j in 0..rows.count {
+        for i in 0..columns.count {
+            let at = texel_at(from, columns.first + i, rows.first + j)
+            let share = columns.weights[i] * rows.weights[j]
+            let seen = share * bytes[at + 3].to_f64()
+            alpha += seen
+            for c in 0..3u64 {
+                let light = LIGHT_OF_BYTE[bytes[at + c].to_u64()].to_f64()
+                sum[c] += seen * light
+                plain[c] += share * light
+            }
+        }
+    }
+    // Where all is clear, the colour still matters: it bleeds in from between two texels.
+    let of = if alpha > 0.0 { [sum[0] / alpha, sum[1] / alpha, sum[2] / alpha] } else { plain }
+    [byte_of_light(of[0]), byte_of_light(of[1]), byte_of_light(of[2]), (alpha + 0.5).to_u8()]
+}
+
+priv fn smaller_data(bytes: [u8], from: TextureLevel, columns: Shares, rows: Shares) -> [u8; 4] {
+    let sum: [f64; 4] = [0.5, 0.5, 0.5, 0.5]
+    for j in 0..rows.count {
+        for i in 0..columns.count {
+            let at = texel_at(from, columns.first + i, rows.first + j)
+            let share = columns.weights[i] * rows.weights[j]
+            for c in 0..4u64 { sum[c] += share * bytes[at + c].to_f64() }
+        }
+    }
+    [sum[0].to_u8(), sum[1].to_u8(), sum[2].to_u8(), sum[3].to_u8()]
+}
+
+/// The mean of directions is shorter than each of them, the more they differ. The copy keeps the direction and,
+/// in its fourth byte, what the length lost, so that a rough wall doesn't turn into a mirror in the distance.
+priv fn smaller_normal(bytes: [u8], from: TextureLevel, columns: Shares, rows: Shares) -> [u8; 4] {
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    for j in 0..rows.count {
+        for i in 0..columns.count {
+            let at = texel_at(from, columns.first + i, rows.first + j)
+            let nx = SIGNED_OF_BYTE[bytes[at].to_u64()].to_f64()
+            let ny = SIGNED_OF_BYTE[bytes[at + 1].to_u64()].to_f64()
+            let nz = SIGNED_OF_BYTE[bytes[at + 2].to_u64()].to_f64()
+            let lost = SQUARE_OF_BYTE[bytes[at + 3].to_u64()].to_f64()
+            // No three bytes are 0, 0, 0 as directions: the middle, 127.5, isn't a byte.
+            let share = columns.weights[i] * rows.weights[j] * (1.0 - lost) / std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            x += share * nx
+            y += share * ny
+            z += share * nz
+        }
+    }
+    let length = std.f64.sqrt(x * x + y * y + z * z)
+    // Directions that cancel out leave none. Straight up is as good as any, and nothing is certain about it.
+    if length < 1.0e-6 { return [128, 128, 255, 255] }
+    let lost = if length < 1.0 { std.f64.sqrt(1.0 - length) } else { 0.0 }
+    [byte_of_signed(x / length), byte_of_signed(y / length), byte_of_signed(z / length), (lost * 255.0 + 0.5).to_u8()]
+}
+
+/// Leaves the lost length only where the texels around lost some too.
+///
+/// A surface full of bumps has normals of all directions between its extremes, and scatters light like a rough
+/// one. An edge between two flat parts has a normal on each side and none between them. Taken for roughness, it
+/// would shine from everywhere, as a bright line around every rivet. Each loss becomes the least of the 3 x 3
+/// texels around it, then the greatest of these, so that whatever is at least three texels wide stays as it is.
+priv fn keep_wide_losses(level: TextureLevel, mut bytes: Vec<u8>) {
+    let count = level.width * level.height
+    let losses: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count { losses.push(bytes[level.offset + i * 4 + 3]) }
+    let least = extreme_around(losses, level.width, false)
+    let kept = extreme_around(least, level.width, true)
+    for i in 0..count { bytes[level.offset + i * 4 + 3] = kept[i] }
+}
+
+/// The least or the greatest number of the 3 x 3 places around each place of a picture.
+priv fn extreme_around(numbers: [u8], width: u64, greatest: bool) -> Vec<u8> {
+    let rows = extreme_along(numbers, width, 1, greatest)
+    extreme_along(rows, width, width, greatest)
+}
+
+/// The same for the places before and after each one: `step` is 1 along the rows and `width` across them.
+priv fn extreme_along(numbers: [u8], width: u64, step: u64, greatest: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(numbers.len())
+    for i in 0..numbers.len() {
+        let has_before = if step == 1 { i % width > 0 } else { i >= width }
+        let has_after = if step == 1 { i % width + 1 < width } else { i + width < numbers.len() }
+        let own = numbers[i]
+        let before = if has_before { numbers[i - step] } else { own }
+        let after = if has_after { numbers[i + step] } else { own }
+        out.push(if greatest { std.num.max(own, std.num.max(before, after)) } else { std.num.min(own, std.num.min(before, after)) })
+    }
+    out
+}
+
+priv fn byte_of_signed(v: f64) -> u8 {
+    (v * 127.5 + 128.0).to_u8()
+}
+
+// ---- numbers and bytes -------------------------------------------------------
+
+/// Linear light of the 256 values of an sRGB byte.
+priv const LIGHT_OF_BYTE: [f32; 256] = light_of_bytes()
+/// A byte as a share from 0 to 1, as a direction from -1 to 1, and the square of the share.
+priv const SHARE_OF_BYTE: [f32; 256] = share_of_bytes()
+priv const SIGNED_OF_BYTE: [f32; 256] = signed_of_bytes()
+priv const SQUARE_OF_BYTE: [f32; 256] = square_of_bytes()
+/// The least light that each byte stands for, halfway between two bytes as the eye sees it.
+priv const BYTE_BEGINS: [f64; 256] = byte_beginnings()
+/// The byte at the low end of each of 1024 equal steps of light.
+priv const FIRST_BYTE: [u8; 1025] = first_bytes()
+
+/// Linear light of an sRGB value from 0 to 1. The fifth root comes from Newton's method.
+priv fn light_of(value: f64) -> f64 {
+    if value <= 0.04045 { return value / 12.92 }
+    let x = (value + 0.055) / 1.055
+    let square = x * x
+    let root = 1.0
+    for _ in 0..40u64 {
+        let fourth = root * root * root * root
+        root -= (fourth * root - square) / (5.0 * fourth)
+    }
+    square * root
+}
+
+priv fn light_of_bytes() -> [f32; 256] {
+    let out: [f32; 256] = [0.0f32; 256]
+    for i in 0..256u64 { out[i] = light_of(i.to_f64() / 255.0).to_f32() }
+    out
+}
+
+priv fn share_of_bytes() -> [f32; 256] {
+    let out: [f32; 256] = [0.0f32; 256]
+    for i in 0..256u64 { out[i] = (i.to_f64() / 255.0).to_f32() }
+    out
+}
+
+priv fn signed_of_bytes() -> [f32; 256] {
+    let out: [f32; 256] = [0.0f32; 256]
+    for i in 0..256u64 { out[i] = (i.to_f64() / 127.5 - 1.0).to_f32() }
+    out
+}
+
+priv fn square_of_bytes() -> [f32; 256] {
+    let out: [f32; 256] = [0.0f32; 256]
+    for i in 0..256u64 { out[i] = (i.to_f64() * i.to_f64() / 65025.0).to_f32() }
+    out
+}
+
+priv fn byte_beginnings() -> [f64; 256] {
+    let out: [f64; 256] = [0.0; 256]
+    for i in 1..256u64 { out[i] = light_of((i.to_f64() - 0.5) / 255.0) }
+    out
+}
+
+priv fn first_bytes() -> [u8; 1025] {
+    let out: [u8; 1025] = [0u8; 1025]
+    let k = 0u64
+    for cell in 0..1025u64 {
+        while k < 255 && BYTE_BEGINS[k + 1] <= cell.to_f64() / 1024.0 { k += 1 }
+        out[cell] = k.to_u8()
+    }
+    out
+}
+
+/// The sRGB byte nearest to linear light from 0 to 1.
+priv fn byte_of_light(light: f64) -> u8 {
+    if !(light > 0.0) { return 0 }
+    if light >= 1.0 { return 255 }
+    let k = FIRST_BYTE[(light * 1024.0).to_u64()].to_u64()
+    while k < 255 && light >= BYTE_BEGINS[k + 1] { k += 1 }
+    k.to_u8()
+}

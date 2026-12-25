@@ -1,0 +1,416 @@
+namespace cabal_render
+
+// Materials, textures, samplers and pictures of a glTF file.
+
+/// What a map of a glTF material says, in the order of `GltfMaterial.maps`.
+priv const COLOR_MAP: u64 = 0
+priv const NORMAL_MAP: u64 = 1
+priv const METAL_MAP: u64 = 2
+priv const OCCLUSION_MAP: u64 = 3
+priv const EMISSIVE_MAP: u64 = 4
+
+/// Larger numbers in a file are no real placement of a texture.
+priv const MAX_TEXTURE_PLACEMENT: f64 = 1.0e6
+
+/// Material exactly as the file declares it, with glTF 2.0 defaults for everything it omits.
+priv struct GltfMaterial {
+    name: str
+    base_color: RgbColor
+    base_alpha: f64
+    has_base_color: bool
+    metallic: f64
+    roughness: f64
+    has_roughness: bool
+    emissive: RgbColor
+    double_sided: bool
+    transmissive: bool
+    alpha_mode: AlphaMode
+    alpha_cutoff: f64
+    unlit: bool
+    normal_scale: f64
+    occlusion_strength: f64
+    /// While the file is read, `texture` counts the textures of the file; then its pictures.
+    maps: [Option<TextureUse>; 5]
+}
+
+/// True if a map asks for the second set of coordinates.
+priv fn reads_second_set(m: GltfMaterial) -> bool {
+    for map in m.maps {
+        if map is .Some(use) && use.uv_set == 1 { return true }
+    }
+    false
+}
+
+priv fn has_maps(m: GltfMaterial) -> bool {
+    for map in m.maps { if map.is_some() { return true } }
+    false
+}
+
+priv struct GltfTexture {
+    sampler: Option<u64>
+    picture: Option<u64>
+}
+
+/// A picture that the file names, still packed.
+priv struct GltfPicture {
+    name: str
+    view_index: Option<u64>
+    /// Where it lies in the `.glb`.
+    first: u64
+    end: u64
+    /// The picture's own file, when it is written as text into the JSON.
+    unpacked: Vec<u8>
+    /// The name of a file beside the model, which isn't read.
+    outside: str
+}
+
+/// Extensions that the importer honours.
+priv fn is_known_extension(name: str) -> bool {
+    name == "KHR_mesh_quantization"
+        || name == "KHR_texture_transform"
+        || name == "KHR_materials_emissive_strength"
+        || name == "KHR_materials_unlit"
+}
+
+/// Refuses files that require an extension the importer doesn't know, and lists the other unknown ones as
+/// warnings. Returns whether the file declares `KHR_mesh_quantization`, which allows whole numbers as
+/// coordinates of vertices.
+priv fn read_extensions(root: std.json.Cursor, mut warnings: Vec<str>) -> bool fails { MeshImportError } {
+    let used: Vec<str> = []
+    let required: Vec<str> = []
+    try {
+        if root.opt_field("extensionsUsed")? is .Some(arr) {
+            while arr.next_elem()? is .Some(el) { used.push(el.as_str()?) }
+        }
+        if root.opt_field("extensionsRequired")? is .Some(arr) {
+            while arr.next_elem()? is .Some(el) { required.push(el.as_str()?) }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "extensions: ${e.format()}" }
+    }
+    for name in required {
+        if !is_known_extension(name) { fail MeshImportError.UnsupportedExtension { name: name.clone() } }
+    }
+    for name in used {
+        if !is_known_extension(name) {
+            push_warning(mut warnings, "the model uses the extension $name, which the engine doesn't know; it is drawn without it")
+        }
+    }
+    used.contains("KHR_mesh_quantization") || required.contains("KHR_mesh_quantization")
+}
+
+priv fn parse_samplers(root: std.json.Cursor) -> Vec<TextureSampler> fails { std.json.Bad } {
+    let out: Vec<TextureSampler> = []
+    if root.opt_field("samplers")? is .Some(arr) {
+        while arr.next_elem()? is .Some(s) {
+            out.push(TextureSampler {
+                wrap_u: wrap_of(s.u64_or("wrapS", 10497)?)
+                wrap_v: wrap_of(s.u64_or("wrapT", 10497)?)
+                nearest: s.u64_or("magFilter", 9729)? == 9728
+            })
+        }
+    }
+    out
+}
+
+priv fn wrap_of(number: u64) -> TextureWrap {
+    if number == 33071 { .Clamp } else if number == 33648 { .Mirror } else { .Repeat }
+}
+
+priv fn parse_textures(root: std.json.Cursor) -> Vec<GltfTexture> fails { std.json.Bad } {
+    let out: Vec<GltfTexture> = []
+    if root.opt_field("textures")? is .Some(arr) {
+        while arr.next_elem()? is .Some(t) {
+            out.push(GltfTexture { sampler: t.opt_u64("sampler")?, picture: t.opt_u64("source")? })
+        }
+    }
+    out
+}
+
+priv fn parse_pictures(root: std.json.Cursor) -> Vec<GltfPicture> fails { std.json.Bad } {
+    let out: Vec<GltfPicture> = []
+    if root.opt_field("images")? is .Some(arr) {
+        while arr.next_elem()? is .Some(p) {
+            let given = p.str_or("name", "")?
+            let name = if given.is_empty() { "number ${out.len()}" } else { "'$given'" }
+            out.push(GltfPicture {
+                name
+                view_index: p.opt_u64("bufferView")?
+                first: 0
+                end: 0
+                unpacked: []
+                outside: p.str_or("uri", "")?
+            })
+        }
+    }
+    out
+}
+
+/// Finds each picture's bytes in the file, or unpacks them from the text of a `data:` address.
+priv fn locate_pictures(mut pictures: Vec<GltfPicture>, views: [GltfBufferView], bin_start: u64, bin_len: u64) fails { MeshImportError } {
+    for i in 0..pictures.len() {
+        let name = pictures[i].name.clone()
+        if pictures[i].view_index is .Some(at) {
+            let (first, _) = element_range(views, bin_len, at, 0, 0, 1, "picture $name")?
+            pictures[i].first = bin_start + first
+            pictures[i].end = bin_start + first + views[at].byte_length
+            pictures[i].outside = ""
+        } else if pictures[i].outside.starts_with("data:") {
+            let text = std.mem.replace(mut pictures[i].outside, "")
+            let mark = std.text.find(text, ";base64,") ?? text.len()
+            if mark == text.len() {
+                fail MeshImportError.BadPicture { name, detail: "is written into the file, but not as base64. Export the model again as .glb" }
+            }
+            let packed = std.bytes.of_str(text)
+            pictures[i].unpacked = try { std.enc.base64_decode_vec(packed[mark + 8..packed.len()], std.enc.Base64.Standard)? } catch {
+                _ => fail MeshImportError.BadPicture { name, detail: "is written into the file with broken base64. Export the model again as .glb" }
+            }
+        }
+    }
+}
+
+/// Reads one `textureInfo`.
+priv fn parse_map(c: std.json.Cursor) -> TextureUse fails { std.json.Bad } {
+    let use = TextureUse {
+        texture: clamped_u32(c.field("index")?.as_u64()?)
+        uv_set: clamped_u32(c.u64_or("texCoord", 0)?)
+    }
+    let .Some(ext) = c.opt_field("extensions")? else { return use }
+    let .Some(t) = ext.opt_field("KHR_texture_transform")? else { return use }
+    let offset: (f64, f64) = (0.0, 0.0)
+    let scale: (f64, f64) = (1.0, 1.0)
+    if t.opt_field("offset")? is .Some(o) {
+        let v = read_f64_array(o, 2)?
+        if v.len() == 2 { offset = (placement(v[0]), placement(v[1])) }
+    }
+    if t.opt_field("scale")? is .Some(s) {
+        let v = read_f64_array(s, 2)?
+        if v.len() == 2 { scale = (placement(v[0]), placement(v[1])) }
+    }
+    use.uv_set = clamped_u32(t.u64_or("texCoord", use.uv_set.to_u64())?)
+    place_texture(use, offset, placement(t.f64_or("rotation", 0.0)?), scale)
+}
+
+priv fn placement(x: f64) -> f64 { std.f64.clamp(x, -MAX_TEXTURE_PLACEMENT, MAX_TEXTURE_PLACEMENT) }
+
+/// No list of a file has as many entries as the largest number, so a number beyond it stays out of range.
+priv fn clamped_u32(x: u64) -> u32 { if x > std.u32.MAX.to_u64() { std.u32.MAX } else { x.to_u32() } }
+
+priv fn parse_materials(root: std.json.Cursor) -> Vec<GltfMaterial> fails { std.json.Bad } {
+    let out: Vec<GltfMaterial> = []
+    let .Some(arr) = root.opt_field("materials")? else { return out }
+    while arr.next_elem()? is .Some(m) { out.push(parse_material(m)?) }
+    out
+}
+
+priv fn parse_material(m: std.json.Cursor) -> GltfMaterial fails { std.json.Bad } {
+    let mode = m.str_or("alphaMode", "OPAQUE")?
+    let mat = GltfMaterial {
+        name: m.str_or("name", "")?
+        base_color: RgbColor.new(1.0, 1.0, 1.0)
+        base_alpha: 1.0
+        has_base_color: false
+        metallic: 1.0
+        roughness: 1.0
+        has_roughness: false
+        emissive: RgbColor {}
+        double_sided: m.bool_or("doubleSided", false)?
+        transmissive: false
+        alpha_mode: if mode == "MASK" { .Mask } else if mode == "BLEND" { .Blend } else { .Opaque }
+        alpha_cutoff: std.f64.clamp(m.f64_or("alphaCutoff", 0.5)?, 0.0, 1.0e4)
+        unlit: false
+        normal_scale: 1.0
+        occlusion_strength: 1.0
+        maps: [.None, .None, .None, .None, .None]
+    }
+    if m.opt_field("pbrMetallicRoughness")? is .Some(pbr) {
+        if pbr.opt_field("baseColorFactor")? is .Some(col) {
+            let v = read_f64_array(col, 4)?
+            if v.len() >= 3u64 {
+                mat.base_color = RgbColor.new(v[0], v[1], v[2]).clamp01()
+                mat.has_base_color = true
+            }
+            if v.len() >= 4u64 { mat.base_alpha = std.f64.clamp(v[3], 0.0, 1.0) }
+        }
+        if pbr.opt_f64("metallicFactor")? is .Some(mf) { mat.metallic = std.f64.clamp(mf, 0.0, 1.0) }
+        if pbr.opt_f64("roughnessFactor")? is .Some(rf) {
+            mat.roughness = std.f64.clamp(rf, 0.0, 1.0)
+            mat.has_roughness = true
+        }
+        if pbr.opt_field("baseColorTexture")? is .Some(t) { mat.maps[COLOR_MAP] = .Some(parse_map(t)?) }
+        if pbr.opt_field("metallicRoughnessTexture")? is .Some(t) { mat.maps[METAL_MAP] = .Some(parse_map(t)?) }
+    }
+    if m.opt_field("normalTexture")? is .Some(t) {
+        mat.maps[NORMAL_MAP] = .Some(parse_map(t)?)
+        mat.normal_scale = std.f64.clamp(t.f64_or("scale", 1.0)?, -100.0, 100.0)
+    }
+    if m.opt_field("occlusionTexture")? is .Some(t) {
+        mat.maps[OCCLUSION_MAP] = .Some(parse_map(t)?)
+        mat.occlusion_strength = std.f64.clamp(t.f64_or("strength", 1.0)?, 0.0, 1.0)
+    }
+    if m.opt_field("emissiveTexture")? is .Some(t) { mat.maps[EMISSIVE_MAP] = .Some(parse_map(t)?) }
+    if m.opt_field("emissiveFactor")? is .Some(em) {
+        let v = read_f64_array(em, 3)?
+        if v.len() == 3u64 { mat.emissive = RgbColor.new(v[0], v[1], v[2]).clamp01() }
+    }
+    if m.opt_field("extensions")? is .Some(ext) {
+        if ext.opt_field("KHR_materials_transmission")? is .Some(_) { mat.transmissive = true }
+        if ext.opt_field("KHR_materials_unlit")? is .Some(_) { mat.unlit = true }
+        if ext.opt_field("KHR_materials_emissive_strength")? is .Some(es) {
+            let k = std.f64.clamp(es.f64_or("emissiveStrength", 1.0)?, 0.0, 1.0e4)
+            mat.emissive = RgbColor.new(mat.emissive.r * k, mat.emissive.g * k, mat.emissive.b * k)
+        }
+    }
+    mat
+}
+
+/// Materials and pictures of a file.
+priv struct GltfSurfaces {
+    materials: Vec<GltfMaterial>
+    pictures: Vec<GltfPicture>
+}
+
+priv fn parse_surfaces(root: std.json.Cursor, mut warnings: Vec<str>) -> GltfSurfaces fails { MeshImportError } {
+    let (samplers, textures, pictures, materials) = try {
+        (parse_samplers(root)?, parse_textures(root)?, parse_pictures(root)?, parse_materials(root)?)
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "materials: ${e.format()}" }
+    }
+    for i in 0..materials.len() {
+        let name = if materials[i].name.is_empty() { "number $i" } else { "'${materials[i].name}'" }
+        for k in 0u64..5 {
+            let .Some(use) = materials[i].maps[k] else { continue }
+            materials[i].maps[k] = resolve_map(use, name, samplers, textures, pictures, mut warnings)?
+        }
+    }
+    GltfSurfaces { materials, pictures }
+}
+
+/// Follows a map to its sampler and picture. Without a picture that can be read there is no map.
+priv fn resolve_map(
+    use: TextureUse,
+    material: str,
+    samplers: [TextureSampler],
+    textures: [GltfTexture],
+    pictures: [GltfPicture],
+    mut warnings: Vec<str>,
+) -> Option<TextureUse> fails { MeshImportError } {
+    if use.texture.to_u64() >= textures.len() {
+        fail MeshImportError.OutOfBounds { detail: "material $material names texture ${use.texture} of ${textures.len()}" }
+    }
+    let texture: view GltfTexture = textures[use.texture.to_u64()]
+    let .Some(picture) = texture.picture else {
+        push_warning(mut warnings, "material $material has a texture without a PNG or JPEG picture; it is drawn without it")
+        return .None
+    }
+    if picture >= pictures.len() {
+        fail MeshImportError.OutOfBounds { detail: "texture ${use.texture} names picture $picture of ${pictures.len()}" }
+    }
+    let p: view GltfPicture = pictures[picture]
+    if p.view_index.is_none() && !p.outside.starts_with("data:") {
+        push_warning(mut warnings, "picture ${p.name} is a file of its own ('${p.outside}'), which isn't read; the model is drawn without it. Export the model with its pictures inside")
+        return .None
+    }
+    let out = TextureUse { texture: picture.to_u32(), ..use }
+    if texture.sampler is .Some(s) {
+        if s >= samplers.len() {
+            fail MeshImportError.OutOfBounds { detail: "texture ${use.texture} names sampler $s of ${samplers.len()}" }
+        }
+        out.sampler = samplers[s]
+    }
+    if use.uv_set > 1 {
+        push_warning(mut warnings, "material $material uses texture coordinates ${use.uv_set}; the engine reads sets 0 and 1, and takes 0")
+        out.uv_set = 0
+    }
+    .Some(out)
+}
+
+/// Textures and materials of one model, unpacked but not yet in the store.
+priv struct NewSurfaces {
+    textures: Vec<Texture>
+    /// Their maps count `textures`.
+    materials: Vec<SurfaceMaterial>
+    /// For each material of the file its place in `materials`. One that needs no more than a few numbers has none.
+    place: Vec<Option<u64>>
+}
+
+/// Unpacks what the materials that are `used` need. `room` is the memory that is left for textures.
+priv fn unpack_surfaces(surfaces: GltfSurfaces, used: [bool], file: [u8], room: u64) -> NewSurfaces fails { MeshImportError } {
+    let out = NewSurfaces { textures: [], materials: [], place: [] }
+    // Which picture is needed as what. One picture may hold both occlusion and roughness; it stays one texture.
+    let wanted: Vec<(u64, TextureRole)> = []
+    for i in 0..surfaces.materials.len() {
+        let m: view GltfMaterial = surfaces.materials[i]
+        if !used[i] || (!has_maps(m) && m.alpha_mode == .Opaque && !m.unlit) {
+            out.place.push(.None)
+            continue
+        }
+        let maps = m.maps
+        for k in 0u64..5 {
+            let .Some(use) = maps[k] else { continue }
+            let want = (use.texture.to_u64(), role_of_map(k, m.alpha_mode))
+            let at = place_of(wanted, want)
+            if at == wanted.len() { wanted.push(want) }
+            maps[k] = .Some(TextureUse { texture: at.to_u32(), ..use })
+        }
+        out.place.push(.Some(out.materials.len()))
+        out.materials.push(SurfaceMaterial {
+            base: m.base_color
+            alpha: m.base_alpha
+            metallic: m.metallic
+            roughness: m.roughness
+            emissive: m.emissive
+            normal_scale: m.normal_scale
+            occlusion_strength: m.occlusion_strength
+            color_map: maps[COLOR_MAP]
+            normal_map: maps[NORMAL_MAP]
+            metal_map: maps[METAL_MAP]
+            occlusion_map: maps[OCCLUSION_MAP]
+            emissive_map: maps[EMISSIVE_MAP]
+            alpha_mode: m.alpha_mode
+            alpha_cutoff: m.alpha_cutoff
+            double_sided: m.double_sided
+            unlit: m.unlit
+        })
+    }
+    // All sizes first, so that nothing is unpacked in vain.
+    let total: u64 = 0
+    for (picture, _) in wanted {
+        let p: view GltfPicture = surfaces.pictures[picture]
+        let header = try { header_of(p, file)? } catch {
+            TextureFileError { detail } => fail MeshImportError.BadPicture { name: p.name.clone(), detail }
+        }
+        if header.width <= MAX_TEXTURE_SIDE && header.height <= MAX_TEXTURE_SIDE { total += texture_bytes(header.width, header.height) }
+        if total > room { fail MeshImportError.BudgetExceeded { what: "bytes of textures", limit: room, actual: total } }
+    }
+    for (picture, role) in wanted {
+        let p: view GltfPicture = surfaces.pictures[picture]
+        let unpacked = try { pixels_of(p, file)? } catch {
+            TextureFileError { detail } => fail MeshImportError.BadPicture { name: p.name.clone(), detail }
+        }
+        out.textures.push(make_texture(unpacked, role))
+    }
+    for i in 0..out.materials.len() { fit_cutoffs(mut out.materials[i], out.textures) }
+    out
+}
+
+priv fn role_of_map(map: u64, mode: AlphaMode) -> TextureRole {
+    if map == COLOR_MAP { return if mode == .Opaque { .Color } else { .ColorAlpha } }
+    if map == EMISSIVE_MAP { return .Color }
+    if map == NORMAL_MAP { .Normal } else { .Data }
+}
+
+priv fn place_of(wanted: [(u64, TextureRole)], want: (u64, TextureRole)) -> u64 {
+    for i in 0..wanted.len() {
+        if wanted[i].0 == want.0 && wanted[i].1 == want.1 { return i }
+    }
+    wanted.len()
+}
+
+priv fn header_of(p: GltfPicture, file: [u8]) -> PictureHeader fails { TextureFileError } {
+    if p.unpacked.len() > 0 { read_picture_header(p.unpacked)? } else { read_picture_header(file[p.first..p.end])? }
+}
+
+priv fn pixels_of(p: GltfPicture, file: [u8]) -> PictureFile fails { TextureFileError } {
+    if p.unpacked.len() > 0 { read_picture_file(p.unpacked)? } else { read_picture_file(file[p.first..p.end])? }
+}

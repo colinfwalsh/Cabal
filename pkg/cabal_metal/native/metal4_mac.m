@@ -134,7 +134,7 @@ typedef struct {
     id<MTL4Compiler> compiler;
     id<MTLResidencySet> residents;
     id<MTLLibrary> library;
-    id<MTLDepthStencilState> depthRules[3];
+    id<MTLDepthStencilState> depthRules[4];
     NSMutableDictionary<NSNumber *, CabalResource *> *kept;
     NSMutableDictionary<NSNumber *, CabalPipeline *> *pipelines;
     // Memory for textures of one frame, by block, and the textures made in it so far.
@@ -280,10 +280,10 @@ static uint64_t openGpu(const uint8_t *source, size_t source_len) {
         g->library = [g->compiler newLibraryWithDescriptor:l error:&error];
         if (!g->library) return failWith([NSString stringWithFormat:@"the shaders don't compile: %@", orUnknown(error)]);
 
-        // As `DepthRule`: ignore, nearer, background. Depth is reversed, so nearer is greater.
-        for (int i = 0; i < 3; i++) {
+        // As `DepthRule`: ignore, nearer, background, in front. Depth is reversed, so nearer is greater.
+        for (int i = 0; i < 4; i++) {
             MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
-            d.depthCompareFunction = i == 0 ? MTLCompareFunctionAlways : i == 1 ? MTLCompareFunctionGreater : MTLCompareFunctionGreaterEqual;
+            d.depthCompareFunction = i == 0 ? MTLCompareFunctionAlways : i == 2 ? MTLCompareFunctionGreaterEqual : MTLCompareFunctionGreater;
             d.depthWriteEnabled = i == 1;
             g->depthRules[i] = [g->device newDepthStencilStateWithDescriptor:d];
         }
@@ -564,7 +564,7 @@ static MTL4LibraryFunctionDescriptor *function(CabalGpu *g, NSString *name) {
 // Reads one pipeline and makes it if its number is new.
 static uint64_t readPipeline(CabalGpu *g, Words *w, NSMutableArray<CabalPipeline *> *out) {
     uint64_t key = nextLong(w);
-    uint32_t kind = nextBelow(w, 2), samples = next(w), depth = next(w), clampDepth = next(w), laysOver = next(w);
+    uint32_t kind = nextBelow(w, 2), samples = next(w), depth = next(w), clampDepth = next(w), laysOver = nextBelow(w, 3);
     (void)depth;
     uint32_t x = next(w), y = next(w), z = next(w);
     uint32_t colorCount = nextBelow(w, MAX_COLORS + 1), colors[MAX_COLORS];
@@ -619,6 +619,10 @@ static uint64_t readPipeline(CabalGpu *g, Words *w, NSMutableArray<CabalPipeline
             c.blendingState = MTL4BlendStateEnabled;
             c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = MTLBlendFactorOne;
             c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            if (laysOver == 1) continue;
+            // The target's alpha says something else and stays.
+            c.sourceAlphaBlendFactor = MTLBlendFactorZero;
+            c.destinationAlphaBlendFactor = MTLBlendFactorOne;
         }
         p->render = [g->compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&error];
         if (!p->render) return failWith([NSString stringWithFormat:@"Metal refused the pipeline \"%@\": %@", name, orUnknown(error)]);
@@ -721,7 +725,7 @@ static uint64_t encodeDraws(CabalGpu *g, Words *w, id<MTL4RenderCommandEncoder> 
     uint32_t cull = NOTHING, depth = NOTHING;
     [e setFrontFacingWinding:MTLWindingCounterClockwise];
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t pipe = nextBelow(w, (uint32_t)pipes.count), newCull = nextBelow(w, 3), newDepth = nextBelow(w, 3), index = next(w);
+        uint32_t pipe = nextBelow(w, (uint32_t)pipes.count), newCull = nextBelow(w, 3), newDepth = nextBelow(w, 4), index = next(w);
         uint32_t firstIndex = next(w), number = next(w), baseVertex = next(w), firstInstance = next(w), instances = next(w), indirect = next(w);
         uint64_t indirectFrom = nextLong(w);
         if ((index != NOTHING && index >= all.count) || (indirect != NOTHING && indirect >= all.count)) w->bad = YES;
