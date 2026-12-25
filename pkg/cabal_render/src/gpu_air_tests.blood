@@ -1,0 +1,118 @@
+namespace cabal_render
+
+// Air, sky and exposure in the frames for a GPU driver, with the recorder in the driver's place. What the shaders
+// calculate from them is compared by scripts/check_air_shader.py.
+
+priv fn hazy_yard(camera: SoftCamera) -> SoftScene {
+    SoftScene {
+        air: .Some(SoftAir { density: 0.02 }), camera: camera.clone()
+        ..yard([block_at(2, Vec3r.new(0.0, 1.0, -1.0), Vec3r.new(2.0, 1.0, 0.1))])
+    }
+}
+
+/// How often `name` stands among the passes, and the place of the first.
+priv fn passes_named(f: GpuFrame, name: str) -> (u64, u64) {
+    let names = pass_names(f)
+    let count: u64 = 0
+    for n in names { if n == name { count += 1u64 } }
+    (count, names.index_of(name) ?? names.len())
+}
+
+/// What row `r` of view `k` makes of the place `at`.
+priv fn along_row(views: [u32], k: u64, r: u64, at: Vec3r) -> f64 {
+    let first = k * VIEW_WORDS + r * 4
+    real(views[first]) * at.x + real(views[first + 1]) * at.y + real(views[first + 2]) * at.z + real(views[first + 3])
+}
+
+/// Whether the maps of the first light hold the place `at` relative to the camera, going by the rule of the shaders.
+priv fn is_in_a_map(views: [u32], at: Vec3r) -> bool {
+    for k in 1..views.len() / VIEW_WORDS {
+        let edge = 1.0 - 4.0 / GPU_SHADOW_SIDE.to_f64()
+        let depth = along_row(views, k, 2, at)
+        let aside = std.f64.max(along_row(views, k, 0, at).abs(), along_row(views, k, 1, at).abs())
+        if aside <= edge && depth > 0.0 && depth < 1.0 { return true }
+    }
+    false
+}
+
+test "gpu air: haze adds one pass behind the shadow maps, with a ray for each corner of a square" {
+    let s = new_shown()
+    let camera = yard([]).camera
+    let (f, _) = frame_of(mut s, hazy_yard(camera), MeshLibrary.new(), SoftRenderOptions {})?
+    let (count, at) = passes_named(f, "light in air")
+    assert count == 1
+    assert at < passes_named(f, "scene").1
+    let names = pass_names(f)
+    for k in at..names.len() { assert !names[k].contains("shadow") }
+    let grid = new_air_grid(320, 200)
+    let rays = (grid.wide + 1) * (grid.high + 1)
+    assert staged(f, "air")[0..3].to_vec() == [(grid.wide + 1).to_u32(), (grid.high + 1).to_u32(), grid.side.to_u32()]
+    let groups = f.list.passes[at].dispatches[0].groups.x.to_u64()
+    assert groups * BATCH_SIZE >= rays && (groups - 1) * BATCH_SIZE < rays
+    let bytes: u64 = 0
+    for r in f.list.resources { if r.name == "light in air" && r.shape is .Buffer(n) { bytes = n } }
+    assert bytes == rays * AIR_RAY_WORDS * 4
+}
+
+test "gpu air: a scene without air, sky and eye has the passes that it always had" {
+    let s = new_shown()
+    let (f, _) = frame_of(mut s, yard([block_at(2, Vec3r.new(0.0, 1.0, -1.0), Vec3r.new(2.0, 1.0, 0.1))]), MeshLibrary.new(), SoftRenderOptions {})?
+    for name in ["light in air", "count light", "add up light", "eye"] { assert passes_named(f, name).0 == 0 }
+    assert f.eye == NO_RESOURCE
+    assert staged(f, "air")[4..6].to_vec() == [0u32, 0u32]
+    // Other views show what is there, not how light gets to the camera.
+    let hazy = hazy_yard(yard([]).camera)
+    hazy.sky = .Some(SoftSky {})
+    let options = SoftRenderOptions { post: PostProcessConfig { eye: .Some(EyeConfig {}) }, ..view_options(SoftViewMode.Normals) }
+    let other = new_shown()
+    let (normals, _) = frame_of(mut other, hazy, MeshLibrary.new(), options)?
+    for name in ["light in air", "count light", "add up light", "eye"] { assert passes_named(normals, name).0 == 0 }
+}
+
+test "gpu air: shadows reach the air right before the camera, however narrow the view" {
+    for fov in [8.0f64, 25.0, 60.0, 100.0] {
+        let s = new_shown()
+        let camera = SoftCamera { fov_y_deg: fov, ..SoftCamera.looking_at(Vec3r.new(0.0, 1.2, 14.0), Vec3r.new(0.0, 1.0, -1.0), Vec3r.new(0.0, 1.0, 0.0)) }
+        // Without a floor, or that would be near the camera and the maps would begin there anyway.
+        let scene = SoftScene { instances: [block_at(2, Vec3r.new(0.0, 1.0, -1.0), Vec3r.new(2.0, 1.0, 0.1))], ..hazy_yard(camera) }
+        let (f, _) = frame_of(mut s, scene, MeshLibrary.new(), SoftRenderOptions {})?
+        let views = staged(f, "views")
+        assert views.len() == 4 * VIEW_WORDS
+        let cam = camera_frame(camera)?
+        let p = new_projection(320, 200, fov, camera.near, camera.far)
+        for (x, y) in [(0.0f64, 0.0f64), (320.0, 0.0), (0.0, 200.0), (320.0, 200.0), (160.0, 100.0)] {
+            let dir = view_direction(cam, p, x, y)
+            for z in [0.0f64, 0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 15.0] { assert is_in_a_map(views, dir.scale(z)) }
+        }
+    }
+}
+
+test "gpu air: under a sky the sun's row has the light that the sky leaves of it" {
+    let s = new_shown()
+    let scene = hazy_yard(yard([]).camera)
+    let (without, _) = frame_of(mut s, scene, MeshLibrary.new(), SoftRenderOptions {})?
+    scene.sky = .Some(SoftSky { visibility_km: 20.0 })
+    let (f, _) = frame_of(mut s, scene, MeshLibrary.new(), SoftRenderOptions {})?
+    let (_, sun) = sky_over(scene)
+    let .Some((row, color)) = sun else { assert false; return }
+    let words = staged(f, "lights")
+    assert words[row * LIGHT_WORDS + 8..row * LIGHT_WORDS + 11].to_vec() == [bits(color.r), bits(color.g), bits(color.b)]
+    assert words != staged(without, "lights")
+    assert staged(f, "air")[5] == 1
+}
+
+test "gpu air: the eye looks at the light before it is shown, and says what it came to" {
+    let s = new_shown()
+    let options = SoftRenderOptions { post: PostProcessConfig { eye: .Some(EyeConfig {}) }, eye_was: .Some(EyeWas { eye: 3.0, sec: 0.25 }) }
+    let (f, _) = frame_of(mut s, yard([]), MeshLibrary.new(), options)?
+    let k = passes_named(f, "count light").1
+    assert pass_names(f)[k..k + 3].to_vec() == ["count light", "add up light", "eye"]
+    assert passes_named(f, "scene").1 < k
+    assert f.list.resources[f.eye].read_back
+    assert staged(f, "eye")[5..8].to_vec() == [bits(3.0), bits(0.25), 1u32]
+    let readers: u64 = 0
+    for p in f.list.passes[k + 3..] {
+        for u in p.uses { if u.slot == AT_EYE { assert u.resource == f.eye; readers += 1u64 } }
+    }
+    assert readers >= 2
+}
