@@ -31,7 +31,7 @@ The game was made and tested without a window: with the inputs that the keys set
 | 4 Load-bearing | hold L, then set off charges on the board | colours show how much of its strength each part uses: green up to 10 %, yellow, orange above 20 %, red above 40 %. The board has the same colours. A green post changes nothing, the orange one takes the corner of the mill with it, a red one the mill |
 | 5 Back | press R | the game goes back to before the last charge and plays your input again. The hash of the collapse is the same, and lines show where everything was the first time |
 | 6 Another way | press R, choose another post | another collapse, another hash, and a line of text that says what fell |
-| 7 It holds | press R, then R again | the whole mill is back, red steel goes in beside the five posts that were orange or red, and your charges go off again, all of them. The mill stands, and the screen shows what the steel carries |
+| 7 It holds | press R, then R again | the whole mill is back, blue steel goes in beside the five posts that were orange or red, and your charges go off again, all of them. The mill stands, and the screen shows what the steel carries |
 
 If the mill falls with the steel in it, or before it is in, the end says that instead.
 

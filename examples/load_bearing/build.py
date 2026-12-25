@@ -48,8 +48,8 @@ def old_timber(low, size):
 
 # Two materials more than in examples/mill. The posts are of timber with six tenths of its strength: a post in the
 # middle carries half of what breaks it, one at the edge a twentieth, so the colours tell which one matters. Cast iron
-# would carry all of it with one hundredth. Steel has the colour of red lead, so that one sees where it went in.
-MATERIALS = [{**material, "look": {"color": {"r": 0.62, "g": 0.07, "b": 0.02}}} if material["name"] == "steel" else material for material in mill.MATERIALS] + [
+# would carry all of it with one hundredth. Steel is blue, which no load is: painted red, it looked about to break.
+MATERIALS = [{**material, "look": {"color": {"r": 0.03, "g": 0.13, "b": 0.6}}} if material["name"] == "steel" else material for material in mill.MATERIALS] + [
     {"name": "old timber", "density_kg_m3": 420, "hardness": 100, "tension_kpa": 8700, "compression_kpa": 12600, "shear_kpa": 2400,
      "bond_percent": 0, "fragment_mm": 100, "fragment_stretch": 10},
     {"name": "sacks of flour", "density_kg_m3": 700, "hardness": 20, "tension_kpa": 300, "compression_kpa": 3000, "shear_kpa": 300, "fragment_mm": 600,
@@ -424,7 +424,7 @@ STAGES = {
     "more": ("6  Another way", "Bring the mill down from here.", "If it still stands, Tab opens the board again"),
     "toppling": ("6  Another way", "It gives way, another way.", "Lines show the collapse before"),
     "ruin": ("7  It holds", "Press R: back to the whole mill, and steel goes into it.", ""),
-    "steel": ("7  It holds", "Steel goes in beside each post that was orange or red.", ""),
+    "steel": ("7  It holds", "Blue steel goes in beside each post that was orange or red.", ""),
     "ready": ("7  It holds", "Press R: every charge you set off goes off again.", "Hold L to see the loads. The cart entry is open"),
     "attack": ("7  It holds", "Your charges, one after another.", "Where a post is gone, the steel carries what it carried"),
     "end": ("", "", ""),
