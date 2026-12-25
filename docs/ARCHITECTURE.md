@@ -287,6 +287,7 @@ What a material looks like is its `look` (`appearance.blood`), which agents give
 - `step_with(voxels, dt)`, `raycast_with`, `spherecast_with` and `overlap_shape_with` borrow the voxels. `step` and the others without that parameter see none.
 - A level is a static body. The solver does no work for those, so a level needs no path of its own through a step.
 - Contacts come only from faces with no voxel in front of them, also across the borders of bricks and chunks. So nothing catches on an edge inside a floor or a wall. A pair of bodies has at most 16 points, and at most 4 with the same normal.
+- How far a pair with voxels is searched, and whether it keeps the contacts of the last step, depends on how the smaller body moves as seen from the larger one (`drift_of` in `voxel_meet.blood`), not on the speed of its centre. Parts that tip over together are looked at once and keep their contacts, as if they stood.
 - Voxels touch nothing further than a million kilometres from the origin (`voxel_touch_distance_m` in `engine.describe`). Out there numbers are too coarse for two bodies to part, and every step would search them through and through.
 - Physics finds out by itself what has changed: every step compares the hash of a volume with the one it saw last. A sleeping body wakes if the voxel under one of its contacts has gone, or if new voxels cover it, and what lies elsewhere sleeps on.
 - A moving body gets its new mass and centre in the same way, also while it sleeps. What is left of it goes on as it moved, and wear alone wakes nobody.
