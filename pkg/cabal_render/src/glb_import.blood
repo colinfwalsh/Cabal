@@ -97,6 +97,11 @@ priv struct GltfPrimitive {
     tangent: Option<u64>
     /// The two sets of coordinates on pictures.
     uvs: [Option<u64>; 2]
+    joints: Option<u64>
+    weights: Option<u64>
+    /// It has a second set of joints, or shapes to blend with. Neither can be drawn.
+    more_joints: bool
+    shapes: bool
     indices: Option<u64>
     material: Option<u64>
 }
@@ -106,16 +111,23 @@ priv struct GltfMesh {
 }
 
 priv struct GltfNode {
+    name: str
     mesh: Option<u64>
-    skinned: bool
+    skin: Option<u64>
     children: Vec<u64>
     local: Affine3
+    /// The same as move, turn and stretch, unless the file has a matrix.
+    pose: Option<cabal_anim.JointPose>
 }
 
-/// One node's use of one mesh, with the node's world transform already composed.
+/// One node's use of one mesh.
 priv struct GltfPlacement {
     mesh: u64
+    /// Takes the mesh to the model, or, if joints move it, to where `follows` starts from.
     world: Affine3
+    follows: Option<FollowPlan> = .None
+    /// The joints at rest mirror it.
+    flip: bool = false
 }
 
 priv struct GltfModel {
@@ -123,7 +135,6 @@ priv struct GltfModel {
     accessors: Vec<GltfAccessor>
     surfaces: GltfSurfaces
     meshes: Vec<GltfMesh>
-    placements: Vec<GltfPlacement>
     allow_quantized: bool
 }
 
@@ -149,8 +160,15 @@ priv struct ImportedGlb {
     surfaces: GltfSurfaces
     /// Index into `surfaces.materials` for each entry of `asset.primitives`.
     primitive_material: Vec<Option<u64>>
+    /// The skeleton and clips with what the vertices follow, or nothing.
+    rig: Vec<ImportedRig>
     warnings: Vec<str>
     decoded_bytes: u64
+}
+
+priv struct ImportedRig {
+    model: cabal_anim.Model
+    links: Vec<SkinLink>
 }
 
 priv fn read_u16_le(data: [u8], off: u64) -> u16 {
@@ -341,6 +359,10 @@ priv fn parse_meshes(root: std.json.Cursor) -> Vec<GltfMesh> fails { MeshImportE
                             normal: attrs.opt_u64("NORMAL")?
                             tangent: attrs.opt_u64("TANGENT")?
                             uvs: [attrs.opt_u64("TEXCOORD_0")?, attrs.opt_u64("TEXCOORD_1")?]
+                            joints: attrs.opt_u64("JOINTS_0")?
+                            weights: attrs.opt_u64("WEIGHTS_0")?
+                            more_joints: attrs.opt_u64("JOINTS_1")?.is_some()
+                            shapes: p.opt_field("targets")?.is_some()
                             indices: p.opt_u64("indices")?
                             material: p.opt_u64("material")?
                         })
@@ -355,16 +377,18 @@ priv fn parse_meshes(root: std.json.Cursor) -> Vec<GltfMesh> fails { MeshImportE
     meshes
 }
 
-/// Reads a node's local transform: a column-major `matrix`, or `translation`/`rotation`/`scale`.
-priv fn parse_node_local(n: std.json.Cursor) -> Affine3 fails { std.json.Bad } {
+/// Reads a node's local transform: a column-major `matrix`, or `translation`/`rotation`/`scale`, which come
+/// back one by one as well.
+priv fn parse_node_local(n: std.json.Cursor) -> (Affine3, Option<cabal_anim.JointPose>) fails { std.json.Bad } {
     if n.opt_field("matrix")? is .Some(mc) {
         let m = read_f64_array(mc, 16)?
         if m.len() == 16u64 {
-            return Affine3 {
+            let local = Affine3 {
                 xx: m[0], xy: m[4], xz: m[8], tx: m[12]
                 yx: m[1], yy: m[5], yz: m[9], ty: m[13]
                 zx: m[2], zy: m[6], zz: m[10], tz: m[14]
             }
+            return (local, .None)
         }
     }
     let t = Vec3r.new(0.0, 0.0, 0.0)
@@ -382,7 +406,12 @@ priv fn parse_node_local(n: std.json.Cursor) -> Affine3 fails { std.json.Bad } {
         let v = read_f64_array(c, 3)?
         if v.len() == 3u64 { s = Vec3r.new(v[0], v[1], v[2]) }
     }
-    affine_from_trs(t, q, s)
+    let pose = cabal_anim.JointPose {
+        at: cabal_anim.Vec3p { x: t.x, y: t.y, z: t.z }
+        turn: cabal_anim.Quatp { x: q.x, y: q.y, z: q.z, w: q.w }
+        size: cabal_anim.Vec3p { x: s.x, y: s.y, z: s.z }
+    }
+    (affine_from_trs(t, q, s), .Some(pose))
 }
 
 priv fn parse_nodes(root: std.json.Cursor, max_nodes: u64) -> Vec<GltfNode> fails { MeshImportError } {
@@ -398,11 +427,14 @@ priv fn parse_nodes(root: std.json.Cursor, max_nodes: u64) -> Vec<GltfNode> fail
                     if n.opt_field("children")? is .Some(kids) {
                         while kids.next_elem()? is .Some(k) { children.push(k.as_u64()?) }
                     }
+                    let (local, pose) = parse_node_local(n)?
                     nodes.push(GltfNode {
+                        name: n.str_or("name", "")?
                         mesh: n.opt_u64("mesh")?
-                        skinned: n.opt_u64("skin")?.is_some()
+                        skin: n.opt_u64("skin")?
                         children
-                        local: parse_node_local(n)?
+                        local
+                        pose
                     })
                 }
             }
@@ -459,13 +491,15 @@ priv fn parse_scene_roots(root: std.json.Cursor, nodes: [GltfNode]) -> Vec<u64> 
     roots
 }
 
-/// Walks the node forest breadth-first and composes world transforms. The walk uses a queue, so depth
-/// cannot exhaust the stack, and a node reached twice (a cycle or shared child) is refused.
+/// Walks the node forest breadth-first and composes transforms. The walk uses a queue, so depth cannot exhaust
+/// the stack, and a node reached twice (a cycle or shared child) is refused. Below a joint, transforms start
+/// again from it.
 priv fn place_meshes(
     nodes: [GltfNode],
     roots: [u64],
     mesh_count: u64,
-    mut warnings: Vec<str>,
+    skin_count: u64,
+    mut rig: Vec<GltfRig>,
 ) -> Vec<GltfPlacement> fails { MeshImportError } {
     let placements: Vec<GltfPlacement> = []
     if nodes.len() == 0u64 {
@@ -478,6 +512,9 @@ priv fn place_meshes(
     let seen: Vec<bool> = Vec.filled(nodes.len(), false)
     let queue: Vec<u64> = []
     let queue_world: Vec<Affine3> = []
+    // The nearest joint above or at each node in the queue, and the link of each joint that has stiff parts.
+    let queue_joint: Vec<u32> = []
+    let stiff_links: Map<u32, u32> = Map.new()
     for r in roots {
         if r >= nodes.len() {
             fail MeshImportError.OutOfBounds { detail: "scene root node $r of ${nodes.len()}" }
@@ -485,12 +522,15 @@ priv fn place_meshes(
         if seen[r] { fail MeshImportError.MalformedJson { detail: "node $r is reachable twice" } }
         seen[r] = true
         queue.push(r)
-        queue_world.push(nodes[r].local.clone())
+        let joint = joint_at(rig, r)
+        queue_joint.push(joint)
+        queue_world.push(if joint == cabal_anim.NO_JOINT { nodes[r].local.clone() } else { Affine3 {} })
     }
     let head: u64 = 0
     while head < queue.len() {
         let id = queue[head]
         let world = queue_world[head].clone()
+        let above = queue_joint[head]
         head += 1u64
         let node: view GltfNode = nodes[id]
         for c in node.children {
@@ -500,18 +540,45 @@ priv fn place_meshes(
             if seen[c] { fail MeshImportError.MalformedJson { detail: "node $c is reachable twice" } }
             seen[c] = true
             queue.push(c)
-            queue_world.push(affine_mul(world, nodes[c].local))
+            let joint = joint_at(rig, c)
+            queue_joint.push(if joint == cabal_anim.NO_JOINT { above } else { joint })
+            queue_world.push(if joint == cabal_anim.NO_JOINT { affine_mul(world, nodes[c].local) } else { Affine3 {} })
         }
         if node.mesh is .Some(m) {
             if m >= mesh_count {
                 fail MeshImportError.OutOfBounds { detail: "node $id mesh $m of $mesh_count" }
             }
-            if node.skinned {
-                // The spec ignores a skinned node's own transform; joints place the vertices.
-                push_warning(mut warnings, "skinned mesh $m imported in its bind pose")
-                placements.push(GltfPlacement { mesh: m, world: Affine3 {} })
-            } else {
+            if node.skin is .Some(s) && s >= skin_count {
+                fail MeshImportError.OutOfBounds { detail: "node $id skin $s of $skin_count" }
+            }
+            if rig.len() == 0 {
                 placements.push(GltfPlacement { mesh: m, world })
+            } else if node.skin is .Some(s) {
+                // glTF ignores a skinned node's own transform; joints place the vertices.
+                let first = rig[0].skin_links[s]
+                let end = if s + 1 < rig[0].skin_links.len() { rig[0].skin_links[s + 1].to_u64() } else { rig[0].skins_end }
+                placements.push(GltfPlacement {
+                    mesh: m
+                    world: Affine3 {}
+                    follows: .Some(FollowPlan { first_link: first, skin_joints: end - first.to_u64() })
+                    flip: link_mirrors(rig[0], first)
+                })
+            } else {
+                let link = match stiff_links.lookup(above) {
+                    .Some(known) => known
+                    .None => {
+                        let new = rig[0].links.len().to_u32()
+                        rig[0].links.push(SkinLink { joint: above, to_joint: cabal_anim.Affine {} })
+                        stiff_links.insert(above, new)
+                        new
+                    }
+                }
+                placements.push(GltfPlacement {
+                    mesh: m
+                    world
+                    follows: .Some(FollowPlan { first_link: link })
+                    flip: link_mirrors(rig[0], link)
+                })
             }
         }
     }
@@ -622,13 +689,33 @@ priv fn read_sparse_positions(
     out
 }
 
-/// Decodes an accessor of `width` numbers per vertex (dense, sparse, or both) and returns its cache slot.
+/// Whether whole numbers in a file may stand for parts of 1.
+@derive(Copy, Eq)
+priv enum WholeNumbers {
+    No
+    /// From 0 to 1.
+    Shares
+    /// Those, and from -1 to 1.
+    Signed
+}
+
+/// The glTF name for an element of `width` numbers.
+priv fn element_type(width: u64) -> str {
+    match width {
+        1 => "SCALAR"
+        16 => "MAT4"
+        _ => "VEC$width"
+    }
+}
+
+/// Decodes an accessor of `width` numbers per element (dense, sparse, or both) and returns its cache slot.
 priv fn cached_float_slot(
     model: GltfModel,
     bin: [u8],
     accessor: u64,
     label: str,
     width: u64,
+    whole: WholeNumbers,
     mut cache: AccessorCache,
     mut ledger: ImportLedger,
 ) -> u64 fails { MeshImportError } {
@@ -637,12 +724,14 @@ priv fn cached_float_slot(
     }
     let acc: view GltfAccessor = model.accessors[accessor]
     let comp = acc.component_type
-    let quantized_ok = model.allow_quantized
+    let is_mesh_part = width == 2 || width == 3 || width == 4
+    let quantized_ok = model.allow_quantized && is_mesh_part
         && (comp == GLTF_COMP_I8 || comp == GLTF_COMP_U8 || comp == GLTF_COMP_I16 || comp == GLTF_COMP_U16)
-    // Coordinates on pictures may always be whole numbers that stand for 0 to 1.
-    let shares_ok = width == 2 && acc.normalized && (comp == GLTF_COMP_U8 || comp == GLTF_COMP_U16)
-    if acc.accessor_type != "VEC$width" || (comp != GLTF_COMP_F32 && !quantized_ok && !shares_ok) {
-        fail MeshImportError.UnsupportedFormat { detail: "$label must be FLOAT (5126) VEC$width" }
+    let positive_ok = whole != .No && (comp == GLTF_COMP_U8 || comp == GLTF_COMP_U16)
+    let signed_ok = whole == .Signed && (comp == GLTF_COMP_I8 || comp == GLTF_COMP_I16)
+    let shares_ok = acc.normalized && (positive_ok || signed_ok)
+    if acc.accessor_type != element_type(width) || (comp != GLTF_COMP_F32 && !quantized_ok && !shares_ok) {
+        fail MeshImportError.UnsupportedFormat { detail: "$label must be FLOAT (5126) ${element_type(width)}" }
     }
     if cache.float_slot[accessor] != NO_SLOT { return cache.float_slot[accessor] }
     charge_decoded_bytes(mut ledger, checked_mul_u64(acc.count, width * 4, "$label decoded size")?)?
@@ -684,51 +773,57 @@ priv fn cached_float_slot(
     slot
 }
 
-/// Decodes a SCALAR index accessor (dense, sparse, or both) and returns its cache slot.
+/// Decodes an accessor of `width` whole numbers (dense, sparse, or both) and returns its cache slot.
 priv fn cached_index_slot(
     model: GltfModel,
     bin: [u8],
     accessor: u64,
+    label: str,
+    width: u64,
     mut cache: AccessorCache,
     mut ledger: ImportLedger,
 ) -> u64 fails { MeshImportError } {
     if accessor >= model.accessors.len() {
-        fail MeshImportError.OutOfBounds { detail: "indices accessor index out of range" }
+        fail MeshImportError.OutOfBounds { detail: "$label accessor index out of range" }
     }
-    if cache.index_slot[accessor] != NO_SLOT { return cache.index_slot[accessor] }
     let acc: view GltfAccessor = model.accessors[accessor]
-    if acc.accessor_type != "SCALAR" {
-        fail MeshImportError.UnsupportedFormat { detail: "indices accessor must be SCALAR" }
+    if acc.accessor_type != element_type(width) {
+        fail MeshImportError.UnsupportedFormat { detail: "$label accessor must be ${element_type(width)}" }
     }
     let comp = acc.component_type
     if !is_index_component(comp) {
-        fail MeshImportError.UnsupportedFormat { detail: "unsupported indices componentType $comp" }
+        fail MeshImportError.UnsupportedFormat { detail: "unsupported $label componentType $comp" }
     }
-    charge_decoded_bytes(mut ledger, checked_mul_u64(acc.count, 4u64, "indices decoded size")?)?
+    if cache.index_slot[accessor] != NO_SLOT { return cache.index_slot[accessor] }
+    charge_decoded_bytes(mut ledger, checked_mul_u64(acc.count, width * 4u64, "$label decoded size")?)?
     let size = component_size(comp)
     let data: Vec<u32> = match acc.view_index {
         .Some(vi) => {
             let (base, stride) = element_range(
-                model.views, bin.len(), vi, acc.byte_offset, acc.count, size, "indices",
+                model.views, bin.len(), vi, acc.byte_offset, acc.count, size * width, label,
             )?
-            let dense: Vec<u32> = Vec.with_capacity(acc.count)
-            for i in 0..acc.count { dense.push(read_index(bin, base + i * stride, comp)) }
+            let dense: Vec<u32> = Vec.with_capacity(acc.count * width)
+            for i in 0..acc.count {
+                for k in 0..width { dense.push(read_index(bin, base + i * stride + size * k, comp)) }
+            }
             dense
         }
         .None => {
             if acc.sparse.is_none() {
-                fail MeshImportError.UnsupportedFormat { detail: "indices accessor missing bufferView" }
+                fail MeshImportError.UnsupportedFormat { detail: "$label accessor missing bufferView" }
             }
-            Vec.filled(acc.count, 0u32)
+            Vec.filled(acc.count * width, 0u32)
         }
     }
     if acc.sparse is .Some(sp) {
-        let at = read_sparse_positions(model, bin, sp, acc.count, "indices")?
+        let at = read_sparse_positions(model, bin, sp, acc.count, label)?
         let (base, stride) = element_range(
-            model.views, bin.len(), sp.value_view, sp.value_offset, sp.count, size,
-            "indices sparse values",
+            model.views, bin.len(), sp.value_view, sp.value_offset, sp.count, size * width,
+            "$label sparse values",
         )?
-        for i in 0..sp.count { data[at[i].to_u64()] = read_index(bin, base + i * stride, comp) }
+        for i in 0..sp.count {
+            for k in 0..width { data[at[i].to_u64() * width + k] = read_index(bin, base + i * stride + size * k, comp) }
+        }
     }
     let slot = cache.index_data.len()
     cache.index_data.push(data)
@@ -812,9 +907,15 @@ priv fn face_normal(a: Vec3r, b: Vec3r, c: Vec3r) -> Vec3r {
     if len > 0.0 && std.f64.is_finite(len) { n.scale(1.0 / len) } else { Vec3r.new(0.0, 1.0, 0.0) }
 }
 
+/// The normal of a triangle, turned round if joints mirror it later: they turn it back.
+priv fn flat_normal(a: Vec3r, b: Vec3r, c: Vec3r, flip: bool) -> Vec3r {
+    if flip { face_normal(a, c, b) } else { face_normal(a, b, c) }
+}
+
 /// Emits one placed primitive: only the vertices its triangles use, in world space, with wound-out
 /// normals. Missing normals become flat face normals, as glTF 2.0 requires. Coordinates on pictures and
 /// tangents come along where the file has them; `uvs`, `uvs_1` and `tangents` are empty where it hasn't.
+/// `joints` and `weights` are those of a skin, and empty without one.
 priv fn emit_primitive(
     positions: [f32],
     normals: [f32],
@@ -824,7 +925,9 @@ priv fn emit_primitive(
     stream: [u32],
     corner_count: u64,
     mode: u64,
-    world: Affine3,
+    place: GltfPlacement,
+    joints: [u32],
+    weights: [f32],
     mut scratch: RemapScratch,
     mut bounds: MeshBounds,
 ) -> MeshPrimitive fails { MeshImportError } {
@@ -832,7 +935,8 @@ priv fn emit_primitive(
     let has_normals = normals.len() > 0u64
     let indexed = stream.len() > 0u64
     let tri_count = triangle_count_for_mode(mode, corner_count)
-    let mirrored = affine_determinant(world) < 0.0
+    let world = place.world.clone()
+    let mirrored = (affine_determinant(world) < 0.0) != place.flip
     let normal_world = affine_normal_matrix(world)
     while scratch.stamp.len() < vertex_count {
         scratch.stamp.push(0u32)
@@ -872,24 +976,26 @@ priv fn emit_primitive(
                     let n = affine_vector(normal_world, vec3_at(normals, v))
                     let len = n.length()
                     let usable = len > 1.0e-30 && std.f64.is_finite(len)
-                    let normal = if usable { n.scale(1.0 / len) } else { face_normal(p0, p1, p2) }
+                    let normal = if usable { n.scale(1.0 / len) } else { flat_normal(p0, p1, p2, place.flip) }
                     push_vec3(mut out.positions, p)
                     push_vec3(mut out.normals, normal)
                     push_uv(mut out.uvs, uvs, v, "TEXCOORD_0")?
                     push_uv(mut out.uvs_1, uvs_1, v, "TEXCOORD_1")?
                     if tangents.len() > 0 { push_tangent(mut out.tangents, world, normal, tangents, v, mirrored) }
+                    if place.follows is .Some(f) { push_follows(mut out, joints, weights, f, v)? }
                     grow_bounds(mut bounds, p)
                 }
                 out.indices.push(scratch.remap[v])
             }
         } else {
-            let n = face_normal(p0, p1, p2)
+            let n = flat_normal(p0, p1, p2, place.flip)
             push_vec3(mut out.positions, p0)
             push_vec3(mut out.positions, p1)
             push_vec3(mut out.positions, p2)
             for v in [i0, i1, i2] {
                 push_uv(mut out.uvs, uvs, v, "TEXCOORD_0")?
                 push_uv(mut out.uvs_1, uvs_1, v, "TEXCOORD_1")?
+                if place.follows is .Some(f) { push_follows(mut out, joints, weights, f, v)? }
             }
             for k in 0u32..3u32 {
                 push_vec3(mut out.normals, n)
@@ -977,7 +1083,7 @@ priv fn import_primitive(
     model: GltfModel,
     bin: [u8],
     prim: GltfPrimitive,
-    world: Affine3,
+    place: GltfPlacement,
     mut run: ImportRun,
 ) fails { MeshImportError } {
     run.ledger.primitives += 1u64
@@ -999,17 +1105,31 @@ priv fn import_primitive(
         push_warning(mut run.warnings, "skipped a primitive without POSITION")
         return
     }
+    if prim.shapes {
+        fail MeshImportError.UnsupportedFormat {
+            detail: "a mesh has morph targets (shape keys), which the engine can't blend. Apply or delete them, or switch off Shape Keys in the export; joints can move the parts instead"
+        }
+    }
+    let skinned = place.follows is .Some(f) && f.skin_joints > 0
+    if skinned && prim.more_joints {
+        fail MeshImportError.UnsupportedFormat {
+            detail: "a vertex follows more than 4 joints (JOINTS_1). Limit them to 4 before the export (in Blender: Weight Paint, Weights, Limit Total)"
+        }
+    }
+    if skinned && (prim.joints.is_none() || prim.weights.is_none()) {
+        fail MeshImportError.UnsupportedFormat { detail: "a mesh with a skin has no JOINTS_0 or no WEIGHTS_0, so nothing says which joints its vertices follow" }
+    }
     if prim.material is .Some(mi) && mi >= model.surfaces.materials.len() {
         fail MeshImportError.OutOfBounds { detail: "material index out of range" }
     }
 
-    let pos_slot = cached_float_slot(model, bin, pos_accessor, "POSITION", 3, mut run.cache, mut run.ledger)?
+    let pos_slot = cached_float_slot(model, bin, pos_accessor, "POSITION", 3, WholeNumbers.No, mut run.cache, mut run.ledger)?
     let nrm_slot = match prim.normal {
-        .Some(n) => cached_float_slot(model, bin, n, "NORMAL", 3, mut run.cache, mut run.ledger)?
+        .Some(n) => cached_float_slot(model, bin, n, "NORMAL", 3, WholeNumbers.No, mut run.cache, mut run.ledger)?
         .None => NO_SLOT
     }
     let idx_slot = match prim.indices {
-        .Some(i) => cached_index_slot(model, bin, i, mut run.cache, mut run.ledger)?
+        .Some(i) => cached_index_slot(model, bin, i, "indices", 1, mut run.cache, mut run.ledger)?
         .None => NO_SLOT
     }
     // The normal map decides about tangents, and any map about the second set of coordinates.
@@ -1023,18 +1143,26 @@ priv fn import_primitive(
         needs_second = reads_second_set(gm)
     }
     let uv_slot = match prim.uvs[0] {
-        .Some(a) => cached_float_slot(model, bin, a, "TEXCOORD_0", 2, mut run.cache, mut run.ledger)?
+        .Some(a) => cached_float_slot(model, bin, a, "TEXCOORD_0", 2, WholeNumbers.Shares, mut run.cache, mut run.ledger)?
         .None => NO_SLOT
     }
     let uv_1_slot = match prim.uvs[1] {
-        .Some(a) if needs_second => cached_float_slot(model, bin, a, "TEXCOORD_1", 2, mut run.cache, mut run.ledger)?
+        .Some(a) if needs_second => cached_float_slot(model, bin, a, "TEXCOORD_1", 2, WholeNumbers.Shares, mut run.cache, mut run.ledger)?
         _ => NO_SLOT
     }
     // Without normals of its own a mesh is drawn flat, and glTF asks to ignore its tangents.
     let tangent_slot = match prim.tangent {
         .Some(a) if normal_use.is_some() && nrm_slot != NO_SLOT => {
-            cached_float_slot(model, bin, a, "TANGENT", 4, mut run.cache, mut run.ledger)?
+            cached_float_slot(model, bin, a, "TANGENT", 4, WholeNumbers.No, mut run.cache, mut run.ledger)?
         }
+        _ => NO_SLOT
+    }
+    let joint_slot = match prim.joints {
+        .Some(a) if skinned => cached_index_slot(model, bin, a, "JOINTS_0", 4, mut run.cache, mut run.ledger)?
+        _ => NO_SLOT
+    }
+    let weight_slot = match prim.weights {
+        .Some(a) if skinned => cached_float_slot(model, bin, a, "WEIGHTS_0", 4, WholeNumbers.Shares, mut run.cache, mut run.ledger)?
         _ => NO_SLOT
     }
     let no_floats: Vec<f32> = []
@@ -1049,6 +1177,8 @@ priv fn import_primitive(
     } else {
         no_indices.view_of()
     }
+    let joints = if joint_slot != NO_SLOT { run.cache.index_data[joint_slot].view_of() } else { no_indices.view_of() }
+    let weights = if weight_slot != NO_SLOT { run.cache.float_data[weight_slot].view_of() } else { no_floats.view_of() }
     if nrm_slot != NO_SLOT && normals.len() != positions.len() {
         fail MeshImportError.OutOfBounds { detail: "NORMAL count does not match POSITION count" }
     }
@@ -1059,6 +1189,9 @@ priv fn import_primitive(
     if tangent_slot != NO_SLOT && tangents.len() != vertices * 4 {
         fail MeshImportError.OutOfBounds { detail: "TANGENT count does not match POSITION count" }
     }
+    if skinned && (joints.len() != vertices * 4 || weights.len() != vertices * 4) {
+        fail MeshImportError.OutOfBounds { detail: "JOINTS_0 or WEIGHTS_0 count does not match POSITION count" }
+    }
     let corner_count = if idx_slot != NO_SLOT { stream.len() } else { positions.len() / 3u64 }
     let tri_count = triangle_count_for_mode(prim.mode, corner_count)
     if tri_count == 0u64 {
@@ -1068,13 +1201,15 @@ priv fn import_primitive(
     if prim.mode == GLTF_MODE_TRIANGLES && corner_count % 3u64 != 0u64 {
         push_warning(mut run.warnings, "ignored trailing indices that do not complete a triangle")
     }
-    let vertex_bytes = 24 + std.num.min(uvs.len(), 1) * 8 + std.num.min(uvs_1.len(), 1) * 8 + if normal_use.is_some() { 16u64 } else { 0 }
+    // What follows joints is kept twice, as it was modelled and as it stands.
+    let follow_bytes: u64 = if place.follows.is_some() { 24 + 24 + 16 } else { 0 }
+    let vertex_bytes = follow_bytes + 24 + std.num.min(uvs.len(), 1) * 8 + std.num.min(uvs_1.len(), 1) * 8 + if normal_use.is_some() { 16u64 } else { 0 }
     let calculated = normal_use.is_some() && tangent_slot == NO_SLOT && uv_slot != NO_SLOT
     charge_primitive(mut run.ledger, tri_count, if calculated { vertices * 2 } else { vertices }, nrm_slot != NO_SLOT, vertex_bytes)?
 
     let out = emit_primitive(
-        positions, normals, uvs, uvs_1, tangents, stream, corner_count, prim.mode, world,
-        mut run.scratch, mut run.bounds,
+        positions, normals, uvs, uvs_1, tangents, stream, corner_count, prim.mode, place,
+        joints, weights, mut run.scratch, mut run.bounds,
     )?
     if prim.material is .Some(mi) {
         let gm: view GltfMaterial = model.surfaces.materials[mi]
@@ -1088,7 +1223,12 @@ priv fn import_primitive(
             push_warning(mut run.warnings, "a part with the material '${gm.name}' lacks TEXCOORD_1; TEXCOORD_0 is used")
             out.uvs_1 = out.uvs.clone()
         }
-        if calculated && normal_use is .Some(use) { calculate_tangents(mut out, use) }
+        if calculated && normal_use is .Some(use) {
+            calculate_tangents(mut out, use)
+            if place.flip {
+                for v in 0..out.tangents.len() / 4 { out.tangents[v * 4 + 3] = -out.tangents[v * 4 + 3] }
+            }
+        }
     } else {
         // glTF's default material: white, fully metallic, fully rough.
         out.material = PbrMaterial { metallic: 1.0, roughness: 1.0 }
@@ -1126,7 +1266,8 @@ priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedG
     let meshes = parse_meshes(root)?
     let nodes = parse_nodes(root, budget.max_nodes)?
     let roots = parse_scene_roots(root, nodes)?
-    let placements = place_meshes(nodes, roots, meshes.len(), mut warnings)?
+    let skins = parse_skins(root)?
+    let animations = parse_animations(root, mut warnings)?
 
     let accessor_count = accessors.len()
     let mesh_count = meshes.len()
@@ -1144,10 +1285,13 @@ priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedG
         primitive_material: []
         warnings
     }
-    let model = GltfModel { views, accessors, surfaces, meshes, placements, allow_quantized }
-    for place in model.placements {
+    let model = GltfModel { views, accessors, surfaces, meshes, allow_quantized }
+    let rig: Vec<GltfRig> = []
+    if build_rig(model, bin, nodes, skins, animations, mut run)? is .Some(r) { rig.push(r) }
+    let placements = place_meshes(nodes, roots, mesh_count, skins.len(), mut rig)?
+    for place in placements {
         let mesh: view GltfMesh = model.meshes[place.mesh]
-        for prim in mesh.primitives { import_primitive(model, bin, prim, place.world, mut run)? }
+        for prim in mesh.primitives { import_primitive(model, bin, prim, place, mut run)? }
     }
     if run.primitives.len() == 0u64 {
         fail MeshImportError.NoGeometry {
@@ -1155,6 +1299,11 @@ priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedG
         }
     }
 
+    let kept_rig: Vec<ImportedRig> = []
+    for r in move rig {
+        let GltfRig { model: skeleton_and_clips, links, .. } = r
+        kept_rig.push(ImportedRig { model: skeleton_and_clips, links })
+    }
     let GltfModel { surfaces: model_surfaces, .. } = model
     let ImportRun { primitives, primitive_material, warnings: run_warnings, ledger, bounds, .. } = run
     ImportedGlb {
@@ -1167,6 +1316,7 @@ priv fn import_glb(name: str, bytes: [u8], budget: GlbImportBudget) -> ImportedG
         }
         surfaces: model_surfaces
         primitive_material
+        rig: kept_rig
         warnings: run_warnings
         decoded_bytes: ledger.decoded_bytes
     }

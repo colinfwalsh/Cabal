@@ -8,7 +8,7 @@ An agent can build a game with Cabal, play it, look at it and prove that it work
 
 ![Orb Run, built and rendered through the API](docs/assets/orb_run.png)
 
-> **Status: 0.1, pre-release.** The simulation, the API and the tooling are tested hard. On a Mac with Metal 4, `cabal play` is made to open a game in a window; it is new, and nobody has seen it on a display yet. There are no skinned characters and no console support, and sound comes out of Macs only. [docs/STATUS.md](docs/STATUS.md) says what works, what doesn't and how that compares with Unity and Unreal. [docs/ROADMAP.md](docs/ROADMAP.md) says what comes next.
+> **Status: 0.1, pre-release.** The simulation, the API and the tooling are tested hard. On a Mac with Metal 4, `cabal play` is made to open a game in a window; it is new, and nobody has seen it on a display yet. Models with joints play their clips, but nothing makes a character walk yet. There is no console support, and sound comes out of Macs only. [docs/STATUS.md](docs/STATUS.md) says what works, what doesn't and how that compares with Unity and Unreal. [docs/ROADMAP.md](docs/ROADMAP.md) says what comes next.
 
 ## Why agents get further with it
 
@@ -115,6 +115,7 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 | `pkg/cabal_media` | clips, springs, audio analysis; the engine uses the first two |
 | `pkg/cabal_ai` | navigation mesh, crowds, behavior trees |
 | `pkg/cabal_vfx` | particles, terrain, inverse kinematics |
+| `pkg/cabal_anim` | skeletons, clips and poses |
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
 | `pkg/cabal_assets` | content-addressed assets and their dependencies |
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
