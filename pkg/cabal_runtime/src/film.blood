@@ -1,0 +1,588 @@
+namespace cabal_runtime
+
+// Going back, so that people see it. `go_back` and `sim.rewind` put the state of then in place at once. That is what
+// a game needs, but whoever looks at it sees a building lie in pieces in one picture and stand in the next. So where
+// it is wanted (`backwards_sec` of the rule, `film` of `sim.keep_states`) the engine keeps stills: what a picture
+// showed, every few ticks. After going back they are what a window shows for a moment, the newest first, and no tick
+// passes meanwhile.
+//
+// Stills are for the eye only. They are in no hash, no captured state and no saved game, and the game that goes on
+// is the same whether anybody looked or not. Voxels aren't copied but marked, like those of a captured state.
+//
+// After a rollback and a failed batch people see what they would have seen without. So a `FilmMark` holds on to what
+// the film has let go of since, as a `RewindMark` does with stored states.
+
+/// Ticks between two stills.
+priv const TICKS_PER_STILL: u64 = 4
+/// Stills that are kept. When there are more, those go between which the least has moved.
+pub const MAX_STILLS: u64 = 120
+/// What all stills may take together, without voxels.
+pub const MAX_STILL_BYTES: u64 = 67_108_864
+/// How long the way back may be shown, in seconds.
+pub const MAX_BACKWARDS_SEC: f64 = 10.0
+
+/// Less than this, in metres and summed over all things, is no movement.
+priv const LEAST_STIR: f64 = 0.005
+/// A thing that comes, goes or jumps, and a change of voxels, count as much as this many metres.
+priv const STIR_OF_A_CHANGE: f64 = 0.5
+/// Dust and chips of one place, when they have just come. It fades: chips lie on the floor long after they fell.
+priv const STIR_OF_A_PUFF: f64 = 0.02
+priv const PUFF_STIRS_SEC: f64 = 2.0
+
+/// What a picture showed at a tick.
+struct Still {
+    /// Rises with every still that is taken, so that a mark knows which ones came after it.
+    serial: u64
+    tick: u64
+    /// Without what nobody sees, what hangs on the camera, and the looks of the voxels.
+    scene: cabal_render.RenderScene
+    /// The mark of the voxels.
+    voxels: u64
+    /// How much has moved since the still before, and in how many ticks. Time in which nothing moves isn't counted.
+    stir: f64
+    ticks: u64
+    bytes: u64
+    /// The state of a moment that was kept here. Such a still isn't thinned out.
+    moment: Option<u64> = .None
+}
+
+/// The way from where the game was to where it went back to.
+struct WayBack {
+    /// Rises with every one.
+    number: u64
+    /// By rising tick. The first is where the game went, the last where it came from.
+    stills: Vec<Still>
+    /// The part of the time after which each still is reached, from 1 for the first to 0 for the last.
+    reached: Vec<f64>
+    seconds: f64
+}
+
+/// What it takes to put the film back as it was when a transaction or a batch began.
+struct FilmMark {
+    /// Stills with a lower number are older than the mark.
+    first_serial: u64
+    /// Ways back with a higher number came after it.
+    ways: u64
+    /// Number, stir and ticks of the stills of then. A still takes over those of its neighbour that goes.
+    stirs: Map<u64, (f64, u64)>
+    /// Stills of then that the film has let go of since.
+    dropped: Vec<Still> = []
+    /// The way back of then, if the film has let go of it since.
+    way: Option<WayBack> = .None
+    /// What was noted then, if it has changed since.
+    outlines: Option<Outlines> = .None
+}
+
+struct Film {
+    /// By rising tick.
+    stills: Vec<Still> = []
+    next_serial: u64 = 1
+    bytes: u64 = 0
+    /// The last way back, until there is another one.
+    way: Option<WayBack> = .None
+    /// How many there have been.
+    ways: u64 = 0
+    /// What moved in this run and in the one before it. See `outlines.blood`.
+    outlines: Outlines = Outlines {}
+    /// One for the open transaction and one for the running batch.
+    undo: Vec<FilmMark> = []
+}
+
+/// The last way back, for whoever shows it.
+@derive(Copy, Eq, Show)
+pub struct GoingBack {
+    /// Rises with every one, so that a window knows a new one.
+    pub number: u64
+    pub seconds: f64
+    pub from_tick: u64
+    pub to_tick: u64
+}
+
+/// Why the way back can't take so long.
+fn backwards_problem(seconds: f64) -> Option<str> {
+    if seconds > 0.0 && seconds <= MAX_BACKWARDS_SEC { return .None }
+    .Some("backwards_sec is ${seconds}; use more than 0 and up to ${MAX_BACKWARDS_SEC} seconds, or leave it out")
+}
+
+// --- Marks ---
+
+/// How many marks the stills hold.
+fn Film.holds(film: Film) -> u64 { film.marks().len() }
+
+/// The marks of the stills, each as often as it is held.
+fn Film.marks(film: Film) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in film.stills { out.push(s.voxels) }
+    if film.way is .Some(way) {
+        for s in way.stills { out.push(s.voxels) }
+    }
+    for i in 0..film.undo.len() {
+        for s in film.undo[i].dropped { out.push(s.voxels) }
+        if film.undo[i].way is .Some(way) {
+            for s in way.stills { out.push(s.voxels) }
+        }
+    }
+    out
+}
+
+/// Every still that leaves the film comes through here. If a transaction may bring it back, the mark holds on to it.
+priv fn let_go_of_still(mut engine: Engine, move gone: Still) {
+    let marks = engine.film.undo.len()
+    if marks > 0 && gone.serial < engine.film.undo[marks - 1].first_serial {
+        engine.film.undo[marks - 1].dropped.push(gone)
+    } else {
+        release_voxels(mut engine, gone.voxels)
+    }
+}
+
+priv fn let_go_of_way(mut engine: Engine, move gone: WayBack) {
+    let marks = engine.film.undo.len()
+    if marks > 0 && gone.number <= engine.film.undo[marks - 1].ways {
+        engine.film.undo[marks - 1].way = .Some(gone)
+        return
+    }
+    for s in move gone.stills { let_go_of_still(mut engine, move s) }
+}
+
+/// Another game has taken the place of the one that the stills show.
+fn forget_film(mut engine: Engine) {
+    keep_outlines(mut engine)
+    engine.film.outlines = Outlines {}
+    forget_stills(mut engine)
+}
+
+priv fn forget_stills(mut engine: Engine) {
+    forget_way_back(mut engine)
+    engine.film.bytes = 0
+    for s in move std.mem.replace(mut engine.film.stills, []) { let_go_of_still(mut engine, move s) }
+}
+
+/// Forgets all stills, also those that a rollback would bring back.
+fn give_up_stills(mut engine: Engine) {
+    for i in 0..engine.film.undo.len() {
+        for s in move std.mem.replace(mut engine.film.undo[i].dropped, []) { release_voxels(mut engine, s.voxels) }
+        if std.mem.replace(mut engine.film.undo[i].way, .None) is .Some(way) {
+            for s in way.stills { release_voxels(mut engine, s.voxels) }
+        }
+    }
+    for s in move std.mem.replace(mut engine.film.stills, []) { release_voxels(mut engine, s.voxels) }
+    engine.film.bytes = 0
+    if std.mem.replace(mut engine.film.way, .None) is .Some(way) {
+        for s in way.stills { release_voxels(mut engine, s.voxels) }
+    }
+}
+
+priv fn forget_way_back(mut engine: Engine) {
+    if std.mem.replace(mut engine.film.way, .None) is .Some(old) { let_go_of_way(mut engine, old) }
+}
+
+priv fn drop_still(mut engine: Engine, at: u64) {
+    if (try engine.film.stills.remove(at)) is .Ok(gone) {
+        engine.film.bytes -= gone.bytes
+        let_go_of_still(mut engine, gone)
+    }
+}
+
+// --- Undoing ---
+
+/// A transaction or a batch begins.
+fn mark_film(mut film: Film) {
+    let stirs: Map<u64, (f64, u64)> = Map.new()
+    for s in film.stills { let _ = stirs.insert(s.serial, (s.stir, s.ticks)) }
+    film.undo.push(FilmMark { first_serial: film.next_serial, ways: film.ways, stirs })
+}
+
+/// Before anything that is noted changes.
+fn keep_outlines(mut engine: Engine) {
+    let marks = engine.film.undo.len()
+    if marks == 0 || engine.film.undo[marks - 1].outlines.is_some() { return }
+    engine.film.undo[marks - 1].outlines = .Some(engine.film.outlines.clone())
+}
+
+/// Ends the newest mark. With `undo` the film is again what it was when it began.
+fn end_film_mark(mut engine: Engine, undo: bool) {
+    let .Ok(mark) = try engine.film.undo.pop() else { return }
+    let FilmMark { first_serial, ways, stirs, dropped, way, outlines } = mark
+    if !undo {
+        // A transaction around a batch still needs what is older than itself.
+        for s in move dropped { let_go_of_still(mut engine, move s) }
+        if way is .Some(old) { let_go_of_way(mut engine, old) }
+        let outer = engine.film.undo.len()
+        if outer > 0 && engine.film.undo[outer - 1].outlines.is_none() { engine.film.undo[outer - 1].outlines = outlines }
+        return
+    }
+    let known = dropped
+    known.append_move(std.mem.replace(mut engine.film.stills, []))
+    let is_new = if engine.film.way is .Some(now) { now.number > ways } else { true }
+    if is_new {
+        // Older stills have become a part of the new way.
+        if std.mem.replace(mut engine.film.way, way) is .Some(new) { known.append_move(new.stills) }
+    }
+    known.sort_by { a, b => a.serial.cmp(b.serial) }
+    engine.film.bytes = 0
+    for s in move known {
+        if s.serial >= first_serial {
+            release_voxels(mut engine, s.voxels)
+            continue
+        }
+        if stirs.lookup(s.serial) is .Some((stir, ticks)) {
+            s.stir = stir
+            s.ticks = ticks
+        }
+        engine.film.bytes += s.bytes
+        engine.film.stills.push(s)
+    }
+    if outlines is .Some(old) { engine.film.outlines = old }
+}
+
+// --- Taking stills ---
+
+/// Whether a rule or a behavior tree of this game shows going back to a moment.
+priv fn shows_moments(engine: Engine) -> bool {
+    if engine.game.rules.shows_going_back { return true }
+    for tree in engine.trees {
+        for node in tree.nodes {
+            match node.kind {
+                .Action { name, arg_json } => {
+                    if name == "go_back" && std.text.contains(arg_json, "\"backwards_sec\"") { return true }
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+/// Whether this game may be asked to be seen running backwards.
+priv fn is_filmed(engine: Engine) -> bool {
+    engine.rewind.film || !engine.game.moments.list.is_empty() && shows_moments(engine)
+}
+
+/// The first tick that the game can go back to.
+priv fn first_tick_needed(engine: Engine) -> u64 {
+    let first = engine.world.tick
+    if engine.rewind.film && !engine.rewind.states.is_empty() { first = engine.rewind.states[0].tick }
+    if shows_moments(engine) {
+        for m in engine.game.moments.list { first = std.num.min(first, m.tick) }
+    }
+    first
+}
+
+/// Called after every tick.
+fn film_after_tick(mut engine: Engine) {
+    if engine.rewind.resting { return }
+    if !is_filmed(engine) {
+        if !engine.film.stills.is_empty() { forget_stills(mut engine) }
+        return
+    }
+    if engine.world.tick % TICKS_PER_STILL != 0 { return }
+    let first = first_tick_needed(engine)
+    while !engine.film.stills.is_empty() && engine.film.stills[0].tick < first { drop_still(mut engine, 0) }
+    let still = take_still(mut engine)
+    add_still(mut engine, move still)
+}
+
+/// A moment is kept, and its state has this number.
+fn film_moment(mut engine: Engine, serial: u64) {
+    if engine.rewind.resting || !shows_moments(engine) { return }
+    let still = take_still(mut engine)
+    still.moment = .Some(serial)
+    add_still(mut engine, move still)
+}
+
+/// Adds the still of now, unless it shows the same as the last one.
+priv fn add_still(mut engine: Engine, move still: Still) {
+    let count = engine.film.stills.len()
+    if count > 0 {
+        let (stir, ticks) = moved_between(engine.film.stills[count - 1], still)
+        if stir < LEAST_STIR && still.moment.is_none() {
+            release_voxels(mut engine, still.voxels)
+            return
+        }
+        still.stir = stir
+        still.ticks = ticks
+    }
+    engine.film.bytes += still.bytes
+    engine.film.stills.push(still)
+    while engine.film.stills.len() > MAX_STILLS || engine.film.bytes > MAX_STILL_BYTES {
+        if !thin_out(mut engine) { return }
+    }
+}
+
+/// Takes out the still that is missed least: the one with the least movement on both sides. The first and the last
+/// one stay. When only those and the stills of moments are left, the oldest goes.
+priv fn thin_out(mut engine: Engine) -> bool {
+    let count = engine.film.stills.len()
+    let least: Option<(u64, f64)> = .None
+    for i in 1..count.saturating_sub(1) {
+        if engine.film.stills[i].moment.is_some() { continue }
+        let around = engine.film.stills[i].stir + engine.film.stills[i + 1].stir
+        let is_less = match least { .Some((_, known)) => around < known, .None => true }
+        if is_less { least = .Some((i, around)) }
+    }
+    let at: u64 = 0
+    if least is .Some((i, _)) {
+        at = i
+        engine.film.stills[i + 1].stir += engine.film.stills[i].stir
+        engine.film.stills[i + 1].ticks += engine.film.stills[i].ticks
+    }
+    drop_still(mut engine, at)
+    count > 1
+}
+
+/// The game as it is now.
+priv fn take_still(mut engine: Engine) -> Still {
+    let scene = extract_render_scene(engine, 0, 0)
+    scene.voxel_looks = []
+    // What the player holds in front of the eye stays there and doesn't fly through the picture.
+    let held: Map<u64, bool> = Map.new()
+    if active_camera(engine) is .Some(eye) {
+        for id in subtree_of(engine, eye) { let _ = held.insert(id.to_u64(), true) }
+    }
+    scene.instances.retain { x => x.visible && !held.contains(x.entity_id) }
+    let bytes = 512 + 360 * scene.instances.len() + 96 * scene.volumes.len() + 160 * scene.lights.len() + 240 * scene.puffs.len()
+    let serial = engine.film.next_serial
+    engine.film.next_serial += 1
+    Still { serial, tick: engine.world.tick, scene, voxels: mark_voxels(mut engine), stir: 0.0, ticks: 0, bytes }
+}
+
+/// Where everything is that a still shows.
+priv fn shown_places(scene: cabal_render.RenderScene) -> Vec<(u64, cabal_render.Vec3r)> {
+    let out: Vec<(u64, cabal_render.Vec3r)> = Vec.with_capacity(scene.instances.len() + scene.volumes.len())
+    for x in scene.instances { out.push((x.entity_id, x.position)) }
+    for x in scene.volumes { out.push((x.entity_id, x.position)) }
+    out
+}
+
+/// How much has moved from one still to a later one, and in how many ticks.
+priv fn moved_between(a: Still, b: Still) -> (f64, u64) {
+    let stir = if a.voxels == b.voxels { 0.0 } else { STIR_OF_A_CHANGE }
+    let was: Map<u64, cabal_render.Vec3r> = Map.new()
+    for (id, place) in shown_places(a.scene) { let _ = was.insert(id, place) }
+    let known: u64 = 0
+    for (id, place) in shown_places(b.scene) {
+        if was.lookup(id) is .Some(before) {
+            known += 1
+            stir += std.num.min(place.sub(before).length(), STIR_OF_A_CHANGE)
+        } else {
+            stir += STIR_OF_A_CHANGE
+        }
+    }
+    stir += was.len().saturating_sub(known).to_f64() * STIR_OF_A_CHANGE
+    for p in b.scene.puffs { stir += std.num.max(1.0 - p.age_sec / PUFF_STIRS_SEC, 0.0) * STIR_OF_A_PUFF }
+    (stir, std.num.min(b.tick.saturating_sub(a.tick), TICKS_PER_STILL))
+}
+
+// --- Going back ---
+
+/// The picture before the game goes back, if the way is to be seen. Give it to `end_way_back`.
+fn begin_way_back(mut engine: Engine, seconds: Option<f64>) -> Option<Still> {
+    if seconds.is_none() || engine.rewind.resting { return .None }
+    .Some(take_still(mut engine))
+}
+
+/// The game has gone back. What it showed since then is the way there, and no longer belongs to the game that goes on.
+/// `moment` is the number of the state of a moment, if it went to one.
+fn end_way_back(mut engine: Engine, move last: Option<Still>, seconds: Option<f64>, moment: Option<u64>) {
+    if engine.rewind.resting { return }
+    end_outlined_run(mut engine)
+    let to = engine.world.tick
+    let newer: Vec<Still> = []
+    while !engine.film.stills.is_empty() && engine.film.stills[engine.film.stills.len() - 1].tick > to {
+        if (try engine.film.stills.pop()) is .Ok(gone) {
+            engine.film.bytes -= gone.bytes
+            newer.push(gone)
+        }
+    }
+    // The stills before a moment belong to it only if its own is among them. Otherwise it was kept before the game
+    // took another way.
+    if moment.is_some() && !(engine.film.stills.any { s => s.moment == moment }) {
+        while !engine.film.stills.is_empty() { drop_still(mut engine, engine.film.stills.len() - 1) }
+    }
+    let .Some(final) = last else {
+        for s in move newer { let_go_of_still(mut engine, move s) }
+        return
+    }
+    let stills: Vec<Still> = [take_still(mut engine)]
+    while (try newer.pop()) is .Ok(s) { stills.push(s) }
+    stills.push(final)
+    for i in 1..stills.len() {
+        if i > 1 && i + 1 < stills.len() { continue }
+        let (stir, ticks) = moved_between(stills[i - 1], stills[i])
+        stills[i].stir = stir
+        stills[i].ticks = ticks
+    }
+    forget_way_back(mut engine)
+    engine.film.ways += 1
+    engine.film.way = .Some(WayBack { number: engine.film.ways, reached: when_reached(stills), stills, seconds: seconds ?? 0.0 })
+}
+
+/// After which part of the time each still is reached. A collapse takes a second and what rolls on afterwards may take
+/// ten, so neither the ticks nor the movement alone say how much there is to see: the root of both does.
+priv fn when_reached(stills: [Still]) -> Vec<f64> {
+    let sum: f64 = 0.0
+    let weights: Vec<f64> = []
+    for i in 0..stills.len() {
+        let w = if i == 0 { 0.0 } else { std.f64.sqrt(stills[i].stir * stills[i].ticks.to_f64()) }
+        weights.push(w)
+        sum += w
+    }
+    let out: Vec<f64> = []
+    let before: f64 = 0.0
+    for w in weights {
+        before += w
+        // Without any movement only the eye is on its way.
+        out.push(if sum > 0.0 { 1.0 - before / sum } else { 0.0 })
+    }
+    if out.len() > 0 { out[0] = 1.0 }
+    out
+}
+
+// --- Showing it ---
+
+pub fn last_way_back(engine: Engine) -> Option<GoingBack> {
+    let .Some(way) = engine.film.way else { return .None }
+    .Some(GoingBack {
+        number: way.number
+        seconds: way.seconds
+        from_tick: way.stills[way.stills.len() - 1].tick
+        to_tick: way.stills[0].tick
+    })
+}
+
+/// Slow at both ends.
+priv fn eased(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+/// The picture of the last way back at `at`, which is 0 where it began and 1 where the game is now. The surfaces of the
+/// voxels are then those of the picture: whoever has drawn it calls [[show_voxels]] before the next picture of the game.
+pub fn picture_of_way_back(mut engine: Engine, at: f64) -> Option<cabal_render.RenderScene> fails { jsonrpc.RpcError } {
+    let .Some((scene, voxels)) = scene_of_way_back(engine, std.f64.clamp(at, 0.0, 1.0)) else { return .None }
+    let now = mark_voxels(mut engine)
+    let there = try cabal_voxel.rewind(mut engine.voxels, voxels)
+    let shown = try show_voxels(mut engine)
+    let back = try cabal_voxel.rewind(mut engine.voxels, now)
+    release_voxels(mut engine, now)
+    assert there.is_ok() && back.is_ok()
+    shown?
+    scene.voxel_looks = voxel_looks(cabal_voxel.materials(engine.voxels))
+    .Some(scene)
+}
+
+/// What is seen then, and the mark of its voxels.
+priv fn scene_of_way_back(engine: Engine, at: f64) -> Option<(cabal_render.RenderScene, u64)> {
+    let .Some(way) = engine.film.way else { return .None }
+    let count = way.stills.len()
+    let when = eased(at)
+    // The newer still of the two between which the picture is.
+    let i = count - 1
+    while i > 1 && way.reached[i - 1] <= when { i -= 1 }
+    let begun = way.reached[i]
+    let length = way.reached[i - 1] - begun
+    let part = if length > 0.0 { std.f64.clamp((when - begun) / length, 0.0, 1.0) } else { 1.0 }
+    let eye = eye_between(way.stills[count - 1].scene.camera, way.stills[0].scene.camera, when)
+    if part >= 1.0 {
+        let scene = way.stills[i - 1].scene.clone()
+        scene.camera = eye
+        return .Some((scene, way.stills[i - 1].voxels))
+    }
+    let scene = way.stills[i].scene.clone()
+    move_towards(mut scene, way.stills[i - 1].scene, part)
+    // Seconds between the two stills.
+    let length_sec = way.stills[i].tick.saturating_sub(way.stills[i - 1].tick).to_f64() * engine.fixed_dt
+    scene.puffs = puffs_between(way.stills[i - 1].scene.puffs, way.stills[i].scene.puffs, length_sec, part)
+    scene.time_sec = way.stills[i - 1].tick.to_f64() * engine.fixed_dt + (1.0 - part) * length_sec
+    scene.camera = eye
+    .Some((scene, way.stills[i].voxels))
+}
+
+/// Brings everything in `scene` that `older` has too on its way there. What `older` hasn't stays where it is until then.
+priv fn move_towards(mut scene: cabal_render.RenderScene, older: cabal_render.RenderScene, part: f64) {
+    if part <= 0.0 { return }
+    let instances: Map<u64, u64> = Map.new()
+    for i in 0..older.instances.len() { let _ = instances.insert(older.instances[i].entity_id, i) }
+    for i in 0..scene.instances.len() {
+        let .Some(k) = instances.lookup(scene.instances[i].entity_id) else { continue }
+        let to: view cabal_render.RenderInstance = older.instances[k]
+        scene.instances[i].position = mix_vec(scene.instances[i].position, to.position, part)
+        scene.instances[i].rotation = mix_turn(scene.instances[i].rotation, to.rotation, part)
+        scene.instances[i].scale = mix_vec(scene.instances[i].scale, to.scale, part)
+    }
+    let volumes: Map<u64, u64> = Map.new()
+    for i in 0..older.volumes.len() { let _ = volumes.insert(older.volumes[i].entity_id, i) }
+    for i in 0..scene.volumes.len() {
+        let .Some(k) = volumes.lookup(scene.volumes[i].entity_id) else { continue }
+        scene.volumes[i].position = mix_vec(scene.volumes[i].position, older.volumes[k].position, part)
+        scene.volumes[i].rotation = mix_turn(scene.volumes[i].rotation, older.volumes[k].rotation, part)
+    }
+    let lights: Map<u64, u64> = Map.new()
+    for i in 0..older.lights.len() { let _ = lights.insert(older.lights[i].entity_id, i) }
+    for i in 0..scene.lights.len() {
+        let .Some(k) = lights.lookup(scene.lights[i].entity_id) else { continue }
+        scene.lights[i].position = mix_vec(scene.lights[i].position, older.lights[k].position, part)
+        scene.lights[i].direction = mix_vec(scene.lights[i].direction, older.lights[k].direction, part).normalize()
+        scene.lights[i].intensity = mix_num(scene.lights[i].intensity, older.lights[k].intensity, part)
+    }
+}
+
+/// Dust and chips get younger on the way back, until they are where they broke off. Those of the older still hang on,
+/// and those of the newer one that came after it have still to come.
+priv fn puffs_between(older: [cabal_render.SoftPuff], newer: [cabal_render.SoftPuff], length_sec: f64, part: f64) -> Vec<cabal_render.SoftPuff> {
+    let out: Vec<cabal_render.SoftPuff> = []
+    for p in older {
+        let q = p
+        q.age_sec = p.age_sec + (1.0 - part) * length_sec
+        out.push(q)
+    }
+    for p in newer {
+        let age = p.age_sec - part * length_sec
+        // Half a tick, because ages are sums.
+        if age < 0.0 || p.age_sec > length_sec - 0.008 { continue }
+        let q = p
+        q.age_sec = age
+        out.push(q)
+    }
+    out.truncate(cabal_render.MAX_SCENE_PUFFS)
+    out
+}
+
+/// A look from `a` to `b` that turns the shorter way round and doesn't roll.
+priv fn eye_between(a: cabal_render.RenderCamera, b: cabal_render.RenderCamera, t: f64) -> cabal_render.RenderCamera {
+    let (yaw_a, pitch_a) = angles_of(a.target.sub(a.position))
+    let (yaw_b, pitch_b) = angles_of(b.target.sub(b.position))
+    let turn = yaw_b - yaw_a
+    if turn > std.f64.PI { turn -= 2.0 * std.f64.PI }
+    if turn < -std.f64.PI { turn += 2.0 * std.f64.PI }
+    let yaw = yaw_a + turn * t
+    let pitch = mix_num(pitch_a, pitch_b, t)
+    let level = std.f64.cos(pitch)
+    let ahead = cabal_render.Vec3r.new(std.f64.sin(yaw) * level, std.f64.sin(pitch), std.f64.cos(yaw) * level)
+    let position = mix_vec(a.position, b.position, t)
+    cabal_render.RenderCamera {
+        position
+        target: position.add(ahead)
+        up: mix_vec(a.up, b.up, t)
+        fov_deg: mix_num(a.fov_deg, b.fov_deg, t)
+        ..b
+    }
+}
+
+/// How far a direction is turned about the vertical, and how far it is raised, in radians.
+priv fn angles_of(ahead: cabal_render.Vec3r) -> (f64, f64) {
+    let v = ahead.normalize()
+    (std.f64.atan2(v.x, v.z), std.f64.asin(std.f64.clamp(v.y, -1.0, 1.0)))
+}
+
+// --- Between two places ---
+
+priv fn mix_num(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+pub fn mix_vec(a: cabal_render.Vec3r, b: cabal_render.Vec3r, t: f64) -> cabal_render.Vec3r {
+    cabal_render.Vec3r.new(mix_num(a.x, b.x, t), mix_num(a.y, b.y, t), mix_num(a.z, b.z, t))
+}
+
+/// Between two rotations the shorter way round. For less than a quarter turn the difference from an even turn is too
+/// small to be seen.
+pub fn mix_turn(a: cabal_render.Quatr, b: cabal_render.Quatr, t: f64) -> cabal_render.Quatr {
+    let same = if a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0 { -1.0 } else { 1.0 }
+    cabal_render.Quatr.new(mix_num(a.x, b.x * same, t), mix_num(a.y, b.y * same, t), mix_num(a.z, b.z * same, t), mix_num(a.w, b.w * same, t)).normalize()
+}

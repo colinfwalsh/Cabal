@@ -86,6 +86,8 @@ After a second colon comes the format: `{Player.score:000}`, `{Mill.voxels:0,000
 
 A bar takes the same in `value` and `max`, and needs no braces: `"value": "Player.health", "max": "100"`.
 
+**Braces work in `text` only.** A data value that holds `{Mill.voxels}` is shown with the braces, and `ui.tree` and `engine.status` say so.
+
 **Give data its keys from the start.** `{Player.score}` is refused while Player has no `score`, because that is what a slip of the pen looks like. If the entity goes away later, the text shows `–`, and `ui.tree` says why.
 
 ### Buttons and rules
@@ -104,8 +106,8 @@ A bar takes the same in `value` and `max`, and needs no braces: `"value": "Playe
 | --- | --- |
 | `ui_visible` | the element is shown, with all that holds it |
 | `ui_text` | it shows this text, values included. `op` can be `==`, `!=` or `contains` |
-| `ui_uncovered` | nothing covers a part of it |
-| `ui_fits` | nothing of it is cut off. Without `of` it asks that of the whole interface |
+| `ui_uncovered` | nothing covers a part of it. If something does, the answer names all of it |
+| `ui_fits` | nothing of it is cut off, and no other panel or button lies partly on it and partly beside it. One that lies on it as a whole is meant. Without `of` it asks that of the whole interface |
 
 The picture is 16:9 unless a check has a `width` and a `height`. Put the same check with 9:16 beside it if the game should run on a phone. An input `{"tick": 60, "press": "name:Start"}` presses a button.
 

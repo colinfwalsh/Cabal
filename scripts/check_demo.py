@@ -142,8 +142,8 @@ def whole_course(binary, course, threads, saves=None):
             with open(found["saves"][stage], "w") as file:
                 json.dump(engine.call("scene.save", name=stage, voxels=True)["scene"], file)
         if tick in ends:
-            found["towers"][ends[tick]] = tower(engine, "<", 6)["ok"]
-    found["story"] = {key: engine.story(key) for key in ("title", "first", "second", "third")}
+            found["towers"][ends[tick]] = {op: tower(engine, op, height)["ok"] for op, height in (("<", 6), (">", 20))}
+    found["story"] = {key: engine.story(key) for key in ("title", "first", "second", "third", "third_did")}
     found["stands"] = tower(engine, ">", 20, 600)
     engine.end()
     found["log"], found["peak"] = engine.said(), engine.peak
@@ -277,7 +277,9 @@ def main():
         line("", told["third"] not in ("-", told["first"]), f"shot 6 ends otherwise: {told['third']}")
         line("Replay", None, "other platforms (scripts/check_determinism.py does that in CI), and with the graphics processor")
 
-        line("Story", one["towers"]["4"] and one["towers"]["6"], "less than 6 m of the tower hold after shots 4 and 6")
+        line("Story", one["towers"]["4"]["<"], "less than 6 m of the tower hold after shot 4")
+        line("", one["towers"]["6"][">"] and one["story"]["third_did"] == "only the corner fell",
+             "after shot 6 more than 20 m of it hold, and only the corner fell")
         line("", told["title"] == "It holds" and one["stands"]["ok"], f"shot 7 ends with '{told['title']}', and 600 ticks later more than 20 m hold")
 
         said = [what for found in (one, eight) for what in found["problems"] + found["log"].strip().splitlines()]

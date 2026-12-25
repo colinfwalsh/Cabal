@@ -75,6 +75,8 @@ struct BackWish {
     /// everything else that they do.
     carried: Vec<(cabal_core.EntityId, Map<str, std.json.Value>)>
     replay: bool
+    /// How long the way back is seen. `.None` when it isn't.
+    backwards_sec: Option<f64>
     /// The rule that asked, for the log.
     by: str
 }
@@ -170,6 +172,9 @@ fn moment_problem(a: GameAction) -> Option<str> {
     if moment_name_problem(a.action, "moment", name) is .Some(problem) {
         return .Some(problem)
     }
+    if a.backwards_sec is .Some(seconds) {
+        if backwards_problem(seconds) is .Some(problem) { return .Some("action ${a.action}: ${problem}") }
+    }
     let carry = a.carry ?? []
     for who in carry {
         if who == "self" || who == "other" {
@@ -220,7 +225,7 @@ fn wish_for_moment(mut engine: Engine, a: GameAction, by: str) -> Option<str> {
         return .Some("go_back: ${first.by} already goes back to ${first.moment} in this tick; only the first one counts")
     }
     let carried = data_to_carry(mut engine, a.carry.clone() ?? [])
-    engine.game.moments.wish.back = .Some(BackWish { moment: name.clone(), carried, replay, by: by.clone() })
+    engine.game.moments.wish.back = .Some(BackWish { moment: name.clone(), carried, replay, backwards_sec: a.backwards_sec, by: by.clone() })
     .None
 }
 
@@ -230,7 +235,7 @@ priv fn data_to_carry(mut engine: Engine, carry: Vec<str>) -> Vec<(cabal_core.En
     for who in carry {
         for id in select_entities(engine.world, who, .None, .None) {
             if carried.len() >= MAX_CARRIED {
-                engine.game.note_problem(engine.world.tick, .Some(id.to_u64()), "go_back: `carry` finds more than ${MAX_CARRIED} entities; only the data of the first ones came along")
+                engine.note_problem(.Some(id.to_u64()), "go_back: `carry` finds more than ${MAX_CARRIED} entities; only the data of the first ones came along")
                 return carried
             }
             carried.push((id, cabal_core.get_all_data(engine.world, id) ?? Map.new()))
@@ -346,12 +351,13 @@ priv fn keep_moments(mut engine: Engine, names: Vec<str>) {
     let bytes = state_size(state)
     if bytes > MAX_MOMENT_BYTES {
         forget_state(mut engine, take_state(move state))
-        engine.game.note_problem(tick, .None, "keep_moment: the state of this game takes more than ${MAX_MOMENT_BYTES} bytes, which is the limit for a moment; nothing was kept")
+        engine.note_problem(.None, "keep_moment: the state of this game takes more than ${MAX_MOMENT_BYTES} bytes, which is the limit for a moment; nothing was kept")
         return
     }
     let serial = engine.moments.next_serial
     engine.moments.next_serial += 1
     engine.moments.kept.push(KeptMoment { serial, held_by: names.len(), state })
+    film_moment(mut engine, serial)
     for name in names {
         let one = Moment { name: name.clone(), serial, tick, bytes }
         let known: Option<u64> = for i in 0u64..engine.game.moments.list.len() {
@@ -404,21 +410,25 @@ priv fn go_back(mut engine: Engine, wish: BackWish) {
     let .Some(slot) = kept_slot(engine.moments, moment.serial) else {
         return
     }
+    let seen = begin_way_back(mut engine, wish.backwards_sec)
     // What stays as it is now: the moments, the keys that are held, and what was logged.
     let mine = std.mem.replace(mut engine.game.moments, MomentState {})
     let inputs = engine.game.inputs.clone()
     let log = std.mem.replace(mut engine.game.log, [])
+    let tallies = engine.game.tallies.clone()
     let problems = std.mem.replace(mut engine.game.problems, Map.new())
     let next_seq = engine.game.next_seq
     let _ = restore_state(mut engine, copy_state(mut engine, engine.moments.kept[slot].state))
     engine.game.moments = mine
     engine.game.log = log
+    engine.game.tallies = tallies
     engine.game.problems = problems
     engine.game.next_seq = next_seq
     engine.game.tick_seq = next_seq
     engine.game.last_inputs = inputs.clone()
     engine.game.inputs = inputs
     engine.changes = engine.changes.saturating_add(1)
+    end_way_back(mut engine, move seen, wish.backwards_sec, .Some(moment.serial))
     for (id, data) in wish.carried {
         put_all_data(mut engine, id, data)
     }
@@ -505,8 +515,45 @@ fn moments_size(m: MomentState) -> u64 {
 @derive(Eq, std.Json)
 pub struct MomentFile {
     pub name: str
-    /// The whole game as it was.
+    /// The whole game as it was, but for what `same_as_now` names.
     pub game: GameFile
+    /// What was as it is in the running game, so that it stands only once in the file: `rules`, `controls`.
+    @std.Json(omit_empty)
+    pub same_as_now: Vec<str> = []
+}
+
+/// What a moment and the running game can share in a file.
+priv const SHARED_WITH_NOW: [str; 2] = ["rules", "controls"]
+
+/// Takes out of the moments what is the same in the running game.
+fn GameFile.share_with_moments(mut file: GameFile) {
+    for i in 0..file.moments.len() {
+        if !file.rules.is_empty() && file.moments[i].game.rules == file.rules {
+            file.moments[i].game.rules = []
+            file.moments[i].same_as_now.push("rules")
+        }
+        if !file.controls.is_empty() && file.moments[i].game.controls == file.controls {
+            file.moments[i].game.controls = []
+            file.moments[i].same_as_now.push("controls")
+        }
+        if !file.moments[i].same_as_now.is_empty() { file.version = GAME_FILE_VERSION }
+    }
+}
+
+/// Puts back what `share_with_moments` took out.
+fn GameFile.give_to_moments(mut file: GameFile) fails { jsonrpc.RpcError } {
+    if file.moments.len() > MAX_MOMENTS {
+        fail limit_exceeded("moments", MAX_MOMENTS)
+    }
+    for i in 0..file.moments.len() {
+        for what in std.mem.take(mut file.moments[i].same_as_now) {
+            match what {
+                "rules" => { file.moments[i].game.rules = file.rules.clone() },
+                "controls" => { file.moments[i].game.controls = file.controls.clone() },
+                _ => fail invalid_scene("moments: same_as_now names ${what}, and a moment can share only ${std.text.join(SHARED_WITH_NOW.to_vec(), " and ")}"),
+            }
+        }
+    }
 }
 
 /// The inputs since the last moment in a game file.

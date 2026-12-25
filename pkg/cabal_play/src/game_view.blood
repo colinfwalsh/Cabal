@@ -35,6 +35,9 @@ priv struct Active {
     place: u64
 }
 
+/// As many places for lines are added at once: those of 20 things.
+priv const LINE_BLOCK: u64 = 240
+
 pub struct GameView {
     priv scene: cabal_render.SoftScene
     priv instances: Tracks
@@ -50,6 +53,8 @@ pub struct GameView {
     priv seen_changes: u64 = 0
     /// Whether anything was taken from a game yet.
     priv started: bool = false
+    /// Whether the scene is one of the way back instead of the game's own.
+    priv shows_past: bool = false
     /// Whether the scene has to go to the renderer as a whole.
     priv is_new: bool = true
     /// The voxels as the renderer has them.
@@ -58,6 +63,11 @@ pub struct GameView {
     /// How old the dust and chips of the scene are after the last tick, and how long a tick is.
     priv ages: Vec<f64> = []
     priv tick_sec: f64 = 0.0
+    /// What moved in the run before, as lines behind the game's own instances. The places for them are only added in
+    /// blocks, because the renderer has to compare the whole scene when their number changes.
+    priv outlines: Vec<cabal_runtime.OutlinedThing> = []
+    priv own_instances: u64 = 0
+    priv lines: u64 = 0
     /// How often the whole scene was taken, for tests and measurements.
     pub taken: u64 = 0
 }
@@ -79,8 +89,8 @@ pub fn GameView.new() -> GameView {
 pub fn GameView.camera(v: GameView, between: f64) -> Option<cabal_render.SoftCamera> {
     if v.eye.is_none() { return .None }
     .Some(cabal_render.SoftCamera {
-        position: mix_vec(v.eye_before.position, v.eye_after.position, between)
-        rotation: mix_turn(v.eye_before.rotation, v.eye_after.rotation, between)
+        position: cabal_runtime.mix_vec(v.eye_before.position, v.eye_after.position, between)
+        rotation: cabal_runtime.mix_turn(v.eye_before.rotation, v.eye_after.rotation, between)
         fov_y_deg: v.eye_before.fov_y_deg + (v.eye_after.fov_y_deg - v.eye_before.fov_y_deg) * between
         ..v.eye_after
     })
@@ -95,7 +105,7 @@ pub fn GameView.moving(v: GameView) -> u64 { v.active.len() }
 /// Takes over what calls have changed since the last tick. They are seen at once, without a way in between.
 /// Costs nothing when there was no call, and then returns false.
 pub fn GameView.take_calls(mut v: GameView, mut engine: cabal_runtime.Engine) -> bool fails { jsonrpc.RpcError } {
-    if v.started && v.seen_changes == engine.changes { return false }
+    if v.started && !v.shows_past && v.seen_changes == engine.changes { return false }
     v.seen_changes = engine.changes
     let _ = cabal_core.take_changes(mut engine.world)
     v.take_scene(mut engine, false)?
@@ -114,7 +124,7 @@ pub fn GameView.take_tick(mut v: GameView, mut engine: cabal_runtime.Engine) fai
         }
     }
     v.eye_before = v.eye_after.clone()
-    if changes.everything || !v.started {
+    if changes.everything || !v.started || v.shows_past {
         return v.take_scene(mut engine, true)?
     }
     cabal_runtime.show_voxels(mut engine)?
@@ -131,6 +141,7 @@ pub fn GameView.take_tick(mut v: GameView, mut engine: cabal_runtime.Engine) fai
         }
         v.take_entity(engine, id)
     }
+    v.outlines = cabal_runtime.outlined(engine)
 }
 
 /// What broke lately, which gets older with every tick without any call.
@@ -193,10 +204,14 @@ priv fn GameView.take_scene(mut v: GameView, mut engine: cabal_runtime.Engine, t
     renew_tracks(mut v.volumes, mut v.active, volumes, ticked)
     renew_tracks(mut v.lights, mut v.active, lights, ticked)
     v.scene = scene
+    v.own_instances = v.scene.instances.len()
+    v.lines = 0
+    v.outlines = cabal_runtime.outlined(engine)
     let puffs = std.mem.take(mut v.scene.puffs)
     v.take_puffs(engine, move puffs)
     v.is_new = true
     v.started = true
+    v.shows_past = false
     v.taken += 1
     let eye = cabal_runtime.active_camera(engine)
     let same = v.eye == eye
@@ -279,12 +294,62 @@ pub fn GameView.place(mut v: GameView, mut gpu: cabal_render.GpuScene, library: 
         if !arrived { left.push(a) }
     }
     v.active = left
+    v.place_lines(mut gpu, library, between)
     if v.is_new {
         gpu.show(v.scene, library, true)
         v.is_new = false
         v.seen_voxels = library.voxels.edit
         v.seen_surfaces = library.store.edit()
     }
+}
+
+/// The lines of the run before, as seen from where the last picture was seen.
+priv fn GameView.place_lines(mut v: GameView, mut gpu: cabal_render.GpuScene, library: cabal_render.MeshLibrary, between: f64) {
+    let lines = cabal_runtime.outline_lines(v.outlines, between, v.scene.camera.position)
+    let places = v.scene.instances.len() - v.own_instances
+    if lines.len() > places || (lines.is_empty() && places > 0) {
+        v.scene.instances.truncate(v.own_instances)
+        for _ in 0..(lines.len() + LINE_BLOCK - 1) / LINE_BLOCK * LINE_BLOCK {
+            v.scene.instances.push(cabal_render.SoftInstance {
+                entity_id: cabal_runtime.OUTLINE_ENTITY, base_color: cabal_runtime.OUTLINE_COLOR, cast_shadows: false, visible: false
+            })
+        }
+        v.lines = 0
+        v.is_new = true
+    }
+    for i in 0..std.num.max(lines.len(), v.lines) {
+        let place = v.own_instances + i
+        v.scene.instances[place].visible = i < lines.len()
+        if i < lines.len() {
+            v.scene.instances[place].position = lines[i].position
+            v.scene.instances[place].rotation = lines[i].rotation
+            v.scene.instances[place].half_extents = lines[i].half
+        }
+        if !v.is_new { let _ = gpu.move_instance(place, v.scene.instances[place], library) }
+    }
+    v.lines = lines.len()
+}
+
+/// Brings the renderer to a moment of the last way back, from 0 where it began to 1 where it ended. The next
+/// `take_calls` or `take_tick` brings the game itself. False when there was no way back.
+pub fn GameView.place_way_back(
+    mut v: GameView,
+    mut engine: cabal_runtime.Engine,
+    mut gpu: cabal_render.GpuScene,
+    at: f64,
+) -> bool fails { jsonrpc.RpcError } {
+    let .Some(seen) = cabal_runtime.picture_of_way_back(mut engine, at)? else { return false }
+    v.scene = cabal_render.SoftScene.from_render_scene(seen, engine.meshes)
+    v.own_instances = v.scene.instances.len()
+    v.lines = 0
+    v.active.clear()
+    v.eye_before = v.scene.camera.clone()
+    v.eye_after = v.scene.camera.clone()
+    v.shows_past = true
+    v.is_new = false
+    v.seen_voxels = engine.meshes.voxels.edit
+    gpu.show(v.scene, engine.meshes, true)
+    true
 }
 
 /// Whether one of these entities is still shown.
@@ -298,7 +363,7 @@ fn GameView.shows_any(v: GameView, entities: [u64]) -> bool {
 /// Every entity that is shown.
 fn GameView.entities(v: GameView) -> Vec<u64> {
     let out: Vec<u64> = []
-    for x in v.scene.instances { out.push(x.entity_id) }
+    for i in 0..v.own_instances { out.push(v.scene.instances[i].entity_id) }
     for x in v.scene.volumes { out.push(x.entity_id) }
     out
 }
@@ -323,7 +388,8 @@ pub fn GameView.bounds(v: GameView, library: cabal_render.MeshLibrary) -> Option
         let b = cabal_render.Vec3r.new(g.high[0].to_f64(), g.high[1].to_f64(), g.high[2].to_f64()).scale(size)
         widen(mut low, mut high, a, b, x.position, x.rotation)
     }
-    for x in v.scene.instances {
+    for i in 0..v.own_instances {
+        let x: view cabal_render.SoftInstance = v.scene.instances[i]
         if !x.visible { continue }
         let half = cabal_render.Vec3r.new(x.half_extents.x * x.scale.x, x.half_extents.y * x.scale.y, x.half_extents.z * x.scale.z)
         widen(mut low, mut high, half.scale(-1.0), half, x.position, x.rotation)

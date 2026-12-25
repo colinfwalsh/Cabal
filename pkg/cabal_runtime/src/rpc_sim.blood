@@ -25,6 +25,8 @@ struct ExpectParams {
     /// Play it, put the game back, and play it again: both must go the same way.
     pub twice: bool = false
     pub inputs: Vec<TimedInput> = []
+    /// Each has to be part of a problem that the game reports. Any other problem is a failure.
+    pub expect_problems: Vec<str> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -45,7 +47,7 @@ pub struct ExpectResult {
     pub end_tick: u64
     pub ticks_run: u64
     pub checks: Vec<ExpectAnswer>
-    /// Problems the game logged during the run.
+    /// What went wrong during the run, each with the tick on which it first did and how often.
     pub problems: Vec<str>
     pub rewound: bool
     pub world_hash: str
@@ -57,8 +59,11 @@ pub struct EventsResult {
     /// Pass this as `after_seq` to continue.
     pub next_after_seq: u64
     pub more: bool
-    /// Events after `after_seq` that are no longer kept.
+    /// How many of the asked events after `after_seq` are no longer kept. If only some kinds are asked for,
+    /// it can be fewer.
     pub dropped: u64
+    /// The kinds among them, each with the number up to which something is missing.
+    pub dropped_kinds: Vec<DroppedEvents>
 }
 
 @derive(Eq, std.Json)
@@ -169,6 +174,15 @@ priv fn expect_problem(p: ExpectParams) -> Option<str> {
             return .Some("${about}: self and other only mean something in rules; use id:N, name:X or tag:X")
         }
     }
+    for i in 0u64..p.expect_problems.len() {
+        let bytes = p.expect_problems[i].len()
+        if bytes == 0 {
+            return .Some("expect_problems[${i}] is empty, which is part of any problem; give words of the sentence that has to occur")
+        }
+        if bytes > EXPECT_MAX_PROBLEM_BYTES {
+            return .Some("expect_problems[${i}] has ${bytes} bytes, at most ${EXPECT_MAX_PROBLEM_BYTES} are possible; a part of the sentence is enough")
+        }
+    }
     for i in 0u64..p.inputs.len() {
         let press = p.inputs[i].press.clone()
         if press.is_empty() { continue }
@@ -208,7 +222,30 @@ priv fn run_expect(mut engine: Engine, p: ExpectParams) -> ExpectResult needs { 
     }
 }
 
+/// Plays the game and judges it, by the checks and by what went wrong on the way.
 priv fn run_checks(mut engine: Engine, p: ExpectParams) -> ExpectResult needs { cabal_physics.Hands } fails { jsonrpc.RpcError } {
+    let before = begin_watch(mut engine)
+    if before.open {
+        // A play test watches since before its setup, and what went wrong there counts here.
+        engine.problem_watch = before.clone()
+    }
+    let outcome = try play_checks(mut engine, p)
+    let watch = std.mem.replace(mut engine.problem_watch, move before)
+    match move outcome {
+        .Ok(result) => {
+            let judged = result
+            judged.problems = watch.sentences()
+            for answer in watch.answers(p.expect_problems) {
+                judged.ok = judged.ok && answer.passed
+                judged.checks.push(answer.clone())
+            }
+            judged
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn play_checks(mut engine: Engine, p: ExpectParams) -> ExpectResult needs { cabal_physics.Hands } fails { jsonrpc.RpcError } {
     let start_tick = engine.world.tick
     let since = engine.game.next_seq
     let answers: Vec<ExpectAnswer> = []
@@ -246,12 +283,12 @@ priv fn run_checks(mut engine: Engine, p: ExpectParams) -> ExpectResult needs { 
         if always && holding < p.checks.len() {
             break
         }
-        if !always && passed == p.checks.len() {
+        if !always && passed == p.checks.len() && engine.problem_watch.has_all(p.expect_problems) {
             ok = true
             break
         }
         if ran >= p.within_ticks {
-            ok = always
+            ok = always || passed == p.checks.len()
             break
         }
         let refused: Option<ExpectAnswer> = .None
@@ -272,12 +309,6 @@ priv fn run_checks(mut engine: Engine, p: ExpectParams) -> ExpectResult needs { 
         let _ = step_shared(mut engine, 1)
         ran += 1
     }
-    let problems: Vec<str> = []
-    for e in engine.game.log {
-        if e.seq >= since && e.kind == "problem" && problems.len() < 20 {
-            problems.push(e.text.clone())
-        }
-    }
     ExpectResult {
         ok
         mode: p.mode.clone()
@@ -285,7 +316,7 @@ priv fn run_checks(mut engine: Engine, p: ExpectParams) -> ExpectResult needs { 
         end_tick: engine.world.tick
         ticks_run: ran
         checks: answers
-        problems
+        problems: []
         rewound: p.rewind
         world_hash: game_hash(engine)
     }
@@ -297,6 +328,9 @@ priv fn expect(mut engine: Engine, p: ExpectParams) -> ExpectResult needs { caba
     }
     if p.inputs.len() > EXPECT_MAX_INPUTS {
         fail limit_exceeded("timed inputs", EXPECT_MAX_INPUTS)
+    }
+    if p.expect_problems.len() > EXPECT_MAX_PROBLEMS {
+        fail limit_exceeded("expected problems", EXPECT_MAX_PROBLEMS)
     }
     if expect_problem(p) is .Some(problem) {
         fail jsonrpc.RpcError.invalid_params(problem)
@@ -354,17 +388,19 @@ priv fn list_events(engine: Engine, p: EventsParams) -> EventsResult fails { jso
     let found: Vec<GameEvent> = []
     let last = p.after_seq
     let more = false
-    let oldest = if engine.game.log.is_empty() { engine.game.next_seq } else { engine.game.log[0].seq }
+    // Numbers have no gaps, so what isn't there is gone.
+    let missing = newest - p.after_seq
     for e in engine.game.log {
         if e.seq <= p.after_seq {
             continue
         }
-        if !p.kinds.is_empty() && !(p.kinds.any { k => k == e.kind }) {
+        missing -= 1
+        if more || (!p.kinds.is_empty() && !(p.kinds.any { k => k == e.kind })) {
             continue
         }
         if found.len() >= p.limit {
             more = true
-            break
+            continue
         }
         last = e.seq
         found.push(e.clone())
@@ -372,11 +408,15 @@ priv fn list_events(engine: Engine, p: EventsParams) -> EventsResult fails { jso
     if !more {
         last = newest
     }
+    let dropped_kinds = engine.game.dropped_after(p.after_seq, p.kinds)
+    let dropped_ever: u64 = 0
+    for d in dropped_kinds { dropped_ever += d.count }
     EventsResult {
         events: found
         next_after_seq: last
         more
-        dropped: if p.after_seq + 1 < oldest { oldest - 1 - p.after_seq } else { 0 }
+        dropped: std.num.min(missing, dropped_ever)
+        dropped_kinds
     }
 }
 
@@ -414,7 +454,7 @@ fn dispatch_sim(mut engine: Engine, method: str, given: std.json.Value) -> str n
             start_recording(mut engine)?
             std.json.encode(scene_state(engine, "recording"))
         },
-        "sim.stop_recording" => std.json.encode(end_recording(mut engine)?),
+        "sim.stop_recording" => end_recording(mut engine)?.text(),
         "sim.replay" => {
             let .Some(document) = given.get_view("recording") else {
                 fail jsonrpc.RpcError.invalid_params("recording is required")
@@ -458,15 +498,14 @@ fn dispatch_logic(mut engine: Engine, method: str, given: std.json.Value) -> str
         },
         "logic.remove_rule" => {
             let id = given_str(given, "id") ?? ""
-            let count = engine.game.rules.len()
-            engine.game.rules.retain { r => r.id != id }
+            let known = engine.game.rules.remove(id)
             let prefix = "${id}/"
             engine.game.fired.retain { key, _ => key != id && !key.starts_with(prefix) }
-            std.json.encode(RuleAckResult { ok: engine.game.rules.len() < count, id, rule_count: engine.game.rules.len() })
+            std.json.encode(RuleAckResult { ok: known, id, rule_count: engine.game.rules.len() })
         },
-        "logic.list_rules" => std.json.encode(RuleListResult {
+        "logic.list_rules" => rule_list_text(RuleListResult {
             count: engine.game.rules.len()
-            rules: engine.game.rules.clone()
+            rules: engine.game.rules.list.clone()
         }),
         _ => fail jsonrpc.RpcError.method_not_found_name(method),
     }

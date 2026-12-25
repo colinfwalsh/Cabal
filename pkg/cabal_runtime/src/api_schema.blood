@@ -249,7 +249,7 @@ pub fn ApiCatalog.of(methods: Vec<ApiMethod>) -> ApiCatalog fails { ApiNotationE
 
 // --- JSON Schema ---
 
-priv fn push_json_str(mut out: str, text: str) {
+fn push_json_str(mut out: str, text: str) {
     out.push(std.json.encode(text))
 }
 
@@ -392,8 +392,27 @@ priv fn child_path(path: str, name: str) -> str {
     if path.is_empty() { name.clone() } else { "${path}.${name}" }
 }
 
-/// The accepted spelling closest to `given`, when one is close enough to be a typo.
+/// What somebody who wrote `given` meant most likely, or "": the same word with or without an s at the end, a word that
+/// means the same (see `same_words.blood`), or the closest spelling that is still close enough. Of a method, the part
+/// after the last dot counts: `world.destroy` means `world.despawn`.
 pub fn closest_name(given: str, accepted: [str]) -> str {
+    let near = closest_spelling(given, accepted)
+    if near == "${given}s" || given == "${near}s" { return near }
+    let same = same_meaning(given, accepted)
+    if !same.is_empty() { return same }
+    if (try std.text.rfind(given, ".")) is .Ok(dot) {
+        let group = given[0..dot + 1].clone()
+        let there: Vec<str> = []
+        for name in accepted {
+            if name.starts_with(group) { there.push(name[group.len()..name.len()].clone()) }
+        }
+        let method = same_meaning(given[dot + 1..given.len()].clone(), there)
+        if !method.is_empty() { return "$group$method" }
+    }
+    near
+}
+
+priv fn closest_spelling(given: str, accepted: [str]) -> str {
     let best = ""
     let best_distance: u64 = 1 + given.len() / 3
     for name in accepted {
@@ -407,15 +426,23 @@ pub fn closest_name(given: str, accepted: [str]) -> str {
     best
 }
 
-/// The accepted name closest to `given`, or where it belongs when a sibling takes it: `components.light`.
+/// The accepted name that `given` means, or where it belongs when a sibling takes it: `components.light`, or
+/// `components.transform.rotation` if only one place takes that.
 priv fn name_or_place(given: str, accepted: [str], fields: [ApiField], types: Map<str, ApiType>) -> str {
+    let deeper: Vec<str> = []
     for f in fields {
         let .Named { name } = f.kind else { continue }
-        if types.get_view(name) is .Some(.Object { fields: inner }) && (inner.any { x => x.name == given }) {
-            return "${f.name}.${given}"
+        let .Some(.Object { fields: inner }) = types.get_view(name) else { continue }
+        if (inner.any { x => x.name == given }) { return "${f.name}.${given}" }
+        for x in inner {
+            let .Named { name: type_name } = x.kind else { continue }
+            let .Some(.Object { fields: innermost }) = types.get_view(type_name) else { continue }
+            if (innermost.any { y => y.name == given }) { deeper.push("${f.name}.${x.name}.${given}") }
         }
     }
-    closest_name(given, accepted)
+    let near = closest_name(given, accepted)
+    let slip = !near.is_empty() && std.text.damerau_levenshtein(given, near, 1) is .Some(_)
+    if deeper.len() == 1 && !slip { deeper[0].clone() } else { near }
 }
 
 /// Lower-case literals also match the `PascalCase` spelling that earlier versions accepted.
@@ -483,7 +510,10 @@ fn sample_value(kind: ApiType, types: Map<str, ApiType>, depth: u64 = 0) -> str 
         .Str => "\"text\"",
         .Bool => "true",
         .Json => "{}",
-        .Number { low, high, .. } => std.json.encode(std.f64.clamp(1.0, low ?? 0.0, high ?? 1.0)),
+        .Number { whole, low, high, .. } => {
+            let one = std.f64.min(std.f64.max(1.0, low ?? 1.0), high ?? 1.0e300)
+            if whole { bound_text(one, true) } else { std.json.encode(one) }
+        },
         .Literal { text } => std.json.encode(text),
         .List { item } => {
             let parts: Vec<str> = []
@@ -521,7 +551,7 @@ priv fn wrong_kind(path: str, kind: ApiType, v: std.json.Value) -> ParamProblem 
 }
 
 /// The words a literal, or a union of nothing but literals, stands for.
-priv fn literal_words(kind: ApiType) -> Vec<str> {
+fn literal_words(kind: ApiType) -> Vec<str> {
     match kind {
         .Literal { text } => [text.clone()],
         .OneOf { options } => {
@@ -540,7 +570,7 @@ priv fn literal_words(kind: ApiType) -> Vec<str> {
 
 /// The one option of a union that `v` names in its first field. Looking only there keeps the time for
 /// steps within steps proportional to their number; trying every option doubles it with each level.
-priv fn named_option(options: Vec<ApiType>, v: std.json.Value) -> Option<u64> {
+fn named_option(options: Vec<ApiType>, v: std.json.Value) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0u64..options.len() {
         let .Object { fields } = options[i] else {
@@ -610,6 +640,42 @@ priv fn tagged_option_problem(options: Vec<ApiType>, v: std.json.Value, types: M
     })
 }
 
+/// How far the length of a rotation may be from 1. Two digits per number are enough for that.
+priv const ROTATION_TOLERANCE: f64 = 0.01
+
+/// A rotation of another length than 1 also stretches what it turns, and each part of the engine makes something
+/// else of it. Nearly always it is a mistake, such as angles in degrees, so it is refused and not corrected.
+priv fn rotation_problem(v: std.json.Value, path: str) -> Option<ParamProblem> {
+    let parts: [f64; 4] = [0.0; 4]
+    let largest = 0.0
+    for (i, name) in [(0u64, "x"), (1u64, "y"), (2u64, "z"), (3u64, "w")] {
+        if v.get_view(name) is .Some(part) { parts[i] = part.as_f64() ?? 0.0 }
+        largest = std.num.max(largest, std.f64.abs(parts[i]))
+    }
+    let how = "A turn by the angle A about the y axis is {\"x\":0,\"y\":sin(A/2),\"z\":0,\"w\":cos(A/2)}"
+    if largest == 0.0 {
+        let problem = "must have the length 1, and all four numbers are 0. No turn is {\"x\":0,\"y\":0,\"z\":0,\"w\":1}. $how"
+        return .Some(ParamProblem { param: path.clone(), problem })
+    }
+    let squares = 0.0
+    // Divided first, so that the squares of large numbers don't overflow.
+    for i in 0u64..4 {
+        parts[i] /= largest
+        squares += parts[i] * parts[i]
+    }
+    let length = std.f64.sqrt(squares) * largest
+    if std.f64.abs(length - 1.0) <= ROTATION_TOLERANCE {
+        return .None
+    }
+    let same: Vec<str> = []
+    for (i, name) in [(0u64, "x"), (1u64, "y"), (2u64, "z"), (3u64, "w")] {
+        same.push("\"$name\":${std.f64.round(parts[i] / std.f64.sqrt(squares) * 1e8) / 1e8}")
+    }
+    let shown = std.f64.round(length * 1e4) / 1e4
+    let problem = "must have the length 1, and it has the length ${shown}. Of length 1 it is {${std.text.join(same, ",")}}. $how"
+    .Some(ParamProblem { param: path.clone(), problem })
+}
+
 /// `.None` when `v` fits `kind`, otherwise the first thing wrong with it.
 pub fn check_api_value(kind: ApiType, v: std.json.Value, types: Map<str, ApiType>, path: str) -> Option<ParamProblem> {
     match kind {
@@ -666,7 +732,10 @@ pub fn check_api_value(kind: ApiType, v: std.json.Value, types: Map<str, ApiType
                 let id = v.encode()
                 return .Some(ParamProblem { param: path.clone(), problem: "must be a string; for entity ${id} write \"id:${id}\"" })
             }
-            check_api_value(inner, v, types, path)
+            if check_api_value(inner, v, types, path) is .Some(problem) {
+                return .Some(problem)
+            }
+            if name == "QuatData" { rotation_problem(v, path) } else { .None }
         },
         .OneOf { options } => {
             if named_option(options, v) is .Some(i) {
