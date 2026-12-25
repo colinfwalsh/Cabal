@@ -47,11 +47,14 @@ pub struct RewindStore {
     pub marks: Vec<RewindMark> = []
     /// Set while the engine tries something that it is going to put back in any case.
     pub resting: bool = false
+    /// Whether stills are taken too, so that `sim.rewind` can be seen; see `film.blood`.
+    film: bool = false
 }
 
 @derive(Copy, Eq, std.Json)
 struct KeepStatesParams {
     pub every: u64 = REWIND_DEFAULT_EVERY
+    pub film: bool = false
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -90,6 +93,7 @@ pub struct StoredStatesResult {
 @derive(Copy, Eq, std.Json)
 struct RewindParams {
     pub tick: u64
+    pub backwards_sec: Option<f64> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -168,11 +172,12 @@ priv fn keep_limits(mut engine: Engine, now: u64) {
     }
 }
 
-/// Voxel marks that dropping all stored states would release, and with them a state that remembers `also`.
+/// Voxel marks that dropping all stills and stored states would release, and with them a state that remembers `also`.
 fn releasable_marks(engine: Engine, also: Vec<Moment>) -> Vec<u64> {
+    // Stills are for the eye and go before any state does.
     let marks = engine.rewind.marks.len()
     let first = if marks == 0 { 0u64 } else { engine.rewind.marks[marks - 1].first_serial }
-    let out: Vec<u64> = []
+    let out: Vec<u64> = engine.film.marks()
     let moments: Vec<u64> = []
     for m in also { moments.push(m.serial) }
     for i in 0..engine.rewind.states.len() {
@@ -185,8 +190,10 @@ fn releasable_marks(engine: Engine, also: Vec<Moment>) -> Vec<u64> {
     out
 }
 
-/// Drops the oldest states until the voxel store is within its limits again.
+/// Drops the stills and then the oldest states until the voxel store is within its limits again. The stills go for good,
+/// even if a transaction could still bring them back: nobody is refused a change for what is only to be looked at.
 fn pay_back_room(mut engine: Engine) {
+    if cabal_voxel.is_over_limit(engine.voxels) { give_up_stills(mut engine) }
     while !engine.rewind.states.is_empty() && cabal_voxel.is_over_limit(engine.voxels) {
         drop_state(mut engine, 0)
     }
@@ -264,6 +271,7 @@ fn store_after_tick(mut engine: Engine) {
 
 /// Another game has taken the place of the one whose states are stored.
 fn store_new_game(mut engine: Engine) {
+    forget_film(mut engine)
     if engine.rewind.every == 0 {
         return
     }
@@ -274,12 +282,15 @@ fn store_new_game(mut engine: Engine) {
     put_state(mut engine, move one)
 }
 
-fn mark_stored_states(mut store: RewindStore) {
-    store.marks.push(RewindMark { first_serial: store.next_serial, dropped: [] })
+/// A transaction or a batch begins. Until `end_mark` the stored states and the film can be put back.
+fn begin_mark(mut engine: Engine) {
+    engine.rewind.marks.push(RewindMark { first_serial: engine.rewind.next_serial, dropped: [] })
+    mark_film(mut engine.film)
 }
 
-/// Ends the newest mark. With `undo` the stored states are again what they were when it began.
+/// Ends the newest mark. With `undo` the stored states and the film are again what they were when it began.
 fn end_mark(mut engine: Engine, undo: bool) {
+    end_film_mark(mut engine, undo)
     let .Ok(mark) = try engine.rewind.marks.pop() else {
         return
     }
@@ -322,11 +333,15 @@ priv fn refuse_in_transaction(engine: Engine, method: str) fails { jsonrpc.RpcEr
     }
 }
 
-priv fn keep_states(mut engine: Engine, every: u64) -> KeepStatesResult fails { jsonrpc.RpcError } {
+priv fn keep_states(mut engine: Engine, every: u64, film: bool) -> KeepStatesResult fails { jsonrpc.RpcError } {
     refuse_in_transaction(engine, "sim.keep_states")?
+    if every == 0 && film {
+        fail jsonrpc.RpcError.invalid_params("film: with `every` 0 no states are stored that the game could be seen going back to; give `every` from 1 to ${MAX_REWIND_TICKS}, or leave out film")
+    }
     let state_bytes: u64 = 0
     if every == 0 {
         forget_stored_states(mut engine)
+        engine.rewind.film = false
     } else {
         sync_ecs_to_physics(mut engine)
         state_bytes = state_bytes_now(mut engine)
@@ -334,6 +349,7 @@ priv fn keep_states(mut engine: Engine, every: u64) -> KeepStatesResult fails { 
             fail jsonrpc.RpcError.new(-32008i32, "limit_exceeded: one state of this game takes ${state_bytes} bytes, and stored states may take ${MAX_REWIND_BYTES} together")
         }
         engine.rewind.every = every
+        engine.rewind.film = film
         let one = state_now(mut engine)
         put_state(mut engine, move one)
     }
@@ -394,12 +410,20 @@ priv fn find_state(mut engine: Engine, tick: u64) -> u64 fails { jsonrpc.RpcErro
     fail jsonrpc.RpcError.new(-32015i32, "state_not_stored: no state of tick ${tick} is stored; ${near}. sim.list_states names all of them")
 }
 
-priv fn rewind(mut engine: Engine, tick: u64, agent: Option<str>) -> RewindResult fails { jsonrpc.RpcError } {
+priv fn rewind(mut engine: Engine, tick: u64, backwards_sec: Option<f64>, agent: Option<str>) -> RewindResult fails { jsonrpc.RpcError } {
     refuse_in_transaction(engine, "sim.rewind")?
+    if backwards_sec is .Some(seconds) {
+        if backwards_problem(seconds) is .Some(problem) { fail jsonrpc.RpcError.invalid_params(problem) }
+        if engine.rewind.every > 0 && !engine.rewind.film {
+            fail jsonrpc.RpcError.invalid_params("backwards_sec: the way back can't be seen, because sim.keep_states wasn't asked to film it; call sim.keep_states {\"every\": ${engine.rewind.every}, \"film\": true} first, or leave out backwards_sec")
+        }
+    }
     let at = find_state(mut engine, tick)?
     authorize_agent_write(mut engine, agent, cabal_loom.ScopeRegion.Global, .None, .None)?
     let from_tick = engine.world.tick
+    let seen = begin_way_back(mut engine, backwards_sec)
     let discarded_entities = restore_state(mut engine, copy_state(mut engine, engine.rewind.states[at].state))
+    end_way_back(mut engine, move seen, backwards_sec, .None)
     RewindResult {
         tick: engine.world.tick
         from_tick
@@ -415,12 +439,12 @@ fn dispatch_rewind(mut engine: Engine, method: str, given: std.json.Value) -> st
     match method {
         "sim.keep_states" => {
             let p = decode_req_params<KeepStatesParams>(params)?
-            std.json.encode(keep_states(mut engine, p.every)?)
+            std.json.encode(keep_states(mut engine, p.every, p.film)?)
         },
         "sim.list_states" => std.json.encode(stored_states(engine)),
         "sim.rewind" => {
             let p = decode_req_params<RewindParams>(params)?
-            std.json.encode(rewind(mut engine, p.tick, given_str(given, "agent"))?)
+            std.json.encode(rewind(mut engine, p.tick, p.backwards_sec, given_str(given, "agent"))?)
         },
         _ => fail jsonrpc.RpcError.method_not_found_name(method),
     }

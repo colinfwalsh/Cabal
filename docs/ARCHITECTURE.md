@@ -41,7 +41,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 
 1. Describe it in `api_methods.blood` or `api_methods_services.blood`: name, summary, parameters, what it writes.
 2. Handle it in the matching `rpc_*.blood` file.
-3. If it adds engine state, add the state to `capture_state`, `restore_state` and the scene file, or undo and saving will lose it.
+3. If it adds engine state, add the state to `capture_state`, `restore_state` and the scene file, or undo and saving will lose it. Files leave out what a reader assumes anyway; a new type in them needs a line in `ShortForms.build` in `short_text.blood`, and a test names it if it is missing.
 4. Test it with the helpers in `rpc_test_tools.blood`, including one refused call.
 
 ## Time
@@ -120,7 +120,7 @@ Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engi
 | --- | --- | --- |
 | Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
 | Rewind (`sim.keep_states`, `sim.rewind`) | the whole engine state at every nth tick of the last 900, up to 256 MB | going back and playing on from there |
-| Moment (rule actions `keep_moment`, `go_back`) | the whole engine state, up to 8 with 32 MB each | a game that goes back in time by its own rules |
+| Moment (rule actions `keep_moment`, `go_back`) | the whole engine state, up to 8 with 32 MB each | a game that goes back in time by its own rules, and shows it with `backwards_sec` |
 | Scene (`scene.save`) | entities, rules, controls, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
 | Recording (`sim.start_recording`) | a start state and every accepted call, with the hashes of the world and of physics after each `sim.step`, `sim.expect` and `sim.rewind` | bug reports, regression tests |
 
@@ -135,6 +135,10 @@ The rules for stored states (`rewind.blood`):
 - A recording holds `sim.keep_states` and `sim.rewind` like any other call, so playback goes back too. It uses its own stored states and leaves those of the session alone.
 
 Moments (`moments.blood`) belong to the game, unlike stored states: they are saved, hashed and undone with it. A rule only notes what it wants; `look_after_moments` does it when the tick is over. The numbers of events go on, as nothing is undone for whoever reads them. For `replay` the engine remembers the changes of inputs and the presses of buttons since the last moment.
+
+The way back (`film.blood`) is for the eye. If something in the game can show it, the engine keeps a still at every fourth tick: what a picture needs, not a state. At most 120 stills are kept, with 64 MB besides the voxels, which they share with the game. Beyond that those go between which the least has moved, so the way back is quick where little happened. The picture between two stills is mixed from both. Stills are no part of the game: no saved game, hash or recording contains them, and after loading there is no way back to see until some ticks have passed. A transaction and a batch hold on to the stills that go meanwhile, so a rollback or a failed batch leaves the way back as it was.
+
+The run before as lines (`outlines.blood`) is for the eye too. From the rule action `outline_last_run` on, the engine notes at every fourth tick where each loose thing of some size was that has moved: a box and its places, without meshes and voxels, at most 65,536 places. After going back, and once the action has run again, these boxes are drawn where they were after as many ticks, at most 160 at once. Where both runs are the same, they lie on the things themselves. Views that measure, such as `depth` and `entity_id`, never show them.
 
 **A captured state holds voxels by a mark.** `capture_state` copies everything else, but of the voxels it only remembers the version, so it takes as long with 100 MB of them as with none. Whoever drops a state has to give the mark back, or the bricks stay for ever. Three things see to that:
 
