@@ -102,11 +102,11 @@ The path tracer has the same air, sky and dust and is the judge. Light is the me
 
 | Scene | Light | Correct | Error | FLIP | What one sees |
 | --- | --- | --- | --- | --- | --- |
-| A hazy room, sun through one hole | 0.026 | 0.028 | 13 % | 0.09 (0.12) | the glow around the hole is too weak |
+| A hazy room, sun through one hole | 0.026 | 0.028 | 12 % | 0.09 (0.12) | the glow around the hole is too weak |
 | Lamps in fog | 0.340 | 0.304 | 12 % | 0.18 (0.04) | fog far from the lamps is too bright |
 | A house in haze at noon | 0.748 | 0.745 | 2.2 % | 0.05 (0.03) | hardly anything |
 | The same with a low sun | 0.480 | 0.490 | 4.0 % | 0.09 (0.04) | rooms behind the hole and the windows are too bright |
-| Dust that falls through a beam | 0.014 | 0.018 | 26 % | 0.12 (0.11) | the glow around the hole is too weak, more so than in haze |
+| Dust that falls through a beam | 0.014 | 0.018 | 25 % | 0.12 (0.11) | the glow around the hole is too weak, more so than in haze |
 | Mirrors under a sky | 0.246 | 0.247 | 3.3 % | 0.05 (0.02) | a rough golden ball is a little too bright |
 | A room lit by the sky through a hole | 0.015 | 0.014 | 8.2 % | 0.04 (0.03) | nothing that stands out from the noise |
 | The mill under a sky, noon | 0.264 | 0.264 | 0.1 % | 0.01 (0.01) | nothing |
@@ -116,11 +116,26 @@ The path tracer has the same air, sky and dust and is the judge. Light is the me
 
 | Moment | Light | Correct | Error | FLIP | What one sees |
 | --- | --- | --- | --- | --- | --- |
-| before the blow | 0.00010 | 0.00003 | 230 % | 0.07 (0.03) | faint square patches; the room is three times too bright, and both are nearly black |
-| half a second after it | 0.0007 | 0.0005 | 84 % | 0.18 (0.08) | the light in the thick dust is a sharp patch and no wide glow, and the spot of sun on the floor is too bright |
-| ten seconds after it | 0.015 | 0.014 | 5.9 % | 0.21 (0.09) | room and beam are right; a few bright specks stand on narrow edges, and only the software shows chips |
+| before the blow | 0.00010 | 0.00003 | 220 % | 0.07 (0.03) | faint square patches; the room is three times too bright, and both are nearly black |
+| half a second after it | 0.0007 | 0.0005 | 84 % | 0.19 (0.08) | the light in the thick dust is a sharp patch and no wide glow, and the spot of sun on the floor is too bright |
+| ten seconds after it | 0.015 | 0.014 | 5.7 % | 0.21 (0.09) | room and beam are right; a few bright specks stand on narrow edges, and only the software shows chips |
 
-`cabal_bench calm` moves the camera, or a brick through the beam, and compares pictures that follow each other. In the mill with a hole in its wall the mean FLIP value between neighbours is 0.017 with haze and 0.015 without while the camera moves, and 0.005 and 0.003 while the brick falls. The bounced light of rooms that are lit through a hole flickers more than that, with and without haze: 0.046 in the hazy room.
+`cabal_bench calm` moves the camera, or a brick through the beam, and compares pictures that follow each other. In the mill with a hole in its wall the mean FLIP value between neighbours is 0.017 with haze and 0.015 without while the camera moves, and 0.006 and 0.003 while the brick falls. The bounced light of rooms that are lit through a hole flickers more than that, with and without haze: 0.043 and 0.046 in the hazy room.
+
+## What it costs in software
+
+Time of a picture with haze as a multiple of the same picture without it. Best of 18 pictures each, in turns, on an M4 Max with other programs running (load 13 to 22).
+
+| The mill at 1280 × 720 | 1 thread | 8 threads |
+| --- | --- | --- |
+| three views from outside, two from inside | 1.12 to 1.31 | 1.12 to 1.34 |
+| "first light", half a second and ten seconds after the blow | 1.34 and 1.30 | 1.33 and 1.29 |
+| while it falls, in up to 234 clouds of dust | 1.18 to 1.41 | 1.14 to 1.36 |
+
+**Small pictures pay a larger share,** because much of the work doesn't depend on their size: about 70 ms with one thread and 11 ms with eight in "first light", which takes 2.1 times as long at 320 × 180.
+
+A sky adds 4 to 5 %. An eye adds about 1.5 ms at 1280 × 720 with one thread. Without haze, sky and eye a picture costs no more than before.
+
 ## On the GPU
 
 Everything below is written, planned and checked on the processor. **None of it has ever run on a GPU,** and Apple's compiler, which CI runs, has only seen the earlier shaders for dust.

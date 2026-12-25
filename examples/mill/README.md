@@ -53,10 +53,10 @@ python3 examples/mill/first_light.py build/cabal_cli      # makes the game, play
 
 | | Average brightness | Nearly black | Beam |
 | --- | --- | --- | --- |
-| Before the blow | 0.034 | 58 % | none |
-| Half a second after it | 0.058 | 21 % | yes |
-| 2 s | 0.127 | 1 % | yes |
-| 6 s, when the dust of the bricks has thinned out | 0.326 | none | yes |
+| Before the blow | 0.033 | 62 % | none |
+| Half a second after it | 0.059 | 18 % | yes |
+| 2 s | 0.129 | 1 % | yes |
+| 6 s, when the dust of the bricks has thinned out | 0.320 | none | yes |
 
 The eye makes all of these pictures 30 times brighter, the most that it may here. So the room gets brighter because light comes in, not because the eye opens. That much light in the dark also shows a weakness of the renderer: before the blow, faint square patches lie on the floor.
 
