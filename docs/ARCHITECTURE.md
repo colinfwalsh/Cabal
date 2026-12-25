@@ -138,6 +138,8 @@ Moments (`moments.blood`) belong to the game, unlike stored states: they are sav
 
 The way back (`film.blood`) is for the eye. If something in the game can show it, the engine keeps a still at every fourth tick: what a picture needs, not a state. At most 120 stills are kept, with 64 MB besides the voxels, which they share with the game. Beyond that those go between which the least has moved, so the way back is quick where little happened. The picture between two stills is mixed from both. Stills are no part of the game: no saved game, hash or recording contains them, and after loading there is no way back to see until some ticks have passed.
 
+The run before as lines (`outlines.blood`) is for the eye too. From the rule action `outline_last_run` on, the engine notes at every fourth tick where each loose thing of some size was that has moved: a box and its places, without meshes and voxels, at most 65,536 places. After going back, and once the action has run again, these boxes are drawn where they were after as many ticks, at most 160 at once. Where both runs are the same, they lie on the things themselves. Views that measure, such as `depth` and `entity_id`, never show them.
+
 **A captured state holds voxels by a mark.** `capture_state` copies everything else, but of the voxels it only remembers the version, so it takes as long with 100 MB of them as with none. Whoever drops a state has to give the mark back, or the bricks stay for ever. Three things see to that:
 
 - `capture_state` returns a `HeldState`, a linear struct. The compiler refuses a path that neither restores it, stores it nor hands it to `forget_state`.

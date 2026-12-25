@@ -495,7 +495,7 @@ def rules(voxels, ground_floor):
         *(rule(f"count: {name}", "tick", [add_data("after", 1, "self")], each="tag:charge",
                when=[state(name), of_self("kept", False), data("charges", ">", 0), data("pause", "<=", 120)]) for name in CHOOSING),
         rule("burn", "tick", [add_data("fuse", -1, "self")], each="tag:charge", when=[of_self("lit", True)]),
-        rule("bang", "tick", [{"action": "explode", "radius": 3, "power": 9000}, set_data("lit", False, "self"), set_data("fuse", FUSE, "self"),
+        rule("bang", "tick", [{"action": "outline_last_run"}, {"action": "explode", "radius": 3, "power": 9000}, set_data("lit", False, "self"), set_data("fuse", FUSE, "self"),
                               put("self", "mesh_renderer", visible=False)],
              each="tag:charge", when=[data("fuse", "<=", 0, of="self")]),
         # When the mill is down: nothing in the middle reaches 6 m any more, seven eighths have come off, and the tower

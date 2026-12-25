@@ -63,6 +63,7 @@ The entity `Story` holds the state as data: which part of the game it is, the go
 | the clock | a clip that turns the hands, from the topic `built` on |
 | the loads in colour | `sense_load` writes how loaded the mill is near each gauge, and rules colour the gauges |
 | back in time | `keep_moment` before each charge, `go_back` with `carry` for what the story should remember, and `replay`; `backwards_sec` shows for two seconds how the mill rises again |
+| two collapses in one picture | `outline_last_run` when a charge goes off: what fell in the run before is drawn as lines over this one |
 | the hashes | `take_hash`, in the tick in which less than 6 m of the tower are joined to the ground and no loose piece is left at its top |
 | steel | the steps of `reinforce.py` as a recipe, carried out over 300 ticks |
 
