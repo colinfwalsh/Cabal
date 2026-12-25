@@ -1,0 +1,316 @@
+namespace cabal_render
+
+// Air that light gets lost in and is scattered by: haze that thins out with height, and boxes of denser air.
+//
+// The software renderer (`air_grid.blood`) and the path tracer (`path_air.blood`) share what is here, so both
+// draw the same air. Everything uses only operations that give the same bits everywhere.
+
+/// Most boxes of denser air in one scene.
+pub const MAX_AIR_BOXES: u64 = 16
+
+/// Greatest density of the haze or of a box: a metre of it lets one part in 22,000 through.
+pub const MAX_AIR_DENSITY: f64 = 10.0
+
+/// How far light goes through air at most, in metres. No light gets back from farther away.
+priv const AIR_END: f64 = 1.0e6
+
+/// The largest `SoftAir.thins_over`.
+pub const MOST_THINS_OVER: f64 = 1.0e9
+
+/// The air of a scene.
+///
+/// The colour of a directional light is what arrives below the haze, as somebody there would measure it. So the
+/// haze doesn't dim such a light, only boxes do. Light of lamps gets lost on its way in both.
+@derive(Eq, Show, std.Json)
+pub struct SoftAir {
+    /// Share of the light that the haze takes per metre, for a short way: after `x` metres `exp(-density * x)` is
+    /// left. 0.01 is light haze outside, 0.05 a dusty room. From 0 to `MAX_AIR_DENSITY`.
+    pub density: f64 = 0.0
+    /// World height at which the haze begins, and where it is densest: the lowest ground. Below it there is none.
+    pub base: f64 = 0.0
+    /// Metres above `base` after which 37% of the density is left, after twice as many 14%, and so on. From 0.01
+    /// to `MOST_THINS_OVER`, with which it stays the same as far as one can see.
+    pub thins_over: f64 = 50.0
+    /// Share of the lost light that goes on in another direction, for red, green and blue. The rest is gone.
+    pub color: RgbColor = RgbColor { r: 0.96, g: 0.97, b: 1.0 }
+    /// Where scattered light goes, from -0.9 to 0.9: 0 is evenly to all sides, above 0 mostly onward, so that
+    /// air is brighter when one looks toward the light.
+    pub forward: f64 = 0.5
+    @std.Json(omit_empty)
+    pub boxes: Vec<AirBox> = []
+}
+
+/// Denser air in a box along the axes of the world. It adds to the haze.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AirBox {
+    pub low: Vec3r = Vec3r { x: 0.0, y: 0.0, z: 0.0 }
+    pub high: Vec3r = Vec3r { x: 0.0, y: 0.0, z: 0.0 }
+    /// As in `SoftAir`.
+    pub density: f64 = 0.0
+    /// Metres from the sides inward over which it reaches its density. At most half the box.
+    pub soft: f64 = 0.0
+}
+
+/// A box with places relative to the camera.
+@derive(Copy)
+priv struct PlacedBox {
+    low: [f64; 3]
+    high: [f64; 3]
+    density: f64
+    /// Width of the soft part along each axis, and one divided by it.
+    soft: [f64; 3]
+    per_soft: [f64; 3]
+}
+
+/// The air of a scene, ready for use. Heights and places are relative to the camera.
+priv struct PlacedAir {
+    /// Whether there is any.
+    on: bool
+    density: f64
+    base: f64
+    /// Rise over which the haze gets 2.7 times thinner, and one divided by it.
+    thins_over: f64
+    per_thins_over: f64
+    color: RgbColor
+    forward: f64
+    boxes: Vec<PlacedBox>
+    /// Dust. Only the path tracer has it here; the software picture lays it over the air.
+    balls: Vec<AirBall>
+    /// The shadow of that dust in the software picture.
+    dust: DustShade
+    /// The same dust for rays that gather light in the software picture.
+    clouds: DustClouds
+}
+
+priv fn no_air() -> PlacedAir {
+    PlacedAir { on: false, density: 0.0, base: 0.0, thins_over: 1.0, per_thins_over: 1.0, color: RgbColor {}, forward: 0.0, boxes: [], balls: [], dust: no_dust_shade(), clouds: no_clouds() }
+}
+
+/// Fails if the numbers of the air make no sense.
+priv fn check_air(air: SoftAir) fails { SoftRenderError } {
+    if !(air.density >= 0.0 && air.density <= MAX_AIR_DENSITY) {
+        fail SoftRenderError.InvalidOptions { detail: "air.density is ${air.density}; it must be from 0 to $MAX_AIR_DENSITY per metre" }
+    }
+    if !(air.base.abs() <= MAX_COORDINATE) {
+        fail SoftRenderError.InvalidOptions { detail: "air.base is ${air.base}; it must be a height in metres" }
+    }
+    if !(air.thins_over >= 0.01 && air.thins_over <= MOST_THINS_OVER) {
+        fail SoftRenderError.InvalidOptions { detail: "air.thins_over is ${air.thins_over}; it must be from 0.01 to $MOST_THINS_OVER metres" }
+    }
+    let c = air.color
+    if !(c.r >= 0.0 && c.r <= 1.0 && c.g >= 0.0 && c.g <= 1.0 && c.b >= 0.0 && c.b <= 1.0) {
+        fail SoftRenderError.InvalidOptions { detail: "air.color is (${c.r}, ${c.g}, ${c.b}); each part must be from 0 to 1" }
+    }
+    if !(air.forward.abs() <= 0.9) {
+        fail SoftRenderError.InvalidOptions { detail: "air.forward is ${air.forward}; it must be from -0.9 to 0.9" }
+    }
+    if air.boxes.len() > MAX_AIR_BOXES {
+        fail SoftRenderError.InvalidOptions { detail: "air.boxes has ${air.boxes.len()} boxes and may have $MAX_AIR_BOXES" }
+    }
+    for i in 0..air.boxes.len() {
+        let b = air.boxes[i]
+        if !is_usable_vec3(b.low) || !is_usable_vec3(b.high) || !(b.low.x < b.high.x && b.low.y < b.high.y && b.low.z < b.high.z) {
+            fail SoftRenderError.InvalidOptions { detail: "air.boxes[$i] needs a `low` that is below its `high` along x, y and z" }
+        }
+        if !(b.density >= 0.0 && b.density <= MAX_AIR_DENSITY) {
+            fail SoftRenderError.InvalidOptions { detail: "air.boxes[$i].density is ${b.density}; it must be from 0 to $MAX_AIR_DENSITY per metre" }
+        }
+        if !(b.soft >= 0.0 && b.soft <= MAX_COORDINATE) {
+            fail SoftRenderError.InvalidOptions { detail: "air.boxes[$i].soft is ${b.soft}; it must be 0 metres or more" }
+        }
+    }
+}
+
+/// The air around a camera at `camera`.
+priv fn place_air(air: Option<SoftAir>, camera: Vec3r) -> PlacedAir {
+    let .Some(a) = air else { return no_air() }
+    let out = PlacedAir {
+        on: a.density > 0.0
+        density: a.density
+        base: a.base - camera.y
+        thins_over: a.thins_over
+        per_thins_over: 1.0 / a.thins_over
+        color: a.color
+        forward: a.forward
+        boxes: []
+        balls: []
+        dust: no_dust_shade()
+        clouds: no_clouds()
+    }
+    for b in a.boxes {
+        if !(b.density > 0.0) { continue }
+        let low = numbers(b.low.sub(camera))
+        let high = numbers(b.high.sub(camera))
+        let soft = [0.0f64; 3]
+        let per_soft = [0.0f64; 3]
+        for i in 0..3u64 {
+            // A hard side is a very thin soft one, so there is one way to calculate.
+            soft[i] = std.f64.max(std.f64.min(b.soft, 0.5 * (high[i] - low[i])), 1.0e-6)
+            per_soft[i] = 1.0 / soft[i]
+        }
+        out.boxes.push(PlacedBox { low, high, density: b.density, soft, per_soft })
+        out.on = true
+    }
+    out
+}
+
+// --- How dense the air is ---
+
+/// Density of the haze at height `y`.
+@inline(always)
+priv fn haze_density(a: PlacedAir, y: f64) -> f64 {
+    let up = y - a.base
+    if up < 0.0 { 0.0 } else { a.density * faded(up * a.per_thins_over) }
+}
+
+/// Density of a box at `at`.
+@inline(always)
+priv fn box_density(b: PlacedBox, at: [f64; 3]) -> f64 {
+    let d = b.density
+    for i in 0..3u64 {
+        let inside = lesser(at[i] - b.low[i], b.high[i] - at[i])
+        if inside <= 0.0 { return 0.0 }
+        if inside < b.soft[i] { d *= inside * b.per_soft[i] }
+    }
+    d
+}
+
+/// Density of the air at `at`: the share of light lost per metre.
+priv fn air_density(a: PlacedAir, at: Vec3r) -> f64 {
+    let d = haze_density(a, at.y)
+    for b in a.boxes { d += box_density(b, numbers(at)) }
+    for b in a.balls { d += ball_density(b, at) }
+    d
+}
+
+// --- What a way through the air takes ---
+
+/// Mean of a density that goes from `d0` to `d1` as a power of e, where `u`, the change of the exponent, is small.
+/// The difference of the two would be inexact, and the first two parts of a series are enough.
+@inline(always)
+priv fn mean_over_short(d0: f64, d1: f64, u: f64) -> f64 { 0.5 * (d0 + d1) * (1.0 - u * u * 0.08333333333333333) }
+
+/// Haze between height `a.base` and `y`, where its density is `d`, per square metre of ground.
+@inline(always)
+priv fn haze_below(a: PlacedAir, y: f64, d: f64) -> f64 {
+    if y <= a.base { return 0.0 }
+    let u = (y - a.base) * a.per_thins_over
+    if u < 0.1 { (y - a.base) * mean_over_short(a.density, d, u) } else { a.thins_over * (a.density - d) }
+}
+
+/// Mean density of the haze on a straight way from height `y0`, where it is `d0`, to `y1`, where it is `d1`.
+@inline(always)
+priv fn mean_haze(a: PlacedAir, y0: f64, d0: f64, y1: f64, d1: f64) -> f64 {
+    let rise = y1 - y0
+    if y0 >= a.base && y1 >= a.base {
+        let u = rise * a.per_thins_over
+        return if u.abs() < 0.1 { mean_over_short(d0, d1, u) } else { (d0 - d1) / u }
+    }
+    if y0 <= a.base && y1 <= a.base { return 0.0 }
+    (haze_below(a, y1, d1) - haze_below(a, y0, d0)) / rise
+}
+
+/// The part of the way `origin + t * dir`, for `t` from `from` to `to`, that is in a box: its begin and end.
+@inline(always)
+priv fn way_in_box(b: PlacedBox, o: [f64; 3], d: [f64; 3], from: f64, to: f64) -> (f64, f64) {
+    let t0 = from
+    let t1 = to
+    for i in 0..3u64 {
+        if d[i].abs() < 1.0e-12 {
+            if o[i] <= b.low[i] || o[i] >= b.high[i] { return (0.0, 0.0) }
+            continue
+        }
+        let p = (b.low[i] - o[i]) / d[i]
+        let q = (b.high[i] - o[i]) / d[i]
+        t0 = greater(t0, lesser(p, q))
+        t1 = lesser(t1, greater(p, q))
+    }
+    (t0, t1)
+}
+
+/// Whether `o + t * d`, a place in the box, is behind its soft parts.
+@inline(always)
+priv fn is_in_core(b: PlacedBox, o: [f64; 3], d: [f64; 3], t: f64) -> bool {
+    for i in 0..3u64 {
+        if b.soft[i] == 0.0 { continue }
+        let at = o[i] + d[i] * t
+        if at < b.low[i] + b.soft[i] || at > b.high[i] - b.soft[i] { return false }
+    }
+    true
+}
+
+/// The integral over the density of a box for `t` from `from` to `to`. Between the planes where its soft parts
+/// begin, the density is a polynomial of degree 3, for which two points a stretch are exact.
+priv fn through_box(b: PlacedBox, o: [f64; 3], d: [f64; 3], from: f64, to: f64) -> f64 {
+    let (t0, t1) = way_in_box(b, o, d, from, to)
+    if t1 > t0 { across_box(b, o, d, t0, t1) } else { 0.0 }
+}
+
+/// The same for a way that lies in the box from `t0` to `t1`.
+priv fn across_box(b: PlacedBox, o: [f64; 3], d: [f64; 3], t0: f64, t1: f64) -> f64 {
+    if is_in_core(b, o, d, t0) && is_in_core(b, o, d, t1) { return b.density * (t1 - t0) }
+    let cuts = [t1; 8]
+    cuts[0] = t0
+    let n: u64 = 1
+    for i in 0..3u64 {
+        if d[i].abs() < 1.0e-12 { continue }
+        for plane in [b.low[i] + b.soft[i], b.high[i] - b.soft[i]] {
+            let t = (plane - o[i]) / d[i]
+            if !(t > t0 && t < t1) { continue }
+            let k = n
+            while k > 1u64 && cuts[k - 1u64] > t {
+                cuts[k] = cuts[k - 1u64]
+                k -= 1u64
+            }
+            cuts[k] = t
+            n += 1u64
+        }
+    }
+    let sum = 0.0
+    for k in 0..n {
+        let half = 0.5 * (cuts[k + 1u64] - cuts[k])
+        let middle = 0.5 * (cuts[k + 1u64] + cuts[k])
+        let off = half * 0.5773502691896257
+        for t in [middle - off, middle + off] { sum += half * box_density(b, [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t]) }
+    }
+    sum
+}
+
+/// How much the boxes alone take on the way `origin + t * dir` for `t` from `from` to `to`, at most `AIR_END`:
+/// `exp(-this)` is left. A directional light loses no more.
+priv fn through_boxes(a: PlacedAir, origin: Vec3r, dir: Vec3r, from: f64, to: f64) -> f64 {
+    let sum = 0.0
+    for b in a.boxes { sum += through_box(b, numbers(origin), numbers(dir), from, to) }
+    sum * dir.length()
+}
+
+/// How much air there is on the way `origin + t * dir` for `t` from `from` to `to`, which may be endless:
+/// `exp(-this)` of the light is left.
+priv fn through_air(a: PlacedAir, origin: Vec3r, dir: Vec3r, from: f64, to: f64) -> f64 {
+    let end = lesser(to, AIR_END)
+    if !(end > from) { return 0.0 }
+    let (y0, y1) = (origin.y + dir.y * from, origin.y + dir.y * end)
+    let sum = mean_haze(a, y0, haze_density(a, y0), y1, haze_density(a, y1)) * (end - from)
+    for b in a.boxes { sum += through_box(b, numbers(origin), numbers(dir), from, end) }
+    for b in a.balls { sum += through_ball(b, origin, dir, from, end) }
+    sum * dir.length()
+}
+
+/// Share of a lamp's light that is left after `distance` metres in the unit direction `dir`. A directional light
+/// has an endless distance.
+priv fn left_of_lamp(a: PlacedAir, origin: Vec3r, dir: Vec3r, distance: f64) -> f64 {
+    if distance != std.f64.INFINITY { return faded(through_air(a, origin, dir, 0.0, distance)) }
+    let much = through_boxes(a, origin, dir, 0.0, AIR_END)
+    for b in a.balls { much += through_ball(b, origin, dir, 0.0, AIR_END) }
+    let left = faded(much)
+    if a.dust.on && a.dust.toward.sub(dir).length_sq() < 1.0e-18 { left *= left_by_dust(a.dust, origin) }
+    left
+}
+
+/// How much brighter air is than if it scattered evenly, where `c` is the cosine of the angle between the
+/// direction one looks in and the one toward the light (Henyey and Greenstein). The mean over all directions is 1.
+@inline(always)
+priv fn scattered_onward(forward: f64, c: f64) -> f64 {
+    let s = 1.0 + forward * forward - 2.0 * forward * c
+    (1.0 - forward * forward) / (s * std.f64.sqrt(s))
+}

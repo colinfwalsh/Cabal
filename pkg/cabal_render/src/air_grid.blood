@@ -1,0 +1,777 @@
+/// The air of a picture: how much of the light of each surface it lets through, and how much light it sends to
+/// the viewer itself.
+///
+/// Rays go through the corners of small squares of the picture. Each is cut into steps that grow with the
+/// distance, and for the end of each step the ray knows what is left of the light from behind and what the air
+/// has added up to there. A pixel reads the four rays around it at its own depth. So a surface, a pane of glass
+/// and a chip in one pixel each get the air in front of them.
+///
+/// What the sun lights comes from a map of heights (`sun_map.blood`): a walk across the map gives the lit part
+/// of each step exactly, however thin the beam is. Lamps have small maps of distances. The path tracer
+/// (`path_air.blood`) is the judge of the result.
+namespace cabal_render
+
+/// Rays from the top to the bottom of a picture, at least; there are fewer than twice as many.
+priv const AIR_RAYS: u64 = 90
+/// The first step ends `AIR_NEAR * (AIR_GROWTH - 1)` metres from the camera, and each is `AIR_GROWTH` times as
+/// long as the one before.
+priv const AIR_STEPS: u64 = 32
+priv const AIR_NEAR: f64 = 2.0
+priv const AIR_GROWTH: f64 = 1.2
+
+/// Directional lights and lamps that light the air: the brightest ones.
+priv const MAX_AIR_SUNS: u64 = 4
+priv const MAX_AIR_LAMPS: u64 = 16
+
+/// Rows of squares, and rows of rays, in one block.
+priv const AIR_ROWS_AT_ONCE: u64 = 4
+
+priv const NO_MAP: u64 = 0xffff_ffff_ffff_ffff
+
+priv struct AirGrid {
+    /// Side of a square in pixels; 0 if the picture shows no air.
+    side: u64
+    /// Squares along the picture. There is one more ray.
+    wide: u64
+    high: u64
+    /// Depth at which each step ends.
+    ends: Vec<f64>
+    /// The farthest surface in each square, `std.f64.MAX` if the background is seen.
+    deepest: Vec<f64>
+    suns: Vec<AirSun>
+    maps: Vec<SunMap>
+    jobs: Vec<SunJob>
+    lamps: Vec<AirLamp>
+    /// The dust that throws its shadow into the light.
+    balls: Vec<AirBall>
+    rows: Vec<AirRow>
+}
+
+/// A directional light and its map, or `NO_MAP` if it casts no shadows.
+priv struct AirSun {
+    light: u64
+    map: u64
+    /// Where the boxes of air throw their shadows, in metres along `right`, `up` and the way to the sun.
+    right: Vec3r
+    up: Vec3r
+    shades: Vec<SunShade>
+}
+
+priv struct AirLamp {
+    light: u64
+    /// How far the lamp sees: six sides of a cube with `side * side` directions each. Empty if it casts no shadows.
+    side: u64
+    sees: Vec<f32>
+}
+
+/// The rays through one row of corners.
+priv struct AirRow {
+    /// The first and the last value of each ray.
+    first: Vec<u32>
+    last: Vec<u32>
+    /// Light that the air has added, and the share of light from behind that is left: at the camera, at the end of
+    /// each step, and endlessly far away for rays that go on so far.
+    values: Vec<simd<f32, 4>>
+}
+
+/// What the blocks of a step that looks for the light in the air have found.
+priv enum AirPiece {
+    /// The first step of the light between surfaces.
+    Begun { job: LightJob }
+    /// The shadow of the dust.
+    Dust { shade: DustShade }
+    Depths { deepest: Vec<f64> }
+    Tile { tile: SunTile }
+    Lamp { sees: Vec<f32> }
+    Rows { rows: Vec<AirRow> }
+}
+
+priv fn no_air_grid() -> AirGrid {
+    AirGrid { side: 0, wide: 0, high: 0, ends: [], deepest: [], suns: [], maps: [], jobs: [], lamps: [], balls: [], rows: [] }
+}
+
+/// The squares for a picture of this size.
+priv fn new_air_grid(width: u64, height: u64) -> AirGrid {
+    let side: u64 = 1
+    while 2u64 * side * AIR_RAYS <= height { side *= 2u64 }
+    let ends: Vec<f64> = []
+    let power = 1.0
+    for _ in 0..AIR_STEPS {
+        power *= AIR_GROWTH
+        ends.push(AIR_NEAR * (power - 1.0))
+    }
+    AirGrid { side, wide: tiles_along(width, side), high: tiles_along(height, side), ends, ..no_air_grid() }
+}
+
+/// Puts all the air that there is in front of a tile that shows nothing but the background and lies in one square.
+@overflow(wrap)
+priv fn air_over_sky(g: AirGrid, w: u64, tx: u64, ty: u64, mut light: Vec<f64>) {
+    let per = 1.0 / g.side.to_f64()
+    let (px, py) = (tx * TILE_SIDE, ty * TILE_SIDE)
+    let (gx, gy) = (px / g.side, py / g.side)
+    let above: view AirRow = g.rows[gy]
+    let below: view AirRow = g.rows[gy + 1u64]
+    let (a, b) = (above.values[above.last[gx].to_u64()], above.values[above.last[gx + 1u64].to_u64()])
+    let (c, d) = (below.values[below.last[gx].to_u64()], below.values[below.last[gx + 1u64].to_u64()])
+    let shares: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    for x in 0..TILE_SIDE { shares[x] = std.simd.f32x4.splat((((px - gx * g.side + x).to_f64() + 0.5) * per).to_f32()) }
+    for y in 0..TILE_SIDE {
+        let down = std.simd.f32x4.splat((((py - gy * g.side + y).to_f64() + 0.5) * per).to_f32())
+        let left_side = mix_wide(a, c, down)
+        let further = mix_wide(b, d, down) - left_side
+        let o = 3u64 * (y * w + px)
+        for x in 0..TILE_SIDE {
+            let v = std.simd.f32x4.to_array(left_side + further * shares[x])
+            let left = v[3].to_f64()
+            let to = o + 3u64 * x
+            light[to] = light[to] * left + v[0].to_f64()
+            light[to + 1u64] = light[to + 1u64] * left + v[1].to_f64()
+            light[to + 2u64] = light[to + 2u64] * left + v[2].to_f64()
+        }
+    }
+}
+
+/// Puts all the air that there is in front of the background of a tile.
+@overflow(wrap)
+priv fn air_over_background(g: AirGrid, w: u64, h: u64, tx: u64, ty: u64, places: [u32], mut light: Vec<f64>) {
+    let per = 1.0 / g.side.to_f64()
+    let square = NO_SQUARE
+    let corners = [std.simd.f32x4.splat(0.0); 4]
+    let (left_side, right_side) = (corners[0], corners[0])
+    for y in 0..std.num.min(TILE_SIDE, h - ty * TILE_SIDE) {
+        let py = ty * TILE_SIDE + y
+        let gy = py / g.side
+        let down = std.simd.f32x4.splat((((py - gy * g.side).to_f64() + 0.5) * per).to_f32())
+        let row = NO_SQUARE
+        for x in 0..std.num.min(TILE_SIDE, w - tx * TILE_SIDE) {
+            if places[y * TILE_SIDE + x] != NO_HIT { continue }
+            let px = tx * TILE_SIDE + x
+            let gx = px / g.side
+            if row != gx {
+                row = gx
+                if square != gy * (g.wide + 1u64) + gx {
+                    square = gy * (g.wide + 1u64) + gx
+                    for corner in 0..4u64 {
+                        let ray: view AirRow = g.rows[gy + corner / 2u64]
+                        corners[corner] = ray.values[ray.last[gx + corner % 2u64].to_u64()]
+                    }
+                }
+                left_side = mix_wide(corners[0], corners[2], down)
+                right_side = mix_wide(corners[1], corners[3], down)
+            }
+            let a = std.simd.f32x4.to_array(mix_wide(left_side, right_side, std.simd.f32x4.splat((((px - gx * g.side).to_f64() + 0.5) * per).to_f32())))
+            let left = a[3].to_f64()
+            let o = 3u64 * (y * w + px)
+            light[o] = light[o] * left + a[0].to_f64()
+            light[o + 1u64] = light[o + 1u64] * left + a[1].to_f64()
+            light[o + 2u64] = light[o + 2u64] * left + a[2].to_f64()
+        }
+    }
+}
+
+// --- What is in the picture ---
+
+/// The farthest surface in each square of some rows of squares.
+priv fn depths_of_squares(f: PreparedFrame, g: AirGrid, block: u64) -> Vec<f64> {
+    let p: view Projection = f.projection
+    let out: Vec<f64> = []
+    for gy in block * AIR_ROWS_AT_ONCE..std.num.min((block + 1u64) * AIR_ROWS_AT_ONCE, g.high) {
+        let from = out.len()
+        for _ in 0..g.wide { out.push(0.0) }
+        if g.side >= 4u64 {
+            depths_by_fours(f, g, gy, mut out, from)
+            continue
+        }
+        for py in gy * g.side..std.num.min((gy + 1u64) * g.side, p.height) {
+            for px in 0..p.width {
+                let at = from + px / g.side
+                if out[at] == std.f64.MAX { continue }
+                let front = front_at(f.target, px, py)
+                let z = if front.item == 0u32 { std.f64.MAX } else { 1.0 / front.inv_depth }
+                if z > out[at] { out[at] = z }
+            }
+        }
+    }
+    out
+}
+
+/// `depths_of_squares` for one row of squares that are at least 4 pixels wide. The depths go to `out[from..]`.
+@overflow(wrap)
+priv fn depths_by_fours(f: PreparedFrame, g: AirGrid, gy: u64, mut out: Vec<f64>, from: u64) {
+    let p: view Projection = f.projection
+    // The depth is largest where its reciprocal is smallest. The background has `1 / far`, and nothing has less.
+    let nothing = 1.0 / p.far
+    let least = Vec.filled(g.wide, std.simd.f64x4.splat(std.f64.MAX))
+    let whole = p.width / g.side
+    for py in gy * g.side..std.num.min((gy + 1u64) * g.side, p.height) {
+        let band: view RasterBand = f.target.bands[py >> BAND_SHIFT]
+        let row = (py & (BAND_ROWS - 1u64)) * p.width
+        for gx in 0..whole {
+            let v = least[gx]
+            for k in 0..g.side / 4u64 { v = std.simd.f64x4.min(v, std.simd.f64x4.load_slice(band.inv_depth.view_of(), row + gx * g.side + 4u64 * k)) }
+            least[gx] = v
+        }
+        for px in whole * g.side..p.width { least[whole] = std.simd.f64x4.min(least[whole], std.simd.f64x4.splat(band.inv_depth[row + px])) }
+    }
+    for gx in 0..g.wide {
+        let v = std.simd.f64x4.reduce_min(least[gx])
+        out[from + gx] = if v > nothing { 1.0 / v } else { std.f64.MAX }
+    }
+}
+
+/// Chooses the lights that the air shows, and what has to be drawn of their maps.
+priv fn plan_air(mut g: AirGrid, f: PreparedFrame, shadows: bool) {
+    let w = f.projection.width.to_f64()
+    let h = f.projection.height.to_f64()
+    let corners = [
+        view_direction(f.camera, f.projection, 0.0, 0.0)
+        view_direction(f.camera, f.projection, w, 0.0)
+        view_direction(f.camera, f.projection, 0.0, h)
+        view_direction(f.camera, f.projection, w, h)
+    ]
+    let farthest = 0.0
+    for z in g.deepest { farthest = greater(farthest, z) }
+    farthest = lesser(farthest, g.ends[AIR_STEPS - 1u64])
+    for i in brightest(f, SoftLightKind.Directional, MAX_AIR_SUNS) {
+        let light: view PreparedLight = f.lights[i]
+        let (right, up) = tangents(light.axis)
+        let shades: Vec<SunShade> = []
+        for b in f.rays.air.boxes { shades.push(shade_of_box(right, up, light.axis, b.low, b.high)) }
+        if !(shadows && light.cast_shadows) {
+            g.suns.push(AirSun { light: i, map: NO_MAP, right, up, shades })
+            continue
+        }
+        let map = new_sun_map(light.axis, f.camera.origin)
+        plan_sun_map(mut map, g.maps.len(), f.casters.view_of(), corners, farthest, mut g.jobs)
+        g.suns.push(AirSun { light: i, map: g.maps.len(), right, up, shades })
+        g.maps.push(map)
+    }
+    let lamps = brightest(f, SoftLightKind.Point, MAX_AIR_LAMPS)
+    // Many lamps share the rays that a few have.
+    let side: u64 = if lamps.len() <= 4u64 { 32 } else if lamps.len() <= 8u64 { 24 } else { 16 }
+    for i in lamps { g.lamps.push(AirLamp { light: i, side: if shadows && f.lights[i].cast_shadows { side } else { 0 }, sees: [] }) }
+}
+
+/// The numbers of the brightest lights, in the order of the lights: directional ones, or all others that reach what
+/// is in front of the camera.
+priv fn brightest(f: PreparedFrame, kind: SoftLightKind, count: u64) -> Vec<u64> {
+    let found: Vec<(f64, u64)> = []
+    for i in 0..f.lights.len() {
+        let light: view PreparedLight = f.lights[i]
+        if (light.kind == SoftLightKind.Directional) != (kind == SoftLightKind.Directional) { continue }
+        let strength = luminance(light.color)
+        if light.kind != SoftLightKind.Directional {
+            if light.position.dot(f.camera.forward) < -light.range { continue }
+            strength /= 1.0 + 0.15 * light.position.dot(light.position)
+        }
+        if strength > 0.0 { found.push((strength, i)) }
+    }
+    // The brightest first; of two equal ones the first in the list.
+    found.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else if a.0 > b.0 { std.Ordering.Less } else { std.Ordering.Greater } }
+    found.truncate(count)
+    let out: Vec<u64> = []
+    for (_, i) in found { out.push(i) }
+    out.sort()
+    out
+}
+
+// --- How far a lamp sees ---
+
+/// The unit direction through a place on one side of the cube around a lamp: `u` and `v` go from -1 to 1.
+priv fn cube_direction(side: u64, u: f64, v: f64) -> Vec3r {
+    let s = if side % 2u64 == 0u64 { 1.0 } else { -1.0 }
+    let d = match side / 2u64 {
+        0 => Vec3r { x: s, y: u, z: v }
+        1 => Vec3r { x: u, y: s, z: v }
+        _ => Vec3r { x: u, y: v, z: s }
+    }
+    d.normalize()
+}
+
+/// How far lamp `lamp` of the picture sees through one side of its cube.
+priv fn draw_lamp_side(f: PreparedFrame, library: MeshLibrary, light: PreparedLight, side: u64, count: u64) -> Vec<f32> {
+    let scratch = new_path_scratch()
+    let out: Vec<f32> = Vec.with_capacity(count * count)
+    let step = 2.0 / count.to_f64()
+    // A direction next to the cone can still take part in what is read at its edge.
+    let edge = light.cos_outer - 3.0 * step
+    for y in 0..count {
+        for x in 0..count {
+            let dir = cube_direction(side, (x.to_f64() + 0.5) * step - 1.0, (y.to_f64() + 0.5) * step - 1.0)
+            if light.kind == SoftLightKind.Spot && dir.dot(light.axis) < edge {
+                out.push(0.0)
+                continue
+            }
+            out.push(sees_as_far(f.rays, library, light, dir, mut scratch).to_f32())
+        }
+    }
+    out
+}
+
+/// The distance to the first thing that holds back the light of a lamp.
+priv fn sees_as_far(p: RayScene, library: MeshLibrary, light: PreparedLight, dir: Vec3r, mut scratch: PathScratch) -> f64 {
+    let from = 0.0
+    // What casts no shadow or lets light through is passed; after some of them the rest is taken as free.
+    for _ in 0..8u64 {
+        let hit = nearest_hit(p, library, light.position, dir, from, light.range, NO_ITEM, false, mut scratch)
+        if hit.item == NO_ITEM { return light.range }
+        let beyond = hit.t + 1.0e-6 * greater(1.0, hit.t)
+        if is_blocked(p, library, light.position, dir, beyond, NO_ITEM, false, mut scratch) { return hit.t }
+        from = beyond
+    }
+    light.range
+}
+
+/// The share of a lamp's light that gets to a place `d` from it, `distance` metres away.
+priv fn lamp_reaches(lamp: AirLamp, d: Vec3r, distance: f64) -> f64 {
+    if lamp.side == 0u64 { return 1.0 }
+    let (ax, ay, az) = (d.x.abs(), d.y.abs(), d.z.abs())
+    let (axis, along, u, v) = if ax >= ay && ax >= az { (0u64, d.x, d.y, d.z) } else if ay >= az { (1u64, d.y, d.x, d.z) } else { (2u64, d.z, d.x, d.y) }
+    let half = 0.5 * lamp.side.to_f64()
+    let per = half / along.abs()
+    let most = lamp.side.to_f64() - 1.0
+    let x = std.f64.clamp(u * per + half - 0.5, 0.0, most)
+    let y = std.f64.clamp(v * per + half - 0.5, 0.0, most)
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    let x1 = std.num.min(x0 + 1u64, lamp.side - 1u64)
+    let y1 = std.num.min(y0 + 1u64, lamp.side - 1u64)
+    let first = (2u64 * axis + if along > 0.0 { 0u64 } else { 1u64 }) * lamp.side * lamp.side
+    // Neighbouring directions meet a wall at different distances.
+    let near = (0.96 * distance - 0.02).to_f32()
+    let above = mix(is_free(lamp, first + y0 * lamp.side + x0, near), is_free(lamp, first + y0 * lamp.side + x1, near), x - x0.to_f64())
+    let below = mix(is_free(lamp, first + y1 * lamp.side + x0, near), is_free(lamp, first + y1 * lamp.side + x1, near), x - x0.to_f64())
+    mix(above, below, y - y0.to_f64())
+}
+
+@inline(always)
+priv fn is_free(lamp: AirLamp, at: u64, near: f32) -> f64 { if lamp.sees[at] >= near { 1.0 } else { 0.0 } }
+
+// --- Along a ray ---
+
+/// The most parts of a ray: its steps, each cut where one of the `MAX_AIR_BOXES` begins or ends.
+priv const AIR_PARTS: u64 = 64
+
+/// Room for the parts of one ray. The lists of numbers are always `AIR_PARTS` long, so that they can be filled four
+/// at a time.
+priv struct AirBench {
+    parts: LitParts
+    /// The step that each part belongs to. Most steps are one part. Where a box of air begins or ends, light and air
+    /// can change together: before a hole in a wall all is lit and empty, behind it all is full of haze and dark.
+    step_of: Vec<u64>
+    /// Density of the haze where each part ends.
+    haze: Vec<f64>
+    /// How much air each part goes through: `exp(-this)` of the light is left.
+    thick: Vec<f64>
+    left: Vec<f64>
+    /// Light that air of density 1 would send to the viewer from each part, per metre. The fourth number is -1: as
+    /// much light from behind gets lost.
+    source: Vec<simd<f32, 4>>
+    /// The ray goes on endlessly and changes little from its neighbours: all of it is lit, it meets no box of air and
+    /// not the shadow of one, and there are no lamps and no dust.
+    is_plain: bool
+}
+
+/// A ray ends where less air than this is ahead, or less light than this gets back.
+priv const AIR_IS_OVER: f64 = 0.0002
+
+/// A ray counts as lit from end to end if this share of it is. The rest is rounding.
+priv const ALL_LIT: f64 = 0.999999999
+
+priv fn air_rows(f: PreparedFrame, g: AirGrid, field: AirField, block: u64) -> Vec<AirRow> {
+    let out: Vec<AirRow> = []
+    let none: Vec<f64> = Vec.filled(AIR_PARTS, 0.0)
+    let bench = AirBench { parts: LitParts { ends: [], lit: [], part: 0 }, step_of: [], haze: none.clone(), thick: none.clone(), left: none, source: [], is_plain: false }
+    for gy in block * AIR_ROWS_AT_ONCE..std.num.min((block + 1u64) * AIR_ROWS_AT_ONCE, g.high + 1u64) {
+        let row = AirRow { first: Vec.filled(g.wide + 1u64, 0u32), last: Vec.filled(g.wide + 1u64, 0u32), values: [] }
+        let plain: Vec<bool> = Vec.filled(g.wide + 1u64, false)
+        // Every second ray first. One between two plain ones is their mean, if it is plain as well.
+        for at in 0..g.wide + 1u64 {
+            let gx = if 2u64 * at <= g.wide { 2u64 * at } else { 2u64 * at - (g.wide | 1u64) }
+            let begins = row.values.len()
+            if gx % 2u64 == 1u64 && gx < g.wide && plain[gx - 1u64] && plain[gx + 1u64] && add_mean(f, g, gx, gy, mut bench.parts, mut row) { continue }
+            air_along(f, g, field, gx, gy, mut bench, mut row.values)
+            row.first[gx] = begins.to_u32()
+            row.last[gx] = (row.values.len() - 1u64).to_u32()
+            plain[gx] = bench.is_plain
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// Whether the ray through a corner is what `AirBench.is_plain` says, up to depth `end`.
+priv fn is_plain_ray(f: PreparedFrame, g: AirGrid, gx: u64, gy: u64, end: f64, mut parts: LitParts) -> bool {
+    if deepest_around(g, gx, gy) != std.f64.MAX || !g.lamps.is_empty() || f.rays.air.dust.on { return false }
+    let dir = view_direction(f.camera, f.projection, (gx * g.side).to_f64(), (gy * g.side).to_f64())
+    let camera = Vec3r { x: 0.0, y: 0.0, z: 0.0 }
+    for b in f.rays.air.boxes {
+        let (t0, t1) = way_in_box(b, [0.0; 3], numbers(dir), 0.0, AIR_END)
+        if t1 > t0 { return false }
+    }
+    for sun in g.suns {
+        let d = Vec3r { x: sun.right.dot(dir), y: sun.up.dot(dir), z: f.lights[sun.light].axis.dot(dir) }
+        for shade in sun.shades {
+            let (t0, t1) = way_in_shade(shade, camera, d, 0.0, end)
+            if t1 > t0 { return false }
+        }
+        if sun.map == NO_MAP { continue }
+        parts.ends.truncate(0)
+        parts.lit.truncate(0)
+        parts.ends.push(end)
+        parts.lit.push(0.0)
+        walk_light(g.maps[sun.map], camera, dir, mut parts)
+        if parts.lit[0] < ALL_LIT * end { return false }
+    }
+    true
+}
+
+/// Gives a plain ray the mean of the rays before and after it, which are plain. Refuses if it isn't plain or they
+/// have different steps.
+@overflow(wrap)
+priv fn add_mean(f: PreparedFrame, g: AirGrid, gx: u64, gy: u64, mut parts: LitParts, mut row: AirRow) -> bool {
+    let (a, b) = (row.first[gx - 1u64].to_u64(), row.first[gx + 1u64].to_u64())
+    let count = row.last[gx - 1u64].to_u64() - a
+    if row.last[gx + 1u64].to_u64() - b != count { return false }
+    // A plain ray begins with the value at the camera and ends with the one endlessly far away.
+    if !is_plain_ray(f, g, gx, gy, g.ends[count - 2u64], mut parts) { return false }
+    row.first[gx] = row.values.len().to_u32()
+    let half = std.simd.f32x4.splat(0.5)
+    for k in 0..count + 1u64 { row.values.push((row.values[a + k] + row.values[b + k]) * half) }
+    row.last[gx] = (row.values.len() - 1u64).to_u32()
+    true
+}
+
+/// The farthest surface in the squares around a corner.
+priv fn deepest_around(g: AirGrid, gx: u64, gy: u64) -> f64 {
+    let z = 0.0
+    for y in gy.saturating_sub(1u64)..std.num.min(gy + 1u64, g.high) {
+        for x in gx.saturating_sub(1u64)..std.num.min(gx + 1u64, g.wide) { z = greater(z, g.deepest[y * g.wide + x]) }
+    }
+    z
+}
+
+@inline(always)
+priv fn wide_color(c: RgbColor) -> simd<f32, 4> { std.simd.f32x4.from_array([c.r.to_f32(), c.g.to_f32(), c.b.to_f32(), 0.0]) }
+
+/// Follows the ray through one corner of the squares and appends its values.
+priv fn air_along(f: PreparedFrame, g: AirGrid, field: AirField, gx: u64, gy: u64, mut bench: AirBench, mut values: Vec<simd<f32, 4>>) {
+    let air: view PlacedAir = f.rays.air
+    let dir = view_direction(f.camera, f.projection, (gx * g.side).to_f64(), (gy * g.side).to_f64())
+    let look = dir.scale(1.0 / dir.length())
+    let camera = Vec3r { x: 0.0, y: 0.0, z: 0.0 }
+    let deepest = deepest_around(g, gx, gy)
+    let steps: u64 = 1
+    while steps < AIR_STEPS && g.ends[steps - 1u64] < deepest { steps += 1u64 }
+
+    // The last step ends at the surface, though not after next to nothing.
+    let last_begins = if steps == 1u64 { 0.0 } else { g.ends[steps - 2u64] }
+    let last_step = g.ends[steps - 1u64] - last_begins
+    let share = std.f64.clamp((deepest - last_begins) / last_step, 0.05, 1.0)
+    bench.parts.ends.truncate(0)
+    for k in 0..steps - 1u64 { bench.parts.ends.push(g.ends[k]) }
+    bench.parts.ends.push(last_begins + share * last_step)
+    bench.is_plain = deepest == std.f64.MAX && g.lamps.is_empty() && !air.dust.on
+    bench.step_of.truncate(0)
+    for k in 0..steps { bench.step_of.push(k) }
+    if !air.boxes.is_empty() { cut_at_boxes(air, dir, mut bench) }
+    let parts = weigh_parts(air, dir, mut bench)
+    let is_cut = parts < bench.parts.ends.len()
+    if is_cut {
+        steps = bench.step_of[parts - 1u64] + 1u64
+        share = 1.0
+        bench.parts.ends.truncate(parts)
+    }
+    light_parts(f, g, dir, look, mut bench)
+    light_from_around(f, g, field, gx, gy, deepest, mut bench)
+
+    for k in 0..(parts + 3u64) / 4u64 {
+        std.simd.f64x4.store_slice(faded_wide(std.simd.f64x4.load_slice(bench.thick.view_of(), 4u64 * k)), mut bench.left, 4u64 * k)
+    }
+    let left = 1.0
+    let all = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0])
+    values.push(all)
+    let k: u64 = 0
+    for step in 0..steps {
+        let sends = std.simd.f32x4.splat(0.0)
+        while k < parts && bench.step_of[k] == step {
+            let after = left * bench.left[k]
+            sends = sends + bench.source[k] * std.simd.f32x4.splat((left - after).to_f32())
+            left = after
+            k += 1u64
+        }
+        // Beyond its surface the last step goes on as it began, so a pixel can read it like all others.
+        values.push(if step + 1u64 == steps { all + sends * std.simd.f32x4.splat((1.0 / share).to_f32()) } else { all + sends })
+        all = all + sends
+    }
+    if !is_cut && deepest <= g.ends[AIR_STEPS - 1u64] { return }
+    let after = left * faded(through_air(air, camera, dir, bench.parts.ends[parts - 1u64], std.f64.INFINITY))
+    values.push(all + bench.source[parts - 1u64] * std.simd.f32x4.splat((left - after).to_f32()))
+}
+
+/// Cuts the steps in `bench.parts.ends` where the ray comes into a box of air or leaves it.
+priv fn cut_at_boxes(air: PlacedAir, dir: Vec3r, mut bench: AirBench) {
+    let last = bench.parts.ends[bench.parts.ends.len() - 1u64]
+    for b in air.boxes {
+        let (t0, t1) = way_in_box(b, [0.0f64; 3], numbers(dir), 0.0, last)
+        if !(t1 > t0) { continue }
+        cut_step(t0, mut bench)
+        cut_step(t1, mut bench)
+    }
+}
+
+/// Cuts the part around `t` in two, unless one of them would be next to nothing.
+priv fn cut_step(t: f64, mut bench: AirBench) {
+    let k: u64 = 0
+    while k < bench.parts.ends.len() && bench.parts.ends[k] < t { k += 1u64 }
+    if k == bench.parts.ends.len() { return }
+    let begins = if k == 0u64 { 0.0 } else { bench.parts.ends[k - 1u64] }
+    let least = 0.01 * (bench.parts.ends[k] - begins)
+    if t - begins < least || bench.parts.ends[k] - t < least { return }
+    let last = bench.parts.ends.len() - 1u64
+    bench.parts.ends.push(bench.parts.ends[last])
+    bench.step_of.push(bench.step_of[last])
+    while last > k {
+        bench.parts.ends[last] = bench.parts.ends[last - 1u64]
+        bench.step_of[last] = bench.step_of[last - 1u64]
+        last -= 1u64
+    }
+    bench.parts.ends[k] = t
+}
+
+/// Fills `bench.thick` for the parts in `bench.parts.ends`. Stops at the end of the step where the air is over, and
+/// says after how many parts.
+priv fn weigh_parts(air: PlacedAir, dir: Vec3r, mut bench: AirBench) -> u64 {
+    let parts = bench.parts.ends.len()
+    let long = dir.length()
+    let (o, d) = ([0.0f64; 3], numbers(dir))
+    // One entry for each of the `MAX_AIR_BOXES`.
+    let begins = [0.0f64; 16]
+    let leaves = [0.0f64; 16]
+    let over = 0.0
+    for i in 0..air.boxes.len() {
+        let (t0, t1) = way_in_box(air.boxes[i], o, d, 0.0, AIR_END)
+        if !(t1 > t0) { continue }
+        bench.is_plain = false
+        begins[i] = t0
+        leaves[i] = t1
+        over = greater(over, t1)
+    }
+    // What is ahead of a ray that rises: its density divided by how much it thins out per metre.
+    let ahead = if dir.y > 0.0 { air.thins_over * long / dir.y } else { AIR_END }
+    for k in 0..parts { bench.haze[k] = greater(dir.y * bench.parts.ends[k] - air.base, 0.0) }
+    let (density, per) = (std.simd.f64x4.splat(air.density), std.simd.f64x4.splat(air.per_thins_over))
+    for k in 0..(parts + 3u64) / 4u64 {
+        std.simd.f64x4.store_slice(density * faded_wide(std.simd.f64x4.load_slice(bench.haze.view_of(), 4u64 * k) * per), mut bench.haze, 4u64 * k)
+    }
+    let from = 0.0
+    let haze = haze_density(air, 0.0)
+    let sum = 0.0
+    for k in 0..parts {
+        let to = bench.parts.ends[k]
+        let haze_there = bench.haze[k]
+        let thick = mean_haze(air, dir.y * from, haze, dir.y * to, haze_there) * (to - from)
+        for i in 0..air.boxes.len() {
+            let (t0, t1) = (greater(from, begins[i]), lesser(to, leaves[i]))
+            if t1 > t0 { thick += across_box(air.boxes[i], o, d, t0, t1) }
+        }
+        bench.thick[k] = thick * long
+        sum += thick * long
+        haze = haze_there
+        from = to
+        // Above, what is left has become too little; below, there is none.
+        let is_over = if dir.y * to > air.base { haze * ahead < AIR_IS_OVER } else { dir.y <= 0.0 }
+        let ends_step = k + 1u64 < parts && bench.step_of[k + 1u64] != bench.step_of[k]
+        if ends_step && (sum > 8.5 || to >= over && is_over) { return k + 1u64 }
+    }
+    parts
+}
+
+/// Fills `bench.source` for the parts in `bench.parts.ends`.
+priv fn light_parts(f: PreparedFrame, g: AirGrid, dir: Vec3r, look: Vec3r, mut bench: AirBench) {
+    let air: view PlacedAir = f.rays.air
+    let parts = bench.parts.ends.len()
+    let camera = Vec3r { x: 0.0, y: 0.0, z: 0.0 }
+    bench.source.truncate(0)
+    for _ in 0..parts { bench.source.push(std.simd.f32x4.from_array([0.0, 0.0, 0.0, -1.0])) }
+    for sun in g.suns {
+        let light: view PreparedLight = f.lights[sun.light]
+        if sun.map != NO_MAP {
+            bench.parts.lit.truncate(0)
+            for _ in 0..parts { bench.parts.lit.push(0.0) }
+            walk_light(g.maps[sun.map], camera, dir, mut bench.parts)
+            if bench.is_plain {
+                let sum = 0.0
+                for lit in bench.parts.lit { sum += lit }
+                bench.is_plain = sum >= ALL_LIT * bench.parts.ends[parts - 1u64]
+            }
+        }
+        let color = wide_color(tint_color(air.color, scale_color(light.color, 0.25 * scattered_onward(air.forward, look.dot(light.axis)))))
+        // The boxes that the sun shines through on its way to some of the parts.
+        let boxes: [(u64, f64, f64); 16] = [(0, 0.0, 0.0); 16]
+        let count: u64 = 0
+        let d = Vec3r { x: sun.right.dot(dir), y: sun.up.dot(dir), z: light.axis.dot(dir) }
+        for i in 0..sun.shades.len() {
+            let (t0, t1) = way_in_shade(sun.shades[i], camera, d, 0.0, bench.parts.ends[parts - 1u64])
+            if t1 > t0 {
+                boxes[count] = (i, t0, t1)
+                count += 1u64
+                bench.is_plain = false
+            }
+        }
+        let is_dusty = air.dust.on && air.dust.toward.sub(light.axis).length_sq() < 1.0e-18
+        let from = 0.0
+        for k in 0..parts {
+            let to = bench.parts.ends[k]
+            let lit = if sun.map == NO_MAP { to - from } else { bench.parts.lit[k] }
+            if lit > 0.0 {
+                let part = lit / (to - from)
+                let middle = 0.5 * (from + to)
+                let thick = 0.0
+                for i in 0..count {
+                    let (b, t0, t1) = boxes[i]
+                    if middle > t0 && middle < t1 { thick += through_box(air.boxes[b], numbers(dir.scale(middle)), numbers(light.axis), 0.0, AIR_END) }
+                }
+                if thick > 0.0 { part *= faded(thick) }
+                if is_dusty { part *= left_by_dust(air.dust, dir.scale(middle)) }
+                bench.source[k] = bench.source[k] + color * std.simd.f32x4.splat(part.to_f32())
+            }
+            from = to
+        }
+    }
+    for lamp in g.lamps { light_from_lamp(air, f.lights[lamp.light], lamp, dir, look, mut bench) }
+}
+
+/// Adds the light that the places of `field` have found.
+priv fn light_from_around(f: PreparedFrame, g: AirGrid, field: AirField, gx: u64, gy: u64, deepest: f64, mut bench: AirBench) {
+    let across = (gx * g.side).to_f64() / f.projection.width.to_f64()
+    let down = (gy * g.side).to_f64() / f.projection.height.to_f64()
+    let knots = knots_at(field, g, field.to_viewer.view_of(), across, down, deepest)
+    let parts = bench.parts.ends.len()
+    let after = wide_color(tint_color(knots[0], f.rays.air.color))
+    let k: u64 = 0
+    for knot in 0..(bench.step_of[parts - 1u64] + STEPS_PER_KNOT) / STEPS_PER_KNOT {
+        let before = after
+        after = wide_color(tint_color(knots[knot + 1u64], f.rays.air.color))
+        while k < parts && bench.step_of[k] < (knot + 1u64) * STEPS_PER_KNOT {
+            let part = ((bench.step_of[k] - knot * STEPS_PER_KNOT).to_f64() + 0.5) / STEPS_PER_KNOT.to_f64()
+            bench.source[k] = bench.source[k] + mix_wide(before, after, std.simd.f32x4.splat(part.to_f32()))
+            k += 1u64
+        }
+    }
+}
+
+/// Adds the light of a lamp to each part that its range includes.
+priv fn light_from_lamp(air: PlacedAir, light: PreparedLight, lamp: AirLamp, dir: Vec3r, look: Vec3r, mut bench: AirBench) {
+    // Where the ray goes through the ball that the lamp lights.
+    let per_length = dir.dot(look)
+    let middle = light.position.dot(look)
+    let aside = light.position.dot(light.position) - middle * middle
+    let half = light.range * light.range - aside
+    if !(half > 0.0) { return }
+    half = std.f64.sqrt(half)
+    let enters = (middle - half) / per_length
+    let leaves = (middle + half) / per_length
+    let color = wide_color(tint_color(air.color, scale_color(light.color, 0.25)))
+    let narrow = if light.kind == SoftLightKind.Spot { 0.5 * std.f64.sqrt(1.0 - light.cos_outer * light.cos_outer) } else { 0.5 }
+    let from = 0.0
+    for k in 0..bench.parts.ends.len() {
+        let to = bench.parts.ends[k]
+        let begins = greater(from, enters)
+        let ends = lesser(to, leaves)
+        if ends > begins {
+            // The light of a lamp changes within a metre or two, and faster in a narrow beam near the lamp.
+            let metres = (ends - begins) * per_length
+            let off = std.f64.clamp(middle, begins * per_length, ends * per_length) - middle
+            let nearest = std.f64.sqrt(aside + off * off)
+            let samples = std.num.min((metres / std.f64.clamp(narrow * nearest, 0.1, 1.0)).to_u64() + 1u64, 12u64)
+            let step = (ends - begins) / samples.to_f64()
+            let sum = 0.0
+            for i in 0..samples { sum += lamp_in_air(air, light, lamp, dir.scale(begins + (i.to_f64() + 0.5) * step), look) }
+            if sum > 0.0 { bench.source[k] = bench.source[k] + color * std.simd.f32x4.splat((sum * step / (to - from)).to_f32()) }
+        }
+        from = to
+    }
+}
+
+/// How brightly a lamp of strength 1 lights the air at `at` for a viewer who looks along `look`.
+priv fn lamp_in_air(air: PlacedAir, light: PreparedLight, lamp: AirLamp, at: Vec3r, look: Vec3r) -> f64 {
+    let d = light.position.sub(at)
+    let distance = d.length()
+    if distance >= light.range || !(distance > 1.0e-9) { return 0.0 }
+    let toward = d.scale(1.0 / distance)
+    let power = (1.0 - distance / light.range) / (1.0 + 0.15 * distance * distance)
+    if light.kind == SoftLightKind.Spot {
+        let c = -toward.dot(light.axis)
+        if c <= light.cos_outer { return 0.0 }
+        if c < light.cos_inner { power *= (c - light.cos_outer) / (light.cos_inner - light.cos_outer) }
+    }
+    let reaches = lamp_reaches(lamp, d.scale(-1.0), distance)
+    if reaches == 0.0 { return 0.0 }
+    power * reaches * left_of_lamp(air, at, toward, distance) * scattered_onward(air.forward, look.dot(toward))
+}
+
+// --- At a pixel ---
+
+/// Reads the grid pixel after pixel. Pixels that follow each other mostly lie in the same square and near the same
+/// step.
+priv struct AirReader {
+    square: u64 = NO_SQUARE
+    step: u64 = 0
+    /// For the rays at the corners of the square, where their values begin and where the last one is.
+    first: [u64; 4] = [0, 0, 0, 0]
+    last: [u64; 4] = [0, 0, 0, 0]
+}
+
+priv const NO_SQUARE: u64 = 0xffffffff
+
+/// The light that the air adds in front of depth `z` at a pixel, and as the fourth number the share that it leaves of
+/// the light from there.
+@inline(always)
+@overflow(wrap)
+priv fn air_at(g: AirGrid, px: u64, py: u64, z: f64, mut r: AirReader) -> simd<f32, 4> {
+    while r.step > 0u64 && g.ends[r.step - 1u64] >= z { r.step -= 1u64 }
+    while r.step < AIR_STEPS && g.ends[r.step] < z { r.step += 1u64 }
+    let begins = if r.step == 0u64 { 0.0 } else { g.ends[r.step - 1u64] }
+    // Beyond the last step half the way to infinity is twice the distance.
+    let along = if r.step == AIR_STEPS { 1.0 - begins / z } else { (z - begins) / (g.ends[r.step] - begins) }
+    let gx = px / g.side
+    let gy = py / g.side
+    if r.square != gy * (g.wide + 1u64) + gx {
+        r.square = gy * (g.wide + 1u64) + gx
+        for corner in 0..4u64 {
+            let row: view AirRow = g.rows[gy + corner / 2u64]
+            r.first[corner] = row.first[gx + corner % 2u64].to_u64()
+            r.last[corner] = row.last[gx + corner % 2u64].to_u64()
+        }
+    }
+    let per = 1.0 / g.side.to_f64()
+    let right = std.simd.f32x4.splat((((px - gx * g.side).to_f64() + 0.5) * per).to_f32())
+    let down = std.simd.f32x4.splat((((py - gy * g.side).to_f64() + 0.5) * per).to_f32())
+    let further = std.simd.f32x4.splat(along.to_f32())
+    let above: view [simd<f32, 4>] = g.rows[gy].values.view_of()
+    let below: view [simd<f32, 4>] = g.rows[gy + 1u64].values.view_of()
+    let left_side = mix_wide(way_value(above, r, 0, further), way_value(below, r, 2, further), down)
+    let right_side = mix_wide(way_value(above, r, 1, further), way_value(below, r, 3, further), down)
+    mix_wide(left_side, right_side, right)
+}
+
+/// What the ray at `corner` has at the step of the reader.
+@inline(always)
+@overflow(wrap)
+priv fn way_value(values: [simd<f32, 4>], r: AirReader, corner: u64, further: simd<f32, 4>) -> simd<f32, 4> {
+    let at = std.num.min(r.first[corner] + r.step, r.last[corner])
+    let next = std.num.min(at + 1u64, r.last[corner])
+    mix_wide(values[at], values[next], further)
+}
+
+@inline(always)
+priv fn mix_wide(a: simd<f32, 4>, b: simd<f32, 4>, t: simd<f32, 4>) -> simd<f32, 4> { a + (b - a) * t }
+
+/// Light from depth `z` as it gets through the air to the viewer.
+@inline(always)
+priv fn seen_through_air(g: AirGrid, px: u64, py: u64, z: f64, mut reader: AirReader, c: RgbColor) -> RgbColor {
+    let a = std.simd.f32x4.to_array(air_at(g, px, py, z, mut reader))
+    let left = a[3].to_f64()
+    RgbColor { r: c.r * left + a[0].to_f64(), g: c.g * left + a[1].to_f64(), b: c.b * left + a[2].to_f64() }
+}
