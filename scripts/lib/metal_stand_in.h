@@ -1,6 +1,7 @@
 // Stands in for Metal's standard library, so that clang++ can read the shaders on a machine without Apple's Metal
 // compiler (scripts/check_shaders.sh). Nothing here is ever run: functions are only declared. It finds wrong names,
 // types, numbers of arguments and address spaces. It knows only what the shaders use; add what a new one needs.
+// `metal_that_runs.h` gives some of these functions a body.
 #include <stddef.h>
 #include <stdint.h>
 
@@ -49,11 +50,28 @@ template <> struct Parts<packed_float3> { static constexpr int n = 3; };
 #define fragment
 
 // `float3(a, b)` with vectors among the arguments isn't C++, so the names become those of functions.
+template <class V, class A> static void put_parts(V& out, int& at, A a) {
+    if constexpr (Parts<A>::n == 1) {
+        out[at++] = a;
+    } else {
+        for (int k = 0; k < Parts<A>::n; k++) { out[at++] = a[k]; }
+    }
+}
+#ifndef WITH_ADDRESS_SPACES
+template <class V> static void put_parts(V& out, int& at, packed_float3 a) { put_parts(out, at, (float3)a); }
+#endif
 #define MAKE(T, N) \
     template <class... A> static T##N make_##T##N(A... a) { \
         constexpr int given = (Parts<A>::n + ...); \
         static_assert(given == N || (sizeof...(A) == 1 && given == 1), "a vector with a wrong number of parts"); \
-        return T##N{}; \
+        T##N out{}; \
+        int at = 0; \
+        if constexpr (given == 1) { \
+            for (int k = 0; k < N; k++) { at = k; (put_parts(out, at, a), ...); } \
+        } else { \
+            (put_parts(out, at, a), ...); \
+        } \
+        return out; \
     }
 MAKE(float, 2)
 MAKE(float, 3)

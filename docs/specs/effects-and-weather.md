@@ -1,6 +1,6 @@
-# Spec: effects
+# Spec: effects, air and light
 
-**Status:** what breaks throws chips and gives off dust in every screenshot. The passes for the GPU, and with them for `cabal play`, are written and have never run on a GPU. Weather, smoke, sparks and water don't exist yet.
+**Status:** in every screenshot, what breaks throws chips and gives off dust. A game can have a sky, haze with sunbeams, and an eye that gets used to the dark, and an agent can ask in numbers what a picture is like. [`examples/mill/first_light.game.json`](../../examples/mill/README.md#first-light) shows all of it. The shaders for a GPU, and with them for `cabal play`, are written and have never run on one. Clouds, rain, wind, wet ground, smoke, sparks and water don't exist yet.
 
 ## Decisions
 
@@ -8,6 +8,8 @@
 2. **Nothing that is drawn acts on the simulation.** No chip pushes anything, and the world hash doesn't know the records.
 3. **The same bits everywhere.** The software renderer uses only `+ - * /`, square roots and rounding for all of this, and gives the same picture with every number of threads.
 4. **Always kept.** The engine keeps the records whether anybody looks or not. Otherwise a picture would depend on when somebody began to look.
+5. **Air is state, what somebody has seen is not.** Sky and haze belong to the game and its hash. The eye that gets used to the light belongs to whoever looks.
+6. **No noise.** Sunbeams come from exact shadow maps, not from single rays that later pictures would have to average. So each picture is finished by itself.
 
 ## Records
 
@@ -39,19 +41,120 @@ A material's `look` says what it gives off: `dust` and `chips` from 0 to 1, `dus
 
 A coarse grid of rays knows for 24 distances how much light gets through and how much the dust adds. Each pixel reads that for the distance of its own surface, so there is no line where dust meets a wall. If more than 3 million crossings of a ray with a ball come together, the rays are farther apart.
 
+## The air of a game
+
+`render.get_air` and `render.set_air` read and write it, in `air_state.blood`. It is state of the game: saved, undone, and part of the game's hash. `like` starts from a common case and puts numbers into the state, never the word. What the call names besides is laid over it, and `null` takes a part away.
+
+| `like` | Sun | Sees | Haze |
+| --- | --- | --- | --- |
+| `clear_day` | 50° high | 100 km | none |
+| `hazy_day` | 45° | 20 km | 0.002 per metre at the ground, thinner over 100 m |
+| `clear_evening` | 6° | 80 km | none |
+| `hazy_evening` | 8° | 25 km | 0.006, over 60 m, scatters more onward |
+| `foggy_morning` | 12° | 15 km | 0.04, over 15 m |
+| `dusty_room` | as it is | as it is | 0.03, the same at every height of a room |
+
+The sun is the brightest directional light. `sun` turns that light, so there is one place where its direction is kept. A game without `air` looks as it did before there was any: background and light come from its two colours.
+
+## Sky
+
+`soft_sky.blood`, after Hillaire, "A scalable and production ready sky and atmosphere rendering technique" (2020). Four numbers describe it: how far one can see, how much air and how much ozone there is compared to the earth, and the colour of the ground. The colours of the sky and of the sunlight follow from them and the height of the sun. The colour of the sun's light in the game doesn't matter then, only how strong it is.
+
+It is the background, it lights surfaces and haze, and it is seen in mirrors and through windows. The tables for one height of the sun take 0.3 ms for each picture.
+
+## Haze
+
+`soft_air.blood`, `air_light.blood`, `air_grid.blood`. Haze has a density (the light lost per metre), a height `base` where it is densest and below which there is none, a height over which it gets thinner, a colour, and a number `forward` for how much it scatters onward. Up to 16 boxes of denser air can be placed, for a room or a valley.
+
+A coarse grid of rays goes through the picture. Each ray has up to 32 steps. For each step it knows how much light the air there sends to the eye: from up to 4 suns with their shadows, from up to 16 lamps, from the sky, and from light that walls sent back. Each pixel reads that up to the distance of its own surface.
+
+**Sunbeams.** The shadows of the sun come from maps with exact depths (`sun_map.blood`), not from single rays. The light on a stretch of a ray is the share of the stretch that lies in the sun. So a beam has the right width from the first picture on and needs neither noise nor earlier pictures.
+
+**The dust of a break** takes part where a game has haze: the beam lights it, it dims the beam behind it, and it throws its shadow into the air and onto what the sun would have lit. Without haze it looks as it did.
+
+## The eye
+
+`render.set_post_fx` has a fixed `exposure`, and `eye` for one that follows the picture. It aims at an average brightness of 0.18, leaves out the darkest and the brightest tenth, makes up for the share `makes_up` of the difference, stays between `least` and `most`, and has one speed for the dark and one for the light.
+
+**What an eye has seen belongs to whoever looks, never to the game.** The game stores only how its eye works. So its hash doesn't depend on whether, how often, or at which size somebody draws.
+
+| Who looks | Which picture they get |
+| --- | --- |
+| `render.screenshot` with `post_fx: true`, `render.capture_fx` | that of an eye which has looked at this picture for a long time. The same state, place and size give the same picture, to the byte |
+| the same with `eye_was` | that of an eye which saw the earlier picture. The answer says `eye: {factor, at_sec}`; give it back as `eye_was`, and the eye moves on by the game's time between the two pictures |
+| `cabal play` | the window keeps its eye from picture to picture. It moves by the game's time, never by the clock, and stands still while the game does. A replay shows the same again except for the times at which its pictures fall |
+| after a rewind, and on the way back | the eye moves by how far the game's time went, in either direction. After a big jump it has settled. Another camera or another game begins with a settled eye |
+
+A screenshot without `post_fx` leaves out exposure and eye, as before.
+
+## What a picture is like, in numbers
+
+`render.capture_fx` answers `picture`, so an agent can judge without looking (`picture_report.blood`):
+
+- `light` is `too_dark` if at least 60 % of the pixels are nearly black (below 12 of 255), `burnt_out` if at least 25 % are nearly white (from 250), else `fine`. `dark_part` and `burnt_part` are the shares.
+- `beam.visible` says whether light stands in the air: it is brighter than the air beside it by at least 0.03 of what a screen shows, in at least 0.5 % of the picture. `brighter_by`, `covers`, `x` and `y` say how much, how large and where.
+
+The interface doesn't count. Clouds of dust, gaps between them and the edges of windows are not taken for beams. A test of a game can ask for all of this with `picture`; `examples/mill/tests/mill.test.json` has two that do.
+
+## How right it is
+
+The path tracer has the same air, sky and dust and is the judge. Light is the mean before tone mapping; the error is that of tiles of 16 × 16 pixels at 320 × 180, with 256 paths for each pixel; FLIP compares finished pictures, and in brackets stands what chance in the reference alone gives.
+
+| Scene | Light | Correct | Error | FLIP | What one sees |
+| --- | --- | --- | --- | --- | --- |
+| A hazy room, sun through one hole | 0.026 | 0.028 | 12 % | 0.09 (0.12) | the glow around the hole is too weak |
+| Lamps in fog | 0.340 | 0.304 | 12 % | 0.18 (0.04) | fog far from the lamps is too bright |
+| A house in haze at noon | 0.748 | 0.745 | 2.2 % | 0.05 (0.03) | hardly anything |
+| The same with a low sun | 0.480 | 0.490 | 4.0 % | 0.09 (0.04) | rooms behind the hole and the windows are too bright |
+| Dust that falls through a beam | 0.014 | 0.018 | 25 % | 0.12 (0.11) | the glow around the hole is too weak, more so than in haze |
+| Mirrors under a sky | 0.246 | 0.247 | 3.3 % | 0.05 (0.02) | a rough golden ball is a little too bright |
+| A room lit by the sky through a hole | 0.015 | 0.014 | 8.2 % | 0.04 (0.03) | nothing that stands out from the noise |
+| The mill under a sky, noon | 0.264 | 0.264 | 0.1 % | 0.01 (0.01) | nothing |
+| The same with a low sun | 0.067 | 0.067 | 0.2 % | 0.01 (0.01) | nothing |
+
+"First light" in the mill, seen by an eye that is 30 times open, with 1,024 paths:
+
+| Moment | Light | Correct | Error | FLIP | What one sees |
+| --- | --- | --- | --- | --- | --- |
+| before the blow | 0.00010 | 0.00003 | 220 % | 0.07 (0.03) | faint square patches; the room is three times too bright, and both are nearly black |
+| half a second after it | 0.0007 | 0.0005 | 84 % | 0.19 (0.08) | the light in the thick dust is a sharp patch and no wide glow, and the spot of sun on the floor is too bright |
+| ten seconds after it | 0.015 | 0.014 | 5.7 % | 0.21 (0.09) | room and beam are right; a few bright specks stand on narrow edges, and only the software shows chips |
+
+`cabal_bench calm` moves the camera, or a brick through the beam, and compares pictures that follow each other. In the mill with a hole in its wall the mean FLIP value between neighbours is 0.017 with haze and 0.015 without while the camera moves, and 0.006 and 0.003 while the brick falls. The bounced light of rooms that are lit through a hole flickers more than that, with and without haze: 0.043 and 0.046 in the hazy room.
+
+## What it costs in software
+
+Time of a picture with haze as a multiple of the same picture without it. Best of 18 pictures each, in turns, on an M4 Max with other programs running (load 13 to 22).
+
+| The mill at 1280 × 720 | 1 thread | 8 threads |
+| --- | --- | --- |
+| three views from outside, two from inside | 1.12 to 1.31 | 1.12 to 1.34 |
+| "first light", half a second and ten seconds after the blow | 1.34 and 1.30 | 1.33 and 1.29 |
+| while it falls, in up to 234 clouds of dust | 1.18 to 1.41 | 1.14 to 1.36 |
+
+**Small pictures pay a larger share,** because much of the work doesn't depend on their size: about 70 ms with one thread and 11 ms with eight in "first light", which takes 2.1 times as long at 320 × 180.
+
+A sky adds 4 to 5 %. An eye adds about 1.5 ms at 1280 × 720 with one thread. Without haze, sky and eye a picture costs no more than before.
+
 ## On the GPU
 
-`gpu_dust.blood` places the balls with the code of the software renderer and plans three passes: the light on each ball, all balls in a small picture, and the small picture over the scene. The small picture has half the width and height, with more dust a third or a quarter. If the balls then still cover more than four whole pictures, the smallest are left out, and the last ones fade.
+Everything below is written, planned and checked on the processor. **None of it has ever run on a GPU.** Apple's compiler accepts the shaders in CI.
 
-In the mill at 1280 × 720 the boxes around the balls cover 1 to 6 whole pictures from outside and 5 to 33 from the yard. That needs half the size from outside and a third in the thickest dust, and no ball is left out.
+**The air** (`gpu_air.blood`, `air_shaders.blood`). One pass computes the light on 32 steps of a ray for each corner of a square of 8 × 8 pixels: the sun with its shadow maps, lamps, sky, boxes and the shadow of dust. The passes that draw surfaces and the background read it. Three more passes count the brightness of the picture and set the eye. Its past comes from the processor and its new state goes back there, so the window and a single picture follow the same rules as in software.
 
-**It has never run on a GPU.** Apple's compiler accepts it, in CI. A mistake that only shows on a GPU would be seen in `cabal play`, which draws dust as soon as something breaks. The first thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a small picture of dust. What was checked without a GPU:
+`scripts/check_air_shader.py`, a part of `scripts/check.sh smoke`, compiles the text of these shaders as C++, runs them over four scenes and compares them with the software renderer. The light of the sky on surfaces and in mirrors, what haze leaves of a lamp, and the eye agree to 5 or 6 digits. The light in the air differs by 0.2 to 3 % on average: a step of these rays can reach through a wall, where the software ends them at the surface. The light that a low sun's sky sends into open air differs by 11 % on average. About 20 mistakes made on purpose in the text were found.
 
-- The plan, the lists of balls and the sizes, with the stand-in for a GPU.
-- Each pipeline names a shader that exists, and the slots that its text reads.
-- Once, by hand: the text of the shaders, compiled as C++ and run on the processor over the depths of the software renderer. It differed from the software picture by 3 of 255 on average where there is dust, and by 21 at most. Shadow maps were replaced by something simple.
+**The dust** (`gpu_dust.blood`). It places the balls with the code of the software renderer and plans three passes: the light on each ball, all balls in a small picture, and the small picture over the scene. The small picture has half the width and height, with more dust a third or a quarter. If the balls then still cover more than four whole pictures, the smallest are left out, and the last ones fade. In the mill at 1280 × 720 the boxes around the balls cover 1 to 6 whole pictures from outside and 5 to 33 from the yard. That needs half the size from outside and a third in the thickest dust, and no ball is left out.
 
-It differs from the software renderer on purpose: a roof above the dust doesn't hold back light of the sky, and the light on a ball is known at four points. **It draws no chips.** They would need a list of small boxes for each picture, about 16,000 at most, with their places from the processor, and one more draw call; the rays that let them lie on rubble cost the processor time in every picture.
+**What differs from the software on purpose or for now:**
+
+- **No light that walls send back, and nothing holds back the light of the sky.** So a closed room isn't dark on the GPU, and "first light" won't look there as it does in a screenshot. This is the largest gap.
+- Dust in haze is lit by the simpler formulas for dust in clear air. The light on a ball is known at four points, and a roof above it doesn't hold back light of the sky.
+- No chips. They would need a list of small boxes for each picture, about 16,000 at most, with their places from the processor, and one more draw call; the rays that let them lie on rubble cost the processor time in every picture.
+
+**What it would cost is an estimate, not a measurement.** At 1280 × 720 there are 14,651 rays and 469,000 steps, with 4 to 9 million reads of shadow maps, about 7.5 million tests of boxes at most and 15 million of lamps at most. That should take 0.3 to 0.5 ms on a GPU of the M1 class, so the budget of 0.5 ms is realistic and tight. The rays need 9.6 MB.
+
+The first thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a small picture of dust.
 
 ## Limits
 
@@ -62,14 +165,29 @@ It differs from the software renderer on purpose: a roof above the dust doesn't 
 | Pixels looked at for chips in one software picture | 4 whole pictures |
 | Balls on the GPU, and in one tile of the picture | 2,048 and 256 |
 | Dust that a material may give | 60 seconds |
+| Boxes of denser air | 16 |
+| Suns and lamps that light the air | the brightest 4 and 16 |
+| Density of haze | 10 per metre |
+| How far one can see under a sky | 5 to 250 km |
+| Eye | 1/1,000 to 1,000 times, 600 seconds |
+| Shadows in the air | up to 1,024 m from the camera; beyond that everything counts as lit |
 
 ## What is missing or wrong
 
 - Chips fly through walls that stand in their way.
-- Dust doesn't flow around walls, isn't pushed by wind or by later explosions, and throws no shadow on the ground.
-- Mirrors don't show chips and dust. Neither do the views for depth, normals and ids, `render.pick` and the reports: they tell what is there, not what hides it.
+- Dust doesn't flow around walls, isn't pushed by wind or by later explosions, and throws a shadow only where the game has haze.
+- Mirrors don't show chips, dust and haze. Neither do the views for depth, normals and ids, `render.pick` and the reports: they tell what is there, not what hides it.
 - How much dust a blow grinds out of a surface is a matter of looks, not of physics.
 - From far away, many small breaks at once look like balls of cotton.
+- **The haze of open land doesn't dim the sun,** neither here nor in the path tracer: the colour and strength of a light from far away are what arrives below the haze. Boxes of denser air do dim it, and a sky reddens and dims it.
+- **In a very dark room an eye that opens wide shows faint square patches** on floor and walls, and bright specks on narrow edges. They come from the light that walls send back, for which each place looks around with only 32 rays; without air they are there too.
+- **Right after a break, light in thick dust is too sharp.** The dust's shadow is one number between that of a wide cloud and that of a narrow beam, so a narrow beam gets through too much.
+- In thick fog, places far from a lamp are up to 1.45 times too bright. Very dark corners of a hazy room are up to 2 to 3 times too bright, and single pixels at the edge of a box of air are off by 10 to 20 % of the brightest pixel.
+- **The glow around a hole is too weak:** light that is scattered more than once on its way is only known at a few places. Beside the hole a finished picture is about 15 % too dark in haze and 30 % in dust.
+- What sunlit dust sends to walls is only known roughly.
+- A sky with the sun 4° below the horizon is up to three times too bright on its dark side, at very small values. A dim directional light can serve as a moon; there are no stars.
+- The sun's disc is 30 times as bright as a white wall. The real one is 46,000 times as bright and would only be white as well.
+- `beam` can miss part of a broad beam, so `covers` is a lower bound. In very dense haze the glow around a bright window can count as a beam.
 
 ## Checks
 
@@ -81,3 +199,13 @@ It differs from the software renderer on purpose: a roof above the dust doesn't 
 | Chips lie on what is below them, dust has no line at a wall, and a camera inside of dust sees only what is in front of it | `puff_tests.blood` |
 | The same picture with every number of threads | `painter_tests.blood` |
 | The plan for the GPU | `gpu_dust_tests.blood`, `shader_text_tests.blood` |
+| Even fog leaves `exp(-density × distance)` of a lamp, sunlit fog is as bright as the formula says, and air that only scatters can't be seen in an evenly glowing room, in the path tracer and in software | `air_tests.blood`, `air_picture_tests.blood` |
+| Shadow maps find what rays find | `sun_map_tests.blood` |
+| Dust holds back light, throws its shadow into a beam, and colours the room | `air_dust_tests.blood` |
+| The sky is as bright as 12,000 paths of light make it; the sun reddens as it sinks | `sky_tests.blood` |
+| The eye is quick or slow however many pictures there are, and a viewer's eye goes by the time of the game | `eye_tests.blood`, `session_tests.blood` |
+| Looking doesn't change the game, and the same state gives the same picture | `picture_answer_tests.blood` |
+| Air in undo, rewind, hash and saved games; each word has its numbers | `air_state_tests.blood` |
+| Beams are found, and clouds of dust and edges of windows aren't taken for them | `picture_report_tests.blood` |
+| The shaders calculate what the software does | `scripts/check_air_shader.py`, `gpu_air_tests.blood` |
+| A room gets brighter and a beam stands in it when its wall breaks | `examples/mill/tests/mill.test.json` |

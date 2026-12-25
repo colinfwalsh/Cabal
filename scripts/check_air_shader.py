@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Runs the shaders of air, sky and exposure on the processor and compares them with the software renderer.
+
+    blood build cabal_bench.main --release -o build/cabal_bench
+    scripts/check_air_shader.py build/cabal_bench
+
+This compiles the whole text of the shaders as C++, with `scripts/lib/metal_that_runs.h` in the place of Metal's library,
+and calls the kernels `light_air`, `count_light`, `add_light` and `set_eye` and the functions of
+`pkg/cabal_metal/src/air_shaders.blood` that the other shaders use. They read the very buffers that a frame would send.
+`cabal_bench air-cases` writes those, and the right answers (`pkg/cabal_render/src/air_shader_cases.blood`). No GPU is
+used. It needs `clang++`.
+
+It proves the arithmetic of these functions and that they read their buffers as the engine writes them. It proves nothing
+about a GPU: neither how fast it is, nor its own shadow maps, nor that its threads wait for each other where they must.
+"""
+
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+LIB = pathlib.Path(__file__).resolve().parent / "lib"
+
+BEFORE = r"""
+#include <cstdio>
+#include <stdint.h>
+#include <vector>
+namespace shaders {
+#include "metal_that_runs.h"
+"""
+
+AFTER = r"""
+}
+int main(int count, char** args) { return shaders::run(count, args); }
+"""
+
+MAIN = r"""
+struct Words {
+    std::vector<uint> all;
+    size_t at = 0;
+    uint next() { if (at >= all.size()) { printf("the file ends too early\n"); __builtin_trap(); } return all[at++]; }
+    float number() { return as_type<float>(next()); }
+    float3 three() { float x = number(), y = number(), z = number(); return make_float3(x, y, z); }
+    std::vector<uint> table() {
+        std::vector<uint> out(next());
+        for (uint& w : out) { w = next(); }
+        return out;
+    }
+};
+
+// How far answers are from the right ones: on average, at worst, and all of them together.
+struct Tally {
+    const char* name;
+    double sum = 0, right = 0, off = 0, worst = 0;
+    long count = 0;
+    void see(double got, double want) {
+        double d = got > want ? got - want : want - got;
+        if (!(d == d)) { d = got == want ? 0 : INFINITY; }
+        count++; sum += got; right += want; off += d;
+        if (d > worst) { worst = d; }
+    }
+    void see(float3 got, float3 want) { for (int k = 0; k < 3; k++) { see(got[k], want[k]); } }
+    // `mean` and `most` are shares of the average of the right answers, or numbers if `share` is false.
+    bool tell(double mean, double most, bool share) const {
+        double unit = share ? right / count : 1;
+        bool good = count > 0 && off / count <= mean * unit && worst <= most * unit;
+        printf("%-4s %-34s %6ld numbers, off by %.6f on average (at most %.6f) and %.6f at worst (at most %.6f); all together %.4f of what is right\n",
+               good ? "ok" : "BAD", name, count, off / count / unit, mean, worst / unit, most, right != 0 ? sum / right : 1);
+        return good;
+    }
+};
+
+template <class T> static const T* as(const std::vector<uint>& words) { return (const T*)words.data(); }
+
+static bool check_scene(Words& w, const char* name, const Limits& most) {
+    printf("%s\n", name);
+    std::vector<uint> frame = w.table(), lights = w.table(), views = w.table(), air = w.table();
+    // Vectors lie at multiples of 16 bytes.
+    std::vector<float4> aligned_frame((frame.size() + 3) / 4), aligned_views((views.size() + 3) / 4), aligned_air((air.size() + 3) / 4);
+    __builtin_memcpy(aligned_frame.data(), frame.data(), frame.size() * 4);
+    __builtin_memcpy(aligned_views.data(), views.data(), views.size() * 4);
+    __builtin_memcpy(aligned_air.data(), air.data(), air.size() * 4);
+    const Frame& f = *(const Frame*)aligned_frame.data();
+    const View* v = (const View*)aligned_views.data();
+    const uint* a = (const uint*)aligned_air.data();
+    const AirHead& h = *(const AirHead*)a;
+    depth2d_array<float> maps;
+    maps.width = maps.height = w.next();
+    maps.layers = w.next();
+    std::vector<float> depths(size_t(maps.width) * maps.height * maps.layers);
+    for (float& d : depths) { d = w.number(); }
+    maps.texels = depths.data();
+
+    std::vector<AirRay> rays(h.wide * h.high);
+    __builtin_memset((void*)rays.data(), 255, rays.size() * sizeof(AirRay));
+    for (uint t = 0; t < rays.size() + 3; t++) { light_air(t, f, as<Light>(lights), v, a, rays.data(), maps); }
+
+    Tally corner{"light in rays through corners"}, pixel{"light in rays through pixels"}, left{"what the air leaves"};
+    for (uint n = w.next(), k = 0; k < n; k++) {
+        float x = w.number(), y = w.number(), z = w.number();
+        float3 light = w.three();
+        float clear = w.number();
+        float4 got = air_until(a, rays.data(), make_float2(x, y), z);
+        (k % 2 == 0 ? corner : pixel).see(got.xyz, light);
+        left.see(got.w, clear);
+    }
+    Tally behind{"the sky"}, faces{"light of the sky on a surface"}, mirror{"the sky in a rough mirror"}, even{"light of the sky in air"};
+    bool has_sky = w.next() == 1;
+    for (uint n = w.next(); n > 0; n--) {
+        float3 dir = w.three();
+        float roughness = w.number();
+        behind.see(sky_behind(a, dir, f.ambient.rgb), w.three());
+        float3 on = w.three(), mirrored = w.three();
+        if (has_sky) {
+            faces.see(blurred_sky(a, dir, 2.0 / 3.0, 0.25), on);
+            mirror.see(sky_mirrored(a, dir, roughness), mirrored);
+        }
+        float3 around = has_sky ? blurred_sky(a, dir, 0.5, 0.25) : f.ambient.rgb * (1.55 + 1.12356 * 0.5 * dir.y);
+        even.see(around, w.three());
+    }
+    Tally thick{"thickness of the air"}, lamp{"what the air leaves of a lamp"}, sunny{"what it leaves of the sun"};
+    uint row = w.next();
+    float3 sun = w.three();
+    for (uint n = w.next(); n > 0; n--) {
+        float3 from = w.three(), dir = w.three();
+        float metres = w.number();
+        thick.see(through_air(a, from, dir, 0.0, metres), w.number());
+        lamp.see(left_of_light(a, 99, false, from, dir, metres), w.number());
+        float want = w.number();
+        if (row != 0xffffffffu) { sunny.see(left_of_light(a, row, true, from, sun, AIR_END), want); }
+    }
+    bool good = corner.tell(most.corner, most.corner_worst, true);
+    good &= pixel.tell(most.pixel, most.pixel_worst, true);
+    good &= left.tell(most.left, most.left_worst, false);
+    good &= behind.tell(0.0002, 0.02, true);
+    if (has_sky) { good &= faces.tell(0.0001, 0.001, true); good &= mirror.tell(0.0002, 0.02, true); }
+    good &= even.tell(most.even, most.even_worst, true);
+    good &= thick.tell(0.0005, 0.01, true);
+    good &= lamp.tell(0.0001, 0.001, false);
+    if (row != 0xffffffffu) { good &= sunny.tell(0.0001, 0.001, false); }
+    return good;
+}
+
+static bool check_eye(Words& w) {
+    printf("exposure\n");
+    Tally now{"what the eye is (log2)"}, rest{"what it would come to (log2)"}, bright{"brightness (log2)"};
+    for (uint n = w.next(); n > 0; n--) {
+        texture2d_array<float> hdr;
+        hdr.width = w.next(); hdr.height = w.next(); hdr.layers = 1;
+        std::vector<float4> texels(hdr.width * hdr.height);
+        for (float4& t : texels) { t = make_float4(w.three(), 1.0); }
+        hdr.texels = texels.data();
+        EyeHead head;
+        uint* words = (uint*)&head;
+        for (uint k = 0; k < sizeof(EyeHead) / 4; k++) { words[k] = w.next(); }
+        Frame f{};
+        f.origin_rest.w = float(hdr.height);
+        std::vector<uint2> counts(hdr.height * EYE_BINS);
+        std::vector<float2> bins(EYE_BINS);
+        for (uint t = 0; t < hdr.height; t++) { count_light(t, counts.data(), hdr); }
+        for (uint t = 0; t < EYE_BINS; t++) { add_light(t, f, counts.data(), bins.data()); }
+        float4 result{};
+        set_eye(0, head, bins.data(), &result);
+        now.see(log2(result.x), log2(w.number()));
+        rest.see(log2(result.y), log2(w.number()));
+        bright.see(result.z, w.number());
+    }
+    bool good = now.tell(0.0001, 0.001, false);
+    good &= rest.tell(0.0001, 0.001, false);
+    good &= bright.tell(0.0001, 0.001, false);
+    return good;
+}
+
+static int run(int count, char** args) {
+    Words w;
+    FILE* file = count > 1 ? fopen(args[1], "rb") : nullptr;
+    if (!file) { printf("no file of cases\n"); return 1; }
+    uint word;
+    while (fread(&word, 4, 1, file) == 1) { w.all.push_back(word); }
+    fclose(file);
+    if (w.next() != 4) { printf("this needs four scenes\n"); return 1; }
+    bool good = true;
+    for (const Scene& s : SCENES) { good &= check_scene(w, s.name, s.most); }
+    good &= check_eye(w);
+    if (w.at != w.all.size()) { printf("the file is longer than it says\n"); return 1; }
+    return good ? 0 : 1;
+}
+"""
+
+# How far the answers may be off, for the scenes in the order in which `cabal_bench air-cases` writes them. The right
+# answers come from thousands of steps along each ray, with shadows that rays find. The shaders take 32 steps that end
+# where the air is thin or thick, and at the edge of a beam they see squares of a shadow map. The light of a low sky in
+# air comes from three terms of a series, which is why the evening is off by a tenth there.
+LIMITS = r"""
+struct Limits { double corner, corner_worst, pixel, pixel_worst, left, left_worst, even, even_worst; };
+struct Scene { const char* name; Limits most; };
+static const Scene SCENES[4] = {
+    {"a hazy room with one hole", {0.03, 0.12, 0.03, 0.12, 0.012, 0.03, 0.015, 0.07}},
+    {"lamps in fog", {0.003, 0.09, 0.003, 0.04, 0.001, 0.016, 0.015, 0.08}},
+    {"a house in the evening", {0.007, 0.15, 0.007, 0.16, 0.002, 0.03, 0.12, 0.45}},
+    {"a beam through dust", {0.036, 0.5, 0.03, 0.2, 0.012, 0.03, 0.015, 0.07}},
+};
+"""
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(__doc__)
+        return 2
+    bench = pathlib.Path(sys.argv[1]).resolve()
+    text = subprocess.run([bench, "shaders"], check=True, capture_output=True, text=True).stdout
+    for line in ["#include <metal_stdlib>", "using namespace metal;"]:
+        if line not in text:
+            print(f"the shaders have no line '{line}'")
+            return 1
+        text = text.replace(line, "")
+    with tempfile.TemporaryDirectory() as made:
+        folder = pathlib.Path(made)
+        (folder / "shader.cpp").write_text(BEFORE + text + LIMITS + MAIN + AFTER)
+        subprocess.run(
+            ["clang++", "-std=c++20", "-O2", "-ffp-contract=off", "-Xclang", "-cl-single-precision-constant", "-w",
+             "-fsanitize=undefined", "-fsanitize-trap=undefined", "-I", LIB, "-o", folder / "shader", folder / "shader.cpp"],
+            check=True)
+        subprocess.run([bench, "air-cases", "--out", folder / "cases"], check=True, stdout=subprocess.DEVNULL)
+        r = subprocess.run([folder / "shader", folder / "cases"], capture_output=True, text=True)
+        print((r.stdout + r.stderr).strip() or "nothing was compared")
+        if r.returncode < 0:
+            print(f"the shader stopped with signal {-r.returncode}: a number has no place in its type, or it read beside a picture")
+    return 1 if r.returncode != 0 or not r.stdout else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

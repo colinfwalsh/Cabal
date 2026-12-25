@@ -17,14 +17,17 @@
 namespace cabal_render
 
 pub const MAX_PATH_SAMPLES: u32 = 65536
-pub const MAX_PATH_BOUNCES: u32 = 32
+/// Enough bounces for scenes with air.
+pub const BOUNCES_IN_AIR: u32 = 128
+pub const MAX_PATH_BOUNCES: u32 = 256
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct PathOptions {
     /// Paths for each pixel, an even number. Every path follows scattered and mirrored light. Twice
     /// the accuracy needs four times as many.
     pub samples: u32 = 64
-    /// How often light may bounce after the first surface.
+    /// How often light may bounce after the first surface. Air that scatters counts too: in thick fog light is still
+    /// on its way after 12 bounces, so scenes with fog need about `BOUNCES_IN_AIR`.
     pub max_bounces: u32 = 12
     /// When false, nothing mirrors: metal is black and the rest is chalk in its base colour. For
     /// comparing with formulas.
@@ -32,7 +35,7 @@ pub struct PathOptions {
 }
 
 /// Numbers that `PathScene.trace_pixels` writes for each pixel.
-pub const PATH_NUMBERS: u64 = 12
+pub const PATH_NUMBERS: u64 = 15
 
 /// A scene made ready for tracing. Reading it from several threads at once is safe.
 pub struct PathScene {
@@ -71,10 +74,11 @@ pub fn PathScene.new(
     }
     let drawing = SoftDrawing.place(scene, library, width, height, SoftRenderOptions {})?
     make_ready(mut drawing.frame.rays, library, drawing.frame.casters, drawing.frame.lights)
+    std.mem.swap(mut drawing.frame.rays.air.balls, mut drawing.air.balls)
     PathScene {
         projection: drawing.frame.projection
         camera: drawing.frame.camera.clone()
-        rays: std.mem.replace(mut drawing.frame.rays, new_ray_scene([], new_surface_cache(true), [], RgbColor {}))
+        rays: std.mem.replace(mut drawing.frame.rays, new_ray_scene([], new_surface_cache(true), [], plain_sky(RgbColor {}), no_air()))
         background: scene.background
         options
     }
@@ -84,8 +88,8 @@ pub fn PathScene.pixel_count(p: PathScene) -> u64 { p.projection.width * p.proje
 
 /// Traces the pixels `first..end`, counted row by row from the top left, and adds `PATH_NUMBERS`
 /// numbers for each to `out`: red, green and blue of the direct light, the bounced light, the
-/// reflections, and the whole light from the first half of the paths. A pixel's numbers do not depend
-/// on which other pixels are traced, when, or by whom.
+/// reflections, the whole light from the first half of the paths, and the light of the air in front. A
+/// pixel's numbers do not depend on which other pixels are traced, when, or by whom.
 pub fn PathScene.trace_pixels(p: PathScene, library: MeshLibrary, first: u64, end: u64, mut out: Vec<f64>) {
     let scratch = new_path_scratch()
     for pixel in first..std.num.min(end, p.pixel_count()) { trace_pixel(p, library, pixel, mut out, mut scratch) }
@@ -101,6 +105,7 @@ pub fn PathPicture.from_numbers(width: u32, height: u32, numbers: [f64]) -> Path
             direct: three_of_each(numbers, pixels, 0u64)
             bounced: three_of_each(numbers, pixels, 3u64)
             reflections: three_of_each(numbers, pixels, 6u64)
+            air: three_of_each(numbers, pixels, 12u64)
         }
         first_half: three_of_each(numbers, pixels, 9u64)
     }
@@ -149,28 +154,43 @@ priv fn spread_pair(pixel: u64, sample: u64, lobe: u64) -> (f64, f64) {
 priv fn trace_pixel(p: PathScene, library: MeshLibrary, pixel: u64, mut out: Vec<f64>, mut scratch: PathScratch) {
     let dir = pixel_direction(p.camera, p.projection, pixel % p.projection.width, pixel / p.projection.width)
     let black = RgbColor {}
-    let sum = [black, black, black, black]
+    // Direct, bounced, mirrored, all of it from the first half of the paths, and the air's.
+    let sum = [black, black, black, black, black]
     // What the surfaces so far leave to see of those behind them.
     let left = 1.0
     let near = p.projection.near
+    // How far one sees, and the see-through surfaces before that.
+    let end = std.f64.INFINITY
+    let panes: Vec<Pane> = []
     for layer in 0..MAX_LAYERS + 1 {
         let hit = nearest_hit(p.rays, library, Vec3r {}, dir, near, p.projection.far, NO_ITEM, true, mut scratch)
+        let seen = left
+        if p.rays.air.on { seen *= faded(through_air(p.rays.air, Vec3r {}, dir, 0.0, hit.t)) }
         if hit.item == NO_ITEM {
             let c = match p.background {
-                .Sky => sky_color(dir.normalize(), p.rays.ambient)
+                .Sky => sky_behind(p.rays.sky, dir.normalize())
                 .Solid { color } => color
             }
-            sum[0] = add_color(sum[0], scale_color(c, left))
-            sum[3] = add_color(sum[3], scale_color(c, left))
+            sum[0] = add_color(sum[0], scale_color(c, seen))
+            sum[3] = add_color(sum[3], scale_color(c, seen))
             break
         }
         let s = seen_surface(p, library, hit, dir)
         let cover = if s.alpha >= SOLID_ALPHA || layer == MAX_LAYERS { 1.0 } else { s.alpha }
         let light = trace_surface(p, library, s, dir, pixel, mut scratch)
-        for k in 0..4u64 { sum[k] = add_color(sum[k], scale_color(light[k], left * cover)) }
+        for k in 0..4u64 { sum[k] = add_color(sum[k], scale_color(light[k], seen * cover)) }
         left *= 1.0 - cover
-        if !(left > 0.0) { break }
+        if !(left > 0.0) {
+            end = hit.t
+            break
+        }
         near = hit.t
+        if p.rays.air.on { panes.push(Pane { t: hit.t, left }) }
+    }
+    if p.rays.air.on {
+        let light = trace_air(p, library, dir, end, panes, pixel, mut scratch)
+        sum[3] = add_color(sum[3], light[2])
+        sum[4] = add_color(light[0], light[1])
     }
     for part in sum { push_light(mut out, part) }
 }
@@ -302,8 +322,27 @@ priv fn follow_path(
         // A smoothed normal can send light into the surface, where it ends.
         if !(luminance(weight) > 0.0) || !(s.face.dot(dir) > 0.0) { return sum }
         let hit = nearest_hit(p.rays, library, s.origin, dir, 0.0, std.f64.INFINITY, s.skip, false, mut scratch)
+        // Paths don't end in the last piece of air: the walls behind it take their light.
+        if p.rays.air.on {
+            let whole = through_air(p.rays.air, s.origin, dir, 0.0, hit.t)
+            let amount = -std.f64.ln(1.0 - path_random(pixel, sample, bounce, lane + 5u64))
+            if amount < whole {
+                let t = way_through(p.rays.air, s.origin, dir, 0.0, hit.t, whole, amount)
+                let at = air_place(s.origin.add(dir.scale(t)), dir)
+                weight = tint_color(weight, color_of_air(p.rays.air, at.origin))
+                let no_lobes = path_lobes(dir, dir, RgbColor {}, 0.0, 1.0, false)
+                let lamps = light_from_some_lamp(p.rays, library, at, no_lobes, path_random(pixel, sample, bounce, lane), mut scratch)
+                sum = add_color(sum, tint_color(weight, lamps))
+                dir = air_direction(p.rays.air.forward, dir, path_random(pixel, sample, bounce, lane + 1u64), path_random(pixel, sample, bounce, lane + 2u64))
+                s = air_place(at.origin, dir)
+                width += t * widening
+                least_roughness = 1.0
+                continue
+            }
+        }
         if hit.item == NO_ITEM {
-            return add_color(sum, scale_color(tint_color(weight, p.rays.ambient), surroundings(dir.y, 0.0)))
+            if p.rays.sky.on { return add_color(sum, tint_color(weight, sky_ahead(p.rays.sky, dir))) }
+            return add_color(sum, scale_color(tint_color(weight, p.rays.sky.ambient), surroundings(dir.y, 0.0)))
         }
         if hit.from_behind && !is_two_sided(p.rays, library, hit) { return sum }
         width += hit.t * widening

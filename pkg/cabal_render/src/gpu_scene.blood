@@ -74,6 +74,9 @@ pub struct GpuFrame {
     pub draw_triangles: Vec<u64> = []
     /// When voxels are shown: the last of its eight numbers is how many faces the camera's draw has.
     pub voxel_counts: u64 = NO_RESOURCE
+    /// When the exposure follows the picture: four floating-point numbers. The first is what the eye multiplied light
+    /// with, which belongs into `SoftRenderOptions.eye_was` of the next picture.
+    pub eye: u64 = NO_RESOURCE
     /// What the picture lacks, for example a mesh that was not found.
     pub warnings: Vec<str> = []
 }
@@ -245,7 +248,7 @@ priv fn GpuScene.set_lights(
     lights: [SoftLight],
     camera: CameraFrame,
     p: Projection,
-    shadows: bool,
+    shadows: bool, is_hazy: bool,
 ) -> u64 {
     let count: u64 = 0
     let maps: u64 = 0
@@ -287,7 +290,7 @@ priv fn GpuScene.set_lights(
         count += 1
         if map_count == 0 { continue }
         let rows: Vec<f32> = []
-        push_shadow_maps(mut rows, light, camera, p, g.nearest, g.farthest)
+        push_shadow_maps(mut rows, light, camera, p, g.nearest, g.farthest, is_hazy)
         let is_far = light.kind == SoftLightKind.Directional
         let eye = if is_far { light.axis } else { light.position }
         for k in 0..map_count {
@@ -358,6 +361,7 @@ priv fn row_bytes(slot: u32) -> u64 {
         AT_BATCHES => 16
         AT_VISIBLE | AT_MASKS => 8
         AT_DUST | AT_DUST_LIGHT => dust_row_bytes(slot)
+        AT_AIR | AT_AIR_RAYS => air_row_bytes(slot)
         _ => voxel_row_bytes(slot)
     }
 }
@@ -471,7 +475,7 @@ priv fn add_glass_pipeline(mut list: FrameList) -> u64 {
 }
 
 /// What the light on a surface needs.
-priv const SURFACE_READS: [u32; 6] = [AT_INSTANCES, AT_FRAME, AT_MESHES, AT_MATERIALS, AT_LIGHTS, AT_VIEWS]
+priv const SURFACE_READS: [u32; 8] = [AT_INSTANCES, AT_FRAME, AT_MESHES, AT_MATERIALS, AT_LIGHTS, AT_VIEWS, AT_AIR, AT_AIR_RAYS]
 priv const SURFACE_TEXTURES: [u32; 4] = [AT_RECIPE_COLOR, AT_RECIPE_SURFACE, AT_SHADER_TEXTURE, AT_SHADOW_MAPS]
 
 priv fn kernel(id: u64, main: str, reads: [u32], writes: [u32]) -> FramePipeline {
@@ -487,9 +491,13 @@ priv fn cover(id: u64, fragment: str, move slots: Vec<PipelineSlot>, format: Tex
 }
 
 priv fn add_pipelines(mut list: FrameList, voxels: bool, holes: bool, glass: bool, screen: bool) -> ScenePipelines {
-    let sky = cover(6, "sky_fragment", slots_of(STAGE_FRAGMENT, [AT_FRAME], [], []), .Rgba16Float)
+    let sky = cover(6, "sky_fragment", slots_of(STAGE_FRAGMENT, [AT_FRAME, AT_AIR, AT_AIR_RAYS], [], []), .Rgba16Float)
     sky.depth = true
     sky.samples = SAMPLES
+    let bright = slots_of(STAGE_FRAGMENT, [AT_FRAME], [], [AT_HDR])
+    bright.push(eye_slot())
+    let finish = slots_of(STAGE_FRAGMENT, [AT_FRAME], [], [AT_HDR, AT_BRIGHT])
+    finish.push(eye_slot())
     ScenePipelines {
         find: list.pipeline(kernel(1, "find_visible", [AT_FRAME, AT_VIEWS, AT_INSTANCES, AT_MESHES, AT_MEMBERS, AT_BATCHES], [AT_MASKS]))
         count: list.pipeline(kernel(2, "count_visible", [AT_FRAME, AT_DRAWS, AT_MASKS], [AT_STARTS, AT_ARGUMENTS]))
@@ -505,9 +513,9 @@ priv fn add_pipelines(mut list: FrameList, voxels: bool, holes: bool, glass: boo
             colors: [.Rgba16Float], depth: true, samples: SAMPLES
         })
         sky: list.pipeline(move sky)
-        bright: list.pipeline(cover(7, "bright_fragment", slots_of(STAGE_FRAGMENT, [AT_FRAME], [], [AT_HDR]), .Rgba16Float))
+        bright: list.pipeline(cover(7, "bright_fragment", move bright, .Rgba16Float))
         // A window has its bytes in another order.
-        finish: list.pipeline(cover(if screen { 16 } else { 8 }, "finish_fragment", slots_of(STAGE_FRAGMENT, [AT_FRAME], [], [AT_HDR, AT_BRIGHT]), if screen { .Bgra8 } else { .Rgba8 }))
+        finish: list.pipeline(cover(if screen { 16 } else { 8 }, "finish_fragment", move finish, if screen { .Bgra8 } else { .Rgba8 }))
         ids: list.pipeline(FramePipeline {
             name: "ids", id: 9, kind: .Draw, main: "id_vertex", fragment: "id_fragment"
             slots: slots_of(STAGE_VERTEX, [AT_VERTICES, AT_INSTANCES, AT_VISIBLE, AT_FRAME, AT_VIEW], [], [])
@@ -565,6 +573,7 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
         fail SoftRenderError.InvalidSize { width, height, max_side: MAX_FRAME_TEXTURE_SIDE }
     }
     check_puffs(scene)?
+    check_air_and_eye(scene, options)?
     let camera = camera_frame(scene.camera)?
     let p = new_projection(width, height, scene.camera.fov_y_deg, scene.camera.near, scene.camera.far)
     let f = GpuFrame { list: FrameList.new() }
@@ -584,7 +593,8 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
     }
     let views: Vec<u32> = []
     push_view(mut views, camera_rows(camera, p), true, Vec3r.new(0.0, 0.0, 0.0), 1.0, p.width)
-    let light_count = g.set_lights(mut views, mut f.warnings, scene.lights, camera, p, shadows && g.nearest <= g.farthest)
+    let (sky, lights) = lights_under_sky(scene)
+    let light_count = g.set_lights(mut views, mut f.warnings, lights, camera, p, shadows && g.nearest <= g.farthest, scene.air.is_some())
     let maps = views.len() / VIEW_WORDS - 1
 
     // Two sides of a part are two draws, and the sky and the voxels are one each.
@@ -627,6 +637,7 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
     if voxels { s.buffers[AT_BUILT.to_u64()] = add_table(mut g.voxels.built, mut g.numbers, mut f.list) }
     if !glass.is_empty() { s.buffers[AT_GLASS.to_u64()] = f.list.constants("glass", glass_words(i, glass)) }
     add_shadow_maps(mut f.list, mut s, pipes, i, g.voxels, there.indices, maps)
+    add_air(mut f.list, mut s, scene, sky, lights, g.voxels.inside, camera, p, options.view)
 
     let hdr = f.list.texture("light", picture_shape(.Rgba16Float, p))
     s.textures[AT_HDR.to_u64()] = hdr
@@ -659,7 +670,8 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
         draws: move work
     })
 
-    if options.view == SoftViewMode.Shaded { add_dust(mut g.dust, mut g.numbers, mut f.list, mut s, g.voxels.inside, scene, camera, p) }
+    if options.view == SoftViewMode.Shaded { add_dust(mut g.dust, mut g.numbers, mut f.list, mut s, g.voxels.inside, scene, lights, camera, p) }
+    f.eye = add_eye(mut f.list, mut s, options, p)
     // Without bloom nothing reads what is bright, but the shader wants a texture there.
     s.textures[AT_BRIGHT.to_u64()] = s.textures[AT_HDR.to_u64()]
     if options.post.enabled && options.post.bloom_enabled && usable_or(options.post.bloom_intensity, 0.0) > 0.0 && options.view == SoftViewMode.Shaded {
@@ -848,6 +860,7 @@ pub fn shader_row_checks() -> str {
         ("Instance", INSTANCE_WORDS * 4), ("Mesh", row_bytes(AT_MESHES)), ("Material", row_bytes(AT_MATERIALS))
         ("Extra", EXTRA_WORDS * 4), ("TextureRow", TEXTURE_WORDS * 4), ("SurfaceRow", SURFACE_WORDS * 4)
         ("Cluster", CLUSTER_WORDS * 4), ("Volume", VOLUME_WORDS * 4), ("Look", LOOK_WORDS * 4)
+        ("AirHead", AIR_HEAD_WORDS * 4), ("AirBox", AIR_BOX_WORDS * 4), ("AirRay", AIR_RAY_WORDS * 4), ("EyeHead", EYE_HEAD_WORDS * 4)
     ]
     for r in rows { out = "${out}static_assert(sizeof(${r.0}) == ${r.1}, \"rows of another length\");\n" }
     out

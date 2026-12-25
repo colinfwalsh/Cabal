@@ -6,12 +6,12 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 174 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 176 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, textures, transparency, anti-aliasing |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, so closed rooms are bright there; clouds and weather; textures, transparency, anti-aliasing |
 | Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | the shaders for textures and glass are written and have never run on a GPU. Skins, animation, compressed textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
 | Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
@@ -28,11 +28,13 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1650 unit and property tests | every package |
+| 1738 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 539 answers of three sessions, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_determinism.py` | 578 answers of four sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
+| `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
+| `fuzz_files.py` | damaged pictures, models, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
 
@@ -226,9 +228,12 @@ One thread, 5 runs, the average of the fastest and of the middle one, at a load 
 A path tracer computes the correct light of a scene, so a renderer can be judged without a person looking. Measured in December 2026 with the scenes in `pkg/cabal_render_scenes`; `--json` prints JSON.
 
 ```sh
-blood run --release cabal_bench.main -- pictures  # about 35 seconds with 8 threads; --out FOLDER writes PNG files
-blood run --release cabal_bench.main -- frames    # about 20 seconds
+blood run --release cabal_bench.main -- pictures  # about 75 seconds with 8 threads; --out FOLDER writes PNG files
+blood run --release cabal_bench.main -- frames    # about 25 seconds
+blood run --release cabal_bench.main -- calm      # about 30 seconds: does light in the air flicker?
 ```
+
+All three take `--game FILE --from X,Y,Z --at X,Y,Z` for a place in a saved game, with `--haze D` and `--sky KM` to give it air.
 
 How far the software renderer is from correct light, at 320 × 180 with 256 paths for each pixel of the reference. Brightness is the mean before tone mapping. The error is the mean over tiles of 16 × 16 pixels, as a share of the correct brightness; chance in the reference explains at most 0.4 points of it. FLIP compares the finished pictures: 0 is equal, 1 is black against white.
 
@@ -243,8 +248,10 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 | A room, lit only through a hole in its wall | 0.134 | 0.132 | 4.0% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
 | The same room, closed, with a small glowing ball | 0.11 | 0.12 | 28% | 0.48 |
-| A room of voxels with a hole in its wall | 0.38 | 0.37 | 3.0% | 0.13 |
-| A house of voxels after an explosion | 0.35 | 0.35 | 0.4% | 0.02 |
+| A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.0% | 0.11 |
+| A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
+
+Seven more scenes have haze, dust or a sky. [The spec](specs/effects-and-weather.md#how-right-it-is) has their numbers.
 
 In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
@@ -252,6 +259,7 @@ In the two rooms with a hole, chance in the reference alone gives a FLIP value o
 - **Distant brickwork of voxels shows faint waves** where a brick is only one or two pixels wide.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
+- **Haze costs 12 to 27 % more time** at 1280 × 720 in the mill, with 1 and with 8 threads. While the mill falls down, with more than 200 clouds of dust in the picture, it was 15 to 46 %. A sky costs 4 to 5 %.
 - **The experimental GPU renderer has none of this light yet.** It draws games with voxels too, but its closed rooms are bright. How fast rays for such light cross the voxels on a GPU [is measured](specs/gpu-renderer.md#rays-through-voxels-a-measurement).
 
 The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.

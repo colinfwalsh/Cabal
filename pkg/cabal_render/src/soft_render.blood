@@ -17,6 +17,10 @@ pub struct SoftFrame {
     /// Entity in front at each pixel, or `NO_ENTITY`.
     pub entity_ids: Vec<u64>
     pub report: SoftFrameReport
+    /// What the eye of the options multiplied light with, on top of their exposure. 1 without an eye.
+    pub eye: f64 = 1.0
+    /// What the picture is like, if `SoftRenderOptions.measure` asked for it.
+    pub picture: Option<PictureReport> = .None
 }
 
 /// Lowercase hex BLAKE3 digest of the RGBA bytes. Equal scenes and options give equal hashes.
@@ -146,11 +150,14 @@ pub struct SoftDrawing {
     field: LightField
     /// How far the search for it has come.
     gathering: LightJob
+    air: AirGrid
     /// Linear light of the picture; empty for views without light.
     light: LightRows
     /// How many puffs the picture shows, and their chips and dust.
     puffs: u64
     debris: Debris
+    /// What the eye multiplies light with. Known after `PictureStep.Look`.
+    eye: f64
     rgba: Vec<u8>
 }
 
@@ -162,6 +169,8 @@ priv enum LightPart {
     Lamps
     /// Only light that surfaces scatter from the sky and from other surfaces.
     ScatteredSky
+    /// No light from surfaces or the background, so only what the air in front of them sends.
+    Air
 }
 
 priv fn is_usable_vec3(v: Vec3r) -> bool {
@@ -206,6 +215,11 @@ priv fn pixel_direction(cam: CameraFrame, p: Projection, px: u64, py: u64) -> Ve
         y: cam.forward.y + cam.right.y * u + cam.up.y * v
         z: cam.forward.z + cam.right.z * u + cam.up.z * v
     }
+}
+
+/// Direction through any place of the picture, in pixels from its top left corner, with a depth of 1.
+priv fn view_direction(cam: CameraFrame, p: Projection, x: f64, y: f64) -> Vec3r {
+    cam.forward.add(cam.right.scale((x / p.half_w - 1.0) * p.tan_x)).add(cam.up.scale((1.0 - y / p.half_h) * p.tan_y))
 }
 
 priv fn signed_unit(x: f64) -> f64 {
@@ -396,13 +410,22 @@ pub fn SoftDrawing.place(
     validate_options(options)?
     check_volumes(scene, library.voxels)?
     check_puffs(scene)?
+    check_air_and_eye(scene, options)?
     let camera = camera_frame(scene.camera)?
     let projection = new_projection(width, height, scene.camera.fov_y_deg, scene.camera.near, scene.camera.far)
 
     let lights: Vec<PreparedLight> = []
     let skipped_lights: Vec<SkippedLight> = []
+    let (sky, sun) = sky_over(scene)
     for i in 0..scene.lights.len() {
-        match prepare_light(scene.lights[i], camera) {
+        let light = scene.lights[i].clone()
+        if sun is .Some((which, color)) && which == i {
+            // The sun has set.
+            if !(peak(color) > 0.0) { continue }
+            light.color = color
+            light.intensity = 1.0
+        }
+        match prepare_light(light, camera) {
             .Ok(light) => lights.push(light)
             .Err(reason) => skipped_lights.push(SkippedLight { light_index: i, reason })
         }
@@ -499,12 +522,18 @@ pub fn SoftDrawing.place(
 
     let caster_tree = build_caster_tree(casters)
     let cuts = cut_items(items, library)
-    let rays = new_ray_scene(items, surfaces, looks, scene.ambient)
+    let rays = new_ray_scene(items, surfaces, looks, sky, place_air(scene.air, scene.camera.position))
     let target = RasterTarget { bands: [], width: projection.width }
     let frame = PreparedFrame { projection, camera, rays, chunks: [], casters, caster_tree, lights, target }
     // Dust and chips are for the view that shows light. With no puffs nothing below this line happens.
     let puffs = if options.view == SoftViewMode.Shaded { scene.puffs.len() } else { 0u64 }
     let debris = if puffs > 0u64 { place_dust(frame, scene.puffs) } else { no_debris() }
+    let shows_air = options.view == SoftViewMode.Shaded && frame.rays.air.on
+    let air = if shows_air { new_air_grid(projection.width, projection.height) } else { no_air_grid() }
+    if shows_air && puffs > 0u64 {
+        air.balls = dust_in_air(frame, scene.puffs)
+        frame.rays.air.clouds = dust_clouds(air.balls)
+    }
     SoftDrawing {
         frame
         options: options.clone()
@@ -522,9 +551,11 @@ pub fn SoftDrawing.place(
         entity_ids: []
         field: open_field()
         gathering: no_light_job()
+        air
         light: LightRows { rows: TILE_SIDE, parts: [] }
         puffs
         debris
+        eye: 1.0
         rgba: []
     }
 }
@@ -548,6 +579,7 @@ pub fn SoftDrawing.finish(move d: SoftDrawing, scene: SoftScene) -> SoftFrame {
         skipped_lights: std.mem.replace(mut d.skipped_lights, [])
         triangles_submitted: d.submitted
     }
+    let picture: Option<PictureReport> = if d.options.measure && d.options.view == SoftViewMode.Shaded { .Some(measure_picture(d)) } else { .None }
     SoftFrame {
         width
         height
@@ -555,11 +587,14 @@ pub fn SoftDrawing.finish(move d: SoftDrawing, scene: SoftScene) -> SoftFrame {
         depth: std.mem.replace(mut d.depth, [])
         entity_ids: std.mem.replace(mut d.entity_ids, [])
         report
+        eye: d.eye
+        picture
     }
 }
 
 /// Linear light before tone mapping, split by the way it took. Three numbers (red, green, blue) for
-/// each pixel, row by row from the top left. The parts add up to the picture.
+/// each pixel, row by row from the top left. The parts add up to the picture. What air, dust and chips in front
+/// hold back is missing in the first three.
 pub struct LightLayers {
     pub width: u32
     pub height: u32
@@ -570,12 +605,14 @@ pub struct LightLayers {
     pub bounced: Vec<f64>
     /// Light from everything else around, mirrored by the surface in front.
     pub reflections: Vec<f64>
+    /// Light that air, dust and flying chips in front of the surface send to the viewer.
+    pub air: Vec<f64>
 }
 
 /// The whole light: the sum of the parts.
 pub fn LightLayers.total(layers: LightLayers) -> Vec<f64> {
     let out: Vec<f64> = Vec.with_capacity(layers.direct.len())
-    for i in 0..layers.direct.len() { out.push(layers.direct[i] + layers.bounced[i] + layers.reflections[i]) }
+    for i in 0..layers.direct.len() { out.push(layers.direct[i] + layers.bounced[i] + layers.reflections[i] + layers.air[i]) }
     out
 }
 
@@ -591,12 +628,23 @@ pub fn soft_light_layers(
 ) -> LightLayers fails { SoftRenderError } {
     let lit = SoftRenderOptions { view: SoftViewMode.Shaded, grid: .None, ..options.clone() }
     let drawing = SoftDrawing.place(scene, library, width, height, lit)?
-    drawing.run_until(PictureStage.Shade, scene, library)
+    // As far as the shading itself, past the steps that make the dust ready.
+    while drawing.step != PictureStep.Shade && drawing.step != PictureStep.Done { drawing.run_step(scene, library) }
     let direct = whole_light(drawing, scene, library, LightPart.Lamps)
     let bounced = whole_light(drawing, scene, library, LightPart.ScatteredSky)
     let reflections = whole_light(drawing, scene, library, LightPart.All)
-    for i in 0..reflections.len() { reflections[i] -= direct[i] + bounced[i] }
-    LightLayers { width, height, direct, bounced, reflections }
+    if drawing.air.side == 0u64 && drawing.puffs == 0u64 {
+        for i in 0..reflections.len() { reflections[i] -= direct[i] + bounced[i] }
+        return LightLayers { width, height, direct, bounced, reflections, air: Vec.filled(width.to_u64() * height.to_u64() * 3u64, 0.0) }
+    }
+    // Each of the others has the air's light in it too.
+    let air = whole_light(drawing, scene, library, LightPart.Air)
+    for i in 0..air.len() {
+        direct[i] -= air[i]
+        bounced[i] -= air[i]
+        reflections[i] -= direct[i] + bounced[i] + air[i]
+    }
+    LightLayers { width, height, direct, bounced, reflections, air }
 }
 
 priv fn new_tally(entity_id: u64, instance: u64, p: Projection) -> EntityTally {
@@ -777,10 +825,7 @@ priv fn load_triangle_frame(mut t: TriangleFrame, item: DrawItem, mesh: SoftMesh
     t.g1 = t.e2.cross(n).scale(inv)
     t.g2 = n.cross(t.e1).scale(inv)
     t.face = n.scale(if item.mirrored { -1.0 } else { 1.0 }).normalize()
-    t.submesh = 0
-    while t.submesh + 1u64 < mesh.submeshes.len() && mesh.submeshes[t.submesh + 1u64].first_triangle <= triangle.to_u64() {
-        t.submesh += 1u64
-    }
+    t.submesh = submesh_of(mesh, triangle.to_u64())
 }
 
 /// Visible surface at one pixel, ready for lighting.
@@ -1138,19 +1183,63 @@ priv fn add_light(
             if is_shadowed(f, library, hit, dir, dist, bias, mut tile.casters, mut tile.stack) { continue }
         }
 
+        // The colour of a sun is its light below the haze, but boxes of denser air stand in its way.
+        if f.rays.air.on && (!is_directional || f.rays.air.boxes.len() > 0u64 || f.rays.air.dust.on) { atten *= left_of_lamp(f.rays.air, hit.position, dir, dist) }
         let answer = lobes_toward(tile.lobes[k], dir, ndotl)
         tile.lit[k] = add_color(tile.lit[k], scale_color(tint_color(answer, light.color), ndotl * atten))
     }
 }
 
-/// The light of a picture that has reached the stage `Shade`, row by row.
+/// The light of a picture that has reached the step `Shade`, row by row.
 priv fn whole_light(d: SoftDrawing, scene: SoftScene, library: MeshLibrary, part: LightPart) -> Vec<f64> {
     let all: Vec<f64> = Vec.with_capacity(d.frame.projection.width * d.frame.projection.height * 3u64)
     for ty in 0..tiles_along(d.frame.projection.height, TILE_SIDE) {
-        let (light, _) = shade_tiles(scene, library, d.frame, d.field, d.options, part, ty)
+        let (light, _) = shade_tiles(scene, library, d.frame, d.field, d.air, d.options, part, ty)
+        if d.puffs > 0u64 { draw_debris(mut light, ty * TILE_SIDE, d.frame, d.air, d.debris) }
         all.append_copy(light)
     }
     all
+}
+
+/// The sky at the corners of one tile.
+priv struct SkyPatch {
+    /// Number of the tile in its row.
+    tile: u64
+    /// Empty where the sky changes too much within the tile.
+    corners: Vec<simd<f64, 4>>
+}
+
+priv const NO_TILE: u64 = std.u64.MAX
+
+/// The sky behind a pixel. Within a tile it changes so evenly that four directions are enough, except at the horizon
+/// and at the sun.
+@inline(always)
+priv fn sky_at_pixel(f: PreparedFrame, mut patch: SkyPatch, tx: u64, ty: u64, px: u64, py: u64) -> RgbColor {
+    if !f.rays.sky.on { return sky_behind(f.rays.sky, pixel_direction(f.camera, f.projection, px, py).normalize()) }
+    if patch.tile != tx { patch = sky_patch(f, tx, ty) }
+    if patch.corners.is_empty() { return sky_behind(f.rays.sky, pixel_direction(f.camera, f.projection, px, py).normalize()) }
+    let u = std.simd.f64x4.splat((px - tx * TILE_SIDE).to_f64() / TILE_SIDE.to_f64())
+    let v = std.simd.f64x4.splat((py - ty * TILE_SIDE).to_f64() / TILE_SIDE.to_f64())
+    let above = patch.corners[0] + (patch.corners[1] - patch.corners[0]) * u
+    let below = patch.corners[2] + (patch.corners[3] - patch.corners[2]) * u
+    color_of_lanes(above + (below - above) * v)
+}
+
+@inline(never)
+priv fn sky_patch(f: PreparedFrame, tx: u64, ty: u64) -> SkyPatch {
+    let sky: view PlacedSky = f.rays.sky
+    let corners: Vec<simd<f64, 4>> = Vec.with_capacity(4)
+    let first = pixel_direction(f.camera, f.projection, tx * TILE_SIDE, ty * TILE_SIDE).normalize()
+    let last = pixel_direction(f.camera, f.projection, (tx + 1u64) * TILE_SIDE, (ty + 1u64) * TILE_SIDE).normalize()
+    let across = last.sub(first).length()
+    // Between the corners a straight line is off by the square of the tile's size over the distance to the sun or to
+    // the horizon. With these distances that stays below 1 % in the smallest pictures and far below it in others.
+    let to_sun = first.sub(sky.sun).length()
+    if to_sun < 8.0 * across + SUN_ANGLE * 2.0 || (first.y - sky.horizon).abs() < 5.0 * across { return SkyPatch { tile: tx, corners } }
+    for k in 0..4u64 {
+        corners.push(light_of_sky(sky, pixel_direction(f.camera, f.projection, (tx + k % 2u64) * TILE_SIDE, (ty + k / 2u64) * TILE_SIDE).normalize()))
+    }
+    SkyPatch { tile: tx, corners }
 }
 
 /// Linear light for the pixels in row `ty` of the tiles, three numbers each. Also returns the number of
@@ -1161,6 +1250,7 @@ priv fn shade_tiles(
     library: MeshLibrary,
     f: PreparedFrame,
     field: LightField,
+    air: AirGrid,
     options: SoftRenderOptions,
     part: LightPart,
     ty: u64,
@@ -1183,6 +1273,7 @@ priv fn shade_tiles(
     let is_lit = options.view == SoftViewMode.Shaded
     let band: view RasterBand = f.target.bands[ty * TILE_SIDE / BAND_ROWS]
     let band_first = ty * TILE_SIDE / BAND_ROWS * BAND_ROWS * w
+    let behind = SkyPatch { tile: NO_TILE, corners: [] }
     for tx in 0..tiles_along(w, TILE_SIDE) {
         tile.hits.truncate(0)
         tile.places.truncate(0)
@@ -1193,9 +1284,9 @@ priv fn shade_tiles(
             if px >= w || py >= h { continue }
             let i = py * w + px
             if band.item[i - band_first] == 0u32 {
-                if part == LightPart.ScatteredSky { continue }
+                if part == LightPart.ScatteredSky || part == LightPart.Air { continue }
                 let c = match scene.background {
-                    .Sky => sky_color(pixel_direction(f.camera, f.projection, px, py).normalize(), scene.ambient)
+                    .Sky => sky_at_pixel(f, mut behind, tx, ty, px, py)
                     .Solid { color } => color
                 }
                 set_light(mut light, i - first, c)
@@ -1204,17 +1295,34 @@ priv fn shade_tiles(
             tile.places[k] = tile.hits.len().to_u32()
             tile.hits.push(surface_hit(f, library, mut tri, px, py))
         }
+        if air.side >= TILE_SIDE && tile.hits.len() == 0u64 && (tx + 1u64) * TILE_SIDE <= w && (ty + 1u64) * TILE_SIDE <= h {
+            air_over_sky(air, w, tx, ty, mut light)
+        } else if air.side > 0u64 && tile.hits.len() < TILE_SIDE * TILE_SIDE {
+            air_over_background(air, w, h, tx, ty, tile.places.view_of(), mut light)
+        }
         if tile.hits.len() == 0u64 && band.first_layer.len() == 0u64 { continue }
         if is_lit { light_hits(scene, library, f, field, options, part, mut tile) }
+        if air.side > 0u64 { air_over_hits(air, f, mut tile) }
         for k in 0..tile.hits.len() {
             let hit: view SurfaceHit = tile.hits[k]
             set_light(mut light, hit.pixel - first, if is_lit { tile.lit[k] } else { add_color(hit.base, hit.emissive) })
         }
         if band.first_layer.len() > 0u64 {
-            shade_layers(scene, library, f, field, options, part, tx, ty, mut tri, mut tile, mut light)
+            shade_layers(scene, library, f, field, air, options, part, tx, ty, mut tri, mut tile, mut light)
         }
     }
     (light, tile.rays.checks)
+}
+
+/// Puts the air in front of the surfaces of a tile.
+priv fn air_over_hits(air: AirGrid, f: PreparedFrame, mut tile: TileScratch) {
+    let w = f.projection.width
+    let reader = AirReader {}
+    for k in 0..tile.hits.len() {
+        let hit: view SurfaceHit = tile.hits[k]
+        let z = hit.position.dot(f.camera.forward)
+        tile.lit[k] = seen_through_air(air, hit.pixel % w, hit.pixel / w, z, mut reader, tile.lit[k])
+    }
 }
 
 @inline(always)
@@ -1236,6 +1344,10 @@ priv fn light_hits(
     mut tile: TileScratch,
 ) {
     let is_traced = field.columns > 0u64
+    if part == LightPart.Air {
+        tile.lit = Vec.filled(tile.hits.len(), RgbColor {})
+        return
+    }
     if is_traced && part != LightPart.Lamps { light_tile(field, f.rays, library, f.projection.width, mut tile) }
     tile.lobes.truncate(0)
     tile.lit.truncate(0)
@@ -1256,9 +1368,9 @@ priv fn light_hits(
                 let mirrors = hit.alpha >= SOLID_ALPHA
                 if part == LightPart.All { c = add_color(c, mirrored_by(lobes, a, field, hit.pixel, f.projection.width, hit.position, hit.smooth, mirrors)) }
             } else if part == LightPart.All {
-                c = sky_light(lobes, scene.ambient)
+                c = sky_light(lobes, f.rays.sky)
             } else {
-                c = scale_color(tint_color(lobes.scatter_total, scene.ambient), surroundings(hit.normal.y, 1.0))
+                c = tint_color(lobes.scatter_total, if f.rays.sky.on { sky_on(f.rays.sky, hit.normal) } else { scale_color(scene.ambient, surroundings(hit.normal.y, 1.0)) })
             }
             c = scale_color(c, hit.ao)
         }
@@ -1344,7 +1456,10 @@ priv fn show_rows(d: SoftDrawing, library: MeshLibrary, first: u64, end: u64) ->
     let h = d.frame.projection.height
     let out: Vec<u8> = Vec.with_capacity(w * (end - first) * 4u64)
     match d.options.view {
-        .Shaded => finish_rows(w, h, d.light, d.gamma, d.options.post, first, end, mut out)
+        .Shaded => {
+            let post = PostProcessConfig { exposure: d.options.post.exposure * d.eye, ..d.options.post }
+            finish_rows(w, h, d.light, d.gamma, post, first, end, mut out)
+        }
         .Unlit => {
             let plain = PostProcessConfig { enabled: false, ..d.options.post }
             finish_rows(w, h, d.light, d.gamma, plain, first, end, mut out)
