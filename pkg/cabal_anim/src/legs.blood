@@ -1,0 +1,369 @@
+namespace cabal_anim
+
+// Legs: which joints they are made of, when a clip has a foot on the ground and how fast that ground goes by, and
+// how a leg bends so that its foot comes to stand somewhere else. All lengths are measured against the length of
+// the leg, because files come in metres, centimetres and other units.
+
+/// Legs of one model.
+pub const MAX_LEGS: u64 = 8
+
+/// Poses that are looked at to find out when feet are down, for all clips of a file together.
+pub const MAX_MEASURED_POSES: u64 = 16384
+
+/// Clips are looked at this many times a second, or less often if there are too many of them.
+priv const LOOKS_PER_SECOND: f64 = 60.0
+priv const LEAST_LOOKS_PER_SECOND: f64 = 15.0
+
+/// A foot is down while its sole is this close to the ground, in lengths of the leg: 5 cm for a person.
+priv const LOW: f64 = 0.06
+/// … and slower than this over the ground, in lengths of the leg a second: 15 cm/s for a person.
+priv const SLOW: f64 = 0.18
+/// Slower than this a clip stands on the spot.
+priv const STANDING: f64 = 0.12
+/// A clip whose hips end this far from where they began carries the figure away.
+priv const CARRIES: f64 = 0.25
+
+/// Hip, knee and foot, and the sole.
+pub struct Leg {
+    pub hip: u32
+    pub knee: u32
+    pub foot: u32
+    /// Where the sole touches the ground at the back and at the front, seen from the joint of the foot.
+    pub heel: Vec3p
+    pub ball: Vec3p
+    /// What stands on the ground before the ball, in the units of the model.
+    pub toes: f64
+    /// The axis on which the knee turns, seen from the joint of the hip.
+    pub axis: Vec3p
+    /// From the hip to the foot along the bones, in the units of the model.
+    pub length: f64
+    /// For each joint of the model: 0 for one that isn't of this leg, 1 for the thigh, 2 for the shin, 3 for the foot.
+    pub parts: Vec<u8>
+}
+
+/// Where a foot stands, seen from the figure: the middle of the sole, and the way that it points.
+@derive(Copy, Eq)
+pub struct FootPrint {
+    pub at: Vec3p = Vec3p {}
+    pub ahead: Vec3p = Vec3p { z: 1.0 }
+}
+
+/// A time in which a foot is on the ground. `from` and `to` are shares of the clip; `to` is above 1 if the time goes
+/// on from the end of the clip into its beginning.
+@derive(Copy, Eq)
+pub struct FootDown {
+    pub from: f64
+    pub to: f64
+    pub land: FootPrint
+    pub leave: FootPrint
+}
+
+/// What a clip does with the feet.
+pub struct ClipSteps {
+    /// The way that the figure would go in a second if its feet are not to slide.
+    pub speed: Vec3p = Vec3p {}
+    /// What the clip itself carries the figure away, from its beginning to its end.
+    pub travel: Vec3p = Vec3p {}
+    /// For each leg the times on the ground, in order.
+    pub feet: Vec<Vec<FootDown>> = []
+}
+
+/// Joints that are feet, by their names: `foot_l`, `mixamorig:LeftFoot`, `ankle.R`, `paw_fl`. A foot has two joints
+/// above it, and of a chain of such names the first one counts.
+pub fn Skeleton.feet(s: Skeleton) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let named: Vec<bool> = []
+    for i in 0..s.joints() {
+        let name = std.text.ascii_lower_str(s.names[i])
+        let is_foot = ["foot", "ankle", "paw", "hoof"].any({ w => name.contains(w) }) &&
+            !["ik", "pole", "target", "ctrl", "control"].any({ w => has_word(name, w) })
+        let above = parent_of(s, i)
+        let taken = above is .Some(p) && named[p]
+        named.push(is_foot || taken)
+        if !is_foot || taken || out.len() >= MAX_LEGS { continue }
+        if above is .Some(knee) && parent_of(s, knee) is .Some(_) { out.push(i) }
+    }
+    out
+}
+
+priv fn parent_of(s: Skeleton, joint: u64) -> Option<u64> {
+    if s.parents[joint] == NO_JOINT { .None } else { .Some(s.parents[joint].to_u64()) }
+}
+
+/// `word` stands in `name` with something other than a letter on both sides.
+priv fn has_word(name: str, word: str) -> bool {
+    let letters = name.len()
+    if letters < word.len() { return false }
+    for at in 0..=letters - word.len() {
+        let same = true
+        for k in 0..word.len() { same = same && std.text.byte(name, at + k) == std.text.byte(word, k) }
+        if !same { continue }
+        let before = at == 0 || !is_letter(std.text.byte(name, at - 1))
+        let behind = at + word.len() == letters || !is_letter(std.text.byte(name, at + word.len()))
+        if before && behind { return true }
+    }
+    false
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+
+/// The level part of `v`, one long.
+fn level_or(v: Vec3p, other: Vec3p) -> Vec3p { (Vec3p { x: v.x, y: 0.0, z: v.z }).unit_or(other) }
+
+/// Finds out what the legs are like and what every clip does with them. `soles` has for each of `Skeleton.feet`
+/// the vertices that belong to it, as they lie in the model at rest.
+pub fn Model.measure_legs(mut m: Model, soles: [Vec<Vec3p>]) {
+    m.legs = []
+    m.steps = []
+    let feet = m.skeleton.feet()
+    if feet.is_empty() { return }
+    let rest = m.matrices(m.clips.len(), 0.0)
+    let stands: Vec<Vec<Affine>> = [rest.clone()]
+    for c in 0..std.num.min(m.clips.len(), 16) { stands.push(m.matrices(c, 0.0)) }
+    let none: Vec<Vec3p> = []
+    for i in 0..feet.len() {
+        let points = if i < soles.len() { soles[i].clone() } else { none.clone() }
+        if leg_of(m.skeleton, feet[i], points, rest, stands) is .Some(leg) { m.legs.push(leg) }
+    }
+    if m.legs.is_empty() { return }
+
+    let seconds = 0.0f64
+    for c in m.clips { seconds += c.seconds }
+    let rate = std.f64.min(LOOKS_PER_SECOND, (MAX_MEASURED_POSES.to_f64() - 2.0 * m.clips.len().to_f64()) / std.f64.max(seconds, 0.001))
+    let axes: Vec<Vec3p> = Vec.filled(m.legs.len(), Vec3p {})
+    let steps: Vec<ClipSteps> = []
+    for c in m.clips {
+        let looks = std.num.max((c.seconds * rate).to_u64(), 1)
+        steps.push(if rate < LEAST_LOOKS_PER_SECOND || looks < 4 { ClipSteps {} } else { steps_of(m, c, looks, mut axes) })
+    }
+    m.steps = steps
+    for i in 0..m.legs.len() {
+        if axes[i].length() > 1.0e-3 { m.legs[i].axis = axes[i].unit_or(m.legs[i].axis) }
+    }
+}
+
+priv fn leg_of(s: Skeleton, foot: u64, points: [Vec3p], rest: [Affine], stands: [Vec<Affine>]) -> Option<Leg> {
+    let knee = parent_of(s, foot) ?? return .None
+    let hip = parent_of(s, knee) ?? return .None
+    let length = rest[knee].origin().sub(rest[hip].origin()).length() + rest[foot].origin().sub(rest[knee].origin()).length()
+    if !(length > 1.0e-9) || !std.f64.is_finite(length) { return .None }
+    let to_foot = rest[foot].inverse() ?? return .None
+    let own: Vec<Vec3p> = []
+    for p in points { own.push(to_foot.point(p)) }
+
+    // The sole is measured where the foot is flattest. The pose of the file may be in the middle of a step.
+    let flat = 0u64
+    let least = std.f64.INFINITY
+    for k in 0..stands.len() {
+        let (low, high) = heights(own, stands[k][foot])
+        if high - low < least * 0.999 {
+            least = high - low
+            flat = k
+        }
+    }
+    let stand: view Vec<Affine> = stands[flat]
+    let back = stand[foot].inverse() ?? return .None
+    let ankle = stand[foot].origin()
+    let toe: Option<Vec3p> = .None
+    for j in 0..s.joints() {
+        if s.parents[j].to_u64() != foot { continue }
+        let at = stand[j].origin()
+        let far = level_distance(at, ankle)
+        if far > 0.05 * length && far > (if toe is .Some(t) { level_distance(t, ankle) } else { 0.0 }) { toe = .Some(at) }
+    }
+    let (low, _) = heights(own, stand[foot])
+    if own.is_empty() { low = std.f64.min(0.0, ankle.y) }
+    let middle = Vec3p {}
+    for p in own { middle = middle.add(stand[foot].point(p).scale(1.0 / own.len().to_f64())) }
+    let ahead = if toe is .Some(t) { level_or(t.sub(ankle), Vec3p { z: 1.0 }) } else if own.is_empty() { Vec3p { z: 1.0 } } else { level_or(middle.sub(ankle), Vec3p { z: 1.0 }) }
+    let (rear, front) = (-0.08 * length, 0.25 * length)
+    if !own.is_empty() {
+        rear = std.f64.INFINITY
+        front = std.f64.NEG_INFINITY
+        for p in own {
+            let far = stand[foot].point(p).sub(ankle).dot(ahead)
+            rear = std.f64.min(rear, far)
+            front = std.f64.max(front, far)
+        }
+    }
+    let ball_at = if toe is .Some(t) { t.sub(ankle).dot(ahead) } else { rear + 0.72 * (front - rear) }
+    let heel_at = rear + 0.1 * (front - rear)
+    if ball_at - heel_at < 0.02 * length { ball_at = heel_at + 0.02 * length }
+    let floor = Vec3p { x: ankle.x, y: low, z: ankle.z }
+    let parts: Vec<u8> = Vec.filled(s.joints(), 0u8)
+    for j in hip..s.joints() {
+        parts[j] = if j == hip { 1u8 } else if j == knee { 2u8 } else if j == foot { 3u8 } else if parent_of(s, j) is .Some(p) { parts[p] } else { 0u8 }
+    }
+    // Until a clip shows how the knee turns, it turns so that it goes the way that the foot points.
+    let across = (Vec3p { y: 1.0 }).cross(ahead)
+    let hip_turn = rest[hip].taken_apart() ?? return .None
+    .Some(Leg {
+        hip: hip.to_u32()
+        knee: knee.to_u32()
+        foot: foot.to_u32()
+        heel: back.point(floor.add(ahead.scale(heel_at)))
+        ball: back.point(floor.add(ahead.scale(ball_at)))
+        toes: std.f64.max(front - ball_at, 0.0)
+        axis: hip_turn.turn.back().rotate(across)
+        length
+        parts
+    })
+}
+
+fn level_distance(a: Vec3p, b: Vec3p) -> f64 { std.f64.sqrt((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)) }
+
+priv fn heights(points: [Vec3p], m: Affine) -> (f64, f64) {
+    if points.is_empty() { return (0.0, 0.0) }
+    let (low, high) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for p in points {
+        let y = m.yx * p.x + m.yy * p.y + m.yz * p.z + m.ty
+        low = std.f64.min(low, y)
+        high = std.f64.max(high, y)
+    }
+    (low, high)
+}
+
+/// One foot at one moment of a clip.
+@derive(Copy)
+struct FootLook {
+    heel: Vec3p
+    ball: Vec3p
+    /// How much of the weight is on the ball, 0 to 1.
+    on_ball: f64
+}
+
+/// How much the ball of a foot carries, whose heel is this much higher than its ball. Both carry a flat foot.
+fn share_on_ball(higher: f64, sole: f64) -> f64 {
+    let x = std.f64.clamp(0.5 + 5.0 * higher / sole, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn look_at_foot(leg: Leg, foot: Affine) -> FootLook {
+    let heel = foot.point(leg.heel)
+    let ball = foot.point(leg.ball)
+    FootLook { heel, ball, on_ball: share_on_ball(heel.y - ball.y, std.f64.max(ball.sub(heel).length(), 1.0e-9)) }
+}
+
+fn FootLook.touches(l: FootLook) -> Vec3p { l.heel.mix(l.ball, l.on_ball) }
+
+/// The print that the foot leaves at this moment if it stands on what carries it.
+fn FootLook.print(l: FootLook) -> FootPrint {
+    let ahead = level_or(l.ball.sub(l.heel), Vec3p { z: 1.0 })
+    let half = l.ball.sub(l.heel).length() * 0.5
+    let at = l.touches().add(ahead.scale(half * (1.0 - 2.0 * l.on_ball)))
+    FootPrint { at: Vec3p { x: at.x, y: 0.0, z: at.z }, ahead }
+}
+
+/// The speed at which the point goes that carries the foot at look `i`.
+fn FootLook.speed_to(a: FootLook, b: FootLook, gap: f64) -> Vec3p {
+    b.heel.mix(b.ball, a.on_ball).sub(a.touches()).scale(1.0 / gap)
+}
+
+priv fn middle_of(mut numbers: Vec<f64>) -> f64 {
+    if numbers.is_empty() { return 0.0 }
+    numbers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    numbers[numbers.len() / 2]
+}
+
+/// Looks at a clip `looks` times and says when its feet are down. `axes` collects how the knees turn.
+priv fn steps_of(m: Model, c: Clip, looks: u64, mut axes: Vec<Vec3p>) -> ClipSteps {
+    let pose = m.skeleton.rest.clone()
+    let scratch = ClipScratch {}
+    let joints: Vec<Affine> = []
+    let gap = c.seconds / looks.to_f64()
+    let legs = m.legs.len()
+    let length = m.legs[0].length
+    let seen: Vec<FootLook> = Vec.with_capacity((looks + 1) * legs)
+    let (first, last) = (Vec3p {}, Vec3p {})
+    for i in 0..=looks {
+        c.sample(i.to_f64() * gap, mut pose, mut scratch)
+        m.skeleton.place(pose, mut joints)
+        let hips = joints[m.legs[0].hip.to_u64()].origin()
+        if i == 0 { first = hips }
+        last = hips
+        for k in 0..legs {
+            let leg: view Leg = m.legs[k]
+            let (hip, knee, foot) = (joints[leg.hip.to_u64()].origin(), joints[leg.knee.to_u64()].origin(), joints[leg.foot.to_u64()].origin())
+            if joints[leg.hip.to_u64()].taken_apart() is .Some(p) {
+                axes[k] = axes[k].add(p.turn.back().rotate(knee.sub(hip).cross(foot.sub(knee)).scale(1.0 / (leg.length * leg.length))))
+            }
+            seen.push(look_at_foot(leg, joints[leg.foot.to_u64()]))
+        }
+    }
+
+    let travel = Vec3p { x: last.x - first.x, y: 0.0, z: last.z - first.z }
+    if travel.length() < CARRIES * length {
+        travel = Vec3p {}
+    } else {
+        for i in 0..=looks {
+            let gone = travel.scale(i.to_f64() / looks.to_f64())
+            for k in 0..legs {
+                let l = seen[i * legs + k]
+                seen[i * legs + k] = FootLook { heel: l.heel.sub(gone), ball: l.ball.sub(gone), on_ball: l.on_ball }
+            }
+        }
+    }
+
+    // The ground goes by as fast as most of the low feet do.
+    let (xs, zs): (Vec<f64>, Vec<f64>) = ([], [])
+    for i in 0..looks {
+        for k in 0..legs {
+            let (a, b) = (seen[i * legs + k], seen[(i + 1) * legs + k])
+            if a.touches().y > LOW * 0.5 * length || b.touches().y > LOW * 0.5 * length { continue }
+            let v = a.speed_to(b, gap)
+            xs.push(v.x)
+            zs.push(v.z)
+        }
+    }
+    let ground = Vec3p { x: middle_of(mut xs), y: 0.0, z: middle_of(mut zs) }
+    if ground.length() < STANDING * length { ground = Vec3p {} }
+
+    let most = std.f64.max(SLOW * length, 0.35 * ground.length())
+    let feet: Vec<Vec<FootDown>> = []
+    let (low, agree) = (0u64, 0u64)
+    for k in 0..legs {
+        let down: Vec<bool> = []
+        for i in 0..looks {
+            let (a, b) = (seen[i * legs + k], seen[(i + 1) * legs + k])
+            let v = a.speed_to(b, gap).sub(ground)
+            let near = a.touches().y < LOW * length && b.touches().y < LOW * length
+            if near { low += 1 }
+            if near && v.length() < most { agree += 1 }
+            down.push(near && v.length() < most)
+        }
+        feet.push(times_down(down, seen, k, legs))
+    }
+    // Where the feet come low but each at its own speed, nothing walks.
+    if agree * 3 < low || agree * 10 < looks * legs { return ClipSteps { speed: Vec3p {}, travel, feet: Vec.filled(legs, []) } }
+    ClipSteps { speed: ground.scale(-1.0), travel, feet }
+}
+
+/// Runs of looks in which the foot `k` is down. A clip goes on from its end to its beginning.
+priv fn times_down(move down: Vec<bool>, seen: [FootLook], k: u64, legs: u64) -> Vec<FootDown> {
+    let n = down.len()
+    // Single looks that differ from their neighbours are noise.
+    for wanted in [true, false] {
+        for i in 0..n {
+            if down[i] != wanted && down[(i + n - 1) % n] == wanted && down[(i + 1) % n] == wanted { down[i] = wanted }
+        }
+    }
+    if down.all({ d => d }) {
+        let whole = seen[k].print()
+        return [FootDown { from: 0.0, to: 1.0, land: whole, leave: seen[n * legs + k].print() }]
+    }
+    let out: Vec<FootDown> = []
+    for i in 0..n {
+        if !down[i] || down[(i + n - 1) % n] { continue }
+        let count: u64 = 1
+        while down[(i + count) % n] { count += 1 }
+        let end = (i + count) % n
+        if count < 3 || out.len() >= 64 { continue }
+        out.push(FootDown {
+            from: i.to_f64() / n.to_f64()
+            to: (i + count).to_f64() / n.to_f64()
+            land: seen[i * legs + k].print()
+            leave: seen[(if end == 0 { n } else { end }) * legs + k].print()
+        })
+    }
+    out
+}
