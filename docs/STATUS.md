@@ -28,9 +28,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1684 unit and property tests | every package |
+| 1685 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 539 answers of three sessions, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_determinism.py` | 578 answers of four sessions, identical to the last bit with 1 and 8 threads on macOS arm64, computed sounds and hazy pictures included. 539 of them have also been the same on Linux arm64 and Linux x86-64; the 39 about sky, haze and the eye haven't run there yet. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 | `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
 | `fuzz_files.py` | damaged pictures, models, sounds, fonts and saved games: no crash, and a refused file changes nothing |
