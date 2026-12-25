@@ -10,6 +10,9 @@ pub const MAX_VOXEL_WEIGHTS: u64 = 1024
 /// The largest of them in newtons: that of 100,000 t.
 pub const MAX_VOXEL_WEIGHT_N: u64 = 1_000_000_000
 
+/// Voxels at which a volume can be held by what is below it.
+pub const MAX_VOXEL_HOLDS: u64 = 4096
+
 /// Something heavy on a volume. It pulls along the volume's own y axis, downward.
 @derive(Copy, Eq, Show)
 pub struct VoxelWeight {
@@ -36,6 +39,28 @@ pub fn set_weights(mut w: VoxelWorld, volume: u32, weights: Vec<VoxelWeight>) fa
 /// What lies on a volume, as `set_weights` was told.
 pub fn weights_on(w: VoxelWorld, volume: u32) -> Vec<VoxelWeight> fails { VoxelError } {
     w.store.volumes[volume_node(w, volume)?].weights.clone()
+}
+
+/// Says where something else carries a volume, in place of what was said before. A volume that is neither grounded nor
+/// fixed carries a load only while it has such places. They push up and hold nothing down. In each brick of 8 x 8 x 8
+/// voxels, the rectangle around the places in it does so: name the corners of the faces that touch.
+///
+/// The voxels rise by z, then y, then x, each once. Otherwise this is like `set_weights`.
+pub fn set_holds(mut w: VoxelWorld, volume: u32, holds: Vec<Voxel>) fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    let node = w.now.volumes[slot]
+    check_holds(w.store.volumes[node].spec, holds)?
+    if w.store.volumes[node].holds == holds {
+        return
+    }
+    let own = w.own_volume(slot)
+    w.store.volumes[own].holds = holds.clone()
+    w.store.volumes[own].load.forget()
+}
+
+/// Where something else carries a volume, as `set_holds` was told.
+pub fn holds_of(w: VoxelWorld, volume: u32) -> Vec<Voxel> fails { VoxelError } {
+    w.store.volumes[volume_node(w, volume)?].holds.clone()
 }
 
 /// Does this voxel belong to the ground? It does if it and all below it in a grounded volume are of a material that
@@ -76,6 +101,34 @@ fn check_weights(spec: VolumeSpec, weights: Vec<VoxelWeight>) fails { VoxelError
     }
 }
 
+fn check_holds(spec: VolumeSpec, holds: Vec<Voxel>) fails { VoxelError } {
+    if holds.len() > MAX_VOXEL_HOLDS {
+        fail VoxelError.BadLoad { detail: "there are ${holds.len()} holds; a volume takes up to ${MAX_VOXEL_HOLDS}, and four for each brick of 8 x 8 x 8 voxels are enough" }
+    }
+    let (x, y, z) = (32 * spec.chunks_x, 32 * spec.chunks_y, 32 * spec.chunks_z)
+    for i in 0u64..holds.len() {
+        let at = holds[i]
+        if at.x >= x || at.y >= y || at.z >= z {
+            fail VoxelError.BadLoad { detail: "holds[$i] is voxel ${at.x}, ${at.y}, ${at.z}; the volume has $x x $y x $z voxels, counted from 0" }
+        }
+        if i > 0 {
+            let last = holds[i - 1]
+            if (last.z, last.y, last.x) >= (at.z, at.y, at.x) {
+                fail VoxelError.BadLoad { detail: "holds[$i] doesn't come after the entry before it; order them by z, then y, then x, each once" }
+            }
+        }
+    }
+}
+
+/// The same for the places where it is held.
+fn hash_holds(before: Hash128, holds: Vec<Voxel>) -> Hash128 {
+    let h = before
+    for at in holds {
+        h = h.with(at.x.to_u64() | (at.y.to_u64() << 32)).with(at.z.to_u64())
+    }
+    if holds.is_empty() { h } else { h.with(HOLDS_TAG + holds.len()) }
+}
+
 /// Adds the weights to what names the loads of a volume. Without any it stays the same.
 fn hash_weights(before: Hash128, weights: Vec<VoxelWeight>) -> Hash128 {
     let h = before
@@ -87,6 +140,7 @@ fn hash_weights(before: Hash128, weights: Vec<VoxelWeight>) -> Hash128 {
 
 /// Larger than `LOAD_TAG` with any phase, and than every id and number.
 priv const WEIGHTS_TAG: u64 = 1u64 << 41
+priv const HOLDS_TAG: u64 = 1u64 << 42
 
 /// A weight on a node of the structure. The force is in sixteenths of a newton, the place in those of a voxel.
 @derive(Copy)
@@ -99,34 +153,85 @@ struct Burden {
 
 /// Finds the pieces of bricks that the weights lie on. What lies on the ground, or on nothing, presses on nothing.
 fn VoxelWorld.bear(mut w: VoxelWorld, volume: u64, weights: Vec<VoxelWeight>, mut g: Structure) {
-    let nx = w.store.volumes[volume].spec.chunks_x.to_u64()
-    let ny = w.store.volumes[volume].spec.chunks_y.to_u64()
-    let split = Splitter {}
     for one in weights {
-        let .Some(p) = w.filled_near(volume, V3 { x: one.at.x.to_i64(), y: one.at.y.to_i64(), z: one.at.z.to_i64() }) else {
+        if w.node_near(volume, one.at, g) is .Some((node, p)) {
+            g.burdens.push(Burden { node, down: 16 * one.newtons.to_i64(), x: p.x * FINE + FINE / 2, z: p.z * FINE + FINE / 2 })
+        }
+    }
+}
+
+/// The held voxels of one piece of a brick: their middle row of columns from `x` to `to_x`, and the same for z.
+@derive(Copy)
+priv struct Prop {
+    node: u32
+    material: u8
+    x: i64
+    to_x: i64
+    y: i64
+    z: i64
+    to_z: i64
+}
+
+/// Puts the pieces of bricks at these places on the ground, each with a joint that nothing holds together. It touches
+/// in the smallest rectangle around the places, so one voxel holds like a pin and four corners like a whole face.
+fn VoxelWorld.prop_up(mut w: VoxelWorld, volume: u64, holds: Vec<Voxel>, t: LoadTable, mut g: Structure) {
+    if holds.is_empty() {
+        return
+    }
+    let entry: Vec<u32> = std.Vec.filled(g.nodes.len(), NONE)
+    let props: Vec<Prop> = []
+    for at in holds {
+        let found = w.node_near(volume, at, g)
+        if found is .None {
             continue
         }
-        let (x, y, z) = (p.x.to_u64(), p.y.to_u64(), p.z.to_u64())
-        let place = x / 32 + nx * (y / 32 + ny * (z / 32))
-        let .Some(k) = g.entry_of(place, nx, ny) else {
+        let (node, p) = found ?? (0u32, V3 { x: 0, y: 0, z: 0 })
+        let one = Prop { node, material: w.voxel_near(volume, p).0.to_u8(), x: p.x, to_x: p.x + 1, y: p.y, z: p.z, to_z: p.z + 1 }
+        if entry[node] == NONE {
+            entry[node] = props.len().to_u32()
+            props.push(one)
             continue
         }
-        let i = ((x / 8) & 3) | (((y / 8) & 3) << 2) | (((z / 8) & 3) << 4)
-        let first = g.first[64 * k + i].to_u64()
-        let brick = w.store.brick_of(g.chunks[k], i)
-        let part: u64 = 0
-        let parts = w.store.count_parts(brick)
-        let bit = 1u64 << ((x & 7) | ((y & 7) << 3))
-        while part + 1 < parts && split.mask(w.store, brick, part)[z & 7] & bit == 0 {
-            part += 1
-        }
-        g.burdens.push(Burden {
-            node: (first + part).to_u32()
-            down: 16 * one.newtons.to_i64()
-            x: p.x * FINE + FINE / 2
-            z: p.z * FINE + FINE / 2
+        let all = props[entry[node]]
+        all.x = std.num.min(all.x, one.x)
+        all.to_x = std.num.max(all.to_x, one.to_x)
+        all.y = std.num.min(all.y, one.y)
+        all.z = std.num.min(all.z, one.z)
+        all.to_z = std.num.max(all.to_z, one.to_z)
+        props[entry[node]] = all
+    }
+    for one in props {
+        g.joints.push(Joint {
+            a: 0
+            b: one.node
+            chunk: NONE
+            wear: 0
+            x: (one.x + one.to_x) * FINE / 2
+            y: one.y * FINE
+            z: (one.z + one.to_z) * FINE / 2
+            c: loose_contact(one.to_x - one.x, one.to_z - one.z, one.material.to_u64(), t)
         })
     }
+    g.props = props.len()
+}
+
+/// The piece of a brick at a place or beside it, and its voxel there. None for the ground and for air.
+priv fn VoxelWorld.node_near(mut w: VoxelWorld, volume: u64, at: Voxel, g: Structure) -> Option<(u32, V3)> {
+    let nx = w.store.volumes[volume].spec.chunks_x.to_u64()
+    let ny = w.store.volumes[volume].spec.chunks_y.to_u64()
+    let p = w.filled_near(volume, V3 { x: at.x.to_i64(), y: at.y.to_i64(), z: at.z.to_i64() })?
+    let (x, y, z) = (p.x.to_u64(), p.y.to_u64(), p.z.to_u64())
+    let k = g.entry_of(x / 32 + nx * (y / 32 + ny * (z / 32)), nx, ny)?
+    let i = ((x / 8) & 3) | (((y / 8) & 3) << 2) | (((z / 8) & 3) << 4)
+    let brick = w.store.brick_of(g.chunks[k], i)
+    let split = Splitter {}
+    let part: u64 = 0
+    let parts = w.store.count_parts(brick)
+    let bit = 1u64 << ((x & 7) | ((y & 7) << 3))
+    while part + 1 < parts && split.mask(w.store, brick, part)[z & 7] & bit == 0 {
+        part += 1
+    }
+    .Some(((g.first[64 * k + i].to_u64() + part).to_u32(), p))
 }
 
 /// Entry in `chunks` of the chunk at a place. They are ordered by layer, and then by place.

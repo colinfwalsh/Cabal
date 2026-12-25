@@ -28,6 +28,7 @@ TESTS = os.path.join(HERE, "tests", "story.test.json")
 VOXELS = 980808  # The finished mill.
 STEP = 4.5 / 60  # Metres that a person walks in a tick.
 TURN = 2  # Degrees that a held arrow key turns in a tick, at the input 1.
+HALFWAY = 150  # Ticks after a collapse began, when the mill is on its way down. After about 210 it lies there.
 
 
 class Person:
@@ -217,7 +218,7 @@ def sinks(p, ticks):
 
 def another_charge(p):
     p.set_off("B2")
-    sinks(p, 400)
+    sinks(p, HALFWAY)
 
 
 def to_the_ground(p):
@@ -229,7 +230,7 @@ def to_the_ground(p):
 def back(p):
     p.tap("back")
     p.wait_for("again")
-    sinks(p, 330)
+    sinks(p, HALFWAY)
     p.picture("5a-replay")
 
 
@@ -248,7 +249,7 @@ def the_board(p):
 
 def another_way(p):
     p.set_off("C2")
-    sinks(p, 330)
+    sinks(p, HALFWAY)
 
 
 def to_the_ground_again(p):

@@ -1,0 +1,189 @@
+namespace cabal_runtime
+
+// Loose bodies made of voxels carry loads like buildings do: their own weight, what lies on them, and all of it goes
+// to where something holds them. Without this, walls that came off a building would stand on each other for ever,
+// whatever they carry.
+//
+// While collapse is on, each such body that rests and stands upright is looked at once in
+// `cabal_voxel.VOXEL_LOAD_TICKS` ticks. It waits in `CollapseState.carrying` until it is its turn. Then what pushed
+// it in the last step of physics says what lies on it and what holds it. Only if that isn't what it was calculated
+// with before, or if a joint wore since, is it calculated again.
+//
+// One that sleeps and is known to hold costs nothing. The calculation takes gravity to be along the y axis of the
+// volume, so a body that lies on its side or leans a lot isn't calculated.
+
+/// What the load calculations of one tick may take, those of buildings and of loose pieces together: bricks of 8 x 8 x
+/// 8 voxels in the volume, for each call of `load_step`. Buildings come first. Pieces take turns with what is left,
+/// and have at least one call. A piece of 10 bricks is calculated in 8 calls, so 100 of them take a tick.
+pub const MAX_VOXEL_LOAD_WORK_PER_TICK: u64 = 8192
+
+/// Metres per second. What is slower nearly rests, so that its contacts say what it carries.
+priv const NEARLY_STILL: f64 = 0.5
+/// The same for what turns, in radians per second.
+priv const HARDLY_TURNS: f64 = 0.5
+/// Cosine of 14 degrees. The weight of what leans less acts nearly along the y axis of the volume.
+priv const UPRIGHT: f64 = 0.97
+/// Part of the whole load that has to arrive from below. With less the body still falls, or something throws it up.
+priv const HELD_PART: f64 = 0.75
+/// One in so many bricks that are held may change without a new calculation.
+priv const UNNOTICED_HOLDS: u64 = 8
+
+priv fn rests_upright(body: cabal_physics.BodyState) -> bool {
+    body.velocity.length() < NEARLY_STILL
+        && body.angular_velocity.length() < HARDLY_TURNS
+        && body.rotation.rotate(cabal_physics.Vec3f.UNIT_Y).y > UPRIGHT
+}
+
+/// Notes the loose bodies whose loads are to be looked at after a step of physics.
+fn watch_loose_bodies(mut engine: Engine) {
+    let moved: Vec<u32> = []
+    for i in 0u64..engine.physics.bodies.len() {
+        let .Voxels { volume } = engine.physics.bodies[i].shape else { continue }
+        if !(engine.physics.bodies[i].kind is .Dynamic) || (engine.world.tick + volume.to_u64()) % cabal_voxel.VOXEL_LOAD_TICKS != 0 {
+            continue
+        }
+        if !rests_upright(engine.physics.bodies[i]) {
+            moved.push(volume)
+            continue
+        }
+        // A rule may have removed the volume since the step.
+        let .Ok(settled) = try cabal_voxel.is_load_settled(engine.voxels, volume) else { continue }
+        if !(settled && engine.physics.bodies[i].sleeping) {
+            let at = place_in(engine.game.collapse.carrying, volume)
+            if at == engine.game.collapse.carrying.len() || engine.game.collapse.carrying[at] != volume {
+                let _ = try engine.game.collapse.carrying.insert(at, volume)
+            }
+        }
+    }
+    for volume in moved {
+        forget_neighbors(mut engine, volume)
+    }
+}
+
+/// What a body knows of others isn't true any more once it moves.
+priv fn forget_neighbors(mut engine: Engine, volume: u32) {
+    let .Ok(holds) = try cabal_voxel.holds_of(engine.voxels, volume) else { return }
+    if !holds.is_empty() {
+        let _ = try cabal_voxel.set_holds(mut engine.voxels, volume, [])
+        let _ = try cabal_voxel.set_weights(mut engine.voxels, volume, [])
+    }
+}
+
+/// Calculates loose bodies by turn. `spent` is the work that buildings took in this tick.
+fn run_loose_loads(mut engine: Engine, began: Vec<cabal_physics.TouchPair>, spent: u64) {
+    if engine.game.collapse.carrying.is_empty() {
+        return
+    }
+    let owners: Vec<(u32, u64)> = []
+    for id in cabal_core.list_voxel_volumes(engine.world) {
+        if volume_of(engine, id) is .Some(volume) { owners.push((volume, id.to_u64())) }
+    }
+    owners.sort()
+    let work = spent
+    let calls: u64 = 0
+    while engine.game.collapse.carrying.len() > 0 {
+        // The one that had the last turn goes on, unless it is done.
+        let at = place_in(engine.game.collapse.carrying, engine.game.collapse.last_carrying) % engine.game.collapse.carrying.len()
+        let volume = engine.game.collapse.carrying[at]
+        let bricks = bricks_of(engine, volume)
+        if calls > 0 && work + bricks > MAX_VOXEL_LOAD_WORK_PER_TICK {
+            return
+        }
+        calls += 1
+        work += std.num.max(bricks, 1)
+        engine.game.collapse.last_carrying = volume
+        let goes_on = if owner_in(owners, volume) is .Some(raw) { carry_on(mut engine, cabal_core.EntityId.from_u64(raw), volume, began) } else { false }
+        if !goes_on {
+            engine.game.collapse.carrying.retain { v => v != volume }
+        }
+    }
+}
+
+/// What one call of `load_step` counts for a volume.
+fn bricks_of(engine: Engine, volume: u32) -> u64 {
+    if (try cabal_voxel.count_bricks(engine.voxels, volume)) is .Ok(bricks) { bricks } else { 0 }
+}
+
+priv fn owner_in(owners: Vec<(u32, u64)>, volume: u32) -> Option<u64> {
+    let (lo, hi) = (0u64, owners.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if owners[middle].0 < volume { lo = middle + 1 } else { hi = middle }
+    }
+    if lo < owners.len() && owners[lo].0 == volume { .Some(owners[lo].1) } else { .None }
+}
+
+/// One call for one loose body. Returns whether its calculation goes on.
+priv fn carry_on(mut engine: Engine, id: cabal_core.EntityId, volume: u32, began: Vec<cabal_physics.TouchPair>) -> bool {
+    if !has_moving_body(engine.world, id) {
+        return false
+    }
+    let .Ok(left) = try cabal_voxel.load_calls_left(engine.voxels, volume) else { return false }
+    if left == 0 && !meet_neighbors(mut engine, id.to_u64(), volume, began) {
+        return false
+    }
+    if left != 1 {
+        // No voxel changes yet, so there is nothing to undo and nothing to tell.
+        return if (try cabal_voxel.load_step(mut engine.voxels, volume, split_options())) is .Ok(step) { !step.settled } else { false }
+    }
+    let _settled = take_load(mut engine, id, .Load { volume })
+    false
+}
+
+/// Tells a volume what lies on its body and what holds it, as the last step of physics left it. Returns whether it
+/// has to be calculated with that.
+priv fn meet_neighbors(mut engine: Engine, entity: u64, volume: u32, began: Vec<cabal_physics.TouchPair>) -> bool {
+    let .Some(body) = engine.physics.get_body(entity) else { return false }
+    if !rests_upright(body) {
+        return false
+    }
+    let .Ok(pushes) = try engine.physics.pushes_on(entity) else { return false }
+    let (up, down) = (0.0f64, 0.0f64)
+    for push in pushes {
+        if push.force.y > 0.0 { up += push.force.y } else { down -= push.force.y }
+    }
+    let weight = -body.mass * engine.physics.config.gravity.y
+    if !(weight > 0.0) || up < HELD_PART * (weight + down) {
+        return false
+    }
+    let below: Vec<cabal_physics.VoxelPush> = []
+    for push in pushes {
+        if push.force.y > 0.0 { below.push(push) }
+    }
+    let holds = engine.physics.carried_voxels(engine.voxels, entity, below)
+    if holds.is_empty() || holds.len() > cabal_voxel.MAX_VOXEL_HOLDS {
+        // Too many to say how it is held. A body that large lies on much, and is taken to hold.
+        return false
+    }
+    let weights = weights_of_pushes(engine, volume, pushes, new_neighbors(began, entity))
+    let .Ok(settled) = try cabal_voxel.is_load_settled(engine.voxels, volume) else { return false }
+    let .Ok(held) = try cabal_voxel.holds_of(engine.voxels, volume) else { return false }
+    let .Ok(known) = try cabal_voxel.weights_on(engine.voxels, volume) else { return false }
+    if settled && !are_held_elsewhere(held, holds) && !differ_noticeably(known, weights) {
+        return false
+    }
+    // Neither list is longer than it may be, and both name voxels of the volume in order.
+    (try cabal_voxel.set_holds(mut engine.voxels, volume, holds)).is_ok() && (try cabal_voxel.set_weights(mut engine.voxels, volume, weights)).is_ok()
+}
+
+/// Is a body held at so many other bricks that its loads go another way?
+priv fn are_held_elsewhere(known: Vec<cabal_voxel.Voxel>, now: Vec<cabal_voxel.Voxel>) -> bool {
+    let a = held_bricks(known)
+    let b = held_bricks(now)
+    let (i, k, both) = (0u64, 0u64, 0u64)
+    while i < a.len() && k < b.len() {
+        if a[i] == b[k] { both += 1 }
+        let next = a[i] <= b[k]
+        if b[k] <= a[i] { k += 1 }
+        if next { i += 1 }
+    }
+    (a.len() + b.len() - 2 * both) * UNNOTICED_HOLDS > a.len() + b.len()
+}
+
+priv fn held_bricks(holds: Vec<cabal_voxel.Voxel>) -> Vec<(u32, u32, u32)> {
+    let list: Vec<(u32, u32, u32)> = Vec.with_capacity(holds.len())
+    for v in holds { list.push((v.z / 8, v.y / 8, v.x / 8)) }
+    list.sort()
+    list.dedup()
+    list
+}
