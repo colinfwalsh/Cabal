@@ -405,13 +405,22 @@ pub fn SoftDrawing.place(
     check_volumes(scene, library.voxels)?
     check_puffs(scene)?
     if scene.air is .Some(air) { check_air(air)? }
+    if scene.sky is .Some(sky) { check_sky(sky)? }
     let camera = camera_frame(scene.camera)?
     let projection = new_projection(width, height, scene.camera.fov_y_deg, scene.camera.near, scene.camera.far)
 
     let lights: Vec<PreparedLight> = []
     let skipped_lights: Vec<SkippedLight> = []
+    let (sky, sun) = sky_over(scene)
     for i in 0..scene.lights.len() {
-        match prepare_light(scene.lights[i], camera) {
+        let light = scene.lights[i].clone()
+        if sun is .Some((which, color)) && which == i {
+            // The sun has set.
+            if !(peak(color) > 0.0) { continue }
+            light.color = color
+            light.intensity = 1.0
+        }
+        match prepare_light(light, camera) {
             .Ok(light) => lights.push(light)
             .Err(reason) => skipped_lights.push(SkippedLight { light_index: i, reason })
         }
@@ -508,7 +517,7 @@ pub fn SoftDrawing.place(
 
     let caster_tree = build_caster_tree(casters)
     let cuts = cut_items(items, library)
-    let rays = new_ray_scene(items, surfaces, looks, scene.ambient, place_air(scene.air, scene.camera.position))
+    let rays = new_ray_scene(items, surfaces, looks, sky, place_air(scene.air, scene.camera.position))
     let target = RasterTarget { bands: [], width: projection.width }
     let frame = PreparedFrame { projection, camera, rays, chunks: [], casters, caster_tree, lights, target }
     // Dust and chips are for the view that shows light. With no puffs nothing below this line happens.
@@ -1186,6 +1195,47 @@ priv fn whole_light(d: SoftDrawing, scene: SoftScene, library: MeshLibrary, part
     all
 }
 
+/// The sky at the corners of one tile.
+priv struct SkyPatch {
+    /// Number of the tile in its row.
+    tile: u64
+    /// Empty where the sky changes too much within the tile.
+    corners: Vec<simd<f64, 4>>
+}
+
+priv const NO_TILE: u64 = std.u64.MAX
+
+/// The sky behind a pixel. Within a tile it changes so evenly that four directions are enough, except at the horizon
+/// and at the sun.
+@inline(always)
+priv fn sky_at_pixel(f: PreparedFrame, mut patch: SkyPatch, tx: u64, ty: u64, px: u64, py: u64) -> RgbColor {
+    if !f.rays.sky.on { return sky_behind(f.rays.sky, pixel_direction(f.camera, f.projection, px, py).normalize()) }
+    if patch.tile != tx { patch = sky_patch(f, tx, ty) }
+    if patch.corners.is_empty() { return sky_behind(f.rays.sky, pixel_direction(f.camera, f.projection, px, py).normalize()) }
+    let u = std.simd.f64x4.splat((px - tx * TILE_SIDE).to_f64() / TILE_SIDE.to_f64())
+    let v = std.simd.f64x4.splat((py - ty * TILE_SIDE).to_f64() / TILE_SIDE.to_f64())
+    let above = patch.corners[0] + (patch.corners[1] - patch.corners[0]) * u
+    let below = patch.corners[2] + (patch.corners[3] - patch.corners[2]) * u
+    color_of_lanes(above + (below - above) * v)
+}
+
+@inline(never)
+priv fn sky_patch(f: PreparedFrame, tx: u64, ty: u64) -> SkyPatch {
+    let sky: view PlacedSky = f.rays.sky
+    let corners: Vec<simd<f64, 4>> = Vec.with_capacity(4)
+    let first = pixel_direction(f.camera, f.projection, tx * TILE_SIDE, ty * TILE_SIDE).normalize()
+    let last = pixel_direction(f.camera, f.projection, (tx + 1u64) * TILE_SIDE, (ty + 1u64) * TILE_SIDE).normalize()
+    let across = last.sub(first).length()
+    // Between the corners a straight line is off by the square of the tile's size over the distance to the sun or to
+    // the horizon. With these distances that stays below 1 % in the smallest pictures and far below it in others.
+    let to_sun = first.sub(sky.sun).length()
+    if to_sun < 8.0 * across + SUN_ANGLE * 2.0 || (first.y - sky.horizon).abs() < 5.0 * across { return SkyPatch { tile: tx, corners } }
+    for k in 0..4u64 {
+        corners.push(light_of_sky(sky, pixel_direction(f.camera, f.projection, (tx + k % 2u64) * TILE_SIDE, (ty + k / 2u64) * TILE_SIDE).normalize()))
+    }
+    SkyPatch { tile: tx, corners }
+}
+
 /// Linear light for the pixels in row `ty` of the tiles, three numbers each. Also returns the number of
 /// short rays that asked which probes a pixel sees.
 @overflow(wrap)
@@ -1217,6 +1267,7 @@ priv fn shade_tiles(
     let is_lit = options.view == SoftViewMode.Shaded
     let band: view RasterBand = f.target.bands[ty * TILE_SIDE / BAND_ROWS]
     let band_first = ty * TILE_SIDE / BAND_ROWS * BAND_ROWS * w
+    let behind = SkyPatch { tile: NO_TILE, corners: [] }
     for tx in 0..tiles_along(w, TILE_SIDE) {
         tile.hits.truncate(0)
         tile.places.truncate(0)
@@ -1229,7 +1280,7 @@ priv fn shade_tiles(
             if band.item[i - band_first] == 0u32 {
                 if part == LightPart.ScatteredSky || part == LightPart.Air { continue }
                 let c = match scene.background {
-                    .Sky => sky_color(pixel_direction(f.camera, f.projection, px, py).normalize(), scene.ambient)
+                    .Sky => sky_at_pixel(f, mut behind, tx, ty, px, py)
                     .Solid { color } => color
                 }
                 set_light(mut light, i - first, c)
@@ -1311,9 +1362,9 @@ priv fn light_hits(
                 let mirrors = hit.alpha >= SOLID_ALPHA
                 if part == LightPart.All { c = add_color(c, mirrored_by(lobes, a, field, hit.pixel, f.projection.width, hit.position, hit.smooth, mirrors)) }
             } else if part == LightPart.All {
-                c = sky_light(lobes, scene.ambient)
+                c = sky_light(lobes, f.rays.sky)
             } else {
-                c = scale_color(tint_color(lobes.scatter_total, scene.ambient), surroundings(hit.normal.y, 1.0))
+                c = tint_color(lobes.scatter_total, if f.rays.sky.on { sky_on(f.rays.sky, hit.normal) } else { scale_color(scene.ambient, surroundings(hit.normal.y, 1.0)) })
             }
             c = scale_color(c, hit.ao)
         }
