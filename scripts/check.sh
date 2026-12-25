@@ -78,11 +78,12 @@ smoke() {
     python3 scripts/check_texture_shader.py "$OUT/cabal_bench"
 }
 
-# The number of threads must not change a bit.
+# The number of threads must not change a bit, nor must saving and loading.
 same() {
   need_cli
   python3 scripts/check_determinism.py "$OUT/cabal_cli" --threads 1
   python3 scripts/check_determinism.py "$OUT/cabal_cli" --threads 8
+  python3 scripts/check_saves.py "$OUT/cabal_cli"
 }
 
 fuzz() {
