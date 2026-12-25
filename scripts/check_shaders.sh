@@ -26,9 +26,13 @@ read_as_cpp() {
 if ! xcrun metal --version >/dev/null 2>&1; then
   echo "no Metal compiler here, so the shaders weren't compiled (it comes with xcodebuild -downloadComponent MetalToolchain)"
   if command -v clang++ >/dev/null; then
-    # C++ can't copy a structure out of another address space and Metal can, so the second reading leaves that out. The
-    # first one finds constructors that are really missing.
-    WRONG="$(read_as_cpp && read_as_cpp -DWITH_ADDRESS_SPACES | grep -v 'no matching constructor for initialization' || true)"
+    WRONG="$(read_as_cpp)"
+    if [ -z "$WRONG" ]; then
+      # C++ can't copy a structure out of another address space and Metal can, so the second reading leaves that out, in
+      # the words of clang 21 and of clang 18. The first one finds constructors and conversions that are really missing.
+      WRONG="$(read_as_cpp -DWITH_ADDRESS_SPACES |
+        grep -vE "no matching constructor for initialization|no viable conversion from '(device|constant) " || true)"
+    fi
     if [ -n "$WRONG" ]; then
       echo "$WRONG"
       exit 1

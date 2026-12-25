@@ -45,7 +45,7 @@ An item is done when its checks pass in CI, its methods are described in `engine
 | | Outcome | Basis |
 | --- | --- | --- |
 | 3.1 | **Dense geometry.** Clusters with detail levels, chosen and culled on the GPU | [rendering](research/rendering.md), steps 5 and 6 |
-| 3.2 | **Textures and materials** of glTF files | [rendering](research/rendering.md), step 7 |
+| 3.2 | **Done in software: textures and materials** of `.glb` files and of the game, on models and on voxels, with another material where something broke. The GPU has the same shaders, and a check on the processor compares their arithmetic with the software. Still to come: a run on a GPU, compressed textures, clear coat and light through thin things | [textures](specs/textures.md), [rendering](research/rendering.md), step 7 |
 | 3.3 | **Thousands of lamps,** and shadows redrawn only where something changed | [rendering](research/rendering.md), step 8 |
 | 3.4 | **Bounced light and reflections** through the bricks of the simulation, without ray-tracing hardware | [rendering](research/rendering.md), step 10 |
 | 3.5 | **Air and weather.** Sky, fog, smoke, rain, wet ground. For the dust of 1.5: a shadow on the ground, chips that stop at walls and are drawn by the GPU, and few large clouds in place of many small ones seen from afar | [effects-and-weather](specs/effects-and-weather.md), [content](research/characters-and-content.md), steps 10 and 11 |
