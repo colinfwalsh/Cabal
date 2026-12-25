@@ -25,9 +25,10 @@ sys.dont_write_bytecode = True
 from build import GAME, Engine  # noqa: E402
 
 TESTS = os.path.join(HERE, "tests", "story.test.json")
-VOXELS = 980808  # The finished mill.
+VOXELS = 1024944
 STEP = 4.5 / 60  # Metres that a person walks in a tick.
 TURN = 2  # Degrees that a held arrow key turns in a tick, at the input 1.
+LIES = 360  # Ticks after its hash was taken, when nothing of the mill moves any more.
 HALFWAY = 150  # Ticks after a collapse began, when the mill is on its way down. After about 210 it lies there.
 
 
@@ -38,7 +39,7 @@ class Person:
         with open(GAME) as file:
             self.call("scene.load", scene=json.load(file))
         self.tick = 0  # How many ticks the person has played. The game's own clock goes back in shots 5 to 7.
-        self.yaw, self.pitch = -11, 12  # As the eye stands in build.py; a yaw of 0 looks along +z.
+        self.yaw, self.pitch = -11, 10  # As the eye stands in build.py; a yaw of 0 looks along +z.
         self.inputs, self.held, self.ids, self.problems = [], {}, {}, []
         self.size = {"width": width, "height": height}
         self.pictures = self.frames = None
@@ -122,10 +123,10 @@ class Person:
         self.tap("strike")
         self.step(24)
 
-    def set_off(self, column):
+    def set_off(self, post):
         if self.story("open") == "no":
             self.tap("board")
-        self.press(f"Fire {column}")
+        self.press(f"Fire {post}")
 
     def wait_for(self, state, ticks=2500):
         until = self.tick + ticks
@@ -173,9 +174,9 @@ def first_light(p):
         if p.story("state") == "racks":
             break
     p.wait_for("racks", 60)
-    p.walk(-5.4, -4.4)
-    p.look(-9, -0.6, -5)
-    p.step(90)  # The dust thins out.
+    p.walk(-4.4, -3.2)
+    p.look(-9, 0.0, -5.3)
+    p.step(200)  # The dust thins out.
     p.picture("2b-light")
     p.walk(-3, -7)
 
@@ -207,8 +208,9 @@ def one_charge(p):
     p.hold("loads", 0)
     p.step(2)
     p.wait_for("fire")
-    p.set_off("A1")
-    p.step(120)
+    p.set_off("D4")
+    p.step(300)
+    p.picture("4b-stands")
 
 
 def sinks(p, ticks):
@@ -223,8 +225,8 @@ def another_charge(p):
 
 def to_the_ground(p):
     p.wait_for("fallen")
-    p.step(90)
-    p.picture("4b-falling")
+    p.step(LIES)
+    p.picture("4c-fallen")
 
 
 def back(p):
@@ -248,20 +250,27 @@ def the_board(p):
 
 
 def another_way(p):
-    p.set_off("C2")
-    sinks(p, HALFWAY)
+    p.set_off("A1")
+    p.step(HALFWAY)
 
 
 def to_the_ground_again(p):
     p.wait_for("ruin")
-    p.step(420)  # What the tower leaves standing comes down after it.
-    p.picture("6b-another")
+    p.picture("6b-falls")
+    p.step(LIES)
+    p.picture("6c-another")
 
 
 def it_holds(p):
     p.tap("back")
+    p.wait_for("steel")
+    p.step(100)
+    p.picture("7-steel")
+    p.walk(3, -27)  # In front of the cart entry, where the steel can be seen.
+    p.look(4, 4.6, -10)
     p.wait_for("ready")
     p.step(30)
+    p.picture("7-ready")
     p.tap("back")
     p.step(130)
     p.picture("7a-attack")
@@ -286,19 +295,19 @@ SHOTS = [
     ("3: one blow topples the row of racks, and the door opens", weight, [
         story("state", "loads"), check("position", "name:Rack top 1", axis="y", op="<", value=1.3),
         check("position", "name:Rack top 5", axis="y", op="<", value=1.3), check("position", "name:Door", axis="x", op=">", value=2.6)]),
-    ("4: one charge at the edge leaves the mill standing", one_charge, [story("state", "fire"), tower(">", 20), check("data", "name:Story", key="charges", op="==", value=1)]),
-    ("4: one at a column in the middle makes it give way", another_charge, [story("state", "falling"), tower("<", 20)]),
+    ("4: one charge at the edge leaves the mill standing", one_charge, [story("state", "fire"), tower(">", 20), story("corner", "stands"), check("data", "name:Story", key="charges", op="==", value=1)]),
+    ("4: one at a post in the middle makes it give way", another_charge, [story("state", "falling"), tower("<", 20)]),
     ("4: the mill comes down, and its hash is taken", to_the_ground, [
-        story("state", "fallen"), tower("<", 6), story("first", "-", "!="), check("voxels", "name:Mill", op="<", value=VOXELS // 8)]),
+        story("state", "fallen"), tower("<", 6), story("first", "-", "!="), story("first_did", "everything fell"), check("voxels", "name:Mill", op="<", value=VOXELS // 8)]),
     readable("the hash"),
     ("5: back in time, the same input is played again", back, [story("state", "again"), tower("<", 20), check("ui_visible", "name:Replay")]),
     ("5: the same collapse, the same hash", the_same, [
         story("state", "same"), tower("<", 6), check("data", "name:Story", key="second", value_of="first"), check("ui_visible", "name:Replay", negate=True)]),
-    ("6: back once more, the board asks for another column", the_board, [story("state", "other"), check("ui_visible", "name:Board")]),
+    ("6: back once more, the board asks for another post", the_board, [story("state", "other"), check("ui_visible", "name:Board")]),
     readable("the board"),
-    ("6: from the same moment, another column makes it give way", another_way, [story("state", "toppling"), tower("<", 20)]),
-    ("6: another collapse, another hash", to_the_ground_again, [
-        story("state", "ruin"), tower("<", 6), check("data", "name:Story", key="third", value_of="first", negate=True)]),
+    ("6: from the same moment, the post in the corner", another_way, [story("state", "more"), story("third_post", "A1"), tower(">", 20)]),
+    ("6: another collapse, another hash: only the corner fell", to_the_ground_again, [
+        story("state", "ruin"), tower(">", 20), story("corner", "fell"), story("third_did", "only the corner fell"), check("data", "name:Story", key="third", value_of="first", negate=True)]),
     ("7: with steel in it, the mill holds against the same charges", it_holds, [
         story("state", "end"), story("title", "It holds"), tower(">", 20), check("ui_visible", "name:End"), check("ui_visible", "name:Again")]),
     readable("the end"),
