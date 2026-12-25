@@ -45,15 +45,16 @@ If the mill falls with the steel in it, the end says that instead.
   | Post | Colour | What fell |
   | --- | --- | --- |
   | the eleven others | green | nothing, 88 times of 88 |
-  | A1 | orange | only the corner 6 times, everything twice: its rubble can hit the mill |
-  | B2 | red | everything, 8 times |
-  | B3 | red | everything 4 times, all but the corner 4 times |
-  | C2, C3 | red | everything 5 times each, all but the corner twice each. Once each the corner was still leaning when the count ended |
+  | A1 | orange | only the corner 5 times, everything 3 times: its rubble can hit the mill. At 96 moments it was everything 25 times |
+  | B2 | red | everything 7 times, all but the corner once |
+  | B3 | red | everything 5 times, all but the corner 3 times |
+  | C2 | red | all but the corner 4 times, everything 3 times. Once the corner was still leaning when the count ended |
+  | C3 | red | everything 6 times, all but the corner twice |
 
   Posts that are already gone change this. The same tick and the same posts always give the same collapse.
-- **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 48 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels, but one of them loaded it up to 96 % of what breaks it. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
+- **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 96 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels, but one of them loaded it up to 99 % of what breaks it in the end, and one for a moment up to 186 %. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
 - **163 crates,** five racks and nine lamps on chains stand in the hall. Up to about 600 more can fall in a heap beside them before a tick with one thread takes more than 4 ms: with 600 the slowest takes 3.9 ms, and 1,000 take 4.7 ms (median) to 5.3 ms (slowest). Release build, 14-core Apple silicon Mac, best of 15 runs, with a load of 22 to 52 from other programs.
-- **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 1.2 ms, but 22 % of its ticks take more than 4 ms, 5 % more than 12 ms and the slowest 31.7 ms (same computer, best of 5 runs, with a load of 6 to 17). The slow ones begin when the corner, one piece of 41,000 voxels, lands on the rubble. With four threads they take about 14 ms, so the game keeps up, with little to spare. `scripts/check_demo.py` prints the numbers for your computer.
+- **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 1.1 ms, but 21 % of its ticks take more than 4 ms, 1.6 % more than 12 ms and the slowest 15.8 ms (same computer, best of 5 runs, with a load of 5 to 8). The slow ones come 4 to 7 seconds after the charge, while the mill comes down. With four threads the slowest takes 11.5 ms, and eight are no faster. `scripts/check_demo.py` prints the numbers for your computer.
 - Dust is made of round blobs, lamps have no glow, and people have no hands: it is the demo in grey.
 
 | File | What it is |
