@@ -24,7 +24,7 @@ def block(name, position, size, material, **more):
         "collider": {"shape": {"Box": {"half_extents": at(0.5, 0.5, 0.5)}}}}}
 
 
-# --- The yard. The way leads along x: stairs, a landing, a ramp, rubble ---
+# --- The yard. The way leads along x: stairs, a landing, a ramp, rubble, a wrecking ball ---
 
 RISE, RUN, STEPS = 0.17, 0.3, 5
 TOP = RISE * STEPS
@@ -68,6 +68,29 @@ def slab(name, position):
             "recipe": {"steps": [{"do": "fill", "material": "bad brick", "box": {"min": at(0, 0, 0), "size": size}}]}}
 
 
+# A ball on a chain hangs beside a post, pulled back along the way. A rule lets it go when the walker comes near.
+CHAIN, BALL_SIZE, PULLED = 3.0, 0.6, math.radians(75)
+HOOK = at(8, 4.2, 0)
+CRANE = [
+    block("Post", at(8, 2.3, -2.5), at(0.3, 4.6, 0.3), "timber_weathered"),
+    block("Beam", at(8, 4.4, -1.2), at(0.24, 0.24, 2.9), "timber_weathered"),
+]
+BALL = {"name": "Ball", "components": {
+    "transform": {
+        "position": at(HOOK["x"] + CHAIN * math.sin(PULLED), HOOK["y"] - CHAIN * math.cos(PULLED), 0),
+        "rotation": {"x": 0, "y": 0, "z": math.sin(PULLED / 2), "w": math.cos(PULLED / 2)}},
+    "collider": {"shape": {"Sphere": {"radius": BALL_SIZE / 2}}},
+    # Kinematic: nothing moves it until the rule "let the ball go" makes it a body like any other.
+    "rigid_body": {"mass": 60, "is_kinematic": True}}}
+BALL_PARTS = [
+    {"name": "Iron", "components": {
+        "transform": {"scale": at(BALL_SIZE, BALL_SIZE, BALL_SIZE)},
+        "mesh_renderer": {"mesh_asset": "sphere", "material_slug": "cast_iron_painted"}}},
+    {"name": "Chain", "components": {
+        "transform": {"position": at(0, CHAIN / 2, 0), "scale": at(0.04, CHAIN, 0.04)},
+        "mesh_renderer": {"mesh_asset": "cylinder", "material_slug": "steel_brushed"}}},
+]
+
 # --- The walker: a capsule that walks, and a model that follows it ---
 
 WALKER = {"name": "Walker", "position": at(-8, 0, 0), "data": {"steps": 0}, "components": {
@@ -97,8 +120,17 @@ PERSON = {
     "states": [
         {"name": "ground", "by": "speed", "blend": [
             {"clip": "idle", "at": 0}, {"clip": "walk", "at": 1.2}, {"clip": "run", "at": 3}]},
-        {"name": "air", "clip": "fall"}],
+        {"name": "air", "clip": "fall"},
+        # Limp: no clip, the limbs are bodies on joints and fall as they like.
+        {"name": "down", "limp": True},
+        # On the way up it does nothing else. The clip takes 1.2 seconds like this, and that is the time to get up.
+        {"name": "up", "clip": "idle", "speed": 2.5, "once": True}],
     "transitions": [
+        # `hit` is how much faster a blow would make the walker, in m/s. A thrown brick gives 0.8.
+        {"to": "down", "when": [{"check": "hit", "op": ">", "value": 2}]},
+        # Without `when` the next state comes when this one is over: here when all limbs lie still.
+        {"from": "down", "to": "up", "seconds": 1.2},
+        {"from": "up", "to": "ground"},
         {"from": "ground", "to": "air", "when": [{"check": "grounded", "negate": True}], "seconds": 0.15},
         {"from": "air", "to": "ground", "when": [{"check": "grounded"}], "seconds": 0.15}],
     # The arm waves while the legs do what they do. A state without a clip leaves the arm to them.
@@ -134,7 +166,8 @@ def drive(speed):
     return {"action": "drive", "x_input": "move_x", "z_input": "move_z", "speed": speed, "acceleration": 6, "turn_speed": 360}
 
 
-STANDS = {"check": "grounded"}
+# Not in the air, not lying down and not on the way up.
+STANDS = {"check": "animating", "of": "self", "name": "ground"}
 RUNS = {"check": "input", "name": "run", "op": ">", "value": 0}
 RULES = [
     {"id": "slabs fall", "on": {"event": "start"}, "actions": [{"action": "set_collapse", "on": True}]},
@@ -143,6 +176,10 @@ RULES = [
     {"id": "run", "on": {"event": "tick"}, "each": "name:Walker", "when": [STANDS, RUNS], "actions": [drive(3)]},
     {"id": "jump", "on": {"event": "input_pressed", "name": "jump"}, "each": "name:Walker", "when": [STANDS],
      "actions": [{"action": "impulse", "impulse": at(0, 280, 0)}]},
+    {"id": "let the ball go", "on": {"event": "tick"}, "each": "name:Walker", "once": True,
+     "when": [{"check": "position", "axis": "x", "op": ">", "value": 6.9}],
+     "actions": [{"action": "set_component", "target": "name:Ball", "component": "rigid_body",
+                  "value": {"is_kinematic": False}}]},
     {"id": "count steps", "on": {"event": "topic", "topic": "step"},
      "actions": [{"action": "add_data", "target": "name:Walker", "key": "steps", "amount": 1}]},
     {"id": "over the edge", "on": {"event": "tick"}, "each": "name:Walker",
@@ -177,6 +214,14 @@ def main(binary):
         walker = call("world.spawn", **WALKER)["entity_u64"]
         for thing in CARRIED:
             call("world.spawn", **thing, parent_id=walker)
+        for part in CRANE:
+            call("world.spawn", **part)
+        ball = call("world.spawn", **BALL)["entity_u64"]
+        for part in BALL_PARTS:
+            call("world.spawn", **part, parent_id=ball)
+        hook = call("world.spawn", name="Hook", position=HOOK)["entity_u64"]
+        # Without `body_b` it hangs from the world. The hook is `CHAIN` above the ball, seen from the ball.
+        call("world.set_joint", entity_id=hook, body_a=ball, kind="hinge", anchor_a=at(0, CHAIN, 0), axis=at(0, 0, 1))
         for text in INTERFACE:
             call("world.spawn", **text)
         for rule in RULES:

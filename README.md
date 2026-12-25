@@ -8,7 +8,7 @@ An agent can build a game with Cabal, play it, look at it and prove that it work
 
 ![Orb Run, built and rendered through the API](docs/assets/orb_run.png)
 
-> **Status: 0.1, pre-release.** The simulation, the API and the tooling are tested hard. On a Mac with Metal 4, `cabal play` is made to open a game in a window; it is new, and nobody has seen it on a display yet. Characters walk, run and climb over rubble, but they don't fall like bodies yet, and a window draws them with stiff limbs. There is no console support, and sound comes out of Macs only. [docs/STATUS.md](docs/STATUS.md) says what works, what doesn't and how that compares with Unity and Unreal. [docs/ROADMAP.md](docs/ROADMAP.md) says what comes next.
+> **Status: 0.1, pre-release.** The simulation, the API and the tooling are tested hard. On a Mac with Metal 4, `cabal play` is made to open a game in a window; it is new, and nobody has seen it on a display yet. Characters walk, run, climb over rubble and fall when something heavy hits them, but a window draws them with stiff limbs. There is no console support, and sound comes out of Macs only. [docs/STATUS.md](docs/STATUS.md) says what works, what doesn't and how that compares with Unity and Unreal. [docs/ROADMAP.md](docs/ROADMAP.md) says what comes next.
 
 ## Why agents get further with it
 
