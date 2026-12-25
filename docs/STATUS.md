@@ -32,6 +32,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 539 answers of three sessions, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md). The 27 about textures have only run on macOS so far |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
+| `fuzz_files.py` | damaged pictures, models, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
 

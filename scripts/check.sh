@@ -10,7 +10,7 @@ set -euo pipefail
 # `same` checks that this machine computes the same game as every other one, bit for bit.
 #
 #   JOBS=4          test packages at once
-#   FUZZ_SECONDS=40 time for the fuzz step
+#   FUZZ_SECONDS=40 time for random calls; damaged files get half as much on top
 #   FUZZ_SEED=1     another seed covers other calls
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -86,8 +86,10 @@ same() {
 }
 
 fuzz() {
-  need_cli && python3 scripts/fuzz_engine.py "$OUT/cabal_cli" --out "$OUT/fuzz" --workers "${JOBS:-4}" \
-    --seconds "${FUZZ_SECONDS:-40}" --seed "${FUZZ_SEED:-1}"
+  need_cli
+  local given=("$OUT/cabal_cli" --out "$OUT/fuzz" --workers "${JOBS:-4}" --seed "${FUZZ_SEED:-1}")
+  python3 scripts/fuzz_engine.py "${given[@]}" --seconds "${FUZZ_SECONDS:-40}"
+  python3 scripts/fuzz_files.py "${given[@]}" --seconds $((${FUZZ_SECONDS:-40} / 2))
 }
 
 for step in "${STEPS[@]}"; do

@@ -65,7 +65,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Bodies touch voxels,** in `cabal_physics`: the shape `Voxels` makes a body of a volume, and `step_with`, `raycast_with`, `spherecast_with` and `overlap_shape_with` take the voxels they need. An edit wakes what lay on the changed place. Pieces of a volume are bodies too: they fall with their own centre of mass and inertia, land on each other and come to rest, and `piece_desc` lets the parts of a body that breaks go on as it moved. `pushes_on` says what weighs on a volume, and where. A `match` on `cabal_physics.Shape` needs a case for it.
 - **A physics benchmark,** `cabal_bench`: speed scenes, correctness scenes with limits, and the effect of a late input. The results are in [the status](docs/STATUS.md#physics-in-detail).
 - **A judge for pictures,** so that a renderer can be built without a person looking: a path tracer that computes the correct light of a scene, NVIDIA's FLIP comparison, and 23 scenes. `cabal_bench pictures` compares the software renderer with the correct light, `cabal_bench frames` times its stages, and `cabal_bench flip` compares two PNG files. The results are in [the status](docs/STATUS.md#pictures-in-detail).
-- **Checks:** fuzzer, smoke test, bit-exact comparison between platforms, CI workflow.
+- **Checks:** fuzzers for calls and for damaged files, smoke test, bit-exact comparison between platforms, CI workflow.
 - **CI compiles the Metal shaders** with Apple's compiler, which needs no graphics processor: `scripts/check_shaders.sh`, or `scripts/check.sh shaders`. `cabal_bench shaders` prints their text.
 
 ### Changed
