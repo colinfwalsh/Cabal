@@ -188,7 +188,7 @@ Measured on a Mac with an M-series processor while other programs ran (load aver
 
 ## Open
 
-- **On a GPU.** Nothing here has run on one. The shaders were read by clang++ with a stand-in for Metal's library, and Apple's compiler reads them in CI.
+- **On a GPU.** Nothing here has run on one. Apple's compiler accepts the shaders in CI; on machines without it clang++ reads them with a stand-in for Metal's library.
 - **Skins, animation, compressed textures.** Not begun.
 - **Pictures and `tx.batch`.** Files are read after a batch. A picture taken in the same batch as the first `material.set` that needs a texture doesn't have it yet, and says so.
 - **Clear coat, transmission and the other extensions** are drawn as plain materials, with a warning.
@@ -200,6 +200,6 @@ Measured on a Mac with an M-series processor while other programs ran (load aver
 | --- | --- |
 | `scripts/check_texture_shader.py` | the text of the shaders, run as C++, with the software renderer on the same places: colours at most 0.00006 apart, holes, sides and inside faces exactly alike |
 | `cabal_bench pictures --only textures`, `--only voxel-textures` | the software renderer with the path tracer |
-| `scripts/check_determinism.py` | 27 answers about textures and materials, with 1 and 8 threads. CI also runs it on Linux, where these 27 are still to be confirmed |
+| `scripts/check_determinism.py` | 27 answers about textures and materials, with 1 and 8 threads. CI gets the same on Linux |
 | "no broken texture file does harm", "no broken model with pictures does harm" in `cabal_render` | what the readers make of damaged files |
 | Khronos sample models | 14 were drawn and compared by eye with the pictures that come with them |
