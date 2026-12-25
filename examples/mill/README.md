@@ -11,10 +11,10 @@ python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json 
 
 The mill holds 980,808 voxels of 10 cm and weighs 1,497 t. It carries itself with a reserve of 140 %: the joint with the most load, a timber beam, carries 41.5 % of what it could.
 
-What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 32 tries it lay still after 13 to 22 seconds, half of them within 16. The same tick always gives the same collapse.
+What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 32 tries it lay still after 13 to 26 seconds, half of them within 17. The same tick always gives the same collapse.
 
-- Both sides go the same way. The last charge goes off after 2.5 seconds. Within a second the walls have come apart into large pieces, which still stand on one another like blocks without mortar. Those that carry too much crack, the tower sinks into the building, and about three seconds after the last charge everything falls.
-- What is left differs as much from tick to tick as from side to side. In 32 tries, 16 for each side, the rubble was 1.9 to 4.0 m high on average; the mill was 14.9 m. Here and there a corner of the walls still stands, and large plates of the roof lean on the heap.
+- The side that was blown up goes first. The last charge goes off after 2.5 seconds, and less than a second later the wall on that side has come off. The other one follows, after about half a second in most tries and never first in 64 of them. All of it still stands for a moment, large pieces on one another like blocks without mortar. Those that carry too much crack, and the tower sinks into the building. From outside, dust hides some of the order: in 4 of 32 tries both sides seem to go down together, or the far one first.
+- What is left differs as much from tick to tick as from side to side. In 32 tries, 16 for each side, the rubble was 2.0 to 4.6 m high on average; the mill was 14.9 m. Here and there a corner of the walls still stands, and large plates of the roof lean on the heap.
 - A loose piece breaks from a blow and under what it carries. One that leans or lies on its side breaks only from a blow, so thin plates of timber stand on edge.
 - Dust hangs where something broke, and chips lie about for a while. What you hear are the charges, what breaks, and what lands.
 
@@ -57,7 +57,7 @@ The end card comes when the tower has sunk to the roof, or after ten seconds if 
 | untouched | the mill is whole for 10 seconds |
 | west, twice | less than 6 m of the tower still stands on its own ground floor, and four fifths of the mill have come off. The engine then goes back, which gives the old hash, and plays the same again, which ends with the same hash |
 | west, at rest | pieces lie on the yard, and none of them moves any more |
-| west | only the charges in the west have gone off, and the west wall has come off |
+| west | the west wall has come off while the east wall still stands |
 | east | the other way round |
 | West in the menu | the tower comes down, the menu is gone, and the end card says so with the numbers |
 | East in the menu | does what the input does |
@@ -74,4 +74,4 @@ The checks `height` and `voxels` count only what is still joined to the ground. 
 
 This mill needed 24 rounds and kept 13 steps: steel in place of iron at the columns that the charges reach, 657 t of it. It stood in 40 of 40 tries that pressed `west` at different ticks.
 
-The advice looks at one joint at a time. It makes the mill survive the attack it was tried with, and no other: `east` brings the reinforced mill down in 27 of 40 tries. Run the script again on the reinforced file with `--input east`, and it survives either side in 40 of 40, with 2,863 t in all. That run takes one step that didn't help by itself, and gets stuck without it. Nor is the mill stronger everywhere: untouched, the reinforced one has a reserve of 28 %, and the one from the recipe has more.
+The advice looks at one joint at a time. It makes the mill survive the attack it was tried with, and no other: `east` brings the reinforced mill down in 7 of 40 tries. Run the script again on the reinforced file with `--input east`, and it survives either side in 40 of 40, with 2,863 t in all. That run takes one step that didn't help by itself, and gets stuck without it. Nor is the mill stronger everywhere: untouched, the reinforced one has a reserve of 28 %, and the one from the recipe has more.
