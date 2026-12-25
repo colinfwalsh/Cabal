@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1569 unit and property tests | every package |
+| 1570 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 539 answers of three sessions, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -293,8 +293,9 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction, as long as each bears what it carries.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
-- Rubble can take long to come to rest: pieces that lean on each other seesaw for seconds, because their edges don't crush, and some crack late. When a collapse rests depends on the tick in which it began: after 13 to 23 s in most runs of [the mill](../examples/mill/README.md), half of them within 17 s; 2 of 64 were still moving after 30 s.
-- A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And the cracks of a loose piece are flat cuts: a post that is crushed becomes two blocks that stand on each other, where real masonry would crumble.
+- Rubble can take long to come to rest: small stacks and leaning walls topple late, and what they hit cracks. When a collapse rests depends on the tick in which it began: in 128 runs of [the mill](../examples/mill/README.md) after 12 to 29 s, half of them within 15 s, nine of ten within 18 s.
+- Much of a building is gone when its rubble lies still, 44 % of the mill's mass, because only so many bodies may move at once. The lightest turn to dust.
+- A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And a piece that is crushed doesn't crumble: it cracks in two, which lose a few voxels at the edges of the crack and stand on each other.
 - `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
 - Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
