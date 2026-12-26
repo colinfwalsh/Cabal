@@ -148,6 +148,7 @@ The first version meant for others. If you used an earlier state of the reposito
 ### Fixed
 
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
+- With `cabal play`, a model that was imported again kept its old shape in the window. Now the next picture shows it.
 - The experimental GPU renderer drew voxels with the wrong triangles since it knows haze. On a GPU they are now within 0.3% of the software picture.
 - What lies evenly on a building presses evenly. Several contacts in one cube of 8 voxels were added up at the one that was pushed the hardest, often a corner, so a joint could seem to carry up to four times its load.
 - Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
@@ -183,6 +184,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - The rule action `set_velocity` can leave out an axis, which then keeps what it was, as it always did in the engine; the API demanded all three. With none at all the rule is refused.
 - An error that shows an example of a missing value could show `1.0` where only a whole number is accepted.
 - A game saved in the middle of a collapse could go another way after it was loaded, or be refused on loading. A contact that was no longer rough kept the impulse that had held back its rolling, although neither the file nor the hash said so. And a piece that turned to dust while it waited for its load to be calculated stayed in the list of those that wait. `scripts/check_saves.py` now saves and loads at 16 moments of a collapse. Of the 539 stored answers, 64 changed, all from games in which something breaks.
+- In a dark room with haze or dust and the sun outside, screenshots showed an even glow: in the shuttered hall of `first_light` five times the light that there is. The sun's map covers only what the camera sees, and the light of the air took everywhere else for sunlit, also closed rooms behind the camera. A ray finds out there now. The stored answers of 11 pictures in that hall changed with it.
 
 ### Removed
 
