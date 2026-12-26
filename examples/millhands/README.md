@@ -26,7 +26,9 @@ build/cabal_cli play millhands.game.json --project examples/millhands           
 | `sounds/*.wav` | the horn, the east door and a press |
 | `tests/people.test.json` | work, a blow at the wall, the horn with an open and with a blocked door, the two who turn round there, the one who falls and the one who helps, the yard, the lock, the way back in, and racks that stand when the horn sounds and fall on somebody when they are struck |
 | `film.py` | plays the story once with the inputs of a player and writes 52 seconds of it as numbered pictures and a sound: `python3 examples/millhands/film.py build/cabal_cli build/millhands-film`. `--span 17 24` draws only these seconds. For the film the mill wears the bricks, floors, trees and light of [Load-bearing](../load_bearing/README.md) |
-| `build.py` | builds the game through the API and saves it. Who stands where, what they wear and how quick they are comes from `SEED` |
+| `people.py` | the people, what they work with, the horns, the ways out and the lock, for the `build.py` of any game |
+| `build.py` | builds this game with them through the API and saves it: the mill, the porch, the player, the charges, the board. Who stands where, what they wear and how quick they are comes from the `seed` of `SHIFT` |
+| `small_game.py` | the smallest game with them, to copy from: a plain mill and fourteen people who wait in the yard until they are called in |
 | `make_figures.py` | draws the figures and their clips, from the parts of [the walker's](../walker/README.md) |
 | `make_sounds.py` | calculates the sounds |
 
@@ -57,10 +59,32 @@ Nobody walks in step because everyone starts somewhere else in their clip, has o
 | `count …`, `it is locked`, `it is you`, `it is open`, `not now` | the lock. It asks twice: every 10 ticks it counts who is within 17.5 m of the middle, and the zone `Danger` knows who touches it now. The board says so if the player is the only one left |
 | `fire`, `burn`, `bang` | the charges. Their fuses burn only while the lock is open |
 
+## Use the people in another game
+
+`people.py` knows no building. A `Shift` is told what stands where, and makes the things, the people, their ways and their rules from it:
+
+```python
+people = script("people", "..", "millhands", "people.py")
+SHIFT = people.Shift(seed=7, carts=[(-4.3, -6.5)], racks=[(3.9, -3.4), (3.9, -1.2)], horns={"hall": (0, 3.8, -4.4)},
+                     outside=[(-3.8, -16), (3.8, -16)], gates={"south": (("z", "<", -11.5), (-9, -19), (9, -13))})
+SHIFT.prepare(call, HERE)       # copies the figures and sounds into the folder of the game, and loads them
+SHIFT.build(engine)             # after the building and the player. The player is called "Player"
+call("ai.set_ground", min=…, max=…)
+```
+
+- **Leave out what the building doesn't have:** levers, winches, talkers, sweepers, a foreman, a second gate, a door that can be blocked.
+- **A building that rises during the game** needs `waiting=True`: everybody stands outside until `clear_on` calls them in.
+- **What starts the horn and the way back in** is any trigger: `horn_on=people.topic("out")` instead of a key.
+- **The game raises `struck`** when the player hits something, and `crash` when the door that everybody knows is blocked. Those nearby duck, and those on their way turn round.
+- **The entity `Shift`** says how it stands: `state` is `work`, `horn` or `empty`, `inside` and `near` are numbers. `people.NOBODY_NEAR` is the check for the lock of a charge.
+- **Keep the ways free.** The people and what they carry stop a hammer and a player like everything else. Put carts and brooms where the player doesn't have to pass.
+
+The names of all the parameters stand at the top of `Shift` in `people.py`. `examples/millhands/small_game.py build/cabal_cli` builds a second game this way and plays it, in three seconds.
+
 ## The light of the horns
 
 A turning light that lights a whole hall flashes for everybody who looks at it, and more than three flashes in a second are dangerous for people with photosensitive epilepsy. So a turn takes four seconds (`ROUND`), and each lamp has two beams. In the film that makes two flashes in the worst second. Count again when you make the lamps faster, brighter or more: with a turn in 1.3 seconds there were 3.5.
 
 ## Change it
 
-Edit `build.py` and run `python3 examples/millhands/build.py build/cabal_cli`; for other clothes or clips edit `make_figures.py` and run it first. Then run the tests again. `ai.list_walkers` says who is on the way where, and `sim.events` with `"kinds": ["arrived", "no_way"]` who got there and who didn't, and why.
+Edit `build.py`, or `people.py` for what the people do, and run `python3 examples/millhands/build.py build/cabal_cli`; for other clothes or clips edit `make_figures.py` and run it first. Then run the tests again. `ai.list_walkers` says who is on the way where, and `sim.events` with `"kinds": ["arrived", "no_way"]` who got there and who didn't, and why.

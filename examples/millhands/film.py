@@ -187,8 +187,8 @@ class Film:
             file.setsampwidth(self.shape[1])
             file.setframerate(self.shape[2])
             file.writeframes(louder(self.sound, self.shape[0], self.shape[2]).tobytes())
-        story = self.call("world.get_data", entity_id=self.call("world.query", name="Story")["matches"][0]["entity_u64"])["data"]
-        print(f"{self.now // self.every} pictures. Inside at the end: {story['inside']}, near: {story['near']}")
+        shift = self.call("world.get_data", entity_id=self.call("world.query", name="Shift")["matches"][0]["entity_u64"])["data"]
+        print(f"{self.now // self.every} pictures. Inside at the end: {shift['inside']}, near: {shift['near']}")
         self.engine.end()
         self.stage.cleanup()
 
