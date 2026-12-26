@@ -1,0 +1,267 @@
+namespace cabal_render
+
+// Chips in the pictures of a GPU driver. They are those of the software renderer (`soft_chips.blood`): a kernel in
+// `chip_shaders.blood` of `pkg/cabal_metal` throws the same dice and follows the same curves. A frame with chips that
+// may be in view has these passes more, all before the shadow maps:
+//
+// 1. `ground map 0` and so on: the scene seen from straight above, from a little over the ground on. A chip reads there
+//    what it comes to rest on, for which the software renderer has a ray.
+// 2. `place chips` finds out where each chip is, how it has turned, and which samples of a pixel it covers.
+//
+// Then chips are drawn like everything else, into the shadow maps and into the scene. A box shows at most three of its
+// sides, so a chip has no more.
+//
+// Two things differ from the software renderer. Below a roof, which hides the ground from the map, a chip comes to rest
+// on the ground itself and not on what lies there. And chips have no dark spot below them, only the shadows of the lights that have shadow maps.
+
+/// Most chips that one GPU picture can show: all that its puffs can have.
+pub const MAX_GPU_CHIPS: u64 = MAX_SCENE_PUFFS * MAX_PUFF_CHIPS
+
+/// Most ground maps of one picture. Each is for the puffs whose ground has about the same height. Chips of the others
+/// come to rest on the ground that the puff knows.
+pub const MAX_GPU_GROUND_MAPS: u64 = 4
+
+/// Texels along one side of a ground map.
+priv const GROUND_SIDE: u64 = 1024
+/// Most metres from the middle of a ground map to its sides. Beyond them a chip comes to rest on the ground that the
+/// puff knows.
+priv const GROUND_REACH: f64 = 256.0
+/// How far apart the grounds of puffs in the same map can be, in metres.
+priv const SAME_GROUND: f64 = 0.5
+/// How far a ground map sees, from its top down.
+priv const GROUND_DEPTH: f64 = CHIP_SIGHT + CHIP_PILE
+
+/// `ChipHead`, `ChipPuff` and `Chip` in the shaders.
+priv const CHIP_HEAD_WORDS: u64 = 4
+priv const CHIP_PUFF_WORDS: u64 = 32
+priv const CHIP_BYTES: u64 = 80
+/// Corners of the triangles of three sides.
+priv const CHIP_CORNERS: u64 = 18
+
+/// Slots of this file. From the scene on, the buffers are the dust's.
+priv const AT_CHIPS: u32 = 28
+priv const AT_CHIP_PUFFS: u32 = 29
+priv const AT_GROUND: u32 = 8
+
+/// The numbers above and those of `soft_chips.blood`, for the text of the shaders.
+pub fn chip_limits() -> str {
+    let out = "constant uint MAX_CHIP_PUFFS = $MAX_SCENE_PUFFS;\nconstant uint MAX_PUFF_CHIPS = $MAX_PUFF_CHIPS;\nconstant uint CHIP_HEAD_WORDS = $CHIP_HEAD_WORDS;\nconstant uint CHIP_CORNERS = $CHIP_CORNERS;\n"
+    let lengths: [(str, f64)] = [
+        ("CHIP_DRAG", CHIP_DRAG), ("CHIP_FALL", CHIP_FALL), ("CHIP_SIGHT", CHIP_SIGHT), ("CHIP_PILE", CHIP_PILE)
+        ("HOP_SEC", HOP_SEC), ("SHRINK_SEC", SHRINK_SEC), ("CHIP_GAP", CHIP_GAP), ("SPRINGS_BACK", SPRINGS_BACK), ("MOST_GROWN", MOST_GROWN)
+    ]
+    for l in lengths { out = "${out}constant float ${l.0} = ${l.1};\n" }
+    out
+}
+
+/// Like `shader_row_checks`, for the structures of the chips.
+pub fn chip_row_checks() -> str {
+    "${row_check("ChipHead", CHIP_HEAD_WORDS * 4)}${row_check("ChipPuff", CHIP_PUFF_WORDS * 4)}${row_check("Chip", CHIP_BYTES)}"
+}
+
+/// How the chips of a voxel material look, those from its inside and those from its surface.
+@derive(Copy)
+priv struct ChipLook {
+    inside: SurfaceSample
+    outside: SurfaceSample
+}
+
+/// What a ground map has to show. Places are relative to the camera.
+@derive(Copy)
+priv struct GroundMap {
+    left: f64
+    right: f64
+    back: f64
+    front: f64
+    /// Height of the lowest and of the highest ground in it.
+    lowest: f64
+    highest: f64
+}
+
+/// The puffs whose chips are drawn, and the ground maps for them.
+priv struct ChipPlan {
+    /// Rows of `ChipPuff`.
+    rows: Vec<u32> = []
+    puffs: u64 = 0
+    chips: u64 = 0
+    grounds: Vec<GroundMap> = []
+}
+
+/// Finds a ground map for a puff whose chips come down on `m`, or gives nothing if all of them are taken.
+priv fn ChipPlan.ground_for(mut plan: ChipPlan, m: GroundMap) -> Option<u64> {
+    for k in 0..plan.grounds.len() {
+        let g = plan.grounds[k]
+        let (lowest, highest) = (lesser(g.lowest, m.lowest), greater(g.highest, m.highest))
+        if highest - lowest > SAME_GROUND { continue }
+        plan.grounds[k] = GroundMap {
+            left: lesser(g.left, m.left), right: greater(g.right, m.right)
+            back: lesser(g.back, m.back), front: greater(g.front, m.front)
+            lowest, highest
+        }
+        return .Some(k)
+    }
+    if plan.grounds.len() == MAX_GPU_GROUND_MAPS { return .None }
+    plan.grounds.push(m)
+    .Some(plan.grounds.len() - 1u64)
+}
+
+/// Chooses the puffs whose chips may be in view.
+priv fn plan_gpu_chips(puffs: [SoftPuff], looks: [ChipLook], camera: CameraFrame, p: Projection) -> ChipPlan {
+    let plan = ChipPlan {}
+    let plain = SurfaceSample { color: WHITE, roughness: 0.9, metallic: 0.0, ao: 1.0 }
+    for puff in puffs {
+        if plan.puffs == MAX_SCENE_PUFFS { break }
+        if !is_usable_puff(puff) { continue }
+        let count = chips_of(puff)
+        if count == 0u64 { continue }
+        let middle = puff.position.sub(camera.origin)
+        let floor: Option<f64> = if puff.floor is .Some(y) { .Some(y - camera.origin.y) } else { .None }
+
+        // The fastest up, down and to the side: `throw_chip` has the numbers. A wall only makes the ways shorter.
+        let any = 1.2 + 0.35 * puff.push.length()
+        let side = any + 1.25 * std.f64.sqrt(puff.push.x * puff.push.x + puff.push.z * puff.push.z)
+        let up = any + greater(0.35 * puff.push.y, 1.25 * puff.push.y) + 1.8
+        let down = lesser(0.35 * puff.push.y, 1.25 * puff.push.y) + 0.3 - any
+        let spread = 0.8 * puff.radius
+        let highest = ChipCurve { start: Vec3r { x: 0.0, y: middle.y + spread, z: 0.0 }, speed: Vec3r { x: 0.0, y: up, z: 0.0 } }
+        let lowest = ChipCurve { start: Vec3r { x: 0.0, y: middle.y - spread, z: 0.0 }, speed: Vec3r { x: 0.0, y: down, z: 0.0 } }
+
+        // Where chips can be now. One that finds nothing to lie on falls on.
+        let reach = spread + greater(side, 0.0) * way_with_drag(CHIP_DRAG, puff.age_sec)
+        let bottom = lesser(floor ?? middle.y, lesser(lowest.start.y, place_on(lowest, puff.age_sec).y))
+        let top = greater(highest.start.y + greater(up, 0.0) * greater(up, 0.0) / (2.0 * CHIP_FALL), (floor ?? middle.y) + CHIP_PILE) + 0.2
+        let width = 0.53 * puff.chip_size
+        let length = 1.4 * width * greater(1.0 + (puff.chip_stretch - 1.0) * 0.7, 1.0)
+        let largest = 0.5 * Vec3r { x: length, y: 0.8 * width, z: width }.length()
+        let (low, high) = (Vec3r { x: middle.x - reach, y: bottom, z: middle.z - reach }, Vec3r { x: middle.x + reach, y: top, z: middle.z + reach })
+        if !may_show(camera, p, low, high, largest) { continue }
+
+        // Where they can come to rest. This stays the same from picture to picture, and so does the map.
+        let ground = floor ?? middle.y - CHIP_PILE
+        let far = spread + side * way_with_drag(CHIP_DRAG, lesser(comes_down_after(highest, floor ?? middle.y - 0.5 * CHIP_SIGHT), puff.chips_sec))
+        let map = plan.ground_for(GroundMap {
+            left: middle.x - far, right: middle.x + far, back: middle.z - far, front: middle.z + far, lowest: ground, highest: ground
+        })
+
+        let which = puff.material.to_u64()
+        let look = if which < looks.len() { looks[which] } else { ChipLook { inside: plain, outside: plain } }
+        for x in [
+            middle.x, middle.y, middle.z, puff.radius
+            puff.push.x, puff.push.y, puff.push.z, puff.age_sec
+            floor ?? 0.0, puff.chips_sec, puff.chip_size, puff.chip_stretch
+        ] { plan.rows.push(bits(x)) }
+        let level = if map is .Some(k) { k.to_u32() } else { NO_ROW }
+        for n in [puff.seed, level, count.to_u32(), plan.chips.to_u32()] { plan.rows.push(n) }
+        for s in [look.inside, look.outside] {
+            for x in [s.color.r, s.color.g, s.color.b, s.roughness] { plan.rows.push(bits(x)) }
+        }
+        for w in [bits(look.inside.metallic), bits(look.outside.metallic), if floor.is_some() { 1u32 } else { 0u32 }, if puff.open == (OpenAround {}) { 0u32 } else { 1u32 }] { plan.rows.push(w) }
+        // Two directions in each word.
+        for k in 0..4u64 { plan.rows.push(puff.open.far[2u64 * k].to_u32() | puff.open.far[2u64 * k + 1u64].to_u32() << 16u32) }
+        plan.puffs += 1u64
+        plan.chips += count
+    }
+    plan
+}
+
+/// Everything about the puffs that the shaders read. `first_view` is the view of the first ground map.
+priv fn ChipPlan.words(plan: ChipPlan, first_view: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(CHIP_HEAD_WORDS + plan.rows.len())
+    for n in [plan.puffs, plan.chips, plan.grounds.len(), first_view] { out.push(n.to_u32()) }
+    for w in plan.rows { out.push(w) }
+    out
+}
+
+/// Adds the views of the ground maps: straight down, with the depth 1 at the height up to which chips can lie on
+/// something, and 0 at the farthest that a chip looks.
+priv fn push_ground_views(plan: ChipPlan, mut views: Vec<u32>, camera: CameraFrame) {
+    for g in plan.grounds {
+        // A power of two, and moved in whole texels, so that chips on uneven rubble stay where they are when a puff
+        // comes or goes and when the camera moves.
+        let half = 0.5 * greater(g.right - g.left, g.front - g.back)
+        let radius = lesser(2.0 * power_of_two_below(half * 1.01), GROUND_REACH)
+        let texel = 2.0 * radius / GROUND_SIDE.to_f64()
+        let x = std.f64.floor((0.5 * (g.left + g.right) + camera.origin.x) / texel) * texel - camera.origin.x
+        let z = std.f64.floor((0.5 * (g.back + g.front) + camera.origin.z) / texel) * texel - camera.origin.z
+        let rows: Vec<f32> = []
+        push_vec4(mut rows, 1.0 / radius, 0.0, 0.0, -x / radius)
+        push_vec4(mut rows, 0.0, 0.0, 1.0 / radius, -z / radius)
+        push_vec4(mut rows, 0.0, 1.0 / GROUND_DEPTH, 0.0, 1.0 - (g.highest + CHIP_PILE) / GROUND_DEPTH)
+        push_vec4(mut rows, 0.0, 0.0, 0.0, 1.0)
+        push_view(mut views, rows, true, Vec3r { x: 0.0, y: 1.0, z: 0.0 }, 0.0, GROUND_SIDE)
+    }
+}
+
+@derive(Copy)
+priv struct ChipPipelines {
+    /// Those of the shadow maps, but without what is above the map.
+    ground: CasterPipelines
+    place: u64
+    shadow: u64
+    surface: u64
+}
+
+/// A slot that has another meaning in other passes, and other rows.
+priv fn chip_slot(slot: u32, stages: u32, access: Access = .Read) -> PipelineSlot {
+    PipelineSlot { slot, stages, access, min_bytes: if slot == AT_CHIPS { CHIP_BYTES } else { (CHIP_HEAD_WORDS + CHIP_PUFF_WORDS) * 4u64 } }
+}
+
+priv fn add_chip_pipelines(mut list: FrameList, pipes: ScenePipelines) -> ChipPipelines {
+    let place = kernel(27, "place_chips", [AT_FRAME, AT_VIEWS], [])
+    place.slots.push(chip_slot(AT_CHIP_PUFFS, STAGE_COMPUTE))
+    place.slots.push(chip_slot(AT_CHIPS, STAGE_COMPUTE, .Write))
+    place.slots.push(PipelineSlot { slot: AT_GROUND, stages: STAGE_COMPUTE, texture: true })
+    let shadow = slots_of(STAGE_VERTEX, [AT_FRAME, AT_VIEW], [], [])
+    let surface = both_stages([AT_FRAME, AT_VIEW], [AT_FRAME, AT_LIGHTS, AT_VIEWS, AT_AIR, AT_AIR_RAYS], [AT_SHADOW_MAPS])
+    for slot in [AT_CHIP_PUFFS, AT_CHIPS] {
+        shadow.push(chip_slot(slot, STAGE_VERTEX))
+        surface.push(chip_slot(slot, STAGE_VERTEX))
+    }
+    ChipPipelines {
+        ground: CasterPipelines {
+            solid: list.pipeline(FramePipeline { name: "ground", id: 24, kind: .Draw, main: "shadow_vertex", slots: place_slots(), colors: [], depth: true })
+            holes: if pipes.holes.is_some() { .Some(list.pipeline(FramePipeline {
+                name: "ground with holes", id: 25, kind: .Draw, main: "scene_vertex", fragment: "holes_shadow_fragment"
+                slots: surface_slots(AT_VISIBLE, [AT_INSTANCES, AT_FRAME, AT_MESHES, AT_MATERIALS], []), colors: [], depth: true
+            })) } else { .None }
+            voxels: if pipes.voxels.is_some() { .Some(list.pipeline(FramePipeline {
+                name: "voxel ground", id: 26, kind: .Draw, main: "voxel_shadow_vertex"
+                slots: slots_of(STAGE_VERTEX, VOXEL_CORNERS, [], []), colors: [], depth: true
+            })) } else { .None }
+        }
+        place: list.pipeline(move place)
+        shadow: list.pipeline(FramePipeline { name: "chip shadows", id: 28, kind: .Draw, main: "chip_shadow_vertex", slots: move shadow, colors: [], depth: true, clamp_depth: true })
+        surface: list.pipeline(FramePipeline {
+            name: "chips", id: 29, kind: .Draw, main: "chip_vertex", fragment: "chip_fragment"
+            slots: move surface, colors: [.Rgba16Float], depth: true, samples: SAMPLES
+        })
+    }
+}
+
+/// All chips with one of the pipelines that draw them.
+priv fn draw_of_chips(plan: ChipPlan, pipeline: u64) -> PassDraw {
+    PassDraw { pipeline, cull: .Nothing, depth: .Nearer, count: (plan.chips * CHIP_CORNERS).to_u32() }
+}
+
+/// Adds the ground maps and the pass that places the chips. `maps` is how many shadow maps the frame has: the views and
+/// the draws of the ground maps come after theirs.
+priv fn add_chips(mut list: FrameList, mut s: SceneSlots, plan: ChipPlan, pipes: ChipPipelines, i: GpuInstances, v: GpuVoxels, indices: u64, maps: u64) {
+    let side = GROUND_SIDE.to_u32()
+    let ground = list.texture("ground maps", TextureShape { format: .Depth32, width: side, height: side, layers: plan.grounds.len().to_u32() })
+    for k in 0..plan.grounds.len() {
+        let (used, work) = caster_work(s, pipes.ground, i, v, indices, maps + k)
+        list.passes.push(FramePass {
+            name: "ground map $k", kind: .Draw
+            uses: slots_used(s, list, used, 1u64 + maps + k)
+            depth: .Some(PassTarget { resource: ground, layer: k.to_u32(), start: .Clear([0.0, 0.0, 0.0, 0.0]) })
+            draws: move work
+        })
+    }
+    s.textures[AT_GROUND.to_u64()] = ground
+    s.buffers[AT_CHIP_PUFFS.to_u64()] = list.constants("puffs with chips", plan.words(1u64 + maps))
+    s.buffers[AT_CHIPS.to_u64()] = list.buffer("chips", plan.chips * CHIP_BYTES)
+    list.passes.push(FramePass {
+        name: "place chips", kind: .Compute, uses: slots_used(s, list, [pipes.place])
+        dispatches: [PassDispatch { pipeline: pipes.place, groups: GroupSize { x: plan.puffs.to_u32() } }]
+    })
+}

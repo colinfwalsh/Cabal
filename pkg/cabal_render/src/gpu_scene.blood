@@ -306,7 +306,7 @@ priv fn GpuScene.set_lights(
 }
 
 /// The numbers of a frame that shaders share: `Frame` in the shaders, line by line.
-priv fn GpuScene.frame_numbers(g: GpuScene, scene: SoftScene, options: SoftRenderOptions, camera: CameraFrame, p: Projection, lights: u64, maps: u64, glass: u64) -> Vec<u32> {
+priv fn GpuScene.frame_numbers(g: GpuScene, scene: SoftScene, options: SoftRenderOptions, camera: CameraFrame, p: Projection, lights: u64, maps: u64, grounds: u64, glass: u64) -> Vec<u32> {
     let (solid, back) = match scene.background {
         .Sky => (0.0f64, RgbColor {})
         .Solid { color } => (1.0f64, color)
@@ -338,11 +338,13 @@ priv fn GpuScene.frame_numbers(g: GpuScene, scene: SoftScene, options: SoftRende
     ] { out.push(bits(v)) }
     for v in [x, y, z, bits(p.width.to_f64()), x_rest, y_rest, z_rest, bits(p.height.to_f64())] { out.push(v) }
     let i: view GpuInstances = g.instances
+    // Maps in which only what casts shadows is drawn.
+    let of_casters = maps + grounds
     for v in [
         lights, mode.to_u64(), maps, table_rows(g.assets.vertices)
         table_rows(i.table), table_rows(g.assets.meshes), table_rows(g.assets.materials), table_rows(i.members)
-        i.batch_count, 1 + maps, i.camera_draws.len(), if maps > 0 { i.shadow_draws } else { 0u64 }
-        i.camera_pairs, if maps > 0 { i.shadow_pairs } else { 0u64 }, i.camera_room, if maps > 0 { i.shadow_room } else { 0u64 }
+        i.batch_count, 1 + of_casters, i.camera_draws.len(), if of_casters > 0 { i.shadow_draws } else { 0u64 }
+        i.camera_pairs, if of_casters > 0 { i.shadow_pairs } else { 0u64 }, i.camera_room, if of_casters > 0 { i.shadow_room } else { 0u64 }
     ] { out.push(v.to_u32()) }
     for v in voxel_numbers(g.voxels) { out.push(v.to_u32()) }
     let t: view GpuTextures = g.assets.textures
@@ -571,7 +573,7 @@ priv fn SceneSlots.uses(s: SceneSlots, list: FrameList, pipelines: [u64], view_a
 }
 
 /// What some pipelines need, for passes that other files add.
-priv fn slots_used(s: SceneSlots, list: FrameList, pipelines: [u64]) -> Vec<PassUse> { s.uses(list, pipelines, 0) }
+priv fn slots_used(s: SceneSlots, list: FrameList, pipelines: [u64], view_at: u64 = 0) -> Vec<PassUse> { s.uses(list, pipelines, view_at) }
 
 /// One triangle over the whole target.
 priv fn cover_draw(pipeline: u64) -> PassDraw { PassDraw { pipeline, count: 3 } }
@@ -617,6 +619,9 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
     let (sky, lights) = lights_under_sky(scene)
     let light_count = g.set_lights(mut views, mut f.warnings, lights, camera, p, shadows && g.nearest <= g.farthest, scene.air.is_some())
     let maps = views.len() / VIEW_WORDS - 1
+    let chips = if options.view == SoftViewMode.Shaded { plan_gpu_chips(scene.puffs, g.voxels.chips, camera, p) } else { ChipPlan {} }
+    push_ground_views(chips, mut views, camera)
+    let grounds = chips.grounds.len()
 
     // Two sides of a part are two draws, and the sky and the voxels are one each.
     let room = MAX_PASS_WORK - std.num.min(g.instances.camera_draws.len() + 2, MAX_PASS_WORK)
@@ -624,7 +629,7 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
     let (glass, too_much) = glass_in_view(g.instances, camera, p, most_glass)
     if too_much > 0 && options.view == SoftViewMode.Shaded { f.warnings.push("the $too_much farthest see-through parts are not drawn: a picture can have $MAX_GPU_GLASS, fewer beside many other groups") }
 
-    let numbers = g.frame_numbers(scene, options, camera, p, light_count, maps, std.num.max(glass.len(), 1))
+    let numbers = g.frame_numbers(scene, options, camera, p, light_count, maps, grounds, std.num.max(glass.len(), 1))
     let voxels = g.voxels.shown_count > 0
     let holes = g.instances.shadow_holes.any { x => x } || g.instances.camera_draws.any { d => d.holes }
     let pipes = add_pipelines(mut f.list, voxels, holes, !glass.is_empty(), wanted.screen)
@@ -650,7 +655,7 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
 
     let i: view GpuInstances = g.instances
     let draws = i.camera_draws.len()
-    add_culling(mut f.list, mut s, pipes, i, g.voxels, maps)
+    add_culling(mut f.list, mut s, pipes, i, g.voxels, maps + grounds)
     // From here on these slots are for draws.
     s.buffers[AT_TEXELS.to_u64()] = there.textures.texels
     s.buffers[AT_TEXTURES.to_u64()] = there.textures.textures
@@ -660,7 +665,17 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
     s.buffers[AT_POSES.to_u64()] = poses
     if voxels { s.buffers[AT_BUILT.to_u64()] = add_table(mut g.voxels.built, mut g.numbers, mut f.list) }
     if !glass.is_empty() { s.buffers[AT_GLASS.to_u64()] = f.list.constants("glass", glass_words(i, glass)) }
-    add_shadow_maps(mut f.list, mut s, pipes, i, g.voxels, there.indices, maps)
+    // The driver makes a pipeline when a frame first lists it, which can take 30 ms. In a game that somebody plays
+    // that would be when the first wall falls. So a window with voxels lists those of chips and dust from the start.
+    let falls_soon = wanted.screen && voxels
+    let chip_pipes: Option<ChipPipelines> = if falls_soon || chips.puffs > 0 { .Some(add_chip_pipelines(mut f.list, pipes)) } else { .None }
+    let (chip_shadows, chip_draw): (Option<PassDraw>, Option<PassDraw>) = (.None, .None)
+    if chip_pipes is .Some(c) && chips.puffs > 0 {
+        add_chips(mut f.list, mut s, chips, c, i, g.voxels, there.indices, maps)
+        chip_shadows = .Some(draw_of_chips(chips, c.shadow))
+        chip_draw = .Some(draw_of_chips(chips, c.surface))
+    }
+    add_shadow_maps(mut f.list, mut s, pipes, i, g.voxels, there.indices, maps, chip_shadows)
     add_air(mut f.list, mut s, scene, sky, lights, g.voxels.inside, camera, p, options.view)
 
     let hdr = f.list.texture("light", picture_shape(.Rgba16Float, p))
@@ -681,6 +696,10 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
         used.push(v.surface)
         work.push(voxel_draw(v.surface, s, 0))
     }
+    if chip_draw is .Some(d) {
+        used.push(d.pipeline)
+        work.push(d)
+    }
     work.push(sky)
     if pipes.glass is .Some(pipeline) {
         used.push(pipeline)
@@ -694,9 +713,7 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
         draws: move work
     })
 
-    // The driver makes a pipeline when a frame first lists it, which can take 30 ms. In a game that somebody plays
-    // that would be when the first wall falls.
-    let ready: Option<DustPipelines> = if wanted.screen && voxels { .Some(add_dust_pipelines(mut f.list)) } else { .None }
+    let ready: Option<DustPipelines> = if falls_soon { .Some(add_dust_pipelines(mut f.list)) } else { .None }
     if options.view == SoftViewMode.Shaded { add_dust(mut g.dust, mut g.numbers, mut f.list, mut s, ready, g.voxels.inside, scene, lights, camera, p) }
     f.eye = add_eye(mut f.list, mut s, options, p)
     // What the last passes find in a slot of their own is something else for the draws after them.
@@ -776,7 +793,8 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
 }
 
 /// Three passes: what does each view see, how much is it in each draw, and which are they. Instances and
-/// voxels have kernels of their own, which run side by side.
+/// voxels have kernels of their own, which run side by side. `maps` are the views after the camera's: shadow maps and
+/// then ground maps.
 priv fn add_culling(mut list: FrameList, mut s: SceneSlots, pipes: ScenePipelines, i: GpuInstances, v: GpuVoxels, maps: u64) {
     // For each pass the pipelines and how many threads they need.
     let work: [Vec<(u64, u64)>; 3] = [[], [], []]
@@ -827,32 +845,55 @@ priv fn camera_work(i: GpuInstances, solid: u64, with_holes: u64, indices: u64, 
     out
 }
 
-/// One pass for each shadow map. Shaders want a texture also when there is none.
-priv fn add_shadow_maps(mut list: FrameList, mut s: SceneSlots, pipes: ScenePipelines, i: GpuInstances, v: GpuVoxels, indices: u64, maps: u64) {
+/// The pipelines that draw what casts shadows into a map of depths.
+@derive(Copy)
+priv struct CasterPipelines {
+    solid: u64
+    /// Only there when something has holes.
+    holes: Option<u64>
+    /// Only there when there are voxels.
+    voxels: Option<u64>
+}
+
+/// The pipelines and the draws for map `k` of what casts shadows.
+priv fn caster_work(s: SceneSlots, pipes: CasterPipelines, i: GpuInstances, v: GpuVoxels, indices: u64, k: u64) -> (Vec<u64>, Vec<PassDraw>) {
+    let work: Vec<PassDraw> = []
+    let used: Vec<u64> = []
+    if i.shadow_draws > 0 {
+        used.push(pipes.solid)
+        if pipes.holes is .Some(h) { used.push(h) }
+        for d in 0..i.shadow_draws {
+            let job = i.camera_draws.len() + k * i.shadow_draws + d
+            work.push(PassDraw {
+                pipeline: if pipes.holes is .Some(h) && i.shadow_holes[d] { h } else { pipes.solid }
+                cull: .Nothing, depth: .Nearer, index: indices
+                indirect: s.buffers[AT_ARGUMENTS.to_u64()], indirect_from: job * INDIRECT_DRAW_BYTES
+            })
+        }
+    }
+    if pipes.voxels is .Some(p) && v.casters > 0 {
+        used.push(p)
+        work.push(voxel_draw(p, s, 1 + k))
+    }
+    (used, work)
+}
+
+/// One pass for each shadow map. Shaders want a texture also when there is none. `chips` draws chips into them.
+priv fn add_shadow_maps(mut list: FrameList, mut s: SceneSlots, pipes: ScenePipelines, i: GpuInstances, v: GpuVoxels, indices: u64, maps: u64, chips: Option<PassDraw>) {
+    let casters = CasterPipelines {
+        solid: pipes.shadow
+        holes: if pipes.holes is .Some(h) { .Some(h.shadow) } else { .None }
+        voxels: if pipes.voxels is .Some(p) { .Some(p.shadow) } else { .None }
+    }
     let side = if maps == 0 { 1u32 } else { GPU_SHADOW_SIDE.to_u32() }
     let layers = std.num.max(maps, 1)
     let texture = list.texture("shadow maps", TextureShape { format: .Depth32, width: side, height: side, layers: layers.to_u32() })
     s.textures[AT_SHADOW_MAPS.to_u64()] = texture
     for k in 0..layers {
-        let work: Vec<PassDraw> = []
-        let used: Vec<u64> = []
-        if maps > 0 && i.shadow_draws > 0 {
-            used.push(pipes.shadow)
-            if pipes.holes is .Some(h) { used.push(h.shadow) }
-            for d in 0..i.shadow_draws {
-                let job = i.camera_draws.len() + k * i.shadow_draws + d
-                work.push(PassDraw {
-                    pipeline: if pipes.holes is .Some(h) && i.shadow_holes[d] { h.shadow } else { pipes.shadow }
-                    cull: .Nothing, depth: .Nearer, index: indices
-                    indirect: s.buffers[AT_ARGUMENTS.to_u64()], indirect_from: job * INDIRECT_DRAW_BYTES
-                })
-            }
-        }
-        if pipes.voxels is .Some(p) {
-            if maps > 0 && v.casters > 0 {
-                used.push(p.shadow)
-                work.push(voxel_draw(p.shadow, s, 1 + k))
-            }
+        let (used, work): (Vec<u64>, Vec<PassDraw>) = if maps > 0 { caster_work(s, casters, i, v, indices, k) } else { ([], []) }
+        if chips is .Some(d) && maps > 0 {
+            used.push(d.pipeline)
+            work.push(d)
         }
         list.passes.push(FramePass {
             name: "shadow map $k", kind: .Draw
@@ -894,9 +935,11 @@ pub fn shader_row_checks() -> str {
         ("AirHead", AIR_HEAD_WORDS * 4), ("AirBox", AIR_BOX_WORDS * 4), ("AirRay", AIR_RAY_WORDS * 4), ("EyeHead", EYE_HEAD_WORDS * 4)
         ("GlareStep", GLARE_STEP_WORDS * 4)
     ]
-    for r in rows { out = "${out}static_assert(sizeof(${r.0}) == ${r.1}, \"rows of another length\");\n" }
+    for r in rows { out = "${out}${row_check(r.0, r.1)}" }
     out
 }
+
+priv fn row_check(name: str, bytes: u64) -> str { "static_assert(sizeof($name) == $bytes, \"rows of another length\");\n" }
 
 /// The tables of the material model and the lengths in it as constants of the C family, for the text of a driver's shaders.
 pub fn shader_tables() -> str {

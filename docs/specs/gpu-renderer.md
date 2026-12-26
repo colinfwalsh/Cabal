@@ -112,7 +112,7 @@ Not measured: a level larger than the mill, the search for the right volume amon
 What takes long belongs into the first picture, because the clock of the game starts once that has been sent:
 
 - **Patterns of materials** are painted in blocks of 32 rows by the `Painter`, on several threads and with the same bits for any number of them. `orb_run` has five such materials. On one thread they took 340 of the 395 ms until its first picture; now that is there after 100 ms.
-- **The pipelines for dust** are in the first frame of a window that shows voxels. The driver makes a pipeline when a frame first lists it. Before, that was when the first wall fell, and once a picture took 103 ms there, 98 of them for sending it. In the five collapses since, no picture took more than 31 ms to send, and that one was the 311th, long after the first dust. That is no proof, because macOS keeps pipelines that it has made once.
+- **The pipelines for dust and chips** are in the first frame of a window that shows voxels. The driver makes a pipeline when a frame first lists it. Before, that was when the first wall fell, and once a picture took 103 ms there, 98 of them for sending it. In the five collapses since, no picture took more than 31 ms to send, and that one was the 311th, long after the first dust. That is no proof, because macOS keeps pipelines that it has made once.
 
 Pipelines for glass and for materials with holes are still made when the first such thing appears.
 
@@ -126,9 +126,11 @@ The software renderer traces a ray per pixel and light. The GPU draws the scene 
 
 The shader reads 4 × 4 texels around a point and compares each with the depth that the lit surface itself has at that texel. So a slanted surface doesn't shadow itself, and the shadow stays where it belongs: in the example game its edge is at most one pixel row away from the ray-traced one. Edges are soft over about three texels. Far away, where a texel is large, that shows as a slightly darker row of pixels where a wall meets the ground.
 
-## Dust
+## Dust and chips
 
-Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Chips aren't drawn.
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked.
+
+The chips of what broke are placed by one pass of the GPU, on up to four maps of the ground of 1024 × 1024 that are drawn before it, and then drawn like everything else. These passes have only been checked on the processor and haven't run on a GPU.
 
 ## Lockups
 
@@ -166,7 +168,7 @@ On 2026-12-25 the small picture of a figure was stopped in the same way, on a co
 
 `scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
 
-**The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. That was the dust of that day; its shader has changed since and hasn't run again. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%. 
+**The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. That was the dust of that day; its shader has changed since and hasn't run again. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%.
 
 Haze, a sky, the eye, textures and the interface ran on it for the first time that evening. The table says how far their pictures are from the software renderer's, and how much the thing itself changes the picture, so that a missing one would be noticed. For textures the software picture has one sample a pixel, for the others it is averaged from several.
 
