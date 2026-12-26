@@ -144,12 +144,12 @@ Release build, best of 8 or more runs on a busy 14-core Mac. The figure has 2,80
 
 | | |
 | --- | --- |
-| A tick of 100 figures that walk, one thread | 0.69 ms. 0.19 ms of it are bodies on legs, 0.05 ms states and clips, 0.45 ms feet |
-| The same with 20 joints | 0.68 ms, because a tick needs no poses |
-| Something in the hand of each | 1.1 ms more with 64 joints, 0.4 ms with 20: this takes a pose |
-| 100 of them in a picture of 960 × 540, one thread | 44 ms more than without them, 9 ms of that for poses and bending |
-| The same with 8 threads | 13 ms and 4 ms |
-| 100 of them behind the camera | 6 ms with one thread: a picture poses every figure, also those that it doesn't show |
+| A tick of 100 figures that walk, one thread | 0.72 ms. 0.19 ms of it are bodies on legs, 0.05 ms states and clips, 0.48 ms feet |
+| The same with 20 joints | 0.71 ms: a tick needs no poses |
+| Something in the hand of each | 0.6 ms more with 64 joints, 0.3 ms with 20: this takes a pose |
+| 100 of them in a picture of 960 × 540, one thread | 36 ms more than without them |
+| The same with 8 threads | 11 ms more |
+| 100 of them behind the camera | 5 ms with one thread and with 8: a picture poses every figure, also those that it doesn't show, and more threads don't make that faster |
 | One figure in a state kept for `sim.rewind` | 3.8 KB, 0.7 KB of it the animator |
 | One figure in a saved game | 2.3 KB |
 
