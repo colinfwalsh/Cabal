@@ -95,6 +95,16 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 - **Checked without a GPU.** `scripts/check_ray_shader.py` runs the shader's text on the processor, along about 110,000 rays through 16 scenes: from the camera, from the surfaces that it sees, and from anywhere, inside of things too. All but one meet the same thing at the same distance as the software's rays. That one passes an edge. Of 13 others that meet two things at the same distance, the shader names the other one. Shadows agree for every ray. 25 faults put into the shader on purpose were all found.
 - Not known yet: how fast it is on a GPU, and how long the tree takes for each picture of a large scene.
 
+**What a ray of light finds at its end** is the next part, `follow_light` in `light_shaders.blood`: the light that leaves the place that it meets, how much of other light that place throws back, or the sky. It has the lamps with their shadows, glowing things, models with their normals, materials, voxels inside and outside of what they were built as, and the haze on the way. `gpu_ray_looks.blood` keeps what things look like in tables beside those of the trees, and sends what changed.
+
+- **Colours are means.** The shader takes the mean colour, roughness and glow of a material, where the software looks at the place in its picture or pattern, and at each voxel, no two of which are quite the same. A single ray can differ there; the sum of many should not.
+- **Checked without a GPU,** like the rays: `scripts/check_light_shader.py` follows about 211,000 rays through 28 scenes and compares them with the software's.
+  - *Where they end:* one ray ends elsewhere. 40 end at the right distance, but light would go on from a point more than a millimetre away, or pass over another thing.
+  - *Ray by ray,* in the 24 scenes without pictures and patterns: the light has to agree within 1 %, among voxels within 18 % because of their colours. 3 rays don't. What is thrown back differs for 27.
+  - *Together,* the light of each scene's rays agrees within 0.4 %, and within 2.5 % in a scene made of nothing but patterned coats. The check allows 3 %.
+  - 69 faults were put into the shader on purpose and 67 were found. The other two leave out a test that others seem to make unnecessary; no scene shows a difference.
+- Missing: the rest of bounced light, which is where the rays start, how light goes on from place to place, and how pixels take it. No picture uses it yet.
+
 ## The player
 
 `cabal play GAME.json [--project DIR]` opens a window. [The architecture](../ARCHITECTURE.md#playing-in-a-window) says how its parts fit.

@@ -1,0 +1,334 @@
+namespace cabal_render
+
+// What a ray of light needs to know of the thing it met, in tables beside those of `gpu_ray_world.blood`: which way
+// the surface faces there, what it looks like, and which lamps shine on it. The kernel's side of them is
+// `light_shaders.blood` of `pkg/cabal_metal`. Nothing that draws uses this yet.
+//
+// A ray of light stands for many others, so every surface has its mean look everywhere. Four things differ from the
+// software, which reads pictures as wide as the ray is:
+//
+// - Pictures, recipes and shader textures have their mean colour, roughness and metal.
+// - Normal maps bend nothing.
+// - Bricks and boards of voxels have the colour of their wall, and no voxel differs from its neighbours.
+// - A coat of a voxel has its mean light of its own.
+
+/// Looks of voxel materials, parts of meshes, materials and pictures that rays can tell apart.
+pub const MAX_GPU_RAY_LOOKS: u64 = 1_048_576
+/// Lamps that can shine on what a ray met.
+pub const MAX_GPU_RAY_LAMPS: u64 = 65_536
+
+/// Words of `ItemLook`, `MeanLook`, `TriangleLook` and `RayLamp` in the shaders.
+priv const ITEM_LOOK_WORDS: u64 = 12
+priv const MEAN_LOOK_WORDS: u64 = 12
+priv const TRIANGLE_LOOK_WORDS: u64 = 4
+priv const RAY_LAMP_WORDS: u64 = 16
+/// Words of the materials of one brick of voxels, and of its worn voxels.
+priv const BRICK_LOOK_WORDS: u64 = 128
+priv const BRICK_WORN_WORDS: u64 = 16
+
+/// Flags of an item's look: its coat covers every part of the mesh, that coat has two sides, one can look into it,
+/// and a recipe or shader texture lies on the plain colours of the mesh.
+priv const LOOK_COATED: u32 = 1
+priv const LOOK_TWO_SIDED: u32 = 2
+priv const LOOK_SHELL: u32 = 4
+priv const LOOK_PLAIN: u32 = 8
+/// Flags of a mean look: no lamp changes it; the part of the mesh has two sides.
+priv const MEAN_UNLIT: u32 = 1
+priv const MEAN_TWO_SIDED: u32 = 2
+
+/// The first looks are those of the 256 voxel materials outside, then inside.
+priv const VOXEL_LOOKS: u64 = 512
+/// Instead of a packed normal: the vertex has none.
+priv const NO_NORMAL: u32 = 0x80008000
+
+priv const LAMP_FAR: u32 = 0
+priv const LAMP_POINT: u32 = 1
+priv const LAMP_SPOT: u32 = 2
+
+priv struct GpuRayLooks {
+    numbers: GpuNumbers
+    /// Beside the items of the ray world.
+    items: GpuTable
+    looks: GpuTable
+    /// Of each mesh its triangles, by their number in the mesh.
+    triangles: GpuTable
+    /// By the number of the brick, as `VoxelGeometry` has them.
+    voxels: GpuTable
+    worn: GpuTable
+    built: GpuTable
+    lamps: GpuTable
+    lamp_nodes: GpuTable
+    lamp_count: u64 = 0
+    endless_lamps: u64 = 0
+    lamp_node_count: u64 = 0
+    ambient: RgbColor = RgbColor {}
+    /// Rows in use that stay from scene to scene. Behind them are the looks of recipes and shader textures.
+    look_count: u64 = 0
+    triangle_count: u64 = 0
+    /// Of each mesh of the library its first triangle and the look of its first part, or `NO_ROW`.
+    mesh_rows: Vec<(u32, u32)> = []
+    /// Of each material of the library its look, or `NO_ROW`.
+    material_rows: Vec<u32> = []
+    /// `MeshLibrary.replacements` and `TextureStore.edit` when they were made.
+    replacements: u64 = 0
+    store_edit: u64 = 0
+    voxel_edit: u64 = 0
+    built_at: Vec<(u32, u64)> = []
+}
+
+priv fn new_ray_looks() -> GpuRayLooks {
+    GpuRayLooks {
+        numbers: GpuNumbers {}
+        items: new_table("looks of ray items", ITEM_LOOK_WORDS, 16, MAX_GPU_RAY_ITEMS)
+        looks: new_table("mean looks", MEAN_LOOK_WORDS, VOXEL_LOOKS, MAX_GPU_RAY_LOOKS)
+        triangles: new_table("looks of ray triangles", TRIANGLE_LOOK_WORDS, 16, MAX_GPU_RAY_TRIANGLES)
+        voxels: new_table("materials of bricks", BRICK_LOOK_WORDS, 16, cabal_voxel.MAX_VOXEL_GEOMETRY_BRICKS)
+        worn: new_table("worn voxels for rays", BRICK_WORN_WORDS, 16, cabal_voxel.MAX_VOXEL_GEOMETRY_BRICKS)
+        built: new_table("built shapes for rays", 1, 16, MAX_GPU_BUILT_WORDS)
+        lamps: new_table("lamps for rays", RAY_LAMP_WORDS, 16, MAX_GPU_RAY_LAMPS)
+        lamp_nodes: new_table("ray lamp nodes", RAY_NODE_WORDS, 16, 2 * MAX_GPU_RAY_LAMPS)
+    }
+}
+
+/// A direction in 32 bits, on the octahedron: 16 bits for each of two numbers from -1 to 1.
+priv fn packed_normal(n: Vec3r) -> u32 {
+    let sum = n.x.abs() + n.y.abs() + n.z.abs()
+    if !(sum > 1.0e-30) || !std.f64.is_finite(sum) { return NO_NORMAL }
+    let (u, v): (f64, f64) = (n.x / sum, n.y / sum)
+    if n.z < 0.0 {
+        let (a, b) = (u, v)
+        u = (1.0 - b.abs()) * (if a < 0.0 { -1.0 } else { 1.0 })
+        v = (1.0 - a.abs()) * (if b < 0.0 { -1.0 } else { 1.0 })
+    }
+    let low = ((u * 32767.0).round() + 65536.0).to_u32() & 0xFFFF
+    let high = ((v * 32767.0).round() + 65536.0).to_u32() & 0xFFFF
+    low | high << 16
+}
+
+/// `MeanLook` in the shaders. `material` is the look of the material that lies on this part of a mesh, or `NO_ROW`.
+priv fn mean_look_row(s: SurfaceSample, emissive: RgbColor, flags: u32, material: u32) -> [u32; 12] {
+    [
+        bits(s.color.r), bits(s.color.g), bits(s.color.b), bits(s.roughness)
+        bits(emissive.r), bits(emissive.g), bits(emissive.b), bits(s.metallic)
+        bits(s.ao), flags, material, 0
+    ]
+}
+
+/// The look of a material seen from so far away that one pixel covers all its pictures.
+priv fn mean_of_material(m: SurfaceMaterial, textures: [Texture]) -> [u32; 12] {
+    let s = read_material(m, textures, far_place())
+    let sample = SurfaceSample { color: s.base, roughness: s.roughness, metallic: s.metallic, ao: s.ao }
+    mean_look_row(sample, s.emissive, if m.unlit { MEAN_UNLIT } else { 0u32 }, NO_ROW)
+}
+
+/// The mean of a shader texture, as `sample_cached_shader` reads it.
+priv fn mean_of_shader(t: CachedShaderTex) -> RgbColor {
+    let (r, g, b): (u64, u64, u64) = (0, 0, 0)
+    let count = t.size * t.size
+    for k in 0..count {
+        r += t.rgba[k * 4].to_u64()
+        g += t.rgba[k * 4 + 1].to_u64()
+        b += t.rgba[k * 4 + 2].to_u64()
+    }
+    let part = 1.0 / (255.0 * std.f64.max(count.to_f64(), 1.0))
+    RgbColor { r: r.to_f64() * part, g: g.to_f64() * part, b: b.to_f64() * part }
+}
+
+/// Makes the tables equal to a scene that `follow_scene` has taken, whose result is `shift`. `lights` are those the
+/// scene was made ready with. When it is refused, the tables stay what they were.
+priv fn follow_looks(mut w: GpuRayLooks, scene: RayScene, library: MeshLibrary, lights: [PreparedLight], shift: Vec3r) fails { GpuGridError } {
+    if scene.lamps.len() > MAX_GPU_RAY_LAMPS {
+        fail GpuGridError { message: "${scene.lamps.len()} lamps are too many for rays of light; there is room for $MAX_GPU_RAY_LAMPS" }
+    }
+    // As in `follow_scene`: what is refused below changes nothing that counts.
+    if w.replacements != library.replacements || w.look_count == 0 {
+        w.replacements = library.replacements
+        w.mesh_rows.clear()
+        w.material_rows.clear()
+        w.triangle_count = 0
+        w.look_count = VOXEL_LOOKS
+    }
+    let is_new: Vec<bool> = Vec.filled(library.meshes.len(), false)
+    let new_meshes: Vec<u64> = []
+    let (triangles, looks) = (w.triangle_count, w.look_count + library.store.materials.len())
+    for item in scene.items {
+        let mesh = item.mesh
+        if item.volume != NO_VOLUME || is_new[mesh] || (mesh < w.mesh_rows.len() && w.mesh_rows[mesh].0 != NO_ROW) { continue }
+        is_new[mesh] = true
+        new_meshes.push(mesh)
+        looks += library.meshes[mesh].submeshes.len()
+        if library.meshes[mesh].shape == ShadowShape.Triangles { triangles += library.meshes[mesh].indices.len() / 3 }
+    }
+    looks += scene.surfaces.recipes.len() + scene.surfaces.textures.len()
+    if triangles > MAX_GPU_RAY_TRIANGLES {
+        fail GpuGridError { message: "the meshes of the scene have $triangles triangles; rays of light have room for $MAX_GPU_RAY_TRIANGLES, so use simpler meshes" }
+    }
+    if looks > MAX_GPU_RAY_LOOKS {
+        fail GpuGridError { message: "the scene has $looks materials and parts of meshes; rays of light have room for $MAX_GPU_RAY_LOOKS, so use fewer of them" }
+    }
+
+    // From here on nothing is refused.
+    let _ = reserve_rows(mut w.triangles, mut w.numbers, triangles)
+    let _ = reserve_rows(mut w.looks, mut w.numbers, looks)
+    let _ = reserve_rows(mut w.items, mut w.numbers, scene.items.len())
+    while w.mesh_rows.len() < library.meshes.len() { w.mesh_rows.push((NO_ROW, NO_ROW)) }
+    follow_mean_looks(mut w, library)
+    for mesh in new_meshes { add_mesh_looks(mut w, library, mesh) }
+    follow_voxel_looks(mut w, scene.looks, library)
+    let recipes = w.look_count
+    let shaders = recipes + scene.surfaces.recipes.len()
+    for k in 0..scene.surfaces.recipes.len() {
+        set_row(mut w.looks, recipes + k, mean_look_row(scene.surfaces.recipes[k].mean, RgbColor {}, 0, NO_ROW))
+    }
+    for k in 0..scene.surfaces.textures.len() {
+        let mean = SurfaceSample { color: mean_of_shader(scene.surfaces.textures[k]), roughness: 1.0, metallic: 0.0, ao: 1.0 }
+        set_row(mut w.looks, shaders + k, mean_look_row(mean, RgbColor {}, 0, NO_ROW))
+    }
+    for i in 0..scene.items.len() {
+        let item: view DrawItem = scene.items[i]
+        let row = if item.volume != NO_VOLUME {
+            volume_look_row(w, library.voxels, item.volume)
+        } else {
+            item_look_row(w, item, library.meshes[item.mesh].shape == ShadowShape.Triangles, recipes, shaders)
+        }
+        set_row(mut w.items, i, row)
+    }
+    follow_lamps(mut w, scene, lights, shift)
+    w.ambient = scene.sky.ambient
+}
+
+/// `ItemLook` in the shaders, for all but volumes.
+priv fn item_look_row(w: GpuRayLooks, item: DrawItem, is_mesh: bool, recipes: u64, shaders: u64) -> [u32; 12] {
+    let (flags, cover, over): (u32, u32, u32) = (0, NO_ROW, NO_ROW)
+    if item.coat is .Some(c) {
+        flags = LOOK_COATED | (if c.two_sided { LOOK_TWO_SIDED } else { 0u32 }) | (if is_shell(item) { LOOK_SHELL } else { 0u32 })
+        cover = w.material_rows[c.material.to_u64()]
+    } else if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
+        flags = LOOK_PLAIN
+        if item.recipe != NO_SURFACE_SLOT { cover = (recipes + item.recipe).to_u32() }
+        if item.texture != NO_SURFACE_SLOT { over = (shaders + item.texture).to_u32() }
+    }
+    let (triangles, looks) = w.mesh_rows[item.mesh]
+    [
+        bits(item.tint.r), bits(item.tint.g), bits(item.tint.b), bits(item.roughness ?? -1.0)
+        bits(item.emissive.r), bits(item.emissive.g), bits(item.emissive.b), bits(item.metallic ?? -1.0)
+        if is_mesh { triangles } else { looks }, cover, over, flags
+    ]
+}
+
+/// The same row for a volume: where its voxels were in the shape it was built as, and the first word of that shape.
+priv fn volume_look_row(w: GpuRayLooks, g: cabal_voxel.VoxelGeometry, volume: u64) -> [u32; 12] {
+    let v: view cabal_voxel.VolumeGeometry = g.volumes[volume]
+    let first = if v.built == 0 { NO_ROW } else { w.built_at[v.built.to_u64() - 1].0 }
+    [v.origin[0], v.origin[1], v.origin[2], first, 0, 0, 0, 0, 0, NO_ROW, NO_ROW, 0]
+}
+
+/// Gives every material of the library its look, and reads all again when a material or a picture changed.
+priv fn follow_mean_looks(mut w: GpuRayLooks, library: MeshLibrary) {
+    let known = w.material_rows.len()
+    let edit = library.store.edit()
+    if known == library.store.materials.len() && w.store_edit == edit { return }
+    for k in 0..library.store.materials.len() {
+        if k >= known {
+            w.material_rows.push(w.look_count.to_u32())
+            w.look_count += 1
+        } else if w.store_edit == edit {
+            continue
+        }
+        set_row(mut w.looks, w.material_rows[k].to_u64(), mean_of_material(library.store.materials[k], library.store.textures))
+    }
+    w.store_edit = edit
+}
+
+/// Adds the parts and the triangles of a mesh. There is room for them, and its materials have their rows.
+priv fn add_mesh_looks(mut w: GpuRayLooks, library: MeshLibrary, index: u64) {
+    let mesh: view SoftMesh = library.meshes[index]
+    let first = w.look_count.to_u32()
+    for part in mesh.submeshes {
+        let material = if part.surface is .Some(m) { w.material_rows[m.to_u64()] } else { NO_ROW }
+        let row = mean_look_row(mesh_material(part), part.emissive, if part.double_sided { MEAN_TWO_SIDED } else { 0u32 }, material)
+        set_row(mut w.looks, w.look_count, row)
+        w.look_count += 1
+    }
+    w.mesh_rows[index] = (w.triangle_count.to_u32(), first)
+    if mesh.shape != ShadowShape.Triangles { return }
+    for number in 0..mesh.indices.len() / 3 {
+        let row: [u32; 4] = [0, 0, 0, first + submesh_of(mesh, number).to_u32()]
+        for corner in 0..3u64 { row[corner] = packed_normal(vec3_at(mesh.normals, mesh.indices[number * 3 + corner].to_u64())) }
+        set_row(mut w.triangles, w.triangle_count, row)
+        w.triangle_count += 1
+    }
+}
+
+/// What the voxels are made of and look like. The grid of the ray world has taken them, so there is room.
+priv fn follow_voxel_looks(mut w: GpuRayLooks, looks: [VoxelSurface], library: MeshLibrary) {
+    let g: view cabal_voxel.VoxelGeometry = library.voxels
+    for k in 0..looks.len() {
+        let look: view VoxelSurface = looks[k]
+        let (outside, glow) = if look.coat is .Some(c) { mean_coat(library, c) } else { (look.outside, RgbColor {}) }
+        set_row(mut w.looks, k, mean_look_row(outside, glow, 0, NO_ROW))
+        let (inside, glow) = if look.inside_coat is .Some(c) { mean_coat(library, c) } else { (look.inside, RgbColor {}) }
+        set_row(mut w.looks, k + 256, mean_look_row(inside, glow, 0, NO_ROW))
+    }
+    let bricks = g.rows.len()
+    if !reserve_rows(mut w.voxels, mut w.numbers, bricks) || !reserve_rows(mut w.worn, mut w.numbers, bricks) { return }
+    for i in 0..bricks {
+        if g.brick_edits[i] <= w.voxel_edit { continue }
+        set_row(mut w.voxels, i, halves_of(g.rows[i]))
+        set_row(mut w.worn, i, halves_of(g.worn[i]))
+    }
+    w.voxel_edit = g.edit
+    copy_built(mut w.built, mut w.numbers, mut w.built_at, g)
+}
+
+/// The lamps in the order of the leaves of their tree, behind those that shine everywhere.
+priv fn follow_lamps(mut w: GpuRayLooks, scene: RayScene, lights: [PreparedLight], shift: Vec3r) {
+    // `make_ready` has sorted them the same way. What the air says of the sun goes by the row in the lights' table.
+    let numbers: Vec<u32> = []
+    for i in 0..lights.len() { if is_endless(lights[i]) { numbers.push(i.to_u32()) } }
+    for i in 0..lights.len() { if !is_endless(lights[i]) { numbers.push(i.to_u32()) } }
+    let _ = reserve_rows(mut w.lamps, mut w.numbers, scene.lamps.len())
+    let _ = reserve_rows(mut w.lamp_nodes, mut w.numbers, scene.lamp_tree.nodes.len())
+    for k in 0..scene.lamps.len() {
+        let from = if k < scene.endless_lamps { k } else { scene.endless_lamps + scene.lamp_tree.order[k - scene.endless_lamps].to_u64() }
+        let l: view PreparedLight = scene.lamps[from]
+        let kind = match l.kind { .Directional => LAMP_FAR, .Point => LAMP_POINT, .Spot => LAMP_SPOT }
+        let at = if kind == LAMP_FAR { Vec3r {} } else { l.position.add(shift) }
+        set_row(mut w.lamps, k, [
+            bits(at.x), bits(at.y), bits(at.z), bits(l.range)
+            bits(l.axis.x), bits(l.axis.y), bits(l.axis.z), kind
+            bits(l.color.r), bits(l.color.g), bits(l.color.b), bits(l.cos_inner)
+            bits(l.cos_outer), if l.cast_shadows { 1u32 } else { 0u32 }, numbers[from], 0
+        ])
+    }
+    for k in 0..scene.lamp_tree.nodes.len() {
+        let n = scene.lamp_tree.nodes[k]
+        set_row(mut w.lamp_nodes, k, ray_node_row(steady_node(n, shift), n.first))
+    }
+    w.lamp_count = scene.lamps.len()
+    w.endless_lamps = scene.endless_lamps
+    w.lamp_node_count = scene.lamp_tree.nodes.len()
+}
+
+/// `LightSizes` in the shaders. `shift` leads from places relative to the camera to those of the tables.
+priv fn ray_look_sizes(w: GpuRayLooks, shift: Vec3r) -> [u32; 20] {
+    [
+        table_rows(w.items).to_u32(), table_rows(w.looks).to_u32(), table_rows(w.triangles).to_u32(), table_rows(w.voxels).to_u32()
+        table_rows(w.worn).to_u32(), table_rows(w.built).to_u32(), w.lamp_count.to_u32(), w.endless_lamps.to_u32()
+        w.lamp_node_count.to_u32(), 0, 0, 0
+        bits(w.ambient.r), bits(w.ambient.g), bits(w.ambient.b), 0
+        bits(shift.x), bits(shift.y), bits(shift.z), 0
+    ]
+}
+
+/// Like `shader_row_checks`, for the tables of rays of light.
+pub fn light_row_checks() -> str {
+    let out = ""
+    let rows: [(str, u64)] = [
+        ("RayNode", RAY_NODE_WORDS * 4), ("RayItem", RAY_ITEM_WORDS * 4), ("RayTriangle", RAY_TRIANGLE_WORDS * 4), ("TraceSizes", 48)
+        ("ItemLook", ITEM_LOOK_WORDS * 4), ("MeanLook", MEAN_LOOK_WORDS * 4), ("TriangleLook", TRIANGLE_LOOK_WORDS * 4)
+        ("RayLamp", RAY_LAMP_WORDS * 4), ("LightSizes", 80)
+    ]
+    for r in rows { out = "${out}${row_check(r.0, r.1)}" }
+    out
+}

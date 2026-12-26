@@ -24,6 +24,7 @@ BEFORE = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <stdint.h>
+#include <string>
 #include <vector>
 namespace shaders {
 #include "metal_that_runs.h"
@@ -34,8 +35,8 @@ AFTER = r"""
 int main(int count, char** args) { return shaders::run(count, args); }
 """
 
-# At an edge, 32 and 64 bits may see two different things. So a few rays of each scene may differ, but none may give up.
-MAIN = r"""
+# Reads the words of a file of cases.
+WORDS = r"""
 struct Words {
     std::vector<uint> all;
     size_t at = 0;
@@ -49,27 +50,40 @@ struct Words {
         for (uint k = 0; k < words; k++) { ((uint*)out.data())[k] = next(); }
         return out;
     }
+    explicit Words(const char* path) {
+        FILE* f = fopen(path, "rb");
+        uint word;
+        while (fread(&word, 4, 1, f) == 1) { all.push_back(word); }
+        fclose(f);
+    }
 };
 
+// The tables of `GpuRayWorld`.
+struct WorldTables {
+    std::vector<float4> t[10];
+    explicit WorldTables(Words& w) { for (auto& one : t) { one = w.table(); } }
+    RayWorld world() const {
+        return {*(const TraceSizes*)t[0].data(), (const RayNode*)t[1].data(), (const uint*)t[2].data(), (const RayItem*)t[3].data(),
+                (const RayNode*)t[4].data(), (const RayTriangle*)t[5].data(), (const GridVolume*)t[6].data(), (const uint*)t[7].data(),
+                (const uint*)t[8].data(), (const uint2*)t[9].data()};
+    }
+};
+"""
+
+# At an edge, 32 and 64 bits may see two different things. So a few rays of each scene may differ, but none may give up.
+MAIN = r"""
 constant double MOST_OFF = 0.002;
 
 static int run(int count, char** args) {
-    Words w;
-    FILE* f = fopen(args[1], "rb");
-    uint word;
-    while (fread(&word, 4, 1, f) == 1) { w.all.push_back(word); }
-    fclose(f);
+    Words w(args[1]);
     const bool tells = count > 2;
     bool good = true;
     uint scene = 0;
     long all_asked = 0, all_blocked = 0;
     printf("     scene    rays  another thing  another place  another part  wrong side  gave up | asked  wrong answers | steps\n");
     while (w.next() == 1) {
-        std::vector<float4> t[10];
-        for (auto& one : t) { one = w.table(); }
-        RayWorld world = {*(const TraceSizes*)t[0].data(), (const RayNode*)t[1].data(), (const uint*)t[2].data(), (const RayItem*)t[3].data(),
-                          (const RayNode*)t[4].data(), (const RayTriangle*)t[5].data(), (const GridVolume*)t[6].data(),
-                          (const uint*)t[7].data(), (const uint*)t[8].data(), (const uint2*)t[9].data()};
+        const WorldTables tables(w);
+        const RayWorld world = tables.world();
         long rays = 0, thing = 0, place = 0, part = 0, side = 0, gave_up = 0, asked = 0, answers = 0, blocked = 0;
         double steps = 0;
         const uint all = w.next();
@@ -123,11 +137,9 @@ static int run(int count, char** args) {
 """
 
 
-def main() -> int:
-    if len(sys.argv) != 2:
-        print(__doc__)
-        return 2
-    bench = pathlib.Path(sys.argv[1]).resolve()
+def compare(bench: pathlib.Path, command: str, program: str) -> int:
+    """Compiles the shaders with `program` behind them, runs that on the cases of a command of `cabal_bench`, and prints
+    what it says. The answer is 0 if all is well."""
     text = subprocess.run([bench, "shaders"], check=True, capture_output=True, text=True).stdout
     for line in ["#include <metal_stdlib>", "using namespace metal;"]:
         if line not in text:
@@ -136,17 +148,24 @@ def main() -> int:
         text = text.replace(line, "")
     with tempfile.TemporaryDirectory() as made:
         folder = pathlib.Path(made)
-        (folder / "shader.cpp").write_text(BEFORE + text + MAIN + AFTER)
+        (folder / "shader.cpp").write_text(BEFORE + text + WORDS + program + AFTER)
         subprocess.run(
             ["clang++", "-std=c++20", "-O2", "-fno-strict-aliasing", "-ffp-contract=off", "-Xclang", "-cl-single-precision-constant", "-w",
              "-fsanitize=undefined", "-fsanitize-trap=undefined", "-I", LIB, "-o", folder / "shader", folder / "shader.cpp"],
             check=True)
-        subprocess.run([bench, "ray-cases", "--out", folder / "cases"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([bench, command, "--out", folder / "cases"], check=True, stdout=subprocess.DEVNULL)
         r = subprocess.run([folder / "shader", folder / "cases"], capture_output=True, text=True)
         print((r.stdout + r.stderr).strip() or "nothing was compared")
         if r.returncode < 0:
             print(f"the shader stopped with signal {-r.returncode}: a number has no place in its type, or an index is beside its table")
     return 1 if r.returncode != 0 or not r.stdout else 0
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(__doc__)
+        return 2
+    return compare(pathlib.Path(sys.argv[1]).resolve(), "ray-cases", MAIN)
 
 
 if __name__ == "__main__":

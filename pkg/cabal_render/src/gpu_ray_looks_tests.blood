@@ -1,0 +1,152 @@
+namespace cabal_render
+
+/// The tables of where things are and of what they look like, which go together.
+priv struct RayTables {
+    world: GpuRayWorld
+    looks: GpuRayLooks
+}
+
+priv fn new_ray_tables() -> RayTables { RayTables { world: new_ray_world(), looks: new_ray_looks() } }
+
+/// Brings a scene into the tables, and says how many rows of looks and lamps would be sent.
+priv fn looks_to_send(mut t: RayTables, scene: SoftScene, library: MeshLibrary) -> u64 fails { SoftRenderError, GpuGridError } {
+    let drawing = SoftDrawing.place(scene, library, 64, 36, SoftRenderOptions {})?
+    make_ready(mut drawing.frame.rays, library, drawing.frame.casters, drawing.frame.lights)
+    let shift = follow_scene(mut t.world, drawing.frame.rays, library, drawing.frame.camera.origin)?
+    follow_looks(mut t.looks, drawing.frame.rays, library, drawing.frame.lights, shift)?
+    let count = look_rows_changed(t.looks)
+    forget_changes(mut t.looks.items)
+    forget_changes(mut t.looks.looks)
+    forget_changes(mut t.looks.triangles)
+    forget_changes(mut t.looks.lamps)
+    forget_changes(mut t.looks.lamp_nodes)
+    count
+}
+
+priv fn look_rows_changed(w: GpuRayLooks) -> u64 {
+    w.items.changed.len() + w.looks.changed.len() + w.triangles.changed.len() + w.lamps.changed.len() + w.lamp_nodes.changed.len()
+}
+
+/// The row of things of `gpu_ray_world_tests.blood` under a sun and four lamps.
+priv fn row_under_lamps(camera: Vec3r) -> SoftScene {
+    let scene = row_of_things(Vec3r {}, camera)
+    scene.lights = [SoftLight { kind: .Directional, direction: Vec3r.new(0.3, -1.0, 0.2) }]
+    for k in 0..4u64 { scene.lights.push(SoftLight { kind: .Point, position: Vec3r.new(3.0 * k.to_f64() - 5.0, 3.0, 1.0), range: 6.0 }) }
+    scene
+}
+
+/// A number from -1 to 1 in 16 bits.
+priv fn sixteen_bits(w: u32) -> f64 { (if w >= 0x8000 { w.to_f64() - 65536.0 } else { w.to_f64() }) / 32767.0 }
+
+/// As the shaders read a packed normal.
+priv fn unpacked(word: u32) -> Vec3r {
+    let (u, v) = (sixteen_bits(word & 0xFFFF), sixteen_bits(word >> 16))
+    let z = 1.0 - u.abs() - v.abs()
+    let fold = std.f64.max(-z, 0.0)
+    Vec3r.new(u - (if u < 0.0 { -fold } else { fold }), v - (if v < 0.0 { -fold } else { fold }), z).normalize()
+}
+
+test "ray looks: a packed normal points where it did" {
+    let dice = CaseDice { state: 11 }
+    for _ in 0..4000u64 {
+        let n = direction_of(mut dice)
+        let word = packed_normal(n)
+        assert word != NO_NORMAL && unpacked(word).sub(n).length() < 1.0e-4
+        // Its length doesn't count.
+        assert packed_normal(n.scale(0.01)) == word
+    }
+    for n in [Vec3r.new(0.0, 0.0, -1.0), Vec3r.new(0.0, 0.0, 1.0), Vec3r.new(-1.0, 0.0, 0.0), Vec3r.new(0.0, -1.0, 0.0)] {
+        assert unpacked(packed_normal(n)).sub(n).length() < 1.0e-9
+    }
+    assert packed_normal(Vec3r {}) == NO_NORMAL
+    assert packed_normal(Vec3r.new(0.0 / 0.0, 1.0, 0.0)) == NO_NORMAL
+}
+
+test "ray looks: only what changed is sent" {
+    let library = MeshLibrary.new()
+    let t = new_ray_tables()
+    let camera = Vec3r.new(0.3, 1.7, 5.0)
+    let _first = looks_to_send(mut t, row_under_lamps(camera), library)?
+    assert t.looks.lamp_count == 5 && t.looks.endless_lamps == 1
+    for k in 0..12u64 {
+        let there = Vec3r.new(0.3 + 0.173 * k.to_f64(), 1.7, 5.0 - 0.31 * k.to_f64())
+        assert looks_to_send(mut t, row_under_lamps(there), library)? == 0
+    }
+    let painted = row_under_lamps(camera)
+    painted.instances[7].base_color = RgbColor { r: 0.9, g: 0.1, b: 0.1 }
+    assert looks_to_send(mut t, painted, library)? == 1
+    // A lamp that moves takes the nodes above it along, and nothing else.
+    painted.lights[2].position.y += 0.1
+    let sent = looks_to_send(mut t, painted, library)?
+    assert sent >= 1 && sent <= 8 && t.looks.items.changed.is_empty()
+}
+
+test "ray looks: a material that was changed has its new colour" {
+    let library = coated_with(2, 2, [200u8, 0, 0, 255, 200, 0, 0, 255, 200, 0, 0, 255, 200, 0, 0, 255], SurfaceMaterial { repeat_m: .Some(2.0) })?
+    let t = new_ray_tables()
+    let scene = SoftScene { instances: [coated("box")] }
+    let _first = looks_to_send(mut t, scene, library)?
+    let cover = t.looks.items.words[9].to_u64()
+    let red = f32.from_bits(t.looks.looks.words[cover * MEAN_LOOK_WORDS])
+    assert red > 0.5f32 && t.looks.looks.words[cover * MEAN_LOOK_WORDS + 1] == 0
+    name_coat(mut library, 2, 2, [0u8, 200, 0, 255, 0, 200, 0, 255, 0, 200, 0, 255, 0, 200, 0, 255], SurfaceMaterial { repeat_m: .Some(2.0) })?
+    assert looks_to_send(mut t, scene, library)? > 0
+    let cover = t.looks.items.words[9].to_u64()
+    assert t.looks.looks.words[cover * MEAN_LOOK_WORDS] == 0
+    assert f32.from_bits(t.looks.looks.words[cover * MEAN_LOOK_WORDS + 1]) == red
+    assert looks_to_send(mut t, scene, library)? == 0
+}
+
+test "ray looks: a model that was imported again has its new triangles" {
+    let library = MeshLibrary.new()
+    let _a = library.register_mesh("piece", flat_piece(3, 0.5f32))?
+    let t = new_ray_tables()
+    let scene = balls([SoftInstance { mesh_asset: "piece", ..ball(1, 0.0) }])
+    let _first = looks_to_send(mut t, scene, library)?
+    assert t.looks.triangle_count == 1
+    let looks = t.looks.look_count
+    for size in [0.7f32, 0.8f32] {
+        let _b = library.register_mesh("piece", flat_piece(4, size))?
+        let _sent = looks_to_send(mut t, scene, library)?
+        // The old ones make room.
+        assert t.looks.triangle_count == 2 && t.world.triangle_count == 2 && t.looks.look_count == looks
+        for k in 0..6u64 {
+            let at = k / 3 * TRIANGLE_LOOK_WORDS + k % 3
+            assert unpacked(t.looks.triangles.words[at]).z > 0.999
+        }
+        assert looks_to_send(mut t, scene, library)? == 0
+    }
+}
+
+test "ray looks: too many lamps are refused, and the tables stay" {
+    let library = MeshLibrary.new()
+    let t = new_ray_tables()
+    let scene = row_under_lamps(Vec3r.new(0.3, 1.7, 5.0))
+    let _first = looks_to_send(mut t, scene, library)?
+    let (items, lamps) = (t.looks.items.words.clone(), t.looks.lamps.words.clone())
+    let drawing = SoftDrawing.place(scene, library, 64, 36, SoftRenderOptions {})?
+    make_ready(mut drawing.frame.rays, library, drawing.frame.casters, drawing.frame.lights)
+    let lamp = drawing.frame.rays.lamps[0].clone()
+    drawing.frame.rays.lamps = Vec.filled(MAX_GPU_RAY_LAMPS + 1, lamp)
+    let said = ""
+    try { follow_looks(mut t.looks, drawing.frame.rays, library, drawing.frame.lights, Vec3r {})? } catch { e => { said = e.message.clone() } }
+    assert said == "65537 lamps are too many for rays of light; there is room for 65536"
+    assert look_rows_changed(t.looks) == 0 && t.looks.lamp_count == 5
+    assert t.looks.items.words == items && t.looks.lamps.words == lamps
+}
+
+test "a ray that leaves a flat shape with two sides never looks at it again" {
+    // Whether it starts a rounding error before or behind the shape says nothing.
+    let library = coated_with(2, 2, four_colors(), SurfaceMaterial { repeat_m: .Some(2.0), double_sided: true })?
+    for mesh in ["plane", "quad", "box"] {
+        let drawing = SoftDrawing.place(SoftScene { instances: [coated(mesh)] }, library, 32, 32, SoftRenderOptions {})?
+        make_ready(mut drawing.frame.rays, library, drawing.frame.casters, drawing.frame.lights)
+        let item: view DrawItem = drawing.frame.rays.items[0]
+        let shape: view SoftMesh = library.meshes[item.mesh]
+        let face = if mesh == "plane" { Vec3r.new(0.0, 1.0, 0.0) } else { Vec3r.new(0.0, 0.0, 1.0) }
+        for off in [1.0e-15f64, -1.0e-15] {
+            let left = left_behind(item, 0, shape, item.center.add(face.scale(off)), face)
+            assert left == (if mesh == "box" && off < 0.0 { NO_ITEM } else { 0u64 })
+        }
+    }
+}
