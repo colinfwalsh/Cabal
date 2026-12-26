@@ -151,10 +151,11 @@ static int run(int count, char** args) {
     uint scene = 0;
     printf("     scene  tiles  further | places: other probes  squares  further | shared: other   mean     sum | pixels  other   mean     sum | whole: other   mean     sum\n");
     while (w.next() == 1) {
-        const WorldTables tables(w);
+        WorldTables tables(w);
         const RayWorld world = tables.world();
         std::vector<float4> t[10];
         for (auto& one : t) { one = w.table(); }
+        bend_figures(w, tables, t[3]);
         const LightWorld lights = {*(const LightSizes*)t[0].data(), (const ItemLook*)t[1].data(), (const MeanLook*)t[2].data(),
                                    (const TriangleLook*)t[3].data(), (const uint*)t[4].data(), (const uint*)t[5].data(),
                                    (const uint*)t[6].data(), (const RayLamp*)t[7].data(), (const RayNode*)t[8].data(), (const uint*)t[9].data()};

@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 2010 unit and property tests | every package |
+| 2016 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse and 8 of an evacuation: saved there and loaded into another engine, the game goes on with the same hashes |

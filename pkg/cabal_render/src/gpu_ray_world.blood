@@ -8,7 +8,7 @@ namespace cabal_render
 // moves, and f32 keeps its digits far from the origin of the world. Three things differ from the software:
 //
 // - A material with holes or glass stops all light or none, by what it covers on average.
-// - A mesh that its joints have moved isn't there.
+// - The GPU itself bends a mesh that its joints have moved, see `gpu_figures.blood`.
 // - The corners of boxes are rounded outwards, so a ray may look into a box that it only touches.
 
 /// Triangles of all meshes that rays can meet. Meshes count once, however many items show them.
@@ -48,8 +48,9 @@ priv struct GpuRayWorld {
     item_count: u64 = 0
     mesh_node_count: u64 = 0
     triangle_count: u64 = 0
-    /// The first node of each mesh of the library, or `NO_ROW`.
+    /// The first node of each mesh of the library, or `NO_ROW`, and its first triangle.
     roots: Vec<u32> = []
+    starts: Vec<u32> = []
     /// `MeshLibrary.replacements` when the first of them was made.
     replacements: u64 = 0
     anchor: Vec3r = Vec3r {}
@@ -115,8 +116,8 @@ priv fn stops_light(m: SurfaceMaterial, textures: [Texture]) -> bool {
 priv fn ray_kind(item: DrawItem, library: MeshLibrary, casts_shadow: bool, lets_light_by: bool) -> u32 {
     let flags = (if casts_shadow { RAY_CASTS } else { 0u32 }) | (if lets_light_by { 0u32 } else { RAY_HOLDS })
     if item.volume != NO_VOLUME { return RAY_KIND_VOLUME | flags }
-    // The software's rays meet a figure in its pose. Here its tree would have to be sent for every picture.
-    if item.posed.len() > 0 { return RAY_KIND_NOTHING }
+    // A figure that the GPU doesn't bend would stand there as in its file.
+    if item.figure == LEFT_OUT || (item.posed.len() > 0 && item.figure == NO_FIGURE) { return RAY_KIND_NOTHING }
     if item.coat is .Some(c) {
         if !stops_light(library.store.materials[c.material.to_u64()], library.store.textures) { return RAY_KIND_NOTHING }
         flags |= RAY_COVERED
@@ -143,12 +144,14 @@ priv fn anchor_near(camera: Vec3r) -> Vec3r {
     )
 }
 
-/// Makes the tables equal to a scene that is ready for rays. `camera` is its place in the world. The result leads from
-/// places relative to the camera to those of the tables. When it is refused, the tables stay what they were.
+/// Makes the tables equal to a scene that is ready for rays. `figures` are those of its items, whose rows a kernel fills:
+/// they lie behind those of all meshes. `camera` is its place in the world. The result leads from places relative to the
+/// camera to those of the tables. When it is refused, the tables stay what they were.
 priv fn follow_scene(
     mut w: GpuRayWorld,
     mut numbers: GpuNumbers,
     scene: RayScene,
+    figures: GpuFigures,
     library: MeshLibrary,
     camera: Vec3r,
 ) -> Vec3r fails { GpuGridError } {
@@ -160,6 +163,7 @@ priv fn follow_scene(
     if w.replacements != library.replacements {
         w.replacements = library.replacements
         w.roots.clear()
+        w.starts.clear()
         w.mesh_node_count = 0
         w.triangle_count = 0
     }
@@ -177,8 +181,10 @@ priv fn follow_scene(
         triangles += library.meshes[mesh].bvh.order.len()
         nodes += library.meshes[mesh].bvh.nodes.len()
     }
+    triangles += figures.triangle_count
+    nodes += figures.node_count
     if triangles > MAX_GPU_RAY_TRIANGLES {
-        fail GpuGridError { message: "the meshes of the scene have $triangles triangles; rays of light have room for $MAX_GPU_RAY_TRIANGLES, so use simpler meshes" }
+        fail GpuGridError { message: "the meshes of the scene have $triangles triangles, and those of figures in a pose count for each figure; rays of light have room for $MAX_GPU_RAY_TRIANGLES, so use simpler meshes" }
     }
     follow_grid(mut w.grid, mut numbers, library.voxels)?
 
@@ -188,7 +194,10 @@ priv fn follow_scene(
     let _ = reserve_rows(mut w.items, mut numbers, scene.items.len())
     let _ = reserve_rows(mut w.nodes, mut numbers, scene.tree.nodes.len())
     let _ = reserve_rows(mut w.order, mut numbers, scene.tree.order.len())
-    while w.roots.len() < library.meshes.len() { w.roots.push(NO_ROW) }
+    while w.roots.len() < library.meshes.len() {
+        w.roots.push(NO_ROW)
+        w.starts.push(NO_ROW)
+    }
     for mesh in new_meshes { add_ray_mesh(mut w, library, mesh) }
 
     w.anchor = anchor_near(camera)
@@ -198,7 +207,7 @@ priv fn follow_scene(
         let m = scene.to_local[i]
         let back = affine_vector(m, shift)
         let first = match kinds[i] & 15 {
-            RAY_KIND_MESH => w.roots[item.mesh]
+            RAY_KIND_MESH => if item.figure == NO_FIGURE { w.roots[item.mesh] } else { (w.mesh_node_count + figures.all[item.figure].node).to_u32() }
             RAY_KIND_VOLUME => item.volume.to_u32()
             _ => 0
         }
@@ -223,10 +232,11 @@ priv fn follow_scene(
 priv fn add_ray_mesh(mut w: GpuRayWorld, library: MeshLibrary, index: u64) {
     let mesh: view SoftMesh = library.meshes[index]
     w.roots[index] = w.mesh_node_count.to_u32()
+    w.starts[index] = w.triangle_count.to_u32()
     for k in 0..mesh.bvh.nodes.len() {
         let n = mesh.bvh.nodes[k]
         let base = if n.count == 0 { w.mesh_node_count } else { w.triangle_count }
-        set_row(mut w.mesh_nodes, w.mesh_node_count + k, ray_node_row(n, n.first + base.to_u32()))
+        put_row(mut w.mesh_nodes, w.mesh_node_count + k, ray_node_row(n, n.first + base.to_u32()))
     }
     w.mesh_node_count += mesh.bvh.nodes.len()
     let lets_light: Vec<u32> = []
@@ -239,7 +249,7 @@ priv fn add_ray_mesh(mut w: GpuRayWorld, library: MeshLibrary, index: u64) {
         let a = vec3_at(mesh.positions, mesh.indices[k].to_u64())
         let u = vec3_at(mesh.positions, mesh.indices[k + 1].to_u64()).sub(a)
         let v = vec3_at(mesh.positions, mesh.indices[k + 2].to_u64()).sub(a)
-        set_row(mut w.triangles, w.triangle_count, [
+        put_row(mut w.triangles, w.triangle_count, [
             a.x.to_f32().to_bits(), a.y.to_f32().to_bits(), a.z.to_f32().to_bits(), number
             u.x.to_f32().to_bits(), u.y.to_f32().to_bits(), u.z.to_f32().to_bits(), lets_light[submesh_of(mesh, number.to_u64())]
             v.x.to_f32().to_bits(), v.y.to_f32().to_bits(), v.z.to_f32().to_bits(), 0

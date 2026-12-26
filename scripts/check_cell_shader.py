@@ -205,10 +205,11 @@ static int run(int count, char** args) {
     ulong all_cells = 0, all_shared = 0, all_alone = 0, all_lost = 0;
     printf("     scene    rays  cells | cells: other rays  other users | light: other start  other end   sum | whole: cells  other ends  other probes   light    sky\n");
     while (w.next() == 1) {
-        const WorldTables tables(w);
+        WorldTables tables(w);
         const RayWorld world = tables.world();
         std::vector<float4> t[10];
         for (auto& one : t) { one = w.table(); }
+        bend_figures(w, tables, t[3]);
         const LightWorld lights = {*(const LightSizes*)t[0].data(), (const ItemLook*)t[1].data(), (const MeanLook*)t[2].data(),
                                    (const TriangleLook*)t[3].data(), (const uint*)t[4].data(), (const uint*)t[5].data(),
                                    (const uint*)t[6].data(), (const RayLamp*)t[7].data(), (const RayNode*)t[8].data(), (const uint*)t[9].data()};

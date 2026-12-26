@@ -21,6 +21,7 @@
     static float4 NAME(float4 a) { for (int k = 0; k < 4; k++) { a[k] = NAME(a[k]); } return a; }
 EACH(sqrt, __builtin_sqrtf(x))
 EACH(floor, __builtin_floorf(x))
+EACH(round, __builtin_roundf(x))
 EACH(ceil, __builtin_ceilf(x))
 EACH(abs, __builtin_fabsf(x))
 EACH(fabs, __builtin_fabsf(x))

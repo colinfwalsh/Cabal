@@ -69,6 +69,74 @@ struct WorldTables {
                 (const uint*)t[8].data(), (const uint2*)t[9].data()};
     }
 };
+
+// How many rows of a bent figure are wrong. Each of its triangles must be there once and in one leaf. A box holds what is
+// in it and is hardly wider.
+static long wrong_rows(const BentFigure& f, const BendPlan& p, const RayTriangle* triangles, const RayNode* nodes) {
+    long wrong = 0;
+    const uint first = p.first_triangle + f.triangle, root = p.first_node + f.node;
+    std::vector<int> numbers(f.count), leaves(f.count);
+    for (uint k = 0; k < f.count; k++) {
+        const uint number = triangles[first + k].number;
+        if (number >= f.count) { wrong++; } else { numbers[number]++; }
+    }
+    for (uint k = 0; k < f.node_count; k++) {
+        const RayNode& n = nodes[root + k];
+        float3 low = float3(NOWHERE), high = float3(-NOWHERE);
+        for (uint i = 0; i < (n.count > 0 ? n.count : 2); i++) {
+            const uint at = n.first + i;
+            if (n.count > 0) {
+                if (at < first || at >= first + f.count) { wrong++; break; }
+                leaves[at - first]++;
+                const float3 a = float3(triangles[at].corner), u = float3(triangles[at].u), v = float3(triangles[at].v);
+                for (const float3 corner : {a, a + u, a + v}) {
+                    low = min(low, corner);
+                    high = max(high, corner);
+                }
+            } else {
+                if (at <= root + k || at >= root + f.node_count) { wrong++; break; }
+                low = min(low, float3(nodes[at].low));
+                high = max(high, float3(nodes[at].high));
+            }
+        }
+        const float3 below = low - float3(n.low), above = float3(n.high) - high;
+        const float slack = 1e-6f * max(length(low), length(high));
+        const float least = n.count > 0 ? 0.0f : -slack;
+        wrong += !(min(below.x, min(below.y, below.z)) >= least && min(above.x, min(above.y, above.z)) >= least);
+        wrong += !(max(below.x, max(below.y, below.z)) <= slack && max(above.x, max(above.y, above.z)) <= slack);
+    }
+    for (uint k = 0; k < f.count; k++) { wrong += (numbers[k] != 1) + (leaves[k] != 1); }
+    return wrong;
+}
+
+// Bends the figures of a scene, whose tables are next in the file, as the first passes of a frame do. `looks` are those of
+// all triangles. The answer is how many rows are wrong.
+static long bend_figures(Words& w, WorldTables& world, std::vector<float4>& looks) {
+    if (w.next() == 0) { return 0; }
+    const std::vector<float4> plan = w.table(), rows = w.table(), batches = w.table(), node_batches = w.table(), ranges = w.table();
+    const std::vector<float4> indices = w.table(), skins = w.table(), poses = w.table();
+    const BendPlan& p = *(const BendPlan*)plan.data();
+    const BentFigure* figures = (const BentFigure*)rows.data();
+    RayTriangle* triangles = (RayTriangle*)world.t[5].data();
+    RayNode* nodes = (RayNode*)world.t[4].data();
+    std::vector<float4> made(p.runs * sizeof(BentBox) / sizeof(float4) + 1);
+    BentBox* boxes = (BentBox*)made.data();
+    // Backwards, for no thread may count on another one.
+    for (uint t = p.triangle_batches * BATCH; t-- > 0;) {
+        bend_triangles(t, figures, (const uint*)batches.data(), triangles, (TriangleLook*)looks.data(), (const uint*)indices.data(),
+                       (const SkinVertex*)skins.data(), (const LinkRow*)poses.data(), p);
+    }
+    for (uint t = (p.triangles + 7) / 8; t-- > 0;) { join_triangles(t, triangles, boxes, p); }
+    for (uint round = 0; round < 5; round++) {
+        for (uint t = (p.triangles + 63) / 64; t-- > 0;) { join_runs(t, boxes, p, round); }
+    }
+    for (uint t = p.node_batches * BATCH; t-- > 0;) {
+        bend_nodes(t, figures, (const uint*)node_batches.data(), triangles, nodes, boxes, (const uint*)ranges.data(), p);
+    }
+    long wrong = 0;
+    for (uint k = 0; k < p.figures; k++) { wrong += wrong_rows(figures[k], p, triangles, nodes); }
+    return wrong;
+}
 """
 
 # At an edge, 32 and 64 bits may see two different things. So a few rays of each scene may differ, but none may give up.
@@ -83,7 +151,10 @@ static int run(int count, char** args) {
     long all_asked = 0, all_blocked = 0;
     printf("     scene    rays  another thing  another place  another part  wrong side  gave up | asked  wrong answers | steps\n");
     while (w.next() == 1) {
-        const WorldTables tables(w);
+        WorldTables tables(w);
+        std::vector<float4> looks = w.table();
+        const long bent_wrong = bend_figures(w, tables, looks);
+        if (bent_wrong > 0) { printf("scene %u: %ld rows of its bent figures are wrong\n", scene, bent_wrong); }
         const RayWorld world = tables.world();
         long rays = 0, thing = 0, place = 0, part = 0, side = 0, gave_up = 0, asked = 0, answers = 0, blocked = 0;
         double steps = 0;
@@ -124,7 +195,7 @@ static int run(int count, char** args) {
                 side += r.from_behind != behind;
             }
         }
-        const bool fine = rays > 0 && gave_up == 0 && thing <= MOST_OFF * rays && place <= MOST_OFF * rays && part <= MOST_OFF * rays && side <= MOST_OFF * rays && answers <= MOST_OFF * asked;
+        const bool fine = rays > 0 && gave_up == 0 && bent_wrong == 0 && thing <= MOST_OFF * rays && place <= MOST_OFF * rays && part <= MOST_OFF * rays && side <= MOST_OFF * rays && answers <= MOST_OFF * asked;
         good = good && fine;
         all_asked += asked;
         all_blocked += blocked;

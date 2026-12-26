@@ -1,0 +1,193 @@
+namespace cabal_metal
+
+// Figures whose joints move, for rays. Kernels bend the triangles of each with the matrices of its pose and fit the boxes
+// of its mesh's tree around them. What they write lies behind the meshes in the tables that rays read, so nothing else
+// knows of figures. `gpu_figures.blood` of `pkg/cabal_render` says which there are and lists the passes.
+//
+// The software goes through the tree from its leaves to its root. Threads can't wait for each other like that. But the
+// triangles under a node are neighbours in the table. So first every 8 neighbours get a box, then every 8 of these boxes
+// one, and so on. A node takes the few boxes that cover its triangles exactly.
+
+priv const BEND_SHADERS: str = """
+struct BentFigure {
+    uint triangle, count;  // its first bent triangle, counted from the first of all, and how many it has
+    uint from;             // the first of its mesh as it was modelled
+    uint skin, pose;       // the mesh's first vertex, and the figure's first matrix
+    uint indices, looks_from;
+    uint node, node_count, nodes_from;
+    uint ranges;
+    uint triangle_batch, node_batch;
+    uint spare[3];
+};
+
+struct BendPlan {
+    uint first_triangle, triangles;  // where the bent ones begin, and how many there are
+    uint first_node, nodes;
+    uint first_look;
+    uint levels;                     // how often runs are joined
+    uint figures;
+    uint skin_rows, pose_rows, index_rows, triangle_rows, node_rows, look_rows, range_rows;
+    uint triangle_batches, node_batches;
+    uint starts[6];                  // the first box of each level
+    uint runs;                       // boxes of all levels
+    uint spare;
+};
+
+struct BentBox { packed_float3 low, high; };
+
+constant uint RUN = 8;
+constant uint MOST_LEVELS = 6;
+/// How much wider a box gets, as a share of its farthest corner: its triangles are rounded.
+constant float BENT_SLACK = 4e-7f;
+
+/// `packed_normal` in `gpu_ray_looks.blood`, which `unpacked_normal` reads.
+static uint packed_normal(float3 n) {
+    #pragma METAL fp math_mode(safe)
+    const float sum = abs(n.x) + abs(n.y) + abs(n.z);
+    if (!(sum > 1e-30f) || !(sum < NOWHERE)) { return NO_NORMAL; }
+    float u = n.x / sum;
+    float v = n.y / sum;
+    if (n.z < 0.0f) {
+        const float old = u;
+        u = (1.0f - abs(v)) * (old < 0.0f ? -1.0f : 1.0f);
+        v = (1.0f - abs(old)) * (v < 0.0f ? -1.0f : 1.0f);
+    }
+    const uint low = uint(int(round(u * 32767.0f))) & 0xFFFF;
+    const uint high = uint(int(round(v * 32767.0f))) & 0xFFFF;
+    return low | high << 16;
+}
+
+kernel void bend_triangles(uint t [[thread_position_in_grid]],
+                           const device BentFigure* figures [[buffer(1)]],
+                           const device uint* batches [[buffer(2)]],
+                           device RayTriangle* triangles [[buffer(3)]],
+                           device TriangleLook* looks [[buffer(4)]],
+                           const device uint* indices [[buffer(5)]],
+                           const device SkinVertex* skins [[buffer(6)]],
+                           const device LinkRow* poses [[buffer(7)]],
+                           const device BendPlan& p [[buffer(20)]]) {
+    const uint batch = t / BATCH;
+    if (batch >= p.triangle_batches) { return; }
+    const BentFigure f = figures[min(batches[batch], p.figures - 1)];
+    const uint k = (batch - f.triangle_batch) * BATCH + t % BATCH;
+    if (k >= f.count) { return; }
+    const RayTriangle still = triangles[min(f.from + k, p.triangle_rows - 1)];
+    float3 at[3];
+    uint normals[3];
+    for (uint j = 0; j < 3; j++) {
+        const uint corner = f.skin + indices[min(f.indices + still.number * 3 + j, p.index_rows - 1)];
+        const BentVertex v = bent_vertex(skins[min(corner, p.skin_rows - 1)], poses, f.pose, p.pose_rows);
+        at[j] = v.position;
+        normals[j] = packed_normal(v.normal);
+    }
+    const uint row = min(p.first_triangle + f.triangle + k, p.triangle_rows - 1);
+    triangles[row].corner = at[0];
+    triangles[row].number = still.number;
+    triangles[row].u = at[1] - at[0];
+    triangles[row].lets_light = still.lets_light;
+    triangles[row].v = at[2] - at[0];
+    triangles[row].spare = 0;
+    // The looks of a mesh lie in the order of its file.
+    const uint look = min(p.first_look + f.triangle + still.number, p.look_rows - 1);
+    for (uint j = 0; j < 3; j++) { looks[look].normals[j] = normals[j]; }
+    looks[look].look = looks[min(f.looks_from + still.number, p.look_rows - 1)].look;
+}
+
+/// Widens a box so that it holds bent triangle `number`.
+static void hold_triangle(thread float3& low, thread float3& high, uint number, const device RayTriangle* triangles, const device BendPlan& p) {
+    const uint row = min(p.first_triangle + number, p.triangle_rows - 1);
+    const float3 a = float3(triangles[row].corner);
+    const float3 b = a + float3(triangles[row].u);
+    const float3 c = a + float3(triangles[row].v);
+    low = min(low, min(a, min(b, c)));
+    high = max(high, max(a, max(b, c)));
+}
+
+/// The same for run `number` of level `level`, or for a triangle, which is a run of level 0.
+static void hold_run(thread float3& low, thread float3& high, uint level, uint number, const device RayTriangle* triangles, const device BentBox* boxes, const device BendPlan& p) {
+    if (level == 0) {
+        hold_triangle(low, high, number, triangles, p);
+        return;
+    }
+    const uint row = min(p.starts[min(level, MOST_LEVELS) - 1] + number, p.runs - 1);
+    low = min(low, float3(boxes[row].low));
+    high = max(high, float3(boxes[row].high));
+}
+
+kernel void join_triangles(uint t [[thread_position_in_grid]],
+                           const device RayTriangle* triangles [[buffer(3)]],
+                           device BentBox* boxes [[buffer(8)]],
+                           const device BendPlan& p [[buffer(20)]]) {
+    if (t >= (p.triangles + RUN - 1) / RUN) { return; }
+    float3 low = float3(NOWHERE);
+    float3 high = float3(-NOWHERE);
+    for (uint k = t * RUN; k < min((t + 1) * RUN, p.triangles); k++) { hold_triangle(low, high, k, triangles, p); }
+    const uint row = min(p.starts[0] + t, p.runs - 1);
+    boxes[row].low = low;
+    boxes[row].high = high;
+}
+
+kernel void join_runs(uint t [[thread_position_in_grid]],
+                      device BentBox* boxes [[buffer(8)]],
+                      const device BendPlan& p [[buffer(20)]],
+                      const device uint& round [[buffer(21)]]) {
+    const uint level = round + 1;
+    if (level >= min(p.levels, MOST_LEVELS)) { return; }
+    // The levels lie one behind the other.
+    const uint from = p.starts[level - 1];
+    const uint to = p.starts[level];
+    const uint end = min(level + 1 < MOST_LEVELS ? p.starts[level + 1] : p.runs, p.runs);
+    if (t >= end - min(to, end)) { return; }
+    float3 low = float3(NOWHERE);
+    float3 high = float3(-NOWHERE);
+    for (uint k = from + t * RUN; k < min(from + (t + 1) * RUN, to); k++) {
+        low = min(low, float3(boxes[k].low));
+        high = max(high, float3(boxes[k].high));
+    }
+    boxes[to + t].low = low;
+    boxes[to + t].high = high;
+}
+
+kernel void bend_nodes(uint t [[thread_position_in_grid]],
+                       const device BentFigure* figures [[buffer(1)]],
+                       const device uint* batches [[buffer(2)]],
+                       const device RayTriangle* triangles [[buffer(3)]],
+                       device RayNode* nodes [[buffer(4)]],
+                       const device BentBox* boxes [[buffer(8)]],
+                       const device uint* ranges [[buffer(9)]],
+                       const device BendPlan& p [[buffer(20)]]) {
+    const uint batch = t / BATCH;
+    if (batch >= p.node_batches) { return; }
+    const BentFigure f = figures[min(batches[batch], p.figures - 1)];
+    const uint k = (batch - f.node_batch) * BATCH + t % BATCH;
+    if (k >= f.node_count) { return; }
+    const RayNode still = nodes[min(f.nodes_from + k, p.node_rows - 1)];
+    const uint range = min(f.ranges + k, p.range_rows - 1);
+    uint first = f.triangle + ranges[2 * range];
+    uint end = f.triangle + ranges[2 * range + 1];
+    float3 low = float3(NOWHERE);
+    float3 high = float3(-NOWHERE);
+    // Up to 7 runs at each side until the next longer ones fit. Of the longest there are no more than 8.
+    const uint levels = min(p.levels, MOST_LEVELS);
+    for (uint level = 0; level <= levels; level++) {
+        for (uint i = 0; i < RUN && first < end && (level == levels || first % RUN != 0); i++) {
+            hold_run(low, high, level, first, triangles, boxes, p);
+            first += 1;
+        }
+        for (uint i = 0; i < RUN && first < end && (level == levels || end % RUN != 0); i++) {
+            end -= 1;
+            hold_run(low, high, level, end, triangles, boxes, p);
+        }
+        if (first >= end) { break; }
+        first /= RUN;
+        end /= RUN;
+    }
+    const float3 more = max(abs(low), abs(high)) * BENT_SLACK;
+    const uint row = min(p.first_node + f.node + k, p.node_rows - 1);
+    nodes[row].low = low - more;
+    nodes[row].high = high + more;
+    nodes[row].count = still.count;
+    // What it leads to moved as far as its figure's rows.
+    nodes[row].first = still.count > 0 ? still.first - f.from + p.first_triangle + f.triangle : still.first - f.nodes_from + p.first_node + f.node;
+}
+"""
