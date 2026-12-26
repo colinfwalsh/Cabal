@@ -307,7 +307,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - Much of a building is gone when its rubble lies still, 36 % of the mill's mass and 53 % of its voxels, because only so many bodies may move at once. The lightest turn to dust.
 - A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And a piece that is crushed doesn't crumble: it cracks in two, which lose a few voxels at the edges of the crack and stand on each other.
 - `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
-- Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
+- Dust flows through walls, and chips stop only at those that stood still when something broke: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.
 - A recording that is replaced while `cabal play` runs is heard after a restart.
