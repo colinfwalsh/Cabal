@@ -25,7 +25,7 @@ sys.dont_write_bytecode = True
 from build import GAME, Engine  # noqa: E402
 
 TESTS = os.path.join(HERE, "tests", "story.test.json")
-VOXELS = 1024944
+VOXELS = 1019040
 STEP = 4.5 / 60  # Metres that a person walks in a tick.
 TURN = 2  # Degrees that a held arrow key turns in a tick, at the input 1.
 LIES = 360  # Ticks after its hash was taken, when nothing of the mill moves any more.

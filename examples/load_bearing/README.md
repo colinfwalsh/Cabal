@@ -42,20 +42,20 @@ If the mill falls with the steel in it, the end says that instead.
 
 - **It isn't a film.** In shot 5 the game calculates the collapse again from the same moment and the same input; the screen says "Replay" while it does. The hash is taken from all bodies and voxels when the mill has been falling for five seconds and its tower has sunk, not from a list.
 - **Going back is shown,** but it isn't calculated backwards: pictures that the engine kept run in reverse for two seconds, over a mill that is whole again already.
-- **The corner can fall alone.** A joint of 20 cm separates it from the mill, because what is built together falls together. Carts drive in below it, so its post A1 carries three storeys and a loft full of flour. Broken off, it leans for some seconds before it falls.
-- **What falls depends on the post, how it falls also on the tick.** Each post was blown up as the first one at eight different moments, A1 at 96:
+- **The corner can fall alone.** A joint of 20 cm separates it from the mill, because what is built together falls together. Carts drive in below it, so its post A1 carries three storeys and a loft full of flour, which stands right above it. Broken off, the corner leans for some seconds before it falls.
+- **What falls depends on the post, how it falls also on the tick.** Each post was blown up as the first one at eight different moments, A1 at 384:
 
   | Post | Colour | What fell |
   | --- | --- | --- |
   | the eleven others | green | nothing, 88 times of 88 |
-  | A1 | orange | only the corner 65 times of 96. 5 times it still leaned after 15 seconds, and 26 times everything fell, 21 of them some seconds after the corner |
-  | B2 | red | everything 5 times, all but the corner 3 times |
-  | B3 | red | everything 6 times, all but the corner twice |
-  | C2 | red | everything 5 times, all but the corner 3 times |
-  | C3 | red | everything 7 times, all but the corner once |
+  | A1 | orange | only the corner 300 times of 384. Twice it still leaned after 15 seconds, and 82 times everything fell, 55 of them some seconds after the corner |
+  | B2 | red | everything 7 times, all but the corner once |
+  | B3 | red | everything 5 times, all but the corner 3 times |
+  | C2 | red | everything 4 times, all but the corner 4 times |
+  | C3 | red | everything 4 times, all but the corner 4 times |
 
   Posts that are already gone change this. The same tick and the same posts always give the same collapse.
-- **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 96 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels, but one of them loaded it up to 99 % of what breaks it in the end, and one for a moment up to 186 %. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
+- **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 96 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels. In the end it carried at most 92 % of what breaks it, for a moment up to 185 %. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
 - **163 crates,** five racks and nine lamps on chains stand in the hall. Up to about 600 more can fall in a heap beside them before a tick with one thread takes more than 4 ms: with 600 the slowest takes 3.9 ms, and 1,000 take 4.7 ms (median) to 5.3 ms (slowest). Release build, 14-core Apple silicon Mac, best of 15 runs, with a load of 22 to 52 from other programs.
 - **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 1.2 ms, but 20 % of its ticks take more than 4 ms, 3 to 5 % more than 12 ms and the slowest 14.5 ms (same computer, best of 3 runs, with a load of 6 to 8). The slow ones begin 4 seconds after the charge, when the mill comes down, and last for about ten seconds, until the pieces lie still. With four threads the slowest takes 11.5 ms, and with eight 11.4 ms. `scripts/check_demo.py` prints the numbers for your computer.
 - **Everything one sees is made here.** `make_look.py` draws the bricks, boards, gravel, plaster, trees, clouds and hills from formulas and seeded generators, and every run gives the same bytes. Nothing was downloaded, and no image generator was used.

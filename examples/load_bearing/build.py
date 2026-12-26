@@ -95,10 +95,11 @@ CORNER_MODULES = {
         {"do": "fill", "material": "timber", "box": box((f"side - {CORNER}", ENTRY - BEAM, 0), (CORNER, BEAM, "wall"))},
         {"do": "fill", "material": "timber", "box": box(("side - wall", ENTRY - BEAM, 0), ("wall", BEAM, CORNER))}]},
     # Its shell is of one material, because it has to land in one piece. With a frame painted on it, it fell apart into
-    # frame, boards and sacks, and those took the whole mill along.
+    # frame, boards and sacks, and those took the whole mill along. It is narrow and stands right above A1. As a flat one
+    # over the whole corner, it let the corner lean on the mill for longer, and that brought the mill down more often.
     "loft": {"steps": [
-        {"do": "fill", "material": "tarred timber", "box": box((0, 0, 0), (5, 2.2, 5))},
-        {"do": "fill", "material": "sacks of flour", "box": box((0.2, 0.2, 0.2), (4.6, 1.8, 4.6))}]},
+        {"do": "fill", "material": "tarred timber", "box": box((0, 0, 0), (3.8, 3.4, 3.8))},
+        {"do": "fill", "material": "sacks of flour", "box": box((0.2, 0.2, 0.2), (3.4, 3.0, 3.4))}]},
 }
 
 
@@ -162,7 +163,7 @@ def bottom_up():
         {"do": "place", "module": "entry"},
         {"do": "repeat", "count": 3, "offset": at(0, "storey", 0), "steps": [
             {"do": "place", "module": "storey", "at": at(0, "storey", 0)}]},
-        {"do": "place", "module": "loft", "at": at(14.1, "storeys * storey", 0.9)},
+        {"do": "place", "module": "loft", "at": at(14.1, "storeys * storey", 2.1)},
         mill.MILL["steps"][-2]]}  # The tower.
 
 
@@ -572,7 +573,7 @@ GIVES_WAY = joined("<", 20)
 
 
 def corner(op, metres):
-    """The same for the corner, which reaches 18 m with its loft."""
+    """The same for the corner, which reaches 19 m with its loft."""
     x, z = PLACES["A1"]
     return {**joined(op, metres), "at": at(x, 0, z), "within": 2}
 
