@@ -28,9 +28,10 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1968 unit and property tests | every package |
+| 1984 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. The 67 of the evacuation have only been compared on macOS so far. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
 | `check_saves.py` | 16 moments of a collapse and 8 of an evacuation: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 | `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
@@ -53,7 +54,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.1 ms at worst |
 | Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.9 ms; [more numbers](specs/models-and-animation.md#cost) |
-| Tick with 100 figures that leave a mill of voxels, each on their own legs | 1.6 ms, 2.5 ms when all set out at once, 2.2 ms at worst after a wall has gone ***** |
+| Tick with 100 figures that leave a mill of voxels, each on their own legs | 1.2 ms, 1.9 ms when all set out at once, 1.7 ms at worst after a wall has gone ***** |
 | Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
 | Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
 | Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
@@ -80,7 +81,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 3.9 ms, 7.8 ms at worst, for 14 s; in the east 3.7 ms, 8.6 ms at worst, for 18 s. With 8 threads 2.5 and 2.6 ms, 5.4 ms at worst ** |
 | The same with a state stored for `sim.rewind` at every tick | 0.2 ms more, and 1.7 to 2.0 MB each ** |
 | `sim.rewind` into the middle of it | 0.5 ms ** |
-| The mill standing, per tick | 0.03 ms, 3.5 ms once, when its loads are calculated for the first time ** |
+| The mill standing, per tick | 0.03 ms, 0.9 ms once, when its loads are calculated for the first time ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
@@ -92,7 +93,7 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 
 \*\*\*\* The first row `cabal_ui_bench`, best of 5 runs, at a load of 9. The second is measured from outside, against the same game with 200 entities that show nothing.
 
-\*\*\*\*\* `cabal_bench ways`, best of 5 runs, at a load of 15 to 22.
+\*\*\*\*\* `cabal_bench ways`, best of 7 runs, at a load of 10 to 16.
 
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a third of that, and a breaking wall of 10,000 bricks nearly all of it, or a third with 8 threads. The software renderer doesn't fit play at all, and isn't meant to.
 
@@ -251,19 +252,19 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 | A crowd of 100 objects | 0.74 | 0.74 | 0.5% | 0.02 |
 | One million triangles | 0.62 | 0.62 | 0.5% | 0.02 |
 | 4,096 lamps | 0.34 | 0.34 | 1.2% | 0.03 |
-| Mirrors | 0.41 | 0.41 | 2.5% | 0.03 |
+| Mirrors | 0.41 | 0.41 | 2.1% | 0.03 |
 | White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
-| A room, lit only through a hole in its wall | 0.134 | 0.132 | 4.0% | 0.12 |
+| A room, lit only through a hole in its wall | 0.134 | 0.132 | 3.6% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
-| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 20% | 0.38 |
-| A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.0% | 0.11 |
-| A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
+| The same room, closed, with a small glowing ball | 0.15 | 0.12 | 30% | 0.42 |
+| A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.2% | 0.11 |
+| A house of voxels after an explosion | 0.35 | 0.35 | 0.4% | 0.02 |
 
 Seven more scenes have haze, dust or a sky. [The spec](specs/effects-and-weather.md#how-right-it-is) has their numbers.
 
 In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
-- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives uneven walls, though places near each other share what they found. A glowing thing whose entity carries a `light` doesn't have this problem. A sharp mirror can show that as soft blotches.
+- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives uneven walls, though places near each other share what they found. How wrong it is depends on where the rays happen to go: with five choices of their directions the room in the table was 19 to 30% off. The same goes for a sunlit spot below a small hole in a dark room: with 16 places for one hole of 40 cm the light in the room was 0.6 to 1.65 times what the path tracer finds, 1.06 on average. A glowing thing whose entity carries a `light` doesn't have this problem. A sharp mirror can show that as soft blotches.
 - **Distant brickwork of voxels shows faint waves** where a brick is only one or two pixels wide.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
@@ -315,7 +316,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And a piece that is crushed doesn't crumble: it cracks in two, which lose a few voxels at the edges of the crack and stand on each other.
 - `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
 - All people who find their way in a game are of one size, and what moves, such as a lift, is no ground for them. Somebody who stands still in a narrow door blocks it.
-- A crowd is slow at a door: about three people a second leave through one of 2.4 m.
+- A crowd is slow at a door: three to four people a second leave through one of 2.4 m.
 - Dust flows through walls, and chips stop only at those that stood still when something broke: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.
