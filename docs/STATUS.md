@@ -51,6 +51,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | `sim.step` of one tick, 5,000 entities without physics | 0.5 ms |
 | `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | 1.5 ms |
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
+| One ray or ball sent into a world of 100, 1,000 and 10,000 bodies | 0.2 to 0.3, 0.25 to 0.6 and 0.35 to 1.3 µs; 160 rays down in one tick 0.03, 0.05 and 0.1 ms ****** |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.1 ms at worst |
 | Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.9 ms; [more numbers](specs/models-and-animation.md#cost) |
@@ -95,6 +96,8 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 
 \*\*\*\*\* `cabal_bench ways`, best of 7 runs, at a load of 10 to 16.
 
+\*\*\*\*\*\* `cabal_bench rays`, the best of 8 runs with 30 rounds each, at a load of 7 to 15.
+
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a third of that, and a breaking wall of 10,000 bricks nearly all of it, or a third with 8 threads. The software renderer doesn't fit play at all, and isn't meant to.
 
 ### A game in a window
@@ -119,12 +122,13 @@ Sound costs a tick nothing that can be measured. The mill coming down at 60 tick
 
 ## Physics in detail
 
-Measured in December 2026 with the scenes of [the solver's plan](research/physics.md). Three commands print the tables, `rewind` the effect of a late input; `--json` prints JSON.
+Measured in December 2026 with the scenes of [the solver's plan](research/physics.md). Three commands print the tables, `rewind` the effect of a late input, `rays` what a question to the world costs; `--json` prints JSON.
 
 ```sh
 blood run --release cabal_bench.main -- speed     # about 10 seconds; --only P for the heap of 2,000 boxes
 blood run --release cabal_bench.main -- checks    # about 15 seconds
 blood run --release cabal_bench.main -- rewind    # about 5 seconds
+blood run --release cabal_bench.main -- rays      # a few seconds; rays, balls and overlaps in worlds of 1 to 10,000 bodies
 blood run --release cabal_bench.main -- voxels    # about 20 seconds; bodies made of voxels
 ```
 
