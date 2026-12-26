@@ -16,6 +16,9 @@ import threading
 import time
 import unittest
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from with_input import run_with_input  # noqa: E402
+
 BINARY = ""
 EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "orb_run")
 RUIN = os.path.join(os.path.dirname(EXAMPLE), "powder_house")
@@ -37,7 +40,7 @@ def environment(**more):
 
 
 def cabal(*args, stdin="", timeout=60):
-    return subprocess.run([BINARY, *args], input=stdin, capture_output=True, text=True, timeout=timeout, env=environment())
+    return run_with_input([BINARY, *args], stdin, text=True, timeout=timeout, env=environment())
 
 
 def tool_call(number, name, arguments):
