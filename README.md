@@ -114,12 +114,13 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 | `pkg/cabal_play` | a person's game while it runs: ticks against the clock, input, the free camera, what a picture shows between two ticks |
 | `pkg/cabal_media` | clips, springs, audio analysis; the engine uses the first two |
 | `pkg/cabal_ai` | navigation mesh, ground of several levels and ways over it, crowds, behavior trees |
-| `pkg/cabal_vfx` | particles, terrain, inverse kinematics |
+| `pkg/cabal_vfx` | particles, inverse kinematics |
 | `pkg/cabal_anim` | skeletons, clips and poses |
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
 | `pkg/cabal_assets` | content-addressed assets and their dependencies |
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
 | `pkg/cabal_voxel` | destructible voxel worlds |
+| `pkg/cabal_ground` | hills, rivers, roads and yards from a recipe, and what touches them |
 | `pkg/cabal_sound` | a mixer for recordings and for hits computed from physics |
 | `pkg/cabal_ui` | the interface of games: fonts, layout, and drawing it in software |
 | `pkg/cabal_speakers` | plays what the mixer makes on the sound card of a Mac |

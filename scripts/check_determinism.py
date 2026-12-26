@@ -5,12 +5,12 @@
     scripts/check_determinism.py build/cabal_cli --threads 8    the same with 8 threads for physics and pictures
     scripts/check_determinism.py build/cabal_cli --write    store new answers after an intended change
 
-It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles, terrain,
+It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles,
 inverse kinematics, the renderer, buildings of voxels, pictures of them, sounds and interfaces. At the same time a second
 engine plays examples/load_bearing from the beginning to the end, as its play tests do, and a third one shows the mill
 with its textures, whole and broken. A fourth one shows the mill in haze, under several skies and as an eye sees it that
 gets used to the dark. In a fifth one twelve people with legs leave a house, and rubble closes the door that they are
-walking to. Numbers are printed with all their digits, so equal text means equal bits. The stored answers in
+walking to. In a sixth one things fall on hills, and the ground changes under them. Numbers are printed with all their digits, so equal text means equal bits. The stored answers in
 tests/determinism/golden.json must hold on every supported CPU and system.
 """
 import argparse
@@ -100,7 +100,6 @@ def session():
         ("media.add_spring", {"spring": {"target_entity": 63, "property": "scale.x", "current": 1.0, "target": 2.5}}),
         ("ai.bake_navmesh", {"config": {"origin_x": -20, "origin_z": -20, "cell_size": 0.5, "cols": 80, "rows": 80},
                              "obstacles": [{"min": at(-3, 0, -3), "max": at(3, 2, 1)}]}),
-        ("vfx.generate_terrain", {"config": {"seed": 9, "octaves": 5, "cols": 48, "rows": 48}}),
     ]
     for name, shape in (("smoke", {"Sphere": {"radius": 0.7}}), ("jet", {"Cone": {"angle_deg": 25, "radius": 0.2}}),
                         ("dust", {"Box": {"half_extents": at(1, 0.2, 1)}})):
@@ -117,7 +116,6 @@ def session():
             ("physics.raycast", {"origin": at(-9, dice.uniform(0, 3), dice.uniform(-3, 3)), "dir": at(1, 0.03, 0.1)}),
             ("physics.spherecast", {"origin": at(0, 30, k / 5), "dir": at(0.1, -1, 0), "radius": 0.3}),
             ("ai.find_path", {"start": at(-9, 0, -9 + k), "goal": at(9, 0, 7 - k)}),
-            ("vfx.sample_terrain", {"x": k * 1.3, "z": k * 0.7}),
             ("engine.status", {}),
         ]
     calls += [("world.inspect_entity", {"entity_id": i}) for i in (1, 2, 3, 62, 63, 64, 65)]
@@ -502,13 +500,53 @@ def evacuation_session():
         ("sim.events", {"kinds": ["arrived", "no_way", "problem"], "limit": 100})]
 
 
+def on_hills():
+    """Hills with everything that a ground can have, 48 things that fall on them, and somebody with legs."""
+    dice = random.Random(17)
+    hills = {"width": 192, "depth": 160, "seed": 21,
+             "waves": [{"kind": "ridges", "height": 14, "length": 90}, {"kind": "billows", "height": 2, "length": 17}],
+             "changes": [
+                 {"name": "brook", "river": {"points": [{"x": -80, "z": -70}, {"x": -30, "z": 0}, {"x": -50, "z": 75}],
+                                             "width": 5, "depth": 1.5, "material": "gravel"}},
+                 {"name": "yard", "flat": {"x": 20, "z": 10, "width": 30, "depth": 24, "turn": 25, "edge": 8}},
+                 {"name": "road", "road": {"points": [{"x": 20, "z": 10}, {"x": 60, "z": -20}, {"x": 90, "z": -70}],
+                                           "width": 4, "material": "gravel"}},
+                 {"name": "cellar", "hole": {"x": 20, "z": 10, "width": 4, "depth": 5}}],
+             "layers": [{"material": "grass"}, {"material": "rock", "least_slope": 28},
+                        {"material": "gravel", "share": 0, "patches": 9}]}
+    solids = [{"Sphere": {"radius": 0.4}}, {"Box": {"half_extents": at(0.5, 0.3, 0.4)}},
+              {"Capsule": {"radius": 0.3, "half_height": 0.4}}]
+    calls = [("ground.set", {"ground": hills}), ("ground.get", {})]
+    calls += [spawn(f"Thing {i}", at(dice.uniform(-60, 60), 24, dice.uniform(-60, 60)), components={
+        "collider": {"shape": solids[i % 3]}, "rigid_body": {"mass": 3}}) for i in range(48)]
+    calls += [spawn("Walker", at(20, 14, 0), components={
+        "collider": {"shape": solids[2], "offset": at(0, 0.7, 0)},
+        "rigid_body": {"mass": 70, "fixed_rotation": True, "step_height": 0.35, "linear_vel": at(3, 0, 1)}})]
+    return calls
+
+
+def ground_session():
+    """Things fall on hills, the ground changes under them, and back."""
+    dice = random.Random(5)
+    places = [{"x": dice.uniform(-96, 96), "z": dice.uniform(-80, 80)} for _ in range(40)]
+    look = [("ground.at", {"places": places}), ("engine.status", {}),
+            ("physics.raycast", {"origin": at(-90, 25, -60), "dir": at(1, -0.12, 0.7), "max_dist": 400}),
+            ("physics.spherecast", {"origin": at(80, 30, 60), "dir": at(-1, -0.2, -0.6), "radius": 0.6, "max_dist": 400})]
+    tail = [("sim.step", {"ticks": 90}), *look]
+    mound = {"name": "mound", "flat": {"x": -5, "z": -5, "width": 40, "depth": 40, "height": 15, "edge": 6}}
+    return on_hills() + [
+        ("sim.keep_states", {"every": 30}), ("sim.step", {"ticks": 120}), *look,
+        ("ground.change", {"change": mound, "before": "road"}), *tail, ("ground.remove_change", {"name": "cellar"}), *tail,
+        ("sim.rewind", {"tick": 120}), *look, *tail, ("scene.save", {}), ("ground.remove", {}), *tail[:1], ("engine.status", {})]
+
+
 def play_all(binary, threads):
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        # Two of them need the folder of the mill, where its textures are, and the last one that of the figure.
+        # Two of them need the folder of the mill, where its textures are, and one that of the figure.
         parts = [pool.submit(play, binary, threads, *what)
                  for what in ((session(),), (course_session(),), (surface_session(), ("--project", MILL)),
                               (air_session(), ("--project", MILL)),
-                              (evacuation_session(), ("--project", evacuation.WALKER)))]
+                              (evacuation_session(), ("--project", evacuation.WALKER)), (ground_session(),))]
         return [answer for part in parts for answer in part.result()]
 
 
