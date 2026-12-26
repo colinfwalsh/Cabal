@@ -21,7 +21,10 @@ found.loader.exec_module(mill)
 COLUMNS, at, box, element, joined = mill.COLUMNS, mill.at, mill.box, mill.element, mill.joined
 sys.path.insert(0, HERE)
 import look  # noqa: E402
+import rescue  # noqa: E402
 import views  # noqa: E402
+
+views.VIEWS.update(rescue.VIEWS)
 
 GAME = os.path.join(HERE, "load_bearing.game.json")
 
@@ -463,6 +466,7 @@ CONTROLS = [
     ("loads", "l", 1), ("loads", "pad_left_shoulder", 1),
     ("board", "tab", 1), ("board", "pad_y", 1),
     ("back", "r", 1), ("back", "pad_x", 1),
+    *rescue.CONTROLS,
 ]
 
 # ------------------------------------------------------------------------------------------------------------ the story
@@ -491,6 +495,7 @@ STAGES = {
     "ready": ("7  It holds", "Press R: every charge you set off goes off again.", "Hold L to see the loads. The cart entry is open"),
     "attack": ("7  It holds", "Your charges, one after another.", "Where a post is gone, the steel carries what it carried"),
     "end": ("", "", ""),
+    **rescue.STAGES,
 }
 STORY = {"name": "Story", "data": {
     "state": "menu", "shot": "", "goal": "", "hint": "", "charges": 0, "last": "-", "pause": 0, "rest": 0, "quiet": 0, "dusk": 0, "lamps": 0, "push": 0,
@@ -588,9 +593,18 @@ OUTCOMES = [(f"{key}_did", state, did, said) for key, states in (("first", ("fal
             for did, said in (("stands", "all but the corner fell"), ("loose", "all but the corner fell"), ("fell", "everything fell"), ("gone", "everything fell"))]
 
 
+def steel_goes_in(key):
+    """Builds the recipe that the mill has under `key`. As in shot 1 nothing gives way before all of it is there: a
+    half-built beam draws load to it that it can't carry on yet."""
+    return [*own_eyes(), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"}, {"action": "raise", "topic": "steel goes in"},
+            {"action": "set_collapse", "on": False},
+            {"action": "build", "target": "name:Mill", "key": key, "ticks": rescue.BUILD_TICKS, "topic": "steel is in"}]
+
+
 def rules(voxels, ground_floor):
     """`voxels` is how many the finished mill has, `ground_floor` how many it has when the shutters can go in."""
     out = [
+        *rescue.rules(sys.modules[__name__], steel_goes_in),
         rule("remember the start", "start", [{"action": "keep_moment", "moment": "start"}]),
         # Walking and looking. The body never turns, only the eye does.
         rule("walk", "tick", [{"action": "drive", "speed": 4.5, "x_input": "side", "z_input": "ahead", "facing": "name:Eye"}], each="name:Player"),
@@ -778,13 +792,7 @@ def rules(voxels, ground_floor):
         # Shot 7. The charges remember what the person did.
         rule("back to the whole mill", pressed("back"), [*go("steel"), *RISEN, {"action": "go_back", "moment": "built", "backwards_sec": BACKWARDS, "carry": ["name:Story", "tag:charge"]}],
              when=[state("ruin")]),
-        rule("steel", "tick", [set_data("steel", "going in"), *own_eyes(), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"},
-                               {"action": "raise", "topic": "steel goes in"},
-                               # As in shot 1 nothing gives way before all of it is there. A half-built beam draws load to it that it
-                               # can't carry on yet.
-                               {"action": "set_collapse", "on": False},
-                               {"action": "build", "target": "name:Mill", "key": "steel", "ticks": 300, "topic": "steel is in"}],
-             when=[state("steel"), data("steel", "==", "no")]),
+        rule("steel", "tick", [set_data("steel", "going in"), *steel_goes_in("steel")], when=[state("steel"), data("steel", "==", "no")]),
         rule("see the steel", topic("steel goes in"), view("steel"), when=STILL),
         rule("the same charges", topic("shutters"), [put("self", "mesh_renderer", visible=True)], each="tag:charge", when=[state("steel"), of_self("kept", True)]),
         rule("steel is in", topic("steel is in"), [*go("ready"), {"action": "set_collapse", "on": True}]),
@@ -896,6 +904,7 @@ INTERFACE = [
     element("End title", "End words", kind="text", size=48, bold=True, text="{Story.title}"),
     element("End text", "End words", kind="text", size=26, wrap=True, text="{Story.text}"),
     element("Again", "End", kind="button", size=30, min_width=240, text="Play again", focus=True, tall={"fill": "width"}),
+    *rescue.interface(element, SMALL, ON_GLASS),
 ]
 
 # ------------------------------------------------------------------------------------------------------------ building
@@ -1024,7 +1033,7 @@ def main(binary):
         engine.spawn({"name": f"Rack top {n}", "tag": "rack top", "parent": f"Rack {n}", "position": at(1.2, 2.2, 0.2)})
     lamp_parts, joints = lamps()
     clock_parts, clips = clocks()
-    for thing in [*crates(), *lamp_parts, *clock_parts, *CHARGES, *gauges(), *collars(reinforced), PLAYER, EYE, *HAMMER, STORY, *INTERFACE, mill.TOWER_TOP, CORNER_TOP]:
+    for thing in [*crates(), *lamp_parts, *clock_parts, *CHARGES, *gauges(), *collars(reinforced), PLAYER, EYE, *HAMMER, STORY, rescue.HELP, *INTERFACE, mill.TOWER_TOP, CORNER_TOP]:
         engine.spawn(thing)
     for thing in [element(f"Steel at {place}", "Steel", text=f"{place} {{Steel {place}.board.load:0}} %", **SMALL, tall={"size": 20}) for place in reinforced]:
         call("ai.set_bb", entity_id=engine.ids[thing["name"].replace(" at", "")], key="load", num_val=0)  # A text needs a value from the start.
