@@ -11,7 +11,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, so closed rooms are bright there; clouds and weather; textures, transparency, anti-aliasing |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark and in which light scatters | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, so closed rooms are bright there; clouds and weather; textures, transparency, anti-aliasing |
 | Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | the shaders for textures and glass are written and have never run on a GPU. Skins, animation, compressed textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
 | Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
@@ -247,7 +247,7 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 | White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
 | A room, lit only through a hole in its wall | 0.134 | 0.132 | 4.0% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
-| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 28% | 0.48 |
+| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 20% | 0.38 |
 | A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.0% | 0.11 |
 | A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
 
@@ -255,7 +255,7 @@ Seven more scenes have haze, dust or a sky. [The spec](specs/effects-and-weather
 
 In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
-- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives square patches on its walls. A sharp mirror can show that as soft blotches.
+- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives uneven walls, though places near each other share what they found. A glowing thing whose entity carries a `light` doesn't have this problem. A sharp mirror can show that as soft blotches.
 - **Distant brickwork of voxels shows faint waves** where a brick is only one or two pixels wide.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.

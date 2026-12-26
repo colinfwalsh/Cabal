@@ -38,6 +38,7 @@ static int max(int a, int b) { return a > b ? a : b; }
 #define PAIRS(T, N) \
     static T##N min(T##N a, T##N b) { for (int k = 0; k < N; k++) { a[k] = min(a[k], b[k]); } return a; } \
     static T##N max(T##N a, T##N b) { for (int k = 0; k < N; k++) { a[k] = max(a[k], b[k]); } return a; }
+PAIRS(uint, 2)
 PAIRS(float, 2)
 PAIRS(float, 3)
 PAIRS(float, 4)
@@ -46,6 +47,7 @@ static float3 max(float3 a, float b) { return max(a, (float3){b, b, b}); }
 
 static float clamp(float x, float low, float high) { return min(max(x, low), high); }
 static uint clamp(uint x, uint low, uint high) { return min(max(x, low), high); }
+static int clamp(int x, int low, int high) { return min(max(x, low), high); }
 static float2 clamp(float2 a, float2 low, float2 high) { return min(max(a, low), high); }
 static float3 clamp(float3 a, float3 low, float3 high) { return min(max(a, low), high); }
 static float2 clamp(float2 a, float low, float high) { return clamp(a, (float2){low, low}, (float2){high, high}); }
