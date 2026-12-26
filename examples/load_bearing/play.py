@@ -6,6 +6,7 @@ the mouse set, and with the buttons on the screen.
     examples/load_bearing/play.py build/cabal_cli --write               # also writes tests/story.test.json
     examples/load_bearing/play.py build/cabal_cli --pictures build/demo-grey
     examples/load_bearing/play.py build/cabal_cli --frames build/demo-grey/frames --every 6
+    examples/load_bearing/play.py build/cabal_cli --sounds build/sound/after    # a WAV file of each shot, and how loud it is
 
 After a change of the game or of the engine that changes a collapse, play it again with --write.
 """
@@ -17,11 +18,13 @@ import math
 import os
 import sys
 import time
+import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+sys.path[:0] = [HERE, os.path.join(HERE, "..", "..", "scripts", "lib")]
 sys.dont_write_bytecode = True
 
+import loudness  # noqa: E402
 from build import GAME, Engine  # noqa: E402
 
 TESTS = os.path.join(HERE, "tests", "story.test.json")
@@ -29,6 +32,7 @@ VOXELS = 1019040
 STEP = 4.5 / 60  # Metres that a person walks in a tick.
 TURN = 2  # Degrees that a held arrow key turns in a tick, at the input 1.
 LIES = 360  # Ticks after its hash was taken, when nothing of the mill moves any more.
+LISTENS = 3600  # The most ticks that the engine writes into one file.
 HALFWAY = 150  # Ticks after a collapse began, when the mill is on its way down. After about 210 it lies there.
 
 
@@ -42,7 +46,7 @@ class Person:
         self.yaw, self.pitch = -11, 10  # As the eye stands in build.py; a yaw of 0 looks along +z.
         self.inputs, self.held, self.ids, self.problems = [], {}, {}, []
         self.size = {"width": width, "height": height}
-        self.pictures = self.frames = None
+        self.pictures = self.frames = self.heard = None
         self.eye = {}  # What it has got used to, from one frame of a film to the next.
         self.every = 6
 
@@ -75,12 +79,34 @@ class Person:
 
     def step(self, ticks=1):
         while ticks > 0:
-            some = min(ticks, self.every - self.tick % self.every) if self.frames else ticks
+            some = min(ticks, self.every - self.tick % self.every if self.frames else ticks, LISTENS if self.heard is not None else ticks)
+            if self.heard is not None:
+                self.listen(some)
             self.problems += self.call("sim.step", ticks=some).get("problems", [])
             self.tick += some
             ticks -= some
             if self.frames and self.tick % self.every == 0:
                 self.eye = {"eye_was": self.draw(os.path.join(self.frames, f"{self.tick:06}.png"), **self.eye)["eye"]}
+
+    def listen(self, ticks):
+        """Adds to `heard` what the next ticks will sound like where the camera is. The engine writes it into the project."""
+        name = f"heard-{os.getpid()}.wav"
+        self.call("project.listen", path=name, ticks=ticks, go_on=self.tick > 0)
+        with wave.open(os.path.join(HERE, name)) as file:
+            self.heard += file.readframes(file.getnframes())
+        os.remove(os.path.join(HERE, name))
+
+    def write_heard(self, path):
+        """Writes a WAV file of what was heard since the last one, and says how loud that was."""
+        with wave.open(path, "wb") as file:
+            file.setnchannels(2)
+            file.setsampwidth(2)
+            file.setframerate(loudness.RATE)
+            file.writeframes(self.heard)
+        self.heard = bytearray()
+        steps = loudness.powers(loudness.read(path))
+        seconds = [loudness.db(sum(steps[i:i + 100]) / 100) - 0.7 for i in range(0, len(steps) - 99, 100)]
+        return f"{loudness.db(sum(steps) / len(steps)) - 0.7:.1f} LUFS" + (f", its seconds from {min(seconds):.1f} to {max(seconds):.1f}" if seconds else "")
 
     def hold(self, name, value):
         if self.held.get(name, 0) != value:
@@ -332,23 +358,28 @@ def main():
     parser.add_argument("--write", action="store_true", help="write what the person did to tests/story.test.json")
     parser.add_argument("--pictures", metavar="DIR", help="draw two pictures of each shot")
     parser.add_argument("--frames", metavar="DIR", help="draw a picture every few ticks, for films")
+    parser.add_argument("--sounds", metavar="DIR", help="write what is heard in each shot, and say how loud it is")
     parser.add_argument("--every", type=int, default=6, help="ticks from one frame to the next")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--threads", type=int)
     given = parser.parse_args()
-    for folder in (given.pictures, given.frames):
+    for folder in (given.pictures, given.frames, given.sounds):
         if folder:
             os.makedirs(folder, exist_ok=True)
 
     person = Person(given.binary, *(["--threads", str(given.threads)] if given.threads else []), width=given.width, height=given.height)
     person.pictures, person.frames, person.every = given.pictures, given.frames, given.every
+    person.heard = bytearray() if given.sounds else None
     tests = []
     for name, play, checks in SHOTS:
         begin, before, began = person.tick, len(person.inputs), time.time()
         if play:
             play(person)
         print(f"{name}: tick {begin} to {person.tick}, {time.time() - began:.1f} s", flush=True)
+        if person.heard:
+            file = f"{len([one for one in tests if one['expect']['within_ticks']]) + 1:02}-{play.__name__}.wav"
+            print(f"    {file}: {person.write_heard(os.path.join(given.sounds, file))}", flush=True)
         tests.append({"name": name, **({"continues": True} if tests else {"game": os.path.basename(GAME)}), "expect": {
             "within_ticks": person.tick - begin, "mode": "together",
             "inputs": [{**one, "tick": one["tick"] - begin} for one in person.inputs[before:]],

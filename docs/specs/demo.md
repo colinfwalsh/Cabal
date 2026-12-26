@@ -29,7 +29,7 @@ About five minutes. The shots in **bold** are new, the others get people, light 
 
 ## Which part of the engine is seen where
 
-"All features" shall be something that a script can count: every kind of component, action, check and trigger, and every group of methods in `engine.describe` is used by the game, by its agent or by its tests. `scripts/check_demo.py` lists what is missing. On December 25 the game used 18 of 29 actions, and neither figures nor haze, sky, textures or pictures.
+"All features" shall be something that a script can count: every kind of component, action, check and trigger, and every group of methods in `engine.describe` is used by the game, by its agent or by its tests. `scripts/check_demo.py` lists what is missing. On December 26 the game used 21 of 34 actions, textures, haze and a sky, and no figures yet.
 
 | Part | Shot | Today |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ About five minutes. The shots in **bold** are new, the others get people, light 
 | Sky, haze, sunbeams, dust, the eye | all | software renderer and GPU, whose pictures are less than 0.6 % apart |
 | Textures, normal maps, glass, cut-outs, recipes for materials | all | software renderer and shaders |
 | Ground from noise, particles | 1, after it | a table of heights that nothing collides with, and particles that nobody sees |
-| Sound with voices, hits and slides | all | in the game, without echo or walls that muffle |
+| Sound with voices, hits, slides and rubble, walls that muffle, echo | all | in the game; music is missing |
 | Interface, own font, pictures, focus, gamepad | all | text and buttons only |
 | Prefabs, springs, clips | 3, 5 | one clip |
 | Agents: leases, watches, capsules, tasks, expectations, undo | 9 | works, not in a game |
