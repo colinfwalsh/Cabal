@@ -70,6 +70,14 @@ struct Wrong {
 static float3 xyz(float4 v) { return make_float3(v.x, v.y, v.z); }
 static double apart(float3 a, float3 b) { return length(a - b); }
 
+// How high the uppermost thing in a ground map is, at a place seen from above.
+static float top_at(const depth2d_array<float>& maps, const View& v, uint layer, float x, float z) {
+    float4 at = make_float4(x, 0, z, 1);
+    float side = maps.width;
+    uint column = uint(clamp((0.5f + 0.5f * dot(v.x, at)) * side, 0.0f, side - 1)), row = uint(clamp((0.5f - 0.5f * dot(v.y, at)) * side, 0.0f, side - 1));
+    return (maps.texels[(size_t(layer) * maps.width + row) * maps.width + column] - v.z.w) / v.z.y;
+}
+
 // The sides of a chip that are drawn have to be those that the camera sees, whole and in their place.
 static void see_sides(uint which, uint count, const Chip& c, const Frame& f, const View& view, const Chip* chips, const uint* table, Wrong& sides, Wrong& places) {
     float3 axes[3] = {xyz(c.x), xyz(c.y), xyz(c.z)}, middle = xyz(c.center);
@@ -145,20 +153,24 @@ static bool check_scene(Words& w, const Scene& s) {
         if (mask > 15 || c.center.w != float(mask)) { printf("BAD  a chip covers the samples %f\n", c.center.w); return false; }
         if (state == 0) { gone.see(mask, 0.5); continue; }
         if (state == 3) {
-            // The software leaves it out. Here it may also lie on the ground below what it is in.
-            float ground = as<ChipPuff>(table + CHIP_HEAD_WORDS, head, k).floor;
-            buried.see(mask == 0 ? 0 : abs(c.center.y - ground), 0.35);
+            // The software leaves it out. Here it may also lie on the ground below what it is in, or still fall there.
+            const ChipPuff& p = as<ChipPuff>(table + CHIP_HEAD_WORDS, head, k);
+            double off = mask == 0 ? 0 : abs(c.center.y - p.floor);
+            if (off > 0.35 && p.ground < head.grounds) { off = max(c.center.y - top_at(maps, v[head.first_view + p.ground], p.ground, c.center.x, c.center.z), 0.0f); }
+            buried.see(off, 0.35);
             continue;
         }
-        float grown = clamp(larger, 1.0, 5.0);
+        float grown = clamp(larger, 1.0, MOST_GROWN);
         // One that is about to vanish may be drawn or not.
         bool there = larger < 4.0 * 0.49;
         if (there) { gone.see(mask != 0 ? 0 : 1, 0.5); }
-        if (grown < 4.99) { covered += __builtin_popcount(mask); should += 4 / (grown * grown); }
+        // The software leaves out one that is smaller still.
+        if (larger > 1.001 * MOST_GROWN) { gone.see(mask, 0.5); }
+        if (grown < 0.998 * MOST_GROWN) { covered += __builtin_popcount(mask); should += 4 / (grown * grown); }
         if (mask == 0) { continue; }
         double off = apart(xyz(c.center), center);
-        (state == 1 ? flying : resting).see(off, 0.03);
-        if (off > 0.03) { continue; }
+        (state == 1 ? flying : resting).see(off, 0.003);
+        if (off > 0.003) { continue; }
         turn.see((apart(xyz(c.x), x * grown) + apart(xyz(c.y), y * grown) + apart(xyz(c.z), z * grown)) / (length(x) * grown), 0.02);
         looks.see(apart(xyz(c.color), color) + abs(c.x.w - roughness) + abs(c.y.w - metallic), 1e-4);
         shadows.see((c.z.w == 1) == (larger <= 1) || abs(larger - 1) < 0.01 ? 0 : 1, 0.5);
@@ -167,7 +179,7 @@ static bool check_scene(Words& w, const Scene& s) {
     // In the last chip's place and behind it.
     for (uint t = 0; t < 40; t++) { chip_shadow_vertex(count * CHIP_CORNERS + t, f, v[min(1u, f.views - 1)], chips.data(), table); }
     printf("     %ld gone, %ld in the air, %ld lying, %ld within something\n", kinds[0], kinds[1], kinds[2], kinds[3]);
-    bool good = gone.tell(0.01);
+    bool good = gone.tell(0);
     good &= flying.tell(s.flying);
     good &= resting.tell(s.resting);
     if (kinds[3] > 0) { good &= buried.tell(s.buried); }
@@ -199,13 +211,13 @@ static int run(int count, char** args) {
 
 # How many chips may be somewhere else, for the scenes in the order in which `cabal_bench chip-cases` writes them. The
 # software finds what is below a chip with a ray, and the shaders with the nearest texel of a map. At the edge of a block
-# these can be two different things.
+# these can be two different things, and on a block that isn't level the texel's height is a few millimetres off.
 LIMITS = r"""
 struct Scene { const char* name; uint maps; double flying, resting, buried; };
 static const Scene SCENES[3] = {
-    {"rubble in steps", 1, 0.02, 0.02, 0.03},
-    {"floors at heights", 4, 0.02, 0.02, 0.03},
-    {"a house that falls", 1, 0.02, 0.02, 0.03},
+    {"rubble in steps", 1, 0, 0.03, 0},
+    {"floors at heights", 4, 0, 0.015, 0},
+    {"a house that falls", 1, 0, 0.015, 0},
 };
 // The puff that chip `k` belongs to.
 template <class T> static const T& as(const uint* rows, const ChipHead& head, uint k) {
