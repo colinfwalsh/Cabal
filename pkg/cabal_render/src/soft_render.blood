@@ -78,6 +78,14 @@ priv struct DrawItem {
     coat: Option<Coat> = .None
     /// Where the low corner of a volume lay in the building that it broke off from, in voxels.
     laid_from: Vec3r = Vec3r {}
+    /// The mesh in the pose of its joints, if it has a pose of its own.
+    posed: Vec<SoftMesh> = []
+}
+
+/// The triangles of an item: those of the library, or its own if its joints have moved.
+@inline(always)
+priv fn mesh_of(library: MeshLibrary, item: DrawItem) -> view SoftMesh {
+    if item.posed.len() > 0 { item.posed[0] } else { library.meshes[item.mesh] }
 }
 
 /// Light with its direction normalized and its cone precomputed.
@@ -140,6 +148,7 @@ pub struct SoftDrawing {
     gamma: GammaSteps
     tallies: Vec<EntityTally>
     unresolved: Vec<UnresolvedMesh>
+    unposed: Vec<u64>
     missing_volumes: Vec<UnresolvedVolume>
     skipped_lights: Vec<SkippedLight>
     submitted: u64
@@ -311,7 +320,7 @@ priv fn place_instance(
         recipe
         texture
         see_through: mesh.see_through && recipe == NO_SURFACE_SLOT && texture == NO_SURFACE_SLOT
-        coat: if coat is .Some(c) { .Some(Coat { unit_m: unit, shaft, ..c }) } else { .None }
+        coat: if coat is .Some(c) { .Some(Coat { unit_m: unit, shaft, mesh: mesh_index, ..c }) } else { .None }
     })
 }
 
@@ -449,6 +458,8 @@ pub fn SoftDrawing.place(
     let casters: Vec<ShadowCaster> = []
     let tallies: Vec<EntityTally> = []
     let unresolved: Vec<UnresolvedMesh> = []
+    let unposed: Vec<u64> = []
+    let posed_vertices: u64 = 0
     for index in order {
         if index >= instances {
             let vol: view SoftVolume = scene.volumes[index - instances]
@@ -492,7 +503,18 @@ pub fn SoftDrawing.place(
         if source == MeshSource.Unresolved { note_unresolved(mut unresolved, inst.mesh_asset, inst.entity_id) }
         if !inst.visible { continue }
         tallies[entity].any_shown = true
-        let mesh: view SoftMesh = library.meshes[mesh_index]
+        let posed: Vec<SoftMesh> = []
+        if inst.pose.len() > 0 && library.meshes[mesh_index].skin.len() > 0 {
+            let cost = posing_cost(library.meshes[mesh_index])
+            // A pose for another file of this name has other joints.
+            if fits_skin(library.meshes[mesh_index], inst.pose) && cost <= options.max_posed_vertices - posed_vertices {
+                posed_vertices += cost
+                posed.push(posed_mesh(library.meshes[mesh_index], inst.pose))
+            } else {
+                unposed.push(inst.entity_id)
+            }
+        }
+        let mesh: view SoftMesh = if posed.len() > 0 { posed[0] } else { library.meshes[mesh_index] }
         let texture = texture_slot(mut surfaces, inst.shader_id, scene.time_sec)
         // A material of the game goes before a built-in one of the same name.
         let coat = coat_of(library, inst.material_slug, mesh)
@@ -517,6 +539,7 @@ pub fn SoftDrawing.place(
                 radius: item.radius
             })
         }
+        item.posed = posed
         items.push(item)
     }
 
@@ -543,6 +566,7 @@ pub fn SoftDrawing.place(
         gamma: GammaSteps { starts: [], first: [] }
         tallies
         unresolved
+        unposed
         missing_volumes
         skipped_lights
         submitted: 0
@@ -573,6 +597,7 @@ pub fn SoftDrawing.finish(move d: SoftDrawing, scene: SoftScene) -> SoftFrame {
         entities: build_entity_reports(scene, d.tallies, d.frame.projection)
         background_pixels: d.background
         unresolved_meshes: std.mem.replace(mut d.unresolved, [])
+        unposed: std.mem.replace(mut d.unposed, [])
         unresolved_volumes: std.mem.replace(mut d.missing_volumes, [])
         unresolved_materials: std.mem.replace(mut d.frame.rays.surfaces.missing_materials, [])
         unresolved_shaders: std.mem.replace(mut d.frame.rays.surfaces.missing_shaders, [])
@@ -903,7 +928,7 @@ priv fn surface_at(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame,
     let dir = pixel_direction(f.camera, f.projection, px, py)
     if tag.to_u64() > f.rays.items.len() { return voxel_surface_hit(f, library, front, i, dir) }
     let item: view DrawItem = f.rays.items[tag.to_u64() - 1u64]
-    let mesh: view SoftMesh = library.meshes[item.mesh]
+    let mesh: view SoftMesh = mesh_of(library, item)
     let shape = triangle_shape(item, mesh, mut t, front, dir)
     let sub: view SoftSubmesh = mesh.submeshes[t.submesh]
     if surface_number(item, sub) is .Some(number) {
@@ -926,9 +951,8 @@ priv fn surface_at(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame,
     }
     let s = mesh_material(sub)
     if item.recipe != NO_SURFACE_SLOT || item.texture != NO_SURFACE_SLOT {
-        let (b0, b1, b2) = shape.corners
-        let local = blend3(t.l0, t.l1, t.l2, b0, b1, b2)
-        s = textured_material(f.rays.surfaces, item, mesh, s, local, shape.local_n, shape.z * f.projection.tan_y / f.projection.half_h)
+        let (local, local_n) = skin_point(library, item, t, shape)
+        s = textured_material(f.rays.surfaces, item, library.meshes[item.mesh], s, local, local_n, shape.z * f.projection.tan_y / f.projection.half_h)
     }
     let base = RgbColor { r: s.color.r * item.tint.r, g: s.color.g * item.tint.g, b: s.color.b * item.tint.b }
     SurfaceHit {
@@ -952,13 +976,21 @@ priv fn surface_at(f: PreparedFrame, library: MeshLibrary, mut t: TriangleFrame,
     }
 }
 
+/// Place and normal of a pixel on the mesh as it stands in its file.
+priv fn skin_point(library: MeshLibrary, item: DrawItem, t: TriangleFrame, shape: SurfaceShape) -> (Vec3r, Vec3r) {
+    let (b0, b1, b2) = shape.corners
+    if item.posed.is_empty() { return (blend3(t.l0, t.l1, t.l2, b0, b1, b2), shape.local_n) }
+    point_on_triangle(library.meshes[item.mesh], t.triangle.to_u64(), b0, b1, b2)
+}
+
 priv fn look_of_pixel(f: PreparedFrame, library: MeshLibrary, item: DrawItem, number: u32, t: TriangleFrame, shape: SurfaceShape, dir: Vec3r) -> MappedLook {
     let point = point_of_pixel(f, t, dir, shape.z)
     if item.coat is .Some(c) && c.repeat_m > 0.0 {
-        let (b0, b1, b2) = shape.corners
+        let (local, local_n) = skin_point(library, item, t, shape)
         return laid_look(item, library, c, LaidPoint {
-            local: blend3(t.l0, t.l1, t.l2, b0, b1, b2)
-            local_n: shape.local_n
+            triangle: t.triangle.to_u64()
+            local
+            local_n
             normal: shape.normal
             from_behind: point.from_behind
             right: point.right
@@ -1120,12 +1152,12 @@ priv fn is_shadowed(
     let eps = std.f64.min(bias, hit.position.length() * 1.0e-3)
     let origin = hit.position.add(hit.face.scale(eps))
     let own: view DrawItem = f.rays.items[hit.item]
-    let skip = left_behind(own, hit.item, library.meshes[own.mesh], hit.position, hit.face)
+    let skip = left_behind(own, hit.item, mesh_of(library, own), hit.position, hit.face)
     for k in 0..casters.len() {
         let ci = casters[k].to_u64()
         let caster: view ShadowCaster = f.casters[ci]
         if caster.item == skip && caster.shape != ShadowShape.Triangles { continue }
-        if caster_blocks(caster, library, origin, dir, dist - eps, mut stack) {
+        if caster_blocks(caster, f.rays.items, library, origin, dir, dist - eps, mut stack) {
             // Neighbouring pixels are usually blocked by the same caster: try it first next time.
             let first = casters[0]
             casters[0] = casters[k]

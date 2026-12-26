@@ -32,7 +32,7 @@
 
 `GpuScene` (`gpu_scene.blood`) keeps meshes, materials and instances on the GPU. `show` compares a scene with what is there and sends the difference: an unchanged scene sends 0 bytes, a thing that moves sends its row of 128 bytes. Things that turn up twice, such as equal meshes and materials, are there once. Positions are split into two numbers of 32 bits, so that something 4,700 km from the middle of the world is still drawn in its place.
 
-[The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. It has never run on a GPU. `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor, and `scripts/check_texture_shader.py` does so for [textures](textures.md). `scripts/check_shaders.sh` compiles every shader with Apple's compiler. Where that is missing, clang++ reads them with a stand-in for Metal's library, which finds wrong names and types but proves nothing about a GPU.
+[The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. It has never run on a GPU. `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor, `scripts/check_texture_shader.py` does so for [textures](textures.md), and `scripts/check_skin_shader.py` for [figures](#figures). `scripts/check_shaders.sh` compiles every shader with Apple's compiler. Where that is missing, clang++ reads them with a stand-in for Metal's library, which finds wrong names and types but proves nothing about a GPU.
 
 Which things a view sees is decided on the GPU, for the camera and for each shadow map: one pass finds the visible instances in groups of 64, one counts them, one lists them, and the draws take their counts from that list.
 
@@ -42,11 +42,21 @@ Which things a view sees is decided on the GPU, for the camera and for each shad
 | Materials | 65,536 |
 | Meshes, and parts of them with a material of their own | 8,192 |
 | Lights | 32 |
+| Vertices with joints: kept, and moved in one picture | 2,097,152 and 1,000,000 |
+| Joints of all figures in one picture | 262,144 |
 | Passes of a frame | 256 |
 | Texels, parts of glass in one picture, and voxels as built | 512 MiB, 4,096 and 256 MiB |
 | Clusters of voxel faces that are kept, and in one picture | 524,288 and 131,072 |
 
 What is beyond a limit is left out, and a warning in the picture's result says what.
+
+## Figures
+
+A mesh with [joints](models-and-animation.md) is kept once, as in its file, with four joints and weights for each vertex. Each figure has a row of 48 bytes for each joint that moves its mesh. The vertex shader mixes them and bends the vertex, for the camera, for the shadows and for the picture of ids. A figure that moves sends these rows and its own row, one that stands still sends nothing, and many figures of one mesh are one draw. Culling uses a sphere around the bent figure. Patterns and pictures that are measured in metres stay on the skin where they are in the file.
+
+There is no compute pass that writes the bent vertices to a buffer. One would pay off when several passes read them again, for motion vectors or for rays through triangles; the renderer has neither.
+
+**None of this has run on a GPU.** `scripts/check_skin_shader.py` runs the vertex shaders and the lookup of patterns on the processor, with the tables that the driver would send, and compares them with the software renderer: 16 figures with 5 or 20 joints, some mirrored, some at rest. Places agree within 0.02 mm. It proves nothing about Apple's compiler, the rest of the pixel shader or the speed.
 
 ## Voxels
 

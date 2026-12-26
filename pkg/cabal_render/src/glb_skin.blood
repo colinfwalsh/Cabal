@@ -1,0 +1,401 @@
+namespace cabal_render
+
+// Skins and clips of a `.glb`: which joints there are, how they move, and which vertices follow them.
+
+/// The most pairs of a joint and a skin (or a stiff part) in one model.
+pub const MAX_SKIN_LINKS: u64 = 4096
+
+priv struct GltfSkin {
+    joints: Vec<u64>
+    /// Matrices that take the mesh as it was modelled to each joint. Without them it was modelled there.
+    inverse_binds: Option<u64>
+}
+
+@derive(Copy)
+priv struct GltfSampler {
+    times: u64
+    values: u64
+    way: cabal_anim.KeyWay
+}
+
+@derive(Copy)
+priv struct GltfChannel {
+    node: u64
+    part: cabal_anim.TrackPart
+    sampler: u64
+}
+
+priv struct GltfAnimation {
+    name: str
+    samplers: Vec<GltfSampler>
+    channels: Vec<GltfChannel>
+}
+
+/// How vertices get to a joint: `to_joint` takes them there from where they were modelled, and then they move
+/// along with it. `cabal_anim.NO_JOINT` stands for the model itself, which never moves.
+@derive(Copy)
+priv struct SkinLink {
+    joint: u32
+    to_joint: cabal_anim.Affine
+}
+
+/// Joints, clips and links of a file, and where its nodes are among them.
+priv struct GltfRig {
+    model: cabal_anim.Model
+    links: Vec<SkinLink>
+    /// The joint that each node is, or `cabal_anim.NO_JOINT`.
+    joint_of_node: Vec<u32>
+    /// The place of each skin's first joint in `links`, and where the last skin ends.
+    skin_links: Vec<u32>
+    skins_end: u64
+    /// Matrices of the joints at rest.
+    at_rest: Vec<cabal_anim.Affine>
+}
+
+priv fn parse_skins(root: std.json.Cursor) -> Vec<GltfSkin> fails { MeshImportError } {
+    let out: Vec<GltfSkin> = []
+    try {
+        if root.opt_field("skins")? is .Some(arr) {
+            while arr.next_elem()? is .Some(s) {
+                let joints: Vec<u64> = []
+                let list = s.field("joints")?
+                while list.next_elem()? is .Some(j) { joints.push(j.as_u64()?) }
+                out.push(GltfSkin { joints, inverse_binds: s.opt_u64("inverseBindMatrices")? })
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "skins: ${e.format()}" }
+    }
+    out
+}
+
+priv fn parse_animations(root: std.json.Cursor, mut warnings: Vec<str>) -> Vec<GltfAnimation> fails { MeshImportError } {
+    let out: Vec<GltfAnimation> = []
+    let unknown_way = ""
+    try {
+        if root.opt_field("animations")? is .Some(arr) {
+            while arr.next_elem()? is .Some(a) {
+                let samplers: Vec<GltfSampler> = []
+                let list = a.field("samplers")?
+                while list.next_elem()? is .Some(s) {
+                    let word = s.str_or("interpolation", "LINEAR")?
+                    let way = match word {
+                        "STEP" => cabal_anim.KeyWay.Step
+                        "CUBICSPLINE" => cabal_anim.KeyWay.Cubic
+                        _ => cabal_anim.KeyWay.Linear
+                    }
+                    if word != "LINEAR" && way == cabal_anim.KeyWay.Linear { unknown_way = word.clone() }
+                    samplers.push(GltfSampler { times: s.field("input")?.as_u64()?, values: s.field("output")?.as_u64()?, way })
+                }
+                let channels: Vec<GltfChannel> = []
+                let moves = a.field("channels")?
+                while moves.next_elem()? is .Some(c) {
+                    let target = c.field("target")?
+                    // Without a node the target is in an extension that the engine doesn't know.
+                    let .Some(node) = target.opt_u64("node")? else { continue }
+                    let part = match target.field("path")?.as_str()? {
+                        "translation" => cabal_anim.TrackPart.At
+                        "rotation" => cabal_anim.TrackPart.Turn
+                        "scale" => cabal_anim.TrackPart.Size
+                        _ => {
+                            push_warning(mut warnings, "left out how a clip moves shape keys: only joints and nodes move")
+                            continue
+                        }
+                    }
+                    channels.push(GltfChannel { node, part, sampler: c.field("sampler")?.as_u64()? })
+                }
+                out.push(GltfAnimation { name: a.str_or("name", "")?, samplers, channels })
+            }
+        }
+    } catch {
+        e => fail MeshImportError.MalformedJson { detail: "animations: ${e.format()}" }
+    }
+    if unknown_way != "" {
+        fail MeshImportError.UnsupportedFormat { detail: "a clip has the interpolation '$unknown_way'. glTF knows STEP, LINEAR and CUBICSPLINE" }
+    }
+    out
+}
+
+/// The joints of a file are the nodes that its skins name or its clips move, and all nodes above them. Gives
+/// `.None` for a file in which nothing can move.
+priv fn build_rig(
+    model: GltfModel,
+    bin: [u8],
+    nodes: [GltfNode],
+    skins: [GltfSkin],
+    animations: [GltfAnimation],
+    mut run: ImportRun,
+) -> Option<GltfRig> fails { MeshImportError } {
+    let wanted: Vec<u64> = []
+    for s in skins {
+        for j in s.joints { wanted.push(j) }
+    }
+    for a in animations {
+        for c in a.channels { wanted.push(c.node) }
+    }
+    if wanted.len() == 0 { return .None }
+    for w in wanted {
+        if w >= nodes.len() { fail MeshImportError.OutOfBounds { detail: "a skin or clip names node $w of ${nodes.len()}" } }
+    }
+    let parents = parents_of_nodes(nodes)?
+    let .Some(order) = choose_joints(parents, wanted)? else {
+        if skins.len() > 0 {
+            fail MeshImportError.UnsupportedFormat {
+                detail: "the skeleton has more than ${cabal_anim.MAX_JOINTS} joints, counted with the nodes above them. Leave out bones that move no vertices (in Blender: Export, Data, Armature, Export Deformation Bones Only), or put fewer figures into one file"
+            }
+        }
+        push_warning(mut run.warnings, "the clips move more than ${cabal_anim.MAX_JOINTS} nodes, so they were left out and the model stands still")
+        return .None
+    }
+    charge_decoded_bytes(mut run.ledger, order.len() * 256 + nodes.len() * 4)?
+
+    let joint_of_node: Vec<u32> = Vec.filled(nodes.len(), cabal_anim.NO_JOINT)
+    let joint_parents: Vec<u32> = []
+    let rest: Vec<cabal_anim.JointPose> = []
+    let names: Vec<str> = []
+    for id in order {
+        joint_of_node[id] = joint_parents.len().to_u32()
+        joint_parents.push(if parents[id] == NO_SLOT { cabal_anim.NO_JOINT } else { joint_of_node[parents[id]] })
+        let node: view GltfNode = nodes[id]
+        let .Some(pose) = rest_pose(node) else {
+            fail MeshImportError.UnsupportedFormat {
+                detail: "${node_name(node, id)} shears or flattens what is below it, which a joint can't. Apply its scale and rotation before the export (in Blender: Object, Apply, All Transforms)"
+            }
+        }
+        rest.push(pose)
+        names.push(node.name.clone())
+    }
+    let skeleton = try { cabal_anim.Skeleton.new(joint_parents, rest, names)? } catch {
+        e => fail MeshImportError.NonFiniteData { detail: e.detail }
+    }
+    let at_rest: Vec<cabal_anim.Affine> = []
+    skeleton.place(skeleton.rest, mut at_rest)
+
+    let links: Vec<SkinLink> = []
+    let skin_links: Vec<u32> = []
+    for i in 0..skins.len() {
+        skin_links.push(links.len().to_u32())
+        push_skin_links(model, bin, skins[i], i, joint_of_node, mut links, mut run)?
+    }
+    let clips = read_clips(model, bin, animations, joint_of_node, mut run)?
+    let skins_end = links.len()
+    .Some(GltfRig { model: cabal_anim.Model { skeleton, clips }, links, joint_of_node, skin_links, skins_end, at_rest })
+}
+
+/// The joint that a node is.
+priv fn joint_at(rig: [GltfRig], node: u64) -> u32 {
+    if rig.len() == 0 { cabal_anim.NO_JOINT } else { rig[0].joint_of_node[node] }
+}
+
+/// True if what follows a link is mirrored while the joints are at rest.
+priv fn link_mirrors(rig: GltfRig, link: u32) -> bool {
+    let l = rig.links[link.to_u64()]
+    let sign = l.to_joint.determinant()
+    if l.joint != cabal_anim.NO_JOINT { sign = sign * rig.at_rest[l.joint.to_u64()].determinant() }
+    sign < 0.0
+}
+
+priv fn node_name(node: GltfNode, id: u64) -> str { if node.name == "" { "node $id" } else { "the node '${node.name}'" } }
+
+/// Where a node stands in its parent, taken from the numbers in the file where they are given one by one.
+priv fn rest_pose(node: GltfNode) -> Option<cabal_anim.JointPose> {
+    if node.pose is .Some(p) { return .Some(p) }
+    anim_affine(node.local).taken_apart()
+}
+
+priv fn anim_affine(a: Affine3) -> cabal_anim.Affine {
+    cabal_anim.Affine {
+        xx: a.xx, xy: a.xy, xz: a.xz, tx: a.tx
+        yx: a.yx, yy: a.yy, yz: a.yz, ty: a.ty
+        zx: a.zx, zy: a.zy, zz: a.zz, tz: a.tz
+    }
+}
+
+/// The parent of each node, or `NO_SLOT`.
+priv fn parents_of_nodes(nodes: [GltfNode]) -> Vec<u64> fails { MeshImportError } {
+    let parents: Vec<u64> = Vec.filled(nodes.len(), NO_SLOT)
+    for i in 0..nodes.len() {
+        for c in nodes[i].children {
+            if c >= nodes.len() { fail MeshImportError.OutOfBounds { detail: "node $i child $c of ${nodes.len()}" } }
+            if parents[c] != NO_SLOT { fail MeshImportError.MalformedJson { detail: "node $c has two parents, ${parents[c]} and $i" } }
+            parents[c] = i
+        }
+    }
+    parents
+}
+
+/// The nodes in `wanted` and all above them, parents first, or `.None` if they are more than a skeleton holds.
+priv fn choose_joints(parents: [u64], wanted: [u64]) -> Option<Vec<u64>> fails { MeshImportError } {
+    let chosen = std.Set<u64>.new()
+    // (How many are above it, node). In this order parents come first, and it doesn't depend on the clips.
+    let found: Vec<(u64, u64)> = []
+    for w in wanted {
+        let at = w
+        while at != NO_SLOT && !chosen.contains(at) {
+            if found.len() >= cabal_anim.MAX_JOINTS { return .None }
+            chosen.insert(at)
+            found.push((0, at))
+            at = parents[at]
+        }
+    }
+    for i in 0..found.len() {
+        let above: u64 = 0
+        let at = parents[found[i].1]
+        while at != NO_SLOT {
+            above += 1
+            if above > found.len() { fail MeshImportError.MalformedJson { detail: "the joints around node ${found[i].1} go round in a circle: each is below the next" } }
+            at = parents[at]
+        }
+        found[i] = (above, found[i].1)
+    }
+    found.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<u64> = []
+    for f in found { out.push(f.1) }
+    .Some(out)
+}
+
+priv fn push_skin_links(
+    model: GltfModel,
+    bin: [u8],
+    skin: GltfSkin,
+    number: u64,
+    joint_of_node: [u32],
+    mut links: Vec<SkinLink>,
+    mut run: ImportRun,
+) fails { MeshImportError } {
+    let count = skin.joints.len()
+    if count == 0 { fail MeshImportError.MalformedJson { detail: "skin $number has no joints" } }
+    if links.len() + count > MAX_SKIN_LINKS {
+        fail MeshImportError.BudgetExceeded { what: "joints of all skins", limit: MAX_SKIN_LINKS, actual: links.len() + count }
+    }
+    let slot = match skin.inverse_binds {
+        .Some(a) => cached_float_slot(model, bin, a, "inverseBindMatrices", 16, WholeNumbers.No, mut run.cache, mut run.ledger)?
+        .None => NO_SLOT
+    }
+    if slot != NO_SLOT && run.cache.float_data[slot].len() < count * 16 {
+        fail MeshImportError.OutOfBounds { detail: "skin $number has $count joints but ${run.cache.float_data[slot].len() / 16} inverseBindMatrices" }
+    }
+    for i in 0..count {
+        let to_joint = if slot == NO_SLOT { cabal_anim.Affine {} } else { bind_matrix(run.cache.float_data[slot], i) }
+        let size = [to_joint.xx, to_joint.xy, to_joint.xz, to_joint.tx, to_joint.yx, to_joint.yy, to_joint.yz, to_joint.ty, to_joint.zx, to_joint.zy, to_joint.zz, to_joint.tz]
+        for x in size {
+            if !(x.abs() < 1.0e9) { fail MeshImportError.NonFiniteData { detail: "an inverseBindMatrix of skin $number has an unusable number" } }
+        }
+        links.push(SkinLink { joint: joint_of_node[skin.joints[i]], to_joint })
+    }
+}
+
+/// A matrix of the file, which stores columns.
+priv fn bind_matrix(data: [f32], index: u64) -> cabal_anim.Affine {
+    let m = data[index * 16..index * 16 + 16]
+    cabal_anim.Affine {
+        xx: m[0].to_f64(), xy: m[4].to_f64(), xz: m[8].to_f64(), tx: m[12].to_f64()
+        yx: m[1].to_f64(), yy: m[5].to_f64(), yz: m[9].to_f64(), ty: m[13].to_f64()
+        zx: m[2].to_f64(), zy: m[6].to_f64(), zz: m[10].to_f64(), tz: m[14].to_f64()
+    }
+}
+
+priv fn read_clips(
+    model: GltfModel,
+    bin: [u8],
+    animations: [GltfAnimation],
+    joint_of_node: [u32],
+    mut run: ImportRun,
+) -> Vec<cabal_anim.Clip> fails { MeshImportError } {
+    if animations.len() > cabal_anim.MAX_CLIPS {
+        fail MeshImportError.BudgetExceeded { what: "clips", limit: cabal_anim.MAX_CLIPS, actual: animations.len() }
+    }
+    let given: Vec<str> = []
+    for a in animations { given.push(a.name.clone()) }
+    let names = cabal_anim.different_names(given, "clip")
+    let clips: Vec<cabal_anim.Clip> = []
+    for i in 0..animations.len() {
+        let a: view GltfAnimation = animations[i]
+        if a.channels.len() == 0 {
+            push_warning(mut run.warnings, "left out the clip '${names[i]}', which moves nothing")
+            continue
+        }
+        clips.push(read_clip(model, bin, a, names[i], joint_of_node, mut run)?)
+    }
+    clips
+}
+
+priv fn read_clip(
+    model: GltfModel,
+    bin: [u8],
+    a: GltfAnimation,
+    name: str,
+    joint_of_node: [u32],
+    mut run: ImportRun,
+) -> cabal_anim.Clip fails { MeshImportError } {
+    let clip = cabal_anim.Clip { name: name.clone() }
+    // The lists of times so far: (accessor, place in the clip).
+    let lists: Map<u64, u32> = Map.new()
+    for c in a.channels {
+        if c.sampler >= a.samplers.len() {
+            fail MeshImportError.OutOfBounds { detail: "clip '$name' uses sampler ${c.sampler} of ${a.samplers.len()}" }
+        }
+        let s = a.samplers[c.sampler]
+        let list = match lists.lookup(s.times) {
+            .Some(known) => known
+            .None => {
+                let slot = cached_float_slot(model, bin, s.times, "times of a clip", 1, WholeNumbers.No, mut run.cache, mut run.ledger)?
+                charge_decoded_bytes(mut run.ledger, run.cache.float_data[slot].len() * 4 + 8)?
+                let place = try { clip.add_times(run.cache.float_data[slot])? } catch { e => fail bad_clip(name, e) }
+                lists.insert(s.times, place)
+                place
+            }
+        }
+        let (width, whole) = if c.part == cabal_anim.TrackPart.Turn { (4u64, WholeNumbers.Signed) } else { (3u64, WholeNumbers.No) }
+        let slot = cached_float_slot(model, bin, s.values, "values of a clip", width, whole, mut run.cache, mut run.ledger)?
+        charge_decoded_bytes(mut run.ledger, run.cache.float_data[slot].len() * 4 + 16)?
+        try {
+            clip.add_track(joint_of_node[c.node], c.part, s.way, list, run.cache.float_data[slot])?
+        } catch { e => fail bad_clip(name, e) }
+    }
+    clip.begin_at_first_key()
+    clip
+}
+
+priv fn bad_clip(name: str, e: cabal_anim.AnimError) -> MeshImportError {
+    MeshImportError.UnsupportedFormat { detail: "clip '$name': ${e.detail}" }
+}
+
+/// What the vertices of one placed mesh follow.
+@derive(Copy)
+priv struct FollowPlan {
+    /// The link of the skin's first joint, or the only one of a part without a skin.
+    first_link: u32 = 0
+    /// How many joints the skin has, or 0 for a stiff part.
+    skin_joints: u64 = 0
+}
+
+/// Writes what a vertex follows: four links and four weights that add up to 1.
+priv fn push_follows(mut out: MeshPrimitive, joints: [u32], weights: [f32], plan: FollowPlan, vertex: u64) fails { MeshImportError } {
+    if plan.skin_joints == 0 {
+        for k in 0u64..4 {
+            out.joints.push(plan.first_link.to_u16())
+            out.weights.push(if k == 0 { 1.0f32 } else { 0.0f32 })
+        }
+        return
+    }
+    let at = vertex * 4
+    let sum = 0.0
+    for k in 0u64..4 {
+        let w = weights[at + k].to_f64()
+        if !(w >= 0.0 && w < 1.0e6) {
+            fail MeshImportError.NonFiniteData { detail: "WEIGHTS_0 of vertex $vertex has $w; weights are 0 or more" }
+        }
+        if w > 0.0 && joints[at + k].to_u64() >= plan.skin_joints {
+            fail MeshImportError.OutOfBounds { detail: "JOINTS_0 of vertex $vertex names joint ${joints[at + k]} of ${plan.skin_joints}" }
+        }
+        sum += w
+    }
+    for k in 0u64..4 {
+        let w = weights[at + k].to_f64()
+        // A vertex that follows nothing follows the first joint, like the ones without a weight do.
+        let link = if w > 0.0 { plan.first_link + joints[at + k] } else { plan.first_link }
+        out.joints.push(link.to_u16())
+        out.weights.push(if sum > 0.0 { (w / sum).to_f32() } else if k == 0 { 1.0f32 } else { 0.0f32 })
+    }
+}

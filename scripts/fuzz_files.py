@@ -14,6 +14,7 @@ import argparse
 import base64
 import copy
 import json
+import math
 import os
 import random
 import sys
@@ -34,6 +35,7 @@ SLOTS = ["color_texture", "normal_texture", "roughness_texture", "occlusion_text
 ODD = [0, 1, -1, 2, 3, 5, 2**31, 2**32 - 1, 2**32, 2**53, 2**63, 2**64 - 1, 2**64, 1e308, -1e308, 1e-300, 0.5, None, "", "t", "MASK",
        "data:image/png;base64,", "data:;base64,AAAA", "data:x", "../x.png", [], {}, True, [1e308] * 4, [0] * 9]
 MODEL_PARTS = ("images", "samplers", "textures", "materials", "bufferViews", "accessors", "meshes", "nodes", "extensionsUsed")
+FIGURE_PARTS = ("skins", "animations", "nodes", "accessors", "bufferViews", "meshes")
 
 
 class Changed(Exception):
@@ -184,6 +186,49 @@ def model_case(run, rnd):
     return True
 
 
+def figure_case(run, rnd):
+    """A model with joints and clips. What was accepted walks, falls, is drawn, saved and loaded."""
+    chance = rnd.random()
+    tree, binary = make_files.figure(rnd, odd=chance < 0.45)
+    data = make_files.glb(hurt(rnd, tree, FIGURE_PARTS) if 0.4 < chance < 0.85 else tree, binary)
+    run.file("f.glb", damage(rnd, data) if chance > 0.95 else data)
+    mesh, machine = f"f{len(run.steps)}", f"p{len(run.steps)}"
+    if not offer(run, "project.import_mesh", {"path": "f.glb", "name": mesh}):
+        return False
+    models = run.must("animator.list_models", {"name": mesh})["models"]
+    joints = [joint["name"] for model in models for joint in model["joints"]]
+    # A clip or a joint that was damaged may be missing, and then the machine is refused.
+    walks = offer(run, "animator.set_machine", {"machine": {
+        "name": machine, "model": mesh, "start": "ground",
+        "states": [{"name": "ground", "by": "speed", "blend": [{"clip": "idle", "at": 0}, {"clip": "walk", "at": 1.2}, {"clip": "run", "at": 3}]},
+                   {"name": "down", "limp": True}, {"name": "up", "clip": "fall", "once": True}],
+        "transitions": [{"from": "ground", "to": "down", "when": [{"check": "input", "name": "fall", "op": ">", "value": 0}]}, {"from": "down", "to": "up"}, {"from": "up", "to": "ground"}],
+        "layers": [{"name": "arm", "joints": ["hand_l"], "start": "rest", "states": [{"name": "rest"}, {"name": "wave", "clip": "run"}]}]}})
+    figure = run.must("world.spawn", {"name": "Figure", "position": {"x": -1, "y": 0, "z": 0}, "components": {
+        "mesh_renderer": {"mesh_asset": mesh}, "animator": {"machine": machine} if walks else {"clip_name": "walk", "playing": True},
+        "collider": {"shape": {"Capsule": {"radius": 0.25, "half_height": 0.65}}, "offset": {"x": 0, "y": 0.9, "z": 0}},
+        "rigid_body": {"mass": 70, "fixed_rotation": True, "step_height": 0.35, "linear_vel": {"x": 0, "y": 0, "z": rnd.choice([0, -1.2, -3])}}}})["entity_u64"]
+    run.must("sim.step", {"ticks": rnd.choice([1, 20])})
+    draw(run)
+    if walks:
+        for joint in run.must("animator.look", {"entity_id": figure, "joints": joints})["joints"]:
+            numbers = [*joint["position"].values(), *joint["rotation"].values()]
+            if not all(isinstance(x, (int, float)) and math.isfinite(x) for x in numbers):
+                raise Changed(f"a joint of a figure stands at {joint}")
+    before = run.hash()
+    run.must("project.save_game", {"path": "figure.json"})
+    run.must("project.load_game", {"path": "figure.json"})
+    if run.hash() != before:
+        raise Changed("a game with a figure that was saved and loaded is another one")
+    run.must("sim.set_input", {"name": "fall", "value": 1})
+    run.must("sim.step", {"ticks": rnd.choice([1, 20])})
+    run.must("sim.set_input", {"name": "fall", "value": 0})
+    run.must("sim.step", {"ticks": rnd.choice([1, 20, 200])})
+    draw(run)
+    run.must("world.despawn", {"entity_id": figure})
+    return True
+
+
 def sound_case(run, rnd):
     name, make = rnd.choice([("s.wav", make_files.wav), ("s.flac", make_files.flac)])
     run.file(name, one_of(rnd, make, lambda r: make(r, odd=True)))
@@ -239,7 +284,7 @@ def game_case(run, rnd):
     return loaded
 
 
-CASES = [("texture", texture_case)] * 3 + [("model", model_case)] * 3 + [("sound", sound_case)] * 2 + [("image", image_case), ("font", font_case), ("game", game_case)]
+CASES = [("texture", texture_case)] * 3 + [("model", model_case)] * 3 + [("figure", figure_case)] * 3 + [("sound", sound_case)] * 2 + [("image", image_case), ("font", font_case), ("game", game_case)]
 
 
 # --- Running, keeping and repeating ---
@@ -249,6 +294,7 @@ def begin(run):
     run.must("project.import_image", {"path": "i.png", "name": "i"})
     eye = run.must("world.spawn", {"name": "Eye", "position": {"x": 0.5, "y": 1, "z": 6}})
     run.must("world.set_camera", {"entity_id": eye["entity_u64"], "fov_deg": 60, "active": True})
+    run.must("world.spawn", {"name": "Floor", "position": {"x": 0, "y": -0.5, "z": 0}, "components": {"collider": {"shape": {"Box": {"half_extents": {"x": 50, "y": 0.5, "z": 50}}}}}})
     run.must("world.spawn", {"name": "Sun", "components": {"light": {"kind": "Directional", "intensity": 2}}})
     run.must("world.spawn", {"name": "Wall", "position": {"x": 2.5, "y": 1, "z": 0}, "components": {"mesh_renderer": {"mesh_asset": "cube", "material_slug": "wall"}}})
     run.must("world.spawn", {"name": "Words", "components": {"ui": {"kind": "text", "text": "Hamburg fjord 0123 – ÄÖÜ ß"}}})
