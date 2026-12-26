@@ -1,10 +1,11 @@
 # Load-bearing
 
-A game of seven shots in plain colours. A brick mill rises around you, you break light into it, topple what stands in it, look at what each of its parts carries, and bring it down with charges at posts that you choose. Then you go back in time and see the same collapse again, choose another post for another collapse, and in the end the mill gets steel and survives the same charges. A line at the top says what to do next. Nothing goes on because time has passed, only because you did something.
+A game of seven shots. On a September evening a brick mill rises around you, you break light into it, topple what stands in it, look at what each of its parts carries, and bring it down with charges at posts that you choose. Then you go back in time and see the same collapse again, choose another post for another collapse, and in the end the mill gets steel and survives the same charges. A line at the top says what to do next. Nothing goes on because time has passed, only because you did something.
 
 ```sh
 build/cabal_cli test --project examples/load_bearing                    # plays all of it, about 20 seconds
 build/cabal_cli play load_bearing.game.json --project examples/load_bearing
+python3 examples/load_bearing/make_look.py                              # draws its pictures and models again, about a minute
 python3 examples/load_bearing/build.py build/cabal_cli                  # builds the game again
 python3 examples/load_bearing/play.py build/cabal_cli --pictures build/demo-second   # plays it like a person and draws 18 pictures
 python3 scripts/check_demo.py build/cabal_cli                           # how far it is from finished, about 70 seconds
@@ -55,12 +56,16 @@ If the mill falls with the steel in it, the end says that instead.
 - **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 96 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels, but one of them loaded it up to 99 % of what breaks it in the end, and one for a moment up to 186 %. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
 - **163 crates,** five racks and nine lamps on chains stand in the hall. Up to about 600 more can fall in a heap beside them before a tick with one thread takes more than 4 ms: with 600 the slowest takes 3.9 ms, and 1,000 take 4.7 ms (median) to 5.3 ms (slowest). Release build, 14-core Apple silicon Mac, best of 15 runs, with a load of 22 to 52 from other programs.
 - **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 1.1 ms, but 22 % of its ticks take more than 4 ms, 1.1 % more than 12 ms and the slowest 13.9 ms (same computer, best of 3 runs, with a load of 3 to 5). The slow ones come 4 to 7 seconds after the charge, while the mill comes down. With four threads the slowest takes 11.0 ms, and with eight 10.6 ms. `scripts/check_demo.py` prints the numbers for your computer.
-- Dust is made of round blobs, lamps have no glow, and people have no hands: it is the demo in grey.
+- **Everything one sees is made here.** `make_look.py` draws the bricks, boards, gravel, plaster, trees, clouds and hills from formulas and seeded generators, and every run gives the same bytes. Nothing was downloaded, and no image generator was used.
+- **What is still poor:** dust is made of round blobs, lamps have no glow, and the hammer floats without hands. The windows of the upper floors are plain holes. A tree is a picture on a card: seen from right behind the yard's wall it looks flat.
 
 | File | What it is |
 | --- | --- |
-| `load_bearing.game.json` | the game: 566 entities and 279 rules. The mill is in it as a recipe, not as voxels |
+| `load_bearing.game.json` | the game: 584 entities and 280 rules. The mill is in it as a recipe, not as voxels |
 | `build.py` | builds the game through the API and saves it. The mill's walls, floors and tower come from [examples/mill](../mill/README.md), by import; its posts, its corner and its steel are its own |
+| `look.py` | what the game looks like, as data: its materials, the hour, the air, and what stands around the yard |
+| `make_look.py` | draws `textures/` and `models/`. A change of a picture needs `build.py` afterwards, because the game knows its pictures by their hash |
+| `cabal.project.json` | the project's list of its pictures and models, written by the engine |
 | `play.py` | plays the game like a person, with inputs and buttons only. `--write` turns that into the play tests, `--pictures` and `--frames` draw it |
 | `tests/story.test.json` | the course: each shot goes on where the one above it ended |
 

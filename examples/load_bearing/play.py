@@ -43,6 +43,7 @@ class Person:
         self.inputs, self.held, self.ids, self.problems = [], {}, {}, []
         self.size = {"width": width, "height": height}
         self.pictures = self.frames = None
+        self.eye = {}  # What it has got used to, from one frame of a film to the next.
         self.every = 6
 
     # What a person sees.
@@ -59,9 +60,12 @@ class Person:
         at = self.call("world.inspect_entity", entity_id=self.id("Player"))["world_transform"]["position"]
         return at["x"], at["y"], at["z"]
 
-    def draw(self, path):
+    def draw(self, path, **more):
+        """As the player sees it: with bloom, and with an eye that got used to the light."""
+        seen = self.call("render.screenshot", post_fx=True, **self.size, **more)
         with open(path, "wb") as file:
-            file.write(base64.b64decode(self.call("render.screenshot", **self.size)["png_base64"]))
+            file.write(base64.b64decode(seen["png_base64"]))
+        return seen
 
     def picture(self, name):
         if self.pictures:
@@ -76,7 +80,7 @@ class Person:
             self.tick += some
             ticks -= some
             if self.frames and self.tick % self.every == 0:
-                self.draw(os.path.join(self.frames, f"{self.tick:06}.png"))
+                self.eye = {"eye_was": self.draw(os.path.join(self.frames, f"{self.tick:06}.png"), **self.eye)["eye"]}
 
     def hold(self, name, value):
         if self.held.get(name, 0) != value:
