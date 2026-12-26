@@ -79,6 +79,13 @@ template <class T, class U> static T as_type(U a) {
     return out;
 }
 
+// One thread runs after the other here.
+static uint atomic_fetch_add_explicit(volatile atomic_uint* a, uint more, memory_order) {
+    uint before = a->kept;
+    a->kept = before + more;
+    return before;
+}
+
 // Pictures that lie in the processor's memory, layer after layer.
 template <> struct depth2d_array<float> {
     const float* texels;

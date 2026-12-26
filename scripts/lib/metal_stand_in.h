@@ -112,6 +112,9 @@ static float select(float, float, bool); static float2 select(float2, float2, bo
 static uint popcount(uint); static uint2 popcount(uint2); static uint ctz(uint); static uint clz(uint);
 template <class T, class U> static T as_type(U);
 static void discard_fragment();
+struct atomic_uint { uint kept; };
+enum memory_order { memory_order_relaxed };
+static uint atomic_fetch_add_explicit(volatile device atomic_uint*, uint, memory_order);
 #define INFINITY __builtin_inff()
 
 struct float3x3 {

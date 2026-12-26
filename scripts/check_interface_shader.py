@@ -126,7 +126,7 @@ def main() -> int:
         folder = pathlib.Path(made)
         (folder / "shader.cpp").write_text(BEFORE + text.group(1) + AFTER)
         subprocess.run(
-            ["clang++", "-std=c++17", "-O2", "-ffp-contract=off", "-Wno-unknown-attributes", "-Wno-ignored-attributes",
+            ["clang++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-ffp-contract=off", "-Wno-unknown-attributes", "-Wno-ignored-attributes",
              "-fsanitize=undefined", "-fsanitize-trap=undefined", "-o", folder / "shader", folder / "shader.cpp"], check=True)
         subprocess.run([sys.argv[1], "shader", folder], check=True, stdout=subprocess.DEVNULL)
         failed = False

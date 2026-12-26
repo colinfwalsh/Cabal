@@ -202,7 +202,7 @@ def main() -> int:
         folder = pathlib.Path(made)
         (folder / "shader.cpp").write_text(BEFORE + light.group(0) + text.group(1) + AFTER)
         subprocess.run(
-            ["clang++", "-std=c++17", "-O2", "-ffp-contract=off", "-fsanitize=undefined", "-fsanitize-trap=undefined",
+            ["clang++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-ffp-contract=off", "-fsanitize=undefined", "-fsanitize-trap=undefined",
              "-o", folder / "shader", folder / "shader.cpp"], check=True)
         subprocess.run([bench, "shader-cases", "--out", folder / "cases"], check=True, stdout=subprocess.DEVNULL)
         r = subprocess.run([folder / "shader", folder / "cases"], capture_output=True, text=True)
