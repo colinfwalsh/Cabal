@@ -141,21 +141,38 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 
 ## Bounced light in a frame
 
-`GpuScene.frame` lists these kernels in 65 passes before the picture, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. **None of it has run on a GPU, and how long it takes isn't known.**
+`GpuScene.frame` lists these kernels in 65 passes before the picture, 96 with haze, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. **None of it has run on a GPU, and how long it takes isn't known.**
 
 - **When a picture has it:** with `SoftRenderOptions.indirect = .Traced`, which is the default, with shadows, and after a call of `GpuScene.place_light`. Without it, surfaces have the light of the sky as if nothing stood in its way.
 - **`place_light` is a call of its own** because it needs the meshes, which belong to the engine. A window draws on while a long call holds the engine. Its light then finds things where they were placed last; the camera and the lamps are up to date.
 - **What it costs the processor:** nothing when only the camera or a lamp moved. When a thing moved, all of them are placed anew: 0.12 ms for the standing building of `load_bearing`, and 0.33 ms for its 721 things in the worst moment of the collapse. That grows with the number of things.
 - **Too much for the tables:** then the picture has the light of the sky and a warning that says which limit was reached.
 - **Only the first 32 lamps** give bounced light, like the direct light of a frame.
-- **Checked without a GPU:** `scripts/check_light_frame.py` takes the frame's own list for the 32 scenes at 960 × 540, as a driver would get it, and runs all its passes on the processor, with buffers of exactly the sizes in the list and garbage in what nobody wrote. The compiler's address sanitizer stops at the first byte beside a buffer.
+- **Checked without a GPU:** `scripts/check_light_frame.py` takes the frame's own list for 37 scenes at 960 × 540, as a driver would get it, and runs all its passes on the processor, with buffers of exactly the sizes in the list and garbage in what nobody wrote. The compiler's address sanitizer stops at the first byte beside a buffer.
   - No pass reads or writes beside a buffer, and three orders of the threads give the same bits.
-  - The light at 93,000 pixels differs from the software's by 0.21 % for an average scene with plain surfaces and by 1 % in the worst. For patterned coats it is 4 %.
+  - The light at 93,000 pixels differs from the software's by 0.17 % for an average scene with plain surfaces and by 1 % in the worst. For patterned coats it is 4 %.
   - What 38,000 pixels mirror differs by less than 2 % in the mean of each scene with plain surfaces, and by 3 to 4 % where the mirror or what it shows has a pattern. The same 1,646 of 1,651 blocks send a ray for each pixel. Of these pixels, 14,500 in all, 394 are more than a tenth off, all of them in the scene of balls and tubes.
-  - The probes are where the software puts them, but for 59 of 5,311 further ones at edges.
+  - The probes are where the software puts them, but for 94 of 6,676 further ones at edges.
   - 220 faults were put into the list on purpose, such as a pass that is missing or two buffers that change places, and 181 were found. Of the others, 28 start half of the threads, where a frame starts enough for full tables and these scenes don't fill them. The rest leave out late rounds that find nearly nothing, swap passes that don't touch each other, or shorten tables that are far from full.
   - 73 faults were put into the passes for mirrors, and this check and `check_mirror_shader.py` found 69. Of the other four, two only send rays that nobody needs, one changes nothing in these scenes, and one leaves out a single tile.
-- **Missing:** the light that the air throws back, and figures in a pose, which neither stop nor reflect bounced light.
+- **Missing:** figures in a pose, which neither stop nor reflect bounced light.
+
+### Light that the air throws back
+
+In haze, air gets light from the sky, from walls and from other air, and sends it on to the eye and to surfaces. Without haze a frame has none of these passes. The kernels are in `glow_shaders.blood` and do what `air_light.blood` does in software:
+
+1. Find how far the picture's columns of air reach, and where they leave a building through an opening.
+2. Place up to 642 points in that air, and send 160 rays from each.
+3. Let light go from point to point, and from there to the surfaces and back, twice.
+4. Write a table with nine depths for each of 9 × 5 columns, or fewer in a narrower picture. The haze in the picture and the probes read it.
+
+`check_light_frame.py` compares this for the nine scenes with haze, five of them made for it: a room with a view into haze, the same with a wall outside, dust between two suns, banks of fog, and lamps in thick fog.
+
+- What haze adds to the picture differs by at most 0.2 % in the mean of a scene, and what it sends to surfaces by 0.3 %. Single columns of the table are up to 1.6 % off. The largest differences are where an opening is seen, because the shader looks at every second pixel for the farthest thing and the software at all of them.
+- `check_air_shader.py` compares how the picture's haze reads the table with a sum in small steps: 0.2 % off in the mean, 1 % at worst.
+- 96 faults were put into these kernels on purpose. The two checks found 87. Five of the others change no result. Four are too small to see in these scenes: which of two equally far things counts, a test that saves work, and two about which ball of dust a ray asks when several are in its way.
+- For each sun a ray asks one ball of dust, chosen by chance, where the software asks all. The mean is the same.
+- **Dust doesn't get the light that other dust turned aside,** as in the rest of the GPU's picture. The software has it.
 
 ## The player
 

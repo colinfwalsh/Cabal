@@ -91,6 +91,115 @@ static const char* wrong_mirrors(const Mirrored& m, bool is_plain) {
     return "";
 }
 
+/// What the air throws back beside the software's: how bright its mean light is, and by how much each kind is off.
+struct Glowing { uint columns = 0, outdoors = 0, other_ways = 0, other_corners = 0, corners = 0; double all[2] = {}, off[2] = {}, more[2] = {}, lit = 0, lit_off = 0, aim = 0; };
+
+/// The places in the air beside the software's: how many are elsewhere, and by how much what their rays bring is off.
+struct Placed { uint count = 0, others = 0, first = 0; double away = 0, even = 0, even_off = 0, even_more = 0, seen = 0, seen_off = 0, seen_more = 0, lamps = 0, lamps_off = 0, held = 0, held_off = 0, left_off = 0, aim_off = 0; };
+
+static Placed compared_places(uint slots, const AirPlace* mine, const AirGlow* glows, const std::vector<float4>& its) {
+    Placed out;
+    if (its.size() < slots * 5) { out.others = slots; return out; }
+    for (uint t = 0; t < slots; t++) {
+        const float4* row = &its[t * 5];
+        if ((mine[t].rays > 0) != (row[4].w > 0.0f)) { out.first = out.others == 0 ? t : out.first; out.others++; continue; }
+        if (mine[t].rays == 0) { continue; }
+        out.count++;
+        const double away = length(float3(mine[t].at) - row[0].xyz) / __builtin_fmax(row[0].w, 0.1);
+        out.away += away;
+        if (away > 0.02 || __builtin_fabs(mine[t].leaves - row[3].w) > 0.02f * row[3].w) { out.first = out.others == 0 ? t : out.first; out.others++; }
+        const double even = brightness(float3(glows[t].even)), seen = brightness(float3(glows[t].seen));
+        out.even += brightness(row[1].xyz); out.even_off += __builtin_fabs(even - brightness(row[1].xyz)); out.even_more += even - brightness(row[1].xyz);
+        out.seen += brightness(row[3].xyz); out.seen_off += __builtin_fabs(seen - brightness(row[3].xyz)); out.seen_more += seen - brightness(row[3].xyz);
+        out.lamps += brightness(row[2].xyz); out.lamps_off += __builtin_fabs(brightness(float3(glows[t].lamps)) - brightness(row[2].xyz));
+        out.held += row[1].w; out.held_off += __builtin_fabs(glows[t].held - row[1].w);
+        out.left_off += __builtin_fabs(glows[t].lamps_left - row[2].w);
+        out.aim_off += length(float3(glows[t].aim) - row[4].xyz);
+    }
+    return out;
+}
+
+/// Compares the tables of light from the air. Both have the layout that `GlowPlan` describes.
+static Glowing compared_glow(const GlowPlan& g, const uint* mine, const std::vector<float4>& its_rows) {
+    Glowing out;
+    const uint* its = (const uint*)its_rows.data();
+    out.columns = g.wide * g.high;
+    out.corners = g.corners_wide * g.corners_high;
+    if (its_rows.size() * 4 < first_glow_corner(g) + out.corners) { out.columns = 0; return out; }
+    out.other_ways = (mine[0] != 0) != (its[0] != 0);
+    for (uint c = 0; c < out.columns; c++) {
+        const float a = as_type<float>(mine[4 + c]), b = as_type<float>(its[4 + c]);
+        out.outdoors += b < ENDLESS_WAY;
+        out.other_ways += !(__builtin_fabs(a - b) <= 0.02f * b);
+    }
+    for (uint c = 0; c < out.corners; c++) {
+        out.other_corners += (as_type<float>(mine[first_glow_corner(g) + c]) > 0.0f) != (as_type<float>(its[first_glow_corner(g) + c]) > 0.0f);
+    }
+    const float4 *ours = (const float4*)mine + first_glow_row(g), *theirs = (const float4*)its + first_glow_row(g);
+    const uint knots = (its[0] != 0 && mine[0] != 0 ? 2 : 1) * out.columns * AIR_KNOTS;
+    for (uint k = 0; k < knots; k++) {
+        const float4 *a = ours + k * GLOW_ROWS, *b = theirs + k * GLOW_ROWS;
+        for (uint n = 0; n < 2; n++) {
+            const double x = brightness(a[GLOW_BRIGHT + n].xyz), y = brightness(b[GLOW_BRIGHT + n].xyz);
+            out.all[n] += y / knots;
+            out.off[n] += __builtin_fabs(x - y) / knots;
+            out.more[n] += (x - y) / knots;
+        }
+        out.lit += brightness(b[GLOW_LIT].xyz) / knots;
+        out.lit_off += __builtin_fabs(brightness(a[GLOW_LIT].xyz) - brightness(b[GLOW_LIT].xyz)) / knots;
+        out.aim += 0.5 * (length(a[GLOW_AIM].xyz - b[GLOW_AIM].xyz) + length(a[GLOW_HELD_AIM].xyz - b[GLOW_HELD_AIM].xyz)) / knots;
+    }
+    return out;
+}
+
+/// What the picture's air and surfaces read out of the tables, by how much it is off, beside the software's.
+struct Shown {
+    double way = 0, way_off = 0, onto = 0, onto_off = 0;
+    /// Looks and those that differ by more than a twentieth: a fault in the few that go out of an opening must show.
+    uint looks = 0, apart = 0;
+    void look(float3 mine, float3 its) {
+        looks++;
+        apart += brightness(abs(mine - its)) > 0.05f * brightness(its) + 1e-4f;
+    }
+};
+
+static Shown compared_samples(const GlowPlan& g, const uint* table, const std::vector<float4>& its) {
+    Shown out;
+    const uint corners = its.empty() ? 0 : as_type<uint>(its[0].x), first = 1 + corners * (1 + AIR_KNOTS);
+    for (uint n = 0; n < corners; n++) {
+        const float4* rows = &its[1 + n * (1 + AIR_KNOTS)];
+        const GlowOnWay mine = glow_on_way(as_type<uint>(rows[0].x), g, table);
+        for (uint k = 0; k < AIR_KNOTS; k++) {
+            out.way += brightness(rows[1 + k].xyz);
+            out.way_off += brightness(abs(mine.knots[k] - rows[1 + k].xyz));
+            out.look(mine.knots[k], rows[1 + k].xyz);
+        }
+    }
+    for (uint n = first; n + 2 < its.size(); n += 3) {
+        const float3 mine = brightness_of_air(its[n].xy, its[n].z, its[n + 1].xyz, g, table);
+        out.onto += brightness(its[n + 2].xyz);
+        out.onto_off += brightness(abs(mine - its[n + 2].xyz));
+        out.look(mine, its[n + 2].xyz);
+    }
+    return out;
+}
+
+/// What is wrong with the light from the air, if anything. The shaders look for the farthest thing in fewer pixels than the
+/// software, so that air behind a room begins a little elsewhere. What a viewer sees comes mostly from the few rays that go
+/// on straight ahead, and the cells that those meet are a matter of chance.
+static const char* wrong_glow(const Placed& p, const Glowing& g, const Shown& s) {
+    if (g.columns == 0) { return ""; }
+    const bool has_outdoors = g.outdoors > 0;
+    if (p.others > (has_outdoors ? p.count / 20 : 0) || !(p.away <= p.count * (has_outdoors ? 0.005 : 0.0005))) { return "places in the air lie elsewhere"; }
+    if (g.other_ways > 0 || g.other_corners > (has_outdoors ? g.corners / 100 : 0)) { return "air is outdoors elsewhere"; }
+    const double part = has_outdoors ? 0.01 : 0.002, part_seen = has_outdoors ? 0.01 : 0.005;
+    if (!(p.even_off <= p.even * part) || !(p.seen_off <= p.seen * part) || !(p.held_off <= p.held * part) || !(p.aim_off <= p.count * 0.002)) { return "other light arrives in the air"; }
+    if (!(p.lamps_off <= p.even * part) || !(p.left_off <= p.count * 0.002)) { return "lamps bring other light to the air"; }
+    if (!(g.off[0] <= g.all[0] * part) || !(g.off[1] <= g.all[1] * part_seen) || !(g.lit_off <= (g.lit + g.all[0]) * part) || !(g.aim <= (has_outdoors ? 0.005 : 0.002))) { return "the air sends other light"; }
+    if (!(s.way > 0.0) || !(s.way_off <= s.way * part_seen) || !(s.onto_off <= s.onto * part) || s.apart > (has_outdoors ? s.looks / 150 : 0)) { return "the picture gets other light from the air"; }
+    return "";
+}
+
 /// Light as bright as a picture shows it. Otherwise the reflections of a few lamps would outweigh all the rest.
 static double as_shown(double light) { return light / (1 + light); }
 
@@ -303,15 +412,18 @@ static int run(int count, char** args) {
             if (m.words * 4ul > m.bytes) { printf("a buffer is shorter than what is in it\n"); return 1; }
         }
         const bool is_plain = w.next() != 0;
-        struct Answer { uint side, edges; std::vector<float4> extras, pixels, mirrors; };
+        struct Answer { uint side, edges; std::vector<float4> extras, pixels, mirrors, places, glow, samples; };
         std::vector<Answer> answers(w.next());
-        for (Answer& a : answers) { a.side = w.next(); a.edges = w.next(); a.extras = w.table(); a.pixels = w.table(); a.mirrors = w.table(); }
+        for (Answer& a : answers) { a.side = w.next(); a.edges = w.next(); a.extras = w.table(); a.pixels = w.table(); a.mirrors = w.table(); a.places = w.table(); a.glow = w.table(); a.samples = w.table(); }
         uint of_pixels = 0;
 
         std::vector<uint> bits[3];
         double all = 0, off = 0, more = 0;
         uint other = 0, extras_wanted = 0, extras_off = 0;
         Mirrored mirrored;
+        Glowing glowing;
+        Placed placed;
+        Shown shown;
         const char* bad = passes.empty() ? "the frame has no such passes" : "";
         for (order_of_threads = 0; order_of_threads < 3 && bad[0] == 0; order_of_threads++) {
             std::vector<char*> kept;
@@ -320,7 +432,7 @@ static int run(int count, char** args) {
                 __builtin_memset(kept.back(), 0x4D, m.bytes);
                 __builtin_memcpy(kept.back(), m.before.data(), m.words * 4ul);
             }
-            char *sizes = nullptr, *air = nullptr, *found = nullptr, *packed = nullptr, *extras = nullptr;
+            char *sizes = nullptr, *air = nullptr, *found = nullptr, *packed = nullptr, *extras = nullptr, *glow = nullptr, *glow_plan = nullptr, *places = nullptr, *glows = nullptr;
             const LightPlan* plan = nullptr;
             uint packed_words = 0;
             for (const Pass& p : passes) {
@@ -333,6 +445,10 @@ static int run(int count, char** args) {
                     if (u.slot == PLAN) { plan = (const LightPlan*)slots[PLAN]; }
                     if (p.main == "light_rays" && u.slot == 27) { found = slots[27]; }
                     if (p.main == "number_extras" && u.slot == 26) { extras = slots[26]; }
+                    if (p.main == "air_tables" && u.slot == 25) { glow = slots[25]; }
+                    if (p.main == "air_tables" && u.slot == 22) { glow_plan = slots[22]; }
+                    if (p.main == "air_tables" && u.slot == 26) { places = slots[26]; }
+                    if (p.main == "air_tables" && u.slot == 28) { glows = slots[28]; }
                     if (p.main == "pack_light" && u.slot == 28) { packed = slots[28]; packed_words = memory[u.buffer].bytes / 4; }
                 }
                 const Caller* c = nullptr;
@@ -357,6 +473,12 @@ static int run(int count, char** args) {
                 const LitPixel* pixels = (const LitPixel*)its_answer->pixels.data();
                 of_pixels = uint(its_answer->pixels.size() * sizeof(float4) / sizeof(LitPixel));
                 mirrored = compared_mirrors(its_answer->mirrors, (const uint*)packed);
+                if ((glow != nullptr) != !its_answer->glow.empty()) { bad = "only one of both has light from the air"; }
+                else if (glow != nullptr) { 
+                    glowing = compared_glow(*(const GlowPlan*)glow_plan, (const uint*)glow, its_answer->glow);
+                    placed = compared_places(((const GlowPlan*)glow_plan)->slots, (const AirPlace*)places, (const AirGlow*)glows, its_answer->places);
+                    shown = compared_samples(*(const GlowPlan*)glow_plan, (const uint*)glow, its_answer->samples);
+                }
                 mirrored.side = side;
                 const MirrorPlan& mirrors = *(const MirrorPlan*)((const uint*)packed + packed_light(*plan).mirrors);
                 mirrored.edges = mirrors.edges;
@@ -398,10 +520,21 @@ static int run(int count, char** args) {
                 : extras_off > 4 + extras_wanted / 10 ? "further probes lie elsewhere"
                 : !(mean <= (is_plain ? 0.012 : 0.05)) || !(__builtin_fabs(sum) <= (is_plain ? 0.008 : 0.03)) ? "other light arrives" : wrong_mirrors(mirrored, is_plain);
         }
+        if (bad[0] == 0) { bad = wrong_glow(placed, glowing, shown); }
         printf("%s  %6u  %6zu  %7zu  %8lu  %9lu | %7u %6u | %6u %6u %6.2f %% %+6.2f %% | %4u %7u %6u %6u %6.2f %% %+6.2f %% %8.6f | %5u %5u %5u %5u | %2u of %4u | %2u of %5u  %s\n", bad[0] == 0 ? "ok " : "BAD", scene, passes.size(), memory.size(), (unsigned long)bytes,
                (unsigned long)threads, extras_wanted, extras_off, of_pixels, other, 100 * mean, 100 * sum, mirrored.side, mirrored.pixels, mirrored.apart, mirrored.other,
                100 * mirrored.off / __builtin_fmax(mirrored.all, 1e-9), 100 * mirrored.more / __builtin_fmax(mirrored.all, 1e-9), mirrored.part,
                mirrored.edges, mirrored.its_edges, mirrored.own, mirrored.own_other, mirrored.turned, mirrored.middles, mirrored.strange, mirrored.looked_at, bad);
+        if (glowing.columns > 0) {
+            printf("       places: %u, %u others (first %u), %.3f %% away | even %.3g off %.2f %% sum %+.2f %% | seen %.3g off %.2f %% sum %+.2f %% | lamps %.3g off %.2f %% | held %.3f off %.2f %% | left off %.4f | aim off %.3f\n",
+                   placed.count, placed.others, placed.first, 100 * placed.away / placed.count, placed.even / placed.count, 100 * placed.even_off / placed.even, 100 * placed.even_more / placed.even,
+                   placed.seen / placed.count, 100 * placed.seen_off / placed.seen, 100 * placed.seen_more / placed.seen, placed.lamps / placed.count, 100 * placed.lamps_off / __builtin_fmax(placed.lamps, 1e-9),
+                   placed.held / placed.count, 100 * placed.held_off / placed.held, placed.left_off / placed.count, placed.aim_off / placed.count);
+            printf("       air: %u columns, %u outdoors, %u other ways, %u of %u corners other | bright %.3g off %.2f %% sum %+.2f %% | seen %.3g off %.2f %% sum %+.2f %% | lit %.3g off %.2f %% | aim off %.3f | on ways %.2f %% | on surfaces %.2f %% | %u of %u looks apart\n",
+                   glowing.columns, glowing.outdoors, glowing.other_ways, glowing.other_corners, glowing.corners, glowing.all[0], 100 * glowing.off[0] / glowing.all[0], 100 * glowing.more[0] / glowing.all[0],
+                   glowing.all[1], 100 * glowing.off[1] / glowing.all[1], 100 * glowing.more[1] / glowing.all[1], glowing.lit, 100 * glowing.lit_off / __builtin_fmax(glowing.lit, 1e-9), glowing.aim,
+                   100 * shown.way_off / shown.way, 100 * shown.onto_off / shown.onto, shown.apart, shown.looks);
+        }
         good = good && bad[0] == 0;
         all_pixels += of_pixels;
         all_wanted += extras_wanted;

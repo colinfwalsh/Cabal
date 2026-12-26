@@ -91,7 +91,9 @@ struct Finder : Kernels {
         dispatch(p.tiles * EXTRAS_OF_TILE, [&](uint t) { number_extras(t, p, seen.data(), asked.data(), extras.data(), blocks.data(), probes.data()); });
     }
     void share() {
-        dispatch(p.probes, [&](uint t) { share_light(t, l.n, l.air, p, squares.data(), found.data(), lit.data(), loose.data(), probes.data()); });
+        const GlowPlan dark = {};
+        const uint no_glow[4] = {};
+        dispatch(p.probes, [&](uint t) { share_light(t, l.n, l.air, p, dark, no_glow, squares.data(), found.data(), lit.data(), loose.data(), probes.data()); });
         for (uint round = 0; round < SPREAD_ROUNDS; round++) {
             dispatch(p.tiles, [&](uint t) { spread_light(t, p, round, lit.data(), loose.data()); });
         }

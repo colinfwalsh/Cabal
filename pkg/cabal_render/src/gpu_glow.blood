@@ -1,0 +1,197 @@
+namespace cabal_render
+
+// The light that the air throws back in a GPU frame: which columns, lights and buffers its passes get. The shaders are in
+// `glow_shaders.blood` of `pkg/cabal_metal`, and do what `air_light.blood` does. `add_light_passes` puts the passes between
+// those that find light from surface to surface. A picture without haze has none of them.
+
+/// The number of the first pipeline of this light. They are counted apart, because a driver knows a pipeline by its number,
+/// and the others must keep theirs when haze comes up.
+priv const FIRST_GLOW_PIPELINE: u64 = 100
+/// Where kernels find `GlowPlan`, and where the air and the probes find the table of the light.
+priv const AT_GLOW_PLAN: u32 = 22
+priv const AT_GLOW: u32 = 23
+/// Rows of four numbers that a column has at each depth, `GLOW_ROWS` in the shaders.
+priv const GLOW_ROWS: u64 = 5
+/// Lists of light for each place while light goes from place to place, `MIXED_PARTS` in the shaders.
+priv const MIXED_PARTS: u64 = 7
+
+/// `GlowPlan` in the shaders. `wide` is 0 when there is no such light.
+priv struct GlowPlan {
+    wide: u64 = 0
+    high: u64 = 0
+    /// Places that a ray looks at on its way, by which it says how much light comes from the air there.
+    looks: u64 = 0
+    /// Rows of the brightest lights in the table of lamps for rays.
+    suns: Vec<u32> = []
+    lamps: Vec<u32> = []
+    /// Side of the squares of pixels in which the picture's air gets its light, and how many corners they have.
+    side: u64 = 1
+    corners_wide: u64 = 1
+    corners_high: u64 = 1
+}
+
+/// The buffers that the air of the picture and the probes read.
+@derive(Copy)
+priv struct GlowTables {
+    plan: LightUse
+    table: LightUse
+}
+
+/// The columns that share the picture. In the middle of each, places in the air are lit.
+priv fn air_columns(p: Projection) -> (u64, u64) {
+    let high = std.num.min(AIR_COLUMNS, p.height)
+    let wide = std.num.max((high * p.width + p.height / 2u64) / p.height, 1u64)
+    (std.num.min(wide, std.num.min(p.width, 4u64 * high)), high)
+}
+
+/// What the passes have to know of the air, and of the lights that shine in it. `rows` are the lights' rows in the table
+/// of lights, one for each lamp for rays.
+priv fn glow_plan_of(air: PlacedAir, grid: AirGrid, lights: [SoftLight], rows: [u32], camera: CameraFrame, p: Projection) -> GlowPlan {
+    if !air.on { return GlowPlan {} }
+    let (wide, high) = air_columns(p)
+    let usable = usable_lights(lights, camera)
+    let suns = brightest(usable, air, camera.forward, SoftLightKind.Directional, MAX_AIR_SUNS)
+    let lamps = brightest(usable, air, camera.forward, SoftLightKind.Point, MAX_AIR_LAMPS)
+    GlowPlan {
+        wide, high
+        looks: GLOW_LOOKS * (1 + air.boxes.len())
+        suns: lamps_for_rays(suns, rows), lamps: lamps_for_rays(lamps, rows)
+        side: grid.side, corners_wide: grid.wide + 1, corners_high: grid.high + 1
+    }
+}
+
+/// Where the lamps for rays with these rows of the table of lights are.
+priv fn lamps_for_rays(wanted: [u64], rows: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in wanted { for k in 0..rows.len() { if rows[k].to_u64() == n { out.push(k.to_u32()) } } }
+    out
+}
+
+/// How many places the air may have: on the way through each column and past the building there, and all around the camera.
+priv fn glow_slots(g: GlowPlan) -> u64 {
+    if g.wide == 0 { 0 } else { g.wide * g.high * (AIR_DEEP + DEEP_PAST) + DIRECTIONS_AROUND * DEEP_AROUND }
+}
+
+priv fn glow_rays(g: GlowPlan) -> u64 { glow_slots(g) * PLACE_RAYS_INDOORS }
+
+priv fn glow_plan_words(g: GlowPlan, p: Projection, first_ray: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(GLOW_PLAN_WORDS)
+    for n in [
+        g.wide, g.high, first_ray, g.looks
+        g.suns.len(), g.lamps.len(), g.corners_wide, g.corners_high
+        g.side, glow_slots(g), p.width, p.height
+    ] { out.push(n.to_u32()) }
+    for k in 0..MAX_AIR_SUNS { out.push(if k < g.suns.len() { g.suns[k] } else { NO_ROW }) }
+    for k in 0..MAX_AIR_LAMPS { out.push(if k < g.lamps.len() { g.lamps[k] } else { NO_ROW }) }
+    out
+}
+
+/// Words of the table that the air and the probes read, laid out as `glow_shaders.blood` says.
+priv fn glow_table_words(g: GlowPlan) -> u64 {
+    let columns = g.wide * g.high
+    4 * ((columns + 7) / 4 + 2 * columns * AIR_KNOTS * GLOW_ROWS) + g.corners_wide * g.corners_high
+}
+
+/// The buffers in which these passes work.
+priv struct GlowKernels {
+    kernels: LightKernels
+    plan: LightUse
+    slots: u64
+    columns: u64
+    ways: LightNumbers
+    table: LightNumbers
+    places: LightNumbers
+    glows: LightNumbers
+    glow_looks: LightNumbers
+    shares: LightNumbers
+    lit: LightNumbers
+    mixed: LightNumbers
+    shown: LightNumbers
+}
+
+/// What the picture's air and the probes read if the air has no light from around.
+priv fn no_glow(mut list: FrameList, p: Projection) -> GlowTables {
+    GlowTables {
+        plan: LightUse { slot: AT_GLOW_PLAN, resource: list.constants("no light from air", glow_plan_words(GlowPlan {}, p, 0)), min_bytes: GLOW_PLAN_WORDS * 4 }
+        table: LightUse { slot: AT_GLOW, resource: list.constants("no table of light from air", Vec.filled(4, 0u32)), min_bytes: 4 }
+    }
+}
+
+priv fn glow_tables(g: GlowKernels) -> GlowTables { GlowTables { plan: g.plan, table: read_rows(g.table, AT_GLOW) } }
+
+/// Adds the passes that choose the places. `seen` are the looks at the picture, `corners` the corners of the squares.
+priv fn place_glow(mut list: FrameList, k: LightKernels, g: GlowPlan, p: Projection, first_ray: u64, seen: LightNumbers) -> GlowKernels {
+    let slots = glow_slots(g)
+    let columns = g.wide * g.high
+    let rays = glow_rays(g)
+    let out = GlowKernels {
+        kernels: LightKernels { world: k.world.clone(), looks: k.looks.clone(), plan: k.plan, rounds: k.rounds, next_id: FIRST_GLOW_PIPELINE }
+        plan: LightUse { slot: AT_GLOW_PLAN, resource: list.constants("plan of light from air", glow_plan_words(g, p, first_ray)), min_bytes: GLOW_PLAN_WORDS * 4 }
+        slots, columns
+        ways: light_rows(mut list, "ways through the air", DIRECTIONS_AROUND + columns, AIR_WAY_WORDS)
+        table: LightNumbers { resource: list.buffer("light from air", glow_table_words(g) * 4), row_bytes: 4 }
+        places: light_rows(mut list, "places in the air", slots, AIR_PLACE_WORDS)
+        glows: light_rows(mut list, "light of the air on rays", rays, GLOW_RAY_WORDS)
+        glow_looks: light_rows(mut list, "looks at the air on rays", rays * g.looks, 2)
+        shares: light_rows(mut list, "shares of places", 2 * slots * slots, 1)
+        lit: light_rows(mut list, "light at places in the air", slots, AIR_GLOW_WORDS)
+        mixed: light_rows(mut list, "light between places", MIXED_PARTS * slots + 1, 4)
+        shown: light_rows(mut list, "light that places show", 2 * slots, 4)
+    }
+    let walls: Vec<LightUse> = k.world.clone()
+    walls.push(k.plan)
+    walls.push(out.plan)
+    add_kernel(mut out.kernels, mut list, "look_around_air", DIRECTIONS_AROUND + columns, 0, all_of_glow(out), [write_rows(out.ways, 23)])
+    add_kernel(mut out.kernels, mut list, "leave_building", columns, 0, walls, [write_rows(out.ways, 23), read_rows(seen, 24)])
+    add_kernel(mut out.kernels, mut list, "limit_ways", columns, 0, [out.plan], [read_rows(out.ways, 23), write_rows(out.table, 25)])
+    add_kernel(mut out.kernels, mut list, "open_corners", g.corners_wide * g.corners_high, 0, walls, [read_rows(seen, 24), write_rows(out.table, 25)])
+    add_kernel(mut out.kernels, mut list, "place_air", slots, 0, [k.looks[7], k.looks[9], k.plan, out.plan], [read_rows(out.ways, 23), write_rows(out.places, 26)])
+    out
+}
+
+/// All that rays may meet, and the plans.
+priv fn all_of_glow(g: GlowKernels) -> Vec<LightUse> {
+    let all: Vec<LightUse> = g.kernels.world.clone()
+    all.append_copy(g.kernels.looks)
+    all.push(g.kernels.plan)
+    all.push(g.plan)
+    all
+}
+
+/// Adds the passes that send rays from the places, and say how much of their light comes from which other place. `rays`
+/// are those of the probes and mirrors, with rows for these behind them.
+priv fn send_glow_rays(mut g: GlowKernels, mut list: FrameList, rays: LightNumbers) {
+    let all = all_of_glow(g)
+    add_kernel(mut g.kernels, mut list, "send_place_rays", g.slots * PLACE_RAYS_INDOORS, 0, all, [
+        write_rows(rays, 23), write_rows(g.glows, 24), write_rows(g.glow_looks, 25), read_rows(g.places, 26)
+    ])
+    add_kernel(mut g.kernels, mut list, "sum_places", g.slots, 0, [g.kernels.looks[7], g.kernels.looks[9], g.kernels.plan, g.plan], [
+        read_rows(g.glows, 24), read_rows(g.glow_looks, 25), read_rows(g.places, 26), write_rows(g.shares, 27), write_rows(g.lit, 28)
+    ])
+}
+
+/// Adds the passes that give the places the light of the cells that they see, and that of each other in `rounds` rounds.
+priv fn mix_glow(mut g: GlowKernels, mut list: FrameList, rays: LightNumbers, light: LightNumbers, rounds: u64) {
+    let air = g.kernels.looks[9]
+    add_kernel(mut g.kernels, mut list, "light_of_places", g.slots, 0, [air, g.kernels.plan, g.plan], [
+        read_rows(rays, 23), write_rows(g.mixed, 24), read_rows(g.places, 26), read_rows(g.lit, 28), read_rows(light, 29)
+    ])
+    add_kernel(mut g.kernels, mut list, "mix_places", g.slots, rounds, [air, g.plan], [write_rows(g.mixed, 24), read_rows(g.shares, 27), read_rows(g.lit, 28)])
+    add_kernel(mut g.kernels, mut list, "finish_places", g.slots, 0, [air, g.plan], [
+        read_rows(g.mixed, 24), write_rows(g.shown, 25), read_rows(g.shares, 27), read_rows(g.lit, 28)
+    ])
+}
+
+/// Adds the pass that gives cells the light of the air that their rays went through.
+priv fn light_cells_from_air(mut g: GlowKernels, mut list: FrameList, cells: LightNumbers, users: LightNumbers, links: LightNumbers, light: LightNumbers, sums: LightNumbers) {
+    add_kernel(mut g.kernels, mut list, "light_cells_by_air", MAX_LIGHT_CELLS, 0, [g.kernels.plan, g.plan], [
+        read_rows(cells, 23), read_rows(g.lit, 24), read_rows(g.shown, 25), read_rows(users, 26), read_rows(links, 27), write_rows(light, 28), read_rows(sums, 29), read_rows(g.places, 30)
+    ])
+}
+
+/// Adds the pass that writes the table.
+priv fn fill_glow_table(mut g: GlowKernels, mut list: FrameList) {
+    add_kernel(mut g.kernels, mut list, "air_tables", 2 * g.columns * AIR_KNOTS, 0, [g.plan], [
+        read_rows(g.shown, 24), write_rows(g.table, 25), read_rows(g.places, 26), read_rows(g.lit, 28)
+    ])
+}
