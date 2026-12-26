@@ -152,6 +152,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- `check_determinism.py`, `smoke_test.py` and `fuzz_engine.py` could hang for ever on a busy Mac: script and engine each waited for the other to read. The input comes from a file now.
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
 - With `cabal play`, a model that was imported again kept its old shape in the window. Now the next picture shows it.
 - The experimental GPU renderer drew voxels with the wrong triangles since it knows haze. On a GPU they are now within 0.3% of the software picture.

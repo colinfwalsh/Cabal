@@ -19,8 +19,10 @@ import json
 import os
 import math
 import random
-import subprocess
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from with_input import run_with_input  # noqa: E402
 
 HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 GOLDEN = os.path.join(HOME, "tests", "determinism", "golden.json")
@@ -490,8 +492,8 @@ def play_all(binary, threads):
 def play(binary, threads, calls, options=()):
     lines = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n"
                     for i, (m, p) in enumerate(calls))
-    done = subprocess.run([binary, "serve", *options, *(["--threads", str(threads)] if threads else [])], input=lines,
-                          capture_output=True, text=True, timeout=120)
+    done = run_with_input([binary, "serve", *options, *(["--threads", str(threads)] if threads else [])], lines,
+                          text=True, timeout=120)
     answers = [json.loads(line) for line in done.stdout.splitlines()]
     if len(answers) != len(calls):
         sys.exit(f"the engine answered {len(answers)} of {len(calls)} calls\n{done.stderr[-2000:]}")
