@@ -225,8 +225,9 @@ priv fn HeapTile.has(t: HeapTile, x: i32, y: i32, z: i32) -> bool {
 
 priv struct Pour {
     ground: cabal_physics.PourGround
-    /// Bodies over the columns that a lot looks at, as `PourGround.add_column` finds them.
-    over: Vec<u32> = []
+    seen: SeenColumns = SeenColumns {}
+    /// Counts the lots.
+    lot: u32 = 0
     tiles: Vec<HeapTile>
     looks: u64
     laid: u64
@@ -234,15 +235,47 @@ priv struct Pour {
     full: bool = false
 }
 
+/// Whether this tick has done enough. All other rubble waits in the air.
+priv fn Pour.is_full(pour: Pour) -> bool {
+    pour.laid >= MAX_VOXEL_RUBBLE_PER_TICK || pour.looks >= RUBBLE_LOOKS_AT_ONCE
+}
+
+/// A column of the world that a lot has found.
 @derive(Copy)
 priv struct PourColumn {
     x: i32
     z: i32
     level: i32
+    /// What is in the cell at `level`.
+    state: cabal_physics.PourCell
+    /// Its place in `SeenColumns.all`.
+    seen: u32
     opened: bool = false
-    /// The bodies over it are `Pour.over[first..end]`.
-    first: u64 = 0
-    end: u64 = 0
+}
+
+/// What the lots of a tick know about the columns that they have looked at. Many land next to each other, and nothing moves
+/// between them, so what one has found out counts for all.
+priv struct SeenColumns {
+    places: Map<u64, u32> = Map.new()
+    all: Vec<SeenColumn> = []
+    /// The bodies over the columns, by their numbers in the ground.
+    over: Vec<u32> = []
+}
+
+@derive(Copy)
+priv struct SeenColumn {
+    /// Its bodies are `SeenColumns.over[first..end]`.
+    first: u64
+    end: u64
+    /// The cells from `low` to `high` are held, and those above them up to `top` aren't. Nothing is known yet if `low` is
+    /// over `high`.
+    low: i32 = 1
+    high: i32 = 0
+    top: i32 = 0
+    /// What is in the cell above `high`, if `top` is over `high`.
+    state: cabal_physics.PourCell = .Free
+    /// The last lot that has found it.
+    lot: u32 = 0
 }
 
 @inline
@@ -371,12 +404,13 @@ priv fn Engine.let_go(mut engine: Engine, mut ground: cabal_physics.PourGround, 
             add_to_lot(mut lots, material, wx, wy, wz)
         }
     }
+    let seen = SeenColumns {}
     for s in edges.steep {
         let (wx, wy, wz) = (t.x + s.to_x.to_i32(), t.y + s.y.to_i32(), t.z + s.to_z.to_i32())
         if taken.len() >= MAX_VOXEL_RUBBLE_PER_TICK || ground.cell(engine.voxels, cell_middle(wx, wy, wz), RUBBLE_HALF) is .Taken { continue }
         // Where it would land has to be free as well, or it would only come back.
-        let .Some(level) = engine.level_from(ground, wx, wy, wz, 0) else { continue }
-        if level > wy - cabal_voxel.LOOSE_STEP.to_i32() + 1 || !(ground.cell(engine.voxels, cell_middle(wx, level, wz), RUBBLE_HALF) is .Free) { continue }
+        let .Some((level, state)) = seen.level(engine, ground, seen.place(ground, wx, wz), wx, wy, wz, 0) else { continue }
+        if level > wy - cabal_voxel.LOOSE_STEP.to_i32() + 1 || !(state is .Free) { continue }
         let gone = cabal_voxel.LaidVoxel { x: s.x, y: s.y, z: s.z, material: 0 }
         if taken.contains(gone) { continue }
         taken.push(gone)
@@ -415,18 +449,18 @@ priv fn Engine.lay_rubble(mut engine: Engine, mut seen: Option<cabal_physics.Pou
     for f in falling {
         let one = f
         if one.lands is .None {
-            if !engine.find_landing(pour, mut one) {
+            if !engine.find_landing(mut pour, mut one) {
                 add_rubble(mut engine.game.rubble.drifted, one.material, one.units)
                 continue
             }
         }
-        if (one.lands ?? now) > now || pour.laid >= MAX_VOXEL_RUBBLE_PER_TICK || pour.looks >= RUBBLE_LOOKS_AT_ONCE {
+        if (one.lands ?? now) > now || pour.is_full() {
             stays.push(one)
             continue
         }
         let left = engine.pour_out(mut pour, one)
         if left == 0 { continue }
-        if pour.laid >= MAX_VOXEL_RUBBLE_PER_TICK || pour.looks >= RUBBLE_LOOKS_AT_ONCE {
+        if pour.is_full() {
             later.push(FallingRubble { units: left, ..one })
             continue
         }
@@ -440,9 +474,9 @@ priv fn Engine.lay_rubble(mut engine: Engine, mut seen: Option<cabal_physics.Pou
 }
 
 /// Where and when rubble lands that came off somewhere. False if there is nothing below.
-priv fn Engine.find_landing(engine: Engine, pour: Pour, mut f: FallingRubble) -> bool {
+priv fn Engine.find_landing(engine: Engine, mut pour: Pour, mut f: FallingRubble) -> bool {
     let y = cell_of(f.at.y)
-    let .Some(start) = engine.start_from(pour.ground, cell_of(f.at.x), y, cell_of(f.at.z)) else { return false }
+    let .Some(start) = engine.start_from(pour.ground, mut pour.seen, cell_of(f.at.x), y, cell_of(f.at.z)) else { return false }
     if start.level == NO_GROUND { return false }
     let g = std.num.max(engine.physics.config.gravity.length(), 0.1)
     let drop = std.num.max(f.at.y - start.level.to_f64() * 0.1, 0.0)
@@ -451,63 +485,126 @@ priv fn Engine.find_landing(engine: Engine, pour: Pour, mut f: FallingRubble) ->
     let far = (f.velocity.x * f.velocity.x + f.velocity.z * f.velocity.z).sqrt() * seconds
     let share = if far > 10.0 { 10.0 * seconds / far } else { seconds }
     let to = cabal_core.Vec3Data { x: f.at.x + f.velocity.x * share, y: f.at.y, z: f.at.z + f.velocity.z * share }
-    if engine.start_from(pour.ground, cell_of(to.x), y, cell_of(to.z)) is .Some(_) { f.at = to }
+    if engine.start_from(pour.ground, mut pour.seen, cell_of(to.x), y, cell_of(to.z)) is .Some(_) { f.at = to }
     f.lands = .Some(engine.world.tick + (seconds / engine.fixed_dt).ceil().to_u64())
     true
 }
 
 /// The column in which rubble falls that starts in this cell. If something that holds rubble is there, it is the nearest
 /// one beside it, and if there is none, the rubble comes out on top. None if there is no way out.
-priv fn Engine.start_from(engine: Engine, ground: cabal_physics.PourGround, x: i32, y: i32, z: i32) -> Option<PourColumn> {
+priv fn Engine.start_from(engine: Engine, ground: cabal_physics.PourGround, mut seen: SeenColumns, x: i32, y: i32, z: i32) -> Option<PourColumn> {
     for ring in 0i32..RUBBLE_ASIDE + 1 {
         let best: Option<(u64, i32, i32)> = .None
         for dz in -ring..ring + 1 {
             for dx in -ring..ring + 1 {
-                if std.num.max(dx.abs(), dz.abs()) != ring || ground.cell(engine.voxels, cell_middle(x + dx, y, z + dz), RUBBLE_HALF) is .Held { continue }
+                if std.num.max(dx.abs(), dz.abs()) != ring { continue }
                 // Among equally near ones any will do, but not always the one on the same side.
                 let one = ((dx * dx + dz * dz).to_u64() << 32 | (stirred(column_key(x + dx, z + dz)) & 0xffff_ffff), x + dx, z + dz)
                 if best is .Some(b) && b.0 <= one.0 { continue }
+                let at = seen.place(ground, x + dx, z + dz)
+                if !(seen.level(engine, ground, at, x + dx, y, z + dz, 0) is .Some(_)) { continue }
                 best = .Some(one)
             }
         }
-        if best is .Some((_, bx, bz)) && engine.level_from(ground, bx, y, bz, RUBBLE_CLIMB) is .Some(level) {
-            return .Some(PourColumn { x: bx, z: bz, level })
+        if best is .Some((_, bx, bz)) {
+            let at = seen.place(ground, bx, bz)
+            if seen.level(engine, ground, at, bx, y, bz, RUBBLE_CLIMB) is .Some((level, state)) {
+                return .Some(PourColumn { x: bx, z: bz, level, state, seen: at })
+            }
         }
     }
-    match engine.level_from(ground, x, y, z, RUBBLE_DEPTH) {
-        .Some(level) => .Some(PourColumn { x, z, level }),
-        .None => .None,
+    let at = seen.place(ground, x, z)
+    let .Some((level, state)) = seen.level(engine, ground, at, x, y, z, RUBBLE_DEPTH) else { return .None }
+    .Some(PourColumn { x, z, level, state, seen: at })
+}
+
+/// The place of a column in `SeenColumns.all`.
+priv fn SeenColumns.place(mut s: SeenColumns, ground: cabal_physics.PourGround, x: i32, z: i32) -> u32 {
+    let key = column_key(x, z)
+    if s.places.lookup(key) is .Some(at) { return at }
+    let first = s.over.len()
+    let middle = cell_middle(x, 0, z)
+    ground.add_column(middle.x, middle.z, RUBBLE_HALF, mut s.over)
+    let at = s.all.len().to_u32()
+    s.all.push(SeenColumn { first, end: s.over.len() })
+    let _ = s.places.insert(key, at)
+    at
+}
+
+/// Forgets everything, because there is a new body or because voxels aren't where a lot has put them.
+priv fn SeenColumns.forget(mut s: SeenColumns) {
+    s.places.clear()
+    s.all.clear()
+    s.over.clear()
+}
+
+priv fn SeenColumns.look(s: SeenColumns, engine: Engine, ground: cabal_physics.PourGround, at: u32, x: i32, y: i32, z: i32) -> cabal_physics.PourCell {
+    let c = s.all[at.to_u64()]
+    ground.cell_in(engine.voxels, s.over, c.first, c.end, cell_middle(x, y, z), RUBBLE_HALF)
+}
+
+/// The lowest cell of a column that rubble reaches from the cell at `y`, and what is in it: it falls down to what holds
+/// it, or it climbs up at most `climb` cells if that is in the cell. What moves doesn't count, so it may be in the cell
+/// that this returns. `NO_GROUND` if nothing is below, and none if the way up is too long.
+priv fn SeenColumns.level(mut s: SeenColumns, engine: Engine, ground: cabal_physics.PourGround, at: u32, x: i32, y: i32, z: i32, climb: i32) -> Option<(i32, cabal_physics.PourCell)> {
+    let c = s.all[at.to_u64()]
+    if y > c.high && y <= c.top { return .Some((c.high + 1, c.state)) }
+    if y < c.low || y > c.high {
+        // Nothing is known about this cell.
+        let state = s.look(engine, ground, at, x, y, z)
+        if !(state is .Held) { return s.fall(engine, ground, at, state, x, y, z) }
+        c = SeenColumn { low: y, high: y, top: y, ..c }
     }
+    while c.top == c.high && c.high < y + climb {
+        let state = s.look(engine, ground, at, x, c.high + 1, z)
+        c.top += 1
+        if state is .Held { c.high += 1 } else { c.state = state }
+    }
+    s.all[at.to_u64()] = c
+    if c.top == c.high || c.high + 1 > y + climb { return .None }
+    .Some((c.high + 1, c.state))
 }
 
-/// The lowest cell of a column that rubble reaches from the cell at `y`: it falls down to what holds it, or it climbs up
-/// at most `climb` cells if that is in the cell. What moves doesn't count, so it may be in the cell that this returns.
-/// `NO_GROUND` if nothing is below, and none if the way up is too long.
-priv fn Engine.level_from(engine: Engine, ground: cabal_physics.PourGround, x: i32, y: i32, z: i32, climb: i32) -> Option<i32> {
-    let over: Vec<u32> = []
-    engine.level_in(ground, mut over, x, y, z, climb)
-}
-
-/// The same. Adds the bodies over the column to `over`.
-priv fn Engine.level_in(engine: Engine, ground: cabal_physics.PourGround, mut over: Vec<u32>, x: i32, y: i32, z: i32, climb: i32) -> Option<i32> {
-    let first = over.len()
-    let middle = cell_middle(x, y, z)
-    ground.add_column(middle.x, middle.z, RUBBLE_HALF, mut over)
-    if ground.cell_in(engine.voxels, over, first, over.len(), middle, RUBBLE_HALF) is .Held {
-        for up in 1i32..climb + 1 {
-            if !(ground.cell_in(engine.voxels, over, first, over.len(), cell_middle(x, y + up, z), RUBBLE_HALF) is .Held) { return .Some(y + up) }
+/// The same from a cell that nothing holds, in which `state` is.
+priv fn SeenColumns.fall(mut s: SeenColumns, engine: Engine, ground: cabal_physics.PourGround, at: u32, state: cabal_physics.PourCell, x: i32, y: i32, z: i32) -> Option<(i32, cabal_physics.PourCell)> {
+    let c = s.all[at.to_u64()]
+    let lowest = state
+    let seen = y
+    let down = y - 1
+    while down >= y - RUBBLE_DEPTH {
+        if down > c.high && down <= c.top {
+            s.all[at.to_u64()].top = y
+            return .Some((c.high + 1, c.state))
         }
-        return .None
-    }
-    let at = y - 1
-    while at >= y - RUBBLE_DEPTH {
-        let here = cell_middle(x, at, z)
-        if ground.cell_in(engine.voxels, over, first, over.len(), here, RUBBLE_HALF) is .Held { return .Some(at + 1) }
+        let there = s.look(engine, ground, at, x, down, z)
+        if there is .Held {
+            if seen != down + 1 { lowest = s.look(engine, ground, at, x, down + 1, z) }
+            s.all[at.to_u64()] = SeenColumn { low: down, high: down, top: y, state: lowest, ..c }
+            return .Some((down + 1, lowest))
+        }
+        lowest = there
+        seen = down
         // Through empty air it falls at once.
-        let .Some(next) = ground.next_below(engine.voxels, over, first, here, RUBBLE_HALF) else { break }
-        at = std.num.min(at - 1, cell_of(next - RUBBLE_HALF))
+        let .Some(next) = ground.next_below(engine.voxels, s.over, c.first, c.end, cell_middle(x, down, z), RUBBLE_HALF) else { break }
+        down = std.num.min(down - 1, cell_of(next - RUBBLE_HALF))
     }
-    .Some(NO_GROUND)
+    .Some((NO_GROUND, .Free))
+}
+
+/// Notes that the lowest cell that was free has got a voxel. Returns the cell above it, or none if something is there that
+/// holds rubble.
+priv fn SeenColumns.fill(mut s: SeenColumns, engine: Engine, ground: cabal_physics.PourGround, at: u32, x: i32, z: i32) -> Option<(i32, cabal_physics.PourCell)> {
+    let c = s.all[at.to_u64()]
+    c.high += 1
+    c.state = s.look(engine, ground, at, x, c.high + 1, z)
+    c.top = std.num.max(c.top, c.high + 1)
+    let is_held = c.state is .Held
+    if is_held {
+        c.high += 1
+        c.top = c.high
+    }
+    s.all[at.to_u64()] = c
+    if is_held { .None } else { .Some((c.high + 1, c.state)) }
 }
 
 /// Lets rubble run down where it lands: always to the place that is lowest, where a step away from the middle counts
@@ -516,18 +613,14 @@ priv fn Engine.pour_out(mut engine: Engine, mut pour: Pour, f: FallingRubble) ->
     let units = f.units
     for c in engine.game.rubble.crumbs { if c.material == f.material { units += c.units } }
     engine.game.rubble.crumbs.retain { c => c.material != f.material }
-    let .Some(start) = engine.start_from(pour.ground, cell_of(f.at.x), cell_of(f.at.y), cell_of(f.at.z)) else {
+    let .Some(start) = engine.start_from(pour.ground, mut pour.seen, cell_of(f.at.x), cell_of(f.at.y), cell_of(f.at.z)) else {
         add_rubble(mut engine.game.rubble.drifted, f.material, units)
         return 0
     }
     let (x0, z0) = (start.x, start.z)
-    pour.over.clear()
-    let foot = cell_middle(x0, 0, z0)
-    pour.ground.add_column(foot.x, foot.z, RUBBLE_HALF, mut pour.over)
-    start.end = pour.over.len()
     let columns: Vec<PourColumn> = [start]
-    let known: Map<u64, u32> = Map.new()
-    let _ = known.insert(column_key(x0, z0), 0u32)
+    pour.lot += 1
+    pour.seen.all[start.seen.to_u64()].lot = pour.lot
     let queue: Vec<(i64, u32)> = []
     push_cost(mut queue, (pour_cost(x0, z0, x0, z0, start.level), 0u32))
     let cells: Vec<(i32, i32, i32)> = []
@@ -542,27 +635,28 @@ priv fn Engine.pour_out(mut engine: Engine, mut pour: Pour, f: FallingRubble) ->
             units = 0
             break
         }
-        if pour.ground.cell_in(engine.voxels, pour.over, c.first, c.end, cell_middle(c.x, c.level, c.z), RUBBLE_HALF) is .Free {
+        if c.state is .Free {
             cells.push((c.x, c.level, c.z))
             units -= RUBBLE_CELL
             pour.laid += 1
-            columns[at.to_u64()].level = c.level + 1
-            if !(pour.ground.cell_in(engine.voxels, pour.over, c.first, c.end, cell_middle(c.x, c.level + 1, c.z), RUBBLE_HALF) is .Held) {
-                push_cost(mut queue, (pour_cost(x0, z0, c.x, c.z, c.level + 1), at))
+            if pour.seen.fill(engine, pour.ground, c.seen, c.x, c.z) is .Some((level, state)) {
+                columns[at.to_u64()].level = level
+                columns[at.to_u64()].state = state
+                push_cost(mut queue, (pour_cost(x0, z0, c.x, c.z, level), at))
             }
         }
         if !c.opened {
             columns[at.to_u64()].opened = true
             for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
                 let (x, z) = (c.x + dx, c.z + dz)
-                let key = column_key(x, z)
-                if known.lookup(key) is .Some(_) { continue }
+                let place = pour.seen.place(pour.ground, x, z)
+                if pour.seen.all[place.to_u64()].lot == pour.lot { continue }
+                pour.seen.all[place.to_u64()].lot = pour.lot
                 let next = columns.len().to_u32()
-                let _ = known.insert(key, next)
-                let first = pour.over.len()
-                let level = engine.level_in(pour.ground, mut pour.over, x, c.level, z, RUBBLE_CLIMB)
-                columns.push(PourColumn { x, z, level: level ?? c.level, first, end: pour.over.len() })
-                if level is .Some(l) { push_cost(mut queue, (pour_cost(x0, z0, x, z, l), next)) }
+                let found = pour.seen.level(engine, pour.ground, place, x, c.level, z, RUBBLE_CLIMB)
+                let (level, state) = found ?? (c.level, .Held)
+                columns.push(PourColumn { x, z, level, state, seen: place })
+                if found is .Some(_) { push_cost(mut queue, (pour_cost(x0, z0, x, z, level), next)) }
             }
         }
     }
@@ -655,6 +749,7 @@ priv fn Engine.lay_cells(mut engine: Engine, mut pour: Pour, material: u8, cells
             .None => match engine.new_tile(mut pour, x, y, z) {
                 .Some(i) => i,
                 .None => {
+                    pour.seen.forget()
                     add_rubble(mut engine.game.rubble.drifted, material, RUBBLE_CELL)
                     continue
                 },
@@ -670,6 +765,7 @@ priv fn Engine.lay_cells(mut engine: Engine, mut pour: Pour, material: u8, cells
         let .Ok(before) = try cabal_voxel.view_volume(engine.voxels, t.volume) else { continue }
         if (try cabal_voxel.lay_voxels(mut engine.voxels, t.volume, laid[i])) is .Err(e) {
             engine.note_problem(.Some(t.entity.to_u64()), "voxels: rubble is gone, because there is no room for it: ${e.message()}")
+            pour.seen.forget()
             add_rubble(mut engine.game.rubble.drifted, material, RUBBLE_CELL * laid[i].len())
         }
         engine.physics.has_grown(engine.voxels, t.entity.to_u64(), t.volume, before)
@@ -706,6 +802,7 @@ priv fn Engine.new_tile(mut engine: Engine, mut pour: Pour, x: i32, y: i32, z: i
     let _ = try cabal_core.set_voxel_volume(mut engine.world, t.entity, cabal_core.VoxelVolumeComp { volume })
     let _ = try cabal_core.set_rigid_body(mut engine.world, t.entity, fixed_voxels())
     pour.ground.add_volume(engine.voxels, t.entity.to_u64(), volume, to_vec3f(transform.position))
+    pour.seen.forget()
     pour.tiles.push(t)
     .Some(pour.tiles.len() - 1)
 }
