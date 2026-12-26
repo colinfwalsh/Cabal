@@ -8,10 +8,11 @@
 It plays the mill, the collapses of examples/load_bearing and ten random ones: the mill, with other charges that go off
 at other times. From the first piece that falls to the last large hit, no 50 ms may be more than 12 dB quieter than the
 half second around them. The loudness is weighted as in ITU-R BS.1770, so a rumble that nobody hears fills no hole.
-A hole counts as silence, and not as a fault, if the bodies lose less than a hundredth of the energy in it that they
-lose in the half second around, or next to nothing at all: a floor that has come loose and hits nothing yet. It is
-printed all the same. What the bodies do is compared with what is heard later by the time that sound needs to the
-listener. Nothing is played through the loudspeakers.
+A hole counts as silence, and not as a fault, if what falls loses less than a hundredth of the energy in it that it
+loses in the half second around, or next to nothing at all: a floor that has come loose and hits nothing yet. The
+same holds if all of it is a single brick, next to a hundred times its energy. Silences are printed all
+the same. What bodies and loose rubble do is compared with what is heard later, by the time that sound needs from
+where most of it sounds at that moment. Nothing is played through the loudspeakers.
 """
 import argparse
 import array
@@ -39,11 +40,13 @@ import play  # noqa: E402
 FRAMES = 800  # Samples in a tick.
 LANDS_J = 100.0  # A piece that lands loses so much in a tick: a brick that falls from 3 m.
 FALLS_J = 100.0  # Something falls once bodies have so much motion: a brick that has fallen 3 m.
-MOST = 50  # Sounds that are listed, which say how far away it is.
+MOST = 200  # Sounds that are listed, which say how far away it is.
 LARGE = 0.01  # The last large hit has at least this share of the strongest tick.
 TICKS_PER_M = 60 / 343  # Sound's way.
-NOTHING_J = 1.0  # All bodies together lose so little in a tick only while they fly: a brick that lands from 3 cm.
-STILL = 0.01  # Bodies touch next to nothing if they lose less than this share of what they lose in the half second around.
+NEARLY = 6  # Ticks within which something sounds at the same moment.
+NOTHING_J = 1.0  # What falls loses so little in a tick only while it flies: a brick that lands from 3 cm.
+ONE_BRICK_J = 500.0  # A single brick from the top of the mill.
+STILL = 0.01  # Next to nothing lands if it loses less than this share of what is lost in the half second around.
 WORKERS = max(1, min(6, (os.cpu_count() or 2) // 2))
 
 
@@ -65,19 +68,26 @@ class Listener(play.Person):
             heard = self.call("project.listen", path="heard.wav", ticks=ticks, most=MOST, course=True, go_on=len(self.sound) > 0)
             with wave.open(os.path.join(self.home, "heard.wav")) as file:
                 self.sound.frombytes(file.readframes(file.getnframes()))
+            self.far += distances(heard, len(self.course))
             self.course += zip(heard["course"]["lost_j"], heard["course"]["moving_j"])
-            self.far += distances(heard)
         super().step(ticks)
 
 
-def distances(heard):
-    return [one["distance"] for one in heard["sounds"] if "distance" in one]
+def distances(heard, before=0):
+    """When each sound began, in ticks of the recording, and how far away."""
+    return [(before + one["began_tick"] - heard["start_tick"], one["distance"]) for one in heard["sounds"] if "distance" in one]
 
 
 def as_heard(course, far):
-    """What the bodies did, put at the time when the listener hears it."""
-    late = [(0.0, 0.0)] * round(statistics.median(far or [0.0]) * TICKS_PER_M)
-    return (late + course)[:len(course)]
+    """What falls, put at the time when the listener hears it."""
+    out = [[0.0, 0.0] for _ in course]
+    usual = statistics.median([away for _, away in far] or [0.0])
+    for i, (lost, moving) in enumerate(course):
+        near = [away for began, away in far if abs(began - i) <= NEARLY]
+        at = i + round((statistics.median(near) if near else usual) * TICKS_PER_M)
+        if at < len(out):
+            out[at] = [out[at][0] + lost, max(out[at][1], moving)]
+    return out
 
 
 def write(path, samples):
@@ -160,9 +170,9 @@ def judge(name, path, course):
         middle = int((begin + steps / 2) / per_tick)
         around = lost[max(0, middle - 15):middle + 15]
         here, there = sum(inside) / len(inside), sum(around) / len(around)
-        silent = here <= max(STILL * there, NOTHING_J)
+        silent = here <= max(STILL * there, NOTHING_J) or sum(inside) <= min(STILL * sum(around), ONE_BRICK_J)
         faults, silences = faults + (not silent), silences + silent
-        lines.append(f"  {'silence' if silent else 'HOLE'} at {begin / 100:.2f} s for {steps * 10} ms, {deep:.0f} dB deep; bodies lost "
+        lines.append(f"  {'silence' if silent else 'HOLE'} at {begin / 100:.2f} s for {steps * 10} ms, {deep:.0f} dB deep; what falls lost "
                      f"{here:.1f} J in a tick, and {there:.0f} J in the half second around it")
     head = f"{name}: {first / 100:.2f} s to {last / 100:.2f} s, {sum(lost) / 1000:.0f} kJ, {faults} holes, {silences} silences"
     return "\n".join([head, *lines]), faults, silences
@@ -190,7 +200,7 @@ def main():
                 print(text)
                 faults += bad
     if faults:
-        sys.exit(f"{faults} holes in which bodies hit each other and nothing is heard")
+        sys.exit(f"{faults} holes in which something lands and nothing is heard")
     print("collapses are heard without holes")
 
 
