@@ -1,0 +1,322 @@
+namespace cabal_metal
+
+/// Rays through everything that a picture shows, in plain compute: `nearest_hit` and `is_blocked` of
+/// `pkg/cabal_render/src/path_hit.blood` in f32, for rays that carry light. The tables are described in `gpu_ray_world.blood`
+/// there. The text comes after `VOXEL_WALK`. `scripts/check_ray_shader.py` compares it with the software.
+///
+/// A ray walks down one tree over all items. An item that is a mesh has a tree of its own, whose nodes wait on the same
+/// stack. The ray keeps the length of its direction in every space, so that distances compare directly. All loops together
+/// take at most `MOST_TRACE_STEPS`; a ray that needs more gives up and says so.
+priv const TRACE_SHADERS: str = """
+constant uint MOST_TRACE_STEPS = 2048;
+/// Nodes that may wait. A tree is at most 60 deep, but one with a million leaves needs only about 25.
+constant uint MOST_AHEAD = 48;
+constant uint NO_ITEM = 0xFFFFFFFFu;
+constant uint NO_NODE = 0xFFFFFFFFu;
+/// Marks an item with a mesh among the nodes that wait.
+constant uint A_MESH = 0x80000000u;
+/// Farther than anything, but finite.
+constant float NOWHERE = 1e30f;
+/// Takes up what rounding does to the distances of a box.
+constant float BOX_SLACK = 1.0000006f;
+
+// Kinds of items. The first ones are in the order of `ShadowShape`.
+constant uint KIND_BOX = 0;
+constant uint KIND_SPHERE = 1;
+constant uint KIND_CAPSULE = 2;
+constant uint KIND_CYLINDER = 3;
+constant uint KIND_CONE = 4;
+constant uint KIND_PLANE = 5;
+constant uint KIND_QUAD = 6;
+constant uint KIND_MESH = 7;
+constant uint KIND_VOLUME = 8;
+constant uint KINDS = 15;
+/// Flags beside the kind.
+constant uint CASTS = 16;
+constant uint COVERED = 32; // by a material that stops light everywhere
+
+struct TraceSizes { uint nodes, order, items, mesh_nodes; uint triangles; GridSizes grid; uint spare0, spare1, spare2; };
+/// `x`, `y` and `z` are the rows of the map into its own space. `first` is its volume, or the root of its mesh.
+struct RayItem { float4 x, y, z; uint kind, first; float shaft; uint spare; };
+/// A leaf has `count` things from `first` on. Otherwise its children are `first` and the one after it.
+struct RayNode { packed_float3 low; uint first; packed_float3 high; uint count; };
+/// A corner and the ways to the other two. `number` counts the triangles of the mesh.
+struct RayTriangle { packed_float3 corner; uint number; packed_float3 u; uint lets_light; packed_float3 v; uint spare; };
+
+struct RayWorld {
+    TraceSizes n;
+    const device RayNode* nodes;
+    const device uint* order;
+    const device RayItem* items;
+    const device RayNode* mesh_nodes;
+    const device RayTriangle* triangles;
+    const device GridVolume* volumes;
+    const device uint* places;
+    const device uint* chunks;
+    const device uint2* bricks;
+};
+
+/// What a ray met. `a` is the triangle's number, or the voxel as x and y; then `b` is its z and side.
+struct RayMet { float t; uint item, a, b; float weight_u, weight_v; uint steps; bool from_behind, gave_up; };
+
+struct NodeAhead { float near; uint node; };
+
+static float3 safe_inverse(float3 d) {
+    #pragma METAL fp math_mode(safe)
+    return select(1.0f / d, select(float3(1e18f), float3(-1e18f), d < 0.0f), abs(d) < 1e-18f);
+}
+
+/// Where a ray enters a node, or `NOWHERE`.
+static float node_near(const device RayNode& node, float3 o, float3 inverse, float t_max) {
+    #pragma METAL fp math_mode(safe)
+    const float3 a = (float3(node.low) - o) * inverse;
+    const float3 b = (float3(node.high) - o) * inverse;
+    const float3 in = min(a, b);
+    const float3 out = max(a, b);
+    const float near = max(max(in.x, in.y), max(in.z, 0.0f));
+    const float far = min(min(out.x, out.y), min(out.z, t_max));
+    return near <= far * BOX_SLACK ? near : NOWHERE;
+}
+
+static float2 within_slab(float o, float inverse, float half_size) {
+    #pragma METAL fp math_mode(safe)
+    const float a = (-half_size - o) * inverse;
+    const float b = (half_size - o) * inverse;
+    return float2(min(a, b), max(a, b));
+}
+
+static float2 both(float2 a, float2 b) { return float2(max(a.x, b.x), min(a.y, b.y)); }
+
+/// Between which `a t^2 + 2 b t + c` is 0, the smaller one first. `inside` is `b^2 - a c`, which isn't below 0.
+static float2 roots_of(float a, float b, float c, float inside) {
+    #pragma METAL fp math_mode(safe)
+    // The sum of two numbers with the same sign loses no digits.
+    const float q = b < 0 ? sqrt(inside) - b : -sqrt(inside) - b;
+    const float r = q / a;
+    const float s = q == 0 ? 0.0f : c / q;
+    return float2(min(r, s), max(r, s));
+}
+
+/// Where `a t^2 + 2 b t + c` is at most 0, for an `a` that isn't below 0.
+static float2 within_round(float a, float b, float c) {
+    #pragma METAL fp math_mode(safe)
+    const float2 never = float2(NOWHERE, -NOWHERE);
+    if (!(a > 1e-30f)) { return c <= 0 ? float2(-NOWHERE, NOWHERE) : never; }
+    const float inside = b * b - a * c;
+    return inside >= 0 ? roots_of(a, b, c, inside) : never;
+}
+
+static float2 within_sphere(float3 o, float3 d, float center_y) {
+    o.y -= center_y;
+    return within_round(dot(d, d), dot(o, d), dot(o, o) - 1.0f);
+}
+
+static float2 within_cylinder(float3 o, float3 d, float inverse_y, float half_size) {
+    return both(within_slab(o.y, inverse_y, half_size), within_round(dot(d.xz, d.xz), dot(o.xz, d.xz), dot(o.xz, o.xz) - 1.0f));
+}
+
+/// The cone with its tip at 1 and its base at -1. A steep ray meets the double cone in two pieces. The slab leaves one.
+static float2 within_cone(float3 o, float3 d, float inverse_y) {
+    #pragma METAL fp math_mode(safe)
+    const float2 never = float2(NOWHERE, -NOWHERE);
+    const float2 slab = within_slab(o.y, inverse_y, 1.0f);
+    const float k0 = (1.0f - o.y) * 0.5f;
+    const float k1 = -0.5f * d.y;
+    const float a = dot(d.xz, d.xz) - k1 * k1;
+    const float b = dot(o.xz, d.xz) - k0 * k1;
+    const float c = dot(o.xz, o.xz) - k0 * k0;
+    if (a > 0) { return both(slab, within_round(a, b, c)); }
+    if (a == 0) {
+        if (b == 0) { return c <= 0 ? slab : never; }
+        const float root = -c / (2.0f * b);
+        return b > 0 ? float2(slab.x, min(slab.y, root)) : float2(max(slab.x, root), slab.y);
+    }
+    const float inside = b * b - a * c;
+    if (!(inside > 0)) { return slab; }
+    const float2 r = roots_of(a, b, c, inside);
+    const float2 before = float2(slab.x, min(slab.y, r.x));
+    return before.x <= before.y ? before : float2(max(slab.x, r.y), slab.y);
+}
+
+/// Where a ray is within a solid shape. The first number is larger when it misses.
+static float2 within_solid(uint kind, float shaft, float3 o, float3 d) {
+    #pragma METAL fp math_mode(safe)
+    // From where it comes nearest to the middle: then small shapes far away keep their digits.
+    const float ahead = -dot(o, d) / max(dot(d, d), 1e-30f);
+    o += d * ahead;
+    const float3 inverse = safe_inverse(d);
+    float2 span;
+    if (kind == KIND_SPHERE) {
+        span = within_sphere(o, d, 0.0f);
+    } else if (kind == KIND_CYLINDER) {
+        span = within_cylinder(o, d, inverse.y, 1.0f);
+    } else if (kind == KIND_CONE) {
+        span = within_cone(o, d, inverse.y);
+    } else if (kind == KIND_CAPSULE) {
+        // Three parts, but it is convex: together they are one span.
+        const float2 parts[3] = {within_cylinder(o, d, inverse.y, shaft), within_sphere(o, d, shaft), within_sphere(o, d, -shaft)};
+        span = float2(NOWHERE, -NOWHERE);
+        for (uint k = 0; k < 3; k++) {
+            if (parts[k].x <= parts[k].y) { span = float2(min(span.x, parts[k].x), max(span.y, parts[k].y)); }
+        }
+    } else {
+        span = both(within_slab(o.x, inverse.x, 1.0f), both(within_slab(o.y, inverse.y, 1.0f), within_slab(o.z, inverse.z, 1.0f)));
+    }
+    return span + ahead;
+}
+
+/// Where a ray passes a square that lies at 0 of its first axis, or `NOWHERE`.
+static float square_at(float3 o, float3 d) {
+    #pragma METAL fp math_mode(safe)
+    if (d.x == 0) { return NOWHERE; }
+    const float t = -o.x / d.x;
+    return abs(o.y + d.y * t) <= 1.0f && abs(o.z + d.z * t) <= 1.0f ? t : NOWHERE;
+}
+
+/// The nearest thing on a ray before `t_max`, or `NO_ITEM`. Item `skip` is left out. With `ANY` it stops at the first thing
+/// that it finds, and only at those with all flags of `wanted`.
+template <bool ANY>
+static RayMet walk_world(float3 origin, float3 direction, float t_max, uint skip, uint wanted, const thread RayWorld& w) {
+    #pragma METAL fp math_mode(safe)
+    RayMet best = {t_max, NO_ITEM, 0, 0, 0.0f, 0.0f, 0, false, false};
+    if (w.n.nodes == 0) { return best; }
+    NodeAhead ahead[MOST_AHEAD];
+    uint waiting = 0;
+    // The item in whose mesh the ray is, and how many nodes waited when it went there.
+    uint inside = NO_ITEM;
+    uint outside = 0;
+    float3 o = origin;
+    float3 d = direction;
+    float3 inverse = safe_inverse(d);
+    uint at = node_near(w.nodes[0], o, inverse, t_max) < NOWHERE ? 0 : NO_NODE;
+    while (best.steps < MOST_TRACE_STEPS) {
+        best.steps++;
+        if (at == NO_NODE) {
+            if (inside != NO_ITEM && waiting <= outside) {
+                inside = NO_ITEM;
+                o = origin;
+                d = direction;
+                inverse = safe_inverse(d);
+            }
+            if (waiting == 0) { return best; }
+            waiting--;
+            if (ahead[waiting].near > best.t * BOX_SLACK) { continue; }
+            at = ahead[waiting].node;
+            if ((at & A_MESH) != 0) {
+                inside = at & ~A_MESH;
+                outside = waiting;
+                const device RayItem& m = w.items[min(inside, w.n.items - 1)];
+                o = float3(dot(m.x.xyz, origin) + m.x.w, dot(m.y.xyz, origin) + m.y.w, dot(m.z.xyz, origin) + m.z.w);
+                d = float3(dot(m.x.xyz, direction), dot(m.y.xyz, direction), dot(m.z.xyz, direction));
+                inverse = safe_inverse(d);
+                at = min(m.first, w.n.mesh_nodes - 1);
+                if (!(node_near(w.mesh_nodes[at], o, inverse, best.t) < NOWHERE)) { at = NO_NODE; }
+                continue;
+            }
+        }
+        const bool in_mesh = inside != NO_ITEM;
+        const uint last = (in_mesh ? w.n.mesh_nodes : w.n.nodes) - 1;
+        const device RayNode* nodes = in_mesh ? w.mesh_nodes : w.nodes;
+        const uint first = nodes[min(at, last)].first;
+        const uint count = nodes[min(at, last)].count;
+        if (count == 0) {
+            const float a = node_near(nodes[min(first, last)], o, inverse, best.t);
+            const float b = node_near(nodes[min(first + 1, last)], o, inverse, best.t);
+            const bool swapped = b < a;
+            const float farther = max(a, b);
+            if (farther < NOWHERE) {
+                if (waiting == MOST_AHEAD) { best.gave_up = true; return best; }
+                ahead[waiting++] = {farther, swapped ? first : first + 1};
+            }
+            at = min(a, b) < NOWHERE ? (swapped ? first + 1 : first) : NO_NODE;
+            continue;
+        }
+        at = NO_NODE;
+        if (in_mesh) {
+            const bool covered = (w.items[min(inside, w.n.items - 1)].kind & COVERED) != 0;
+            for (uint k = 0; k < count && best.steps < MOST_TRACE_STEPS; k++) {
+                best.steps++;
+                const device RayTriangle& c = w.triangles[min(first + k, w.n.triangles - 1)];
+                const float3 u = c.u;
+                const float3 v = c.v;
+                const float3 across = cross(d, v);
+                // Above 0 when the ray meets the front.
+                const float det = dot(u, across);
+                if (det == 0) { continue; }
+                const float share = 1.0f / det;
+                const float3 from = o - float3(c.corner);
+                const float weight_u = dot(from, across) * share;
+                if (!(weight_u >= 0 && weight_u <= 1.0f)) { continue; }
+                const float3 turned = cross(from, u);
+                const float weight_v = dot(d, turned) * share;
+                if (!(weight_v >= 0 && weight_u + weight_v <= 1.0f)) { continue; }
+                const float t = dot(v, turned) * share;
+                if (!(t > 0 && t < best.t) || (c.lets_light != 0 && !covered)) { continue; }
+                best.t = t;
+                best.item = inside;
+                best.a = c.number;
+                best.b = 0;
+                best.weight_u = weight_u;
+                best.weight_v = weight_v;
+                best.from_behind = det < 0;
+                if (ANY) { return best; }
+            }
+            continue;
+        }
+        for (uint k = 0; k < count && best.steps < MOST_TRACE_STEPS; k++) {
+            best.steps++;
+            const uint i = w.order[min(first + k, w.n.order - 1)];
+            if (i == skip || i >= w.n.items) { continue; }
+            const RayItem m = w.items[i];
+            const uint kind = m.kind & KINDS;
+            if (kind > KIND_VOLUME || (m.kind & wanted) != wanted) { continue; }
+            if (kind == KIND_MESH) {
+                if (waiting == MOST_AHEAD) { best.gave_up = true; return best; }
+                ahead[waiting++] = {0.0f, i | A_MESH};
+                continue;
+            }
+            const float3 p = float3(dot(m.x.xyz, origin) + m.x.w, dot(m.y.xyz, origin) + m.y.w, dot(m.z.xyz, origin) + m.z.w);
+            const float3 q = float3(dot(m.x.xyz, direction), dot(m.y.xyz, direction), dot(m.z.xyz, direction));
+            float t = NOWHERE;
+            bool from_behind = false;
+            uint a = 0;
+            uint b = 0;
+            if (kind == KIND_VOLUME) {
+                const VoxelEnd e = walk_voxels(p, q, best.t, MOST_TRACE_STEPS - best.steps, w.volumes[min(m.first, w.n.grid.volumes - 1)],
+                                               w.n.grid, w.places, w.chunks, w.bricks);
+                best.steps += e.steps;
+                if (e.outcome != A_VOXEL) { continue; }
+                t = e.t;
+                from_behind = e.side == 6;
+                a = uint(e.at.x) | uint(e.at.y) << 16;
+                b = uint(e.at.z) | e.side << 16;
+                // It may begin within a voxel.
+                if (!(t < best.t)) { continue; }
+            } else {
+                if (kind == KIND_PLANE) {
+                    t = square_at(p.yxz, q.yxz);
+                } else if (kind == KIND_QUAD) {
+                    t = square_at(p.zxy, q.zxy);
+                } else {
+                    const float2 span = within_solid(kind, m.shaft, p, q);
+                    if (span.x > span.y) { continue; }
+                    from_behind = span.x <= 0;
+                    // What begins within something is blocked at once.
+                    t = !from_behind ? span.x : ANY && span.y >= 0 ? 1e-30f : span.y;
+                }
+                if (!(t > 0 && t < best.t)) { continue; }
+            }
+            best.t = t;
+            best.item = i;
+            best.a = a;
+            best.b = b;
+            best.weight_u = 0;
+            best.weight_v = 0;
+            best.from_behind = from_behind;
+            if (ANY) { return best; }
+        }
+    }
+    best.gave_up = true;
+    return best;
+}
+"""

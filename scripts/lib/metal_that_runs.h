@@ -1,6 +1,7 @@
-// Gives a body to those functions of metal_stand_in.h that the shaders for air, exposure and chips use, so that they can
-// run on the processor (scripts/check_air_shader.py and check_chip_shader.py). Where Metal leaves a result open, such as the last bits of `exp`, this is
-// one of the results it allows, and not the one of a graphics processor.
+// Gives a body to those functions of metal_stand_in.h that the shaders for air, exposure, chips and rays use, so that they
+// can run on the processor (scripts/check_air_shader.py, check_chip_shader.py and check_ray_shader.py). Where Metal leaves
+// a result open, such as the last bits of `exp`, this is one of the results it allows, and not the one of a graphics
+// processor.
 //
 // Include it within a namespace and after every header of C++, or its names meet those of C.
 #include "metal_stand_in.h"
@@ -44,6 +45,7 @@ static int max(int a, int b) { return a > b ? a : b; }
 PAIRS(float, 2)
 PAIRS(float, 3)
 PAIRS(float, 4)
+PAIRS(int, 3)
 static float2 min(float2 a, float b) { return min(a, (float2){b, b}); }
 static float3 min(float3 a, float b) { return min(a, (float3){b, b, b}); }
 static float3 max(float3 a, float b) { return max(a, (float3){b, b, b}); }
@@ -52,6 +54,7 @@ static float clamp(float x, float low, float high) { return min(max(x, low), hig
 static uint clamp(uint x, uint low, uint high) { return min(max(x, low), high); }
 static float2 clamp(float2 a, float2 low, float2 high) { return min(max(a, low), high); }
 static float3 clamp(float3 a, float3 low, float3 high) { return min(max(a, low), high); }
+static int3 clamp(int3 a, int3 low, int3 high) { return min(max(a, low), high); }
 static float2 clamp(float2 a, float low, float high) { return clamp(a, (float2){low, low}, (float2){high, high}); }
 static float3 clamp(float3 a, float low, float high) { return clamp(a, (float3){low, low, low}, (float3){high, high, high}); }
 
@@ -76,6 +79,12 @@ static float3 select(float3 no, float3 yes, bool3 which) {
     for (int k = 0; k < 3; k++) { no[k] = which[k] ? yes[k] : no[k]; }
     return no;
 }
+static int3 select(int3 no, int3 yes, bool3 which) {
+    for (int k = 0; k < 3; k++) { no[k] = which[k] ? yes[k] : no[k]; }
+    return no;
+}
+static bool any(bool3 a) { return a.x != 0 || a.y != 0 || a.z != 0; }
+static bool all(bool3 a) { return a.x != 0 && a.y != 0 && a.z != 0; }
 template <class T, class U> static T as_type(U a) {
     static_assert(sizeof(T) == sizeof(U));
     T out;

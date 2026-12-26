@@ -15,7 +15,11 @@ typedef uint64_t ulong;
 VECTORS(float)
 VECTORS(int)
 VECTORS(uint)
-VECTORS(bool)
+// Comparing two vectors gives numbers here, 0 or -1, and those are the vectors of truth values as well. Clang 21 sometimes
+// makes wrong code out of vectors of `bool`.
+typedef int2 bool2;
+typedef int3 bool3;
+typedef int4 bool4;
 
 // How many numbers something is made of.
 template <class A> struct Parts { static constexpr int n = 1; };
@@ -26,7 +30,6 @@ template <class A> struct Parts { static constexpr int n = 1; };
 PARTS(float)
 PARTS(int)
 PARTS(uint)
-PARTS(bool)
 
 #ifdef WITH_ADDRESS_SPACES
 // C++ can't copy a class out of another address space, so here it is a vector. Its size is wrong then.
@@ -100,7 +103,7 @@ TESTS(any) TESTS(all)
 static int abs(int);
 static float clamp(float, float, float); static int clamp(int, int, int); static uint clamp(uint, uint, uint); static long clamp(long, long, long);
 static float2 clamp(float2, float, float); static float3 clamp(float3, float, float); static float4 clamp(float4, float, float);
-static float2 clamp(float2, float2, float2); static float3 clamp(float3, float3, float3); static int2 clamp(int2, int2, int2); static int2 clamp(int2, int, int);
+static float2 clamp(float2, float2, float2); static float3 clamp(float3, float3, float3); static int2 clamp(int2, int2, int2); static int2 clamp(int2, int, int); static int3 clamp(int3, int3, int3);
 static float mix(float, float, float); static float2 mix(float2, float2, float); static float3 mix(float3, float3, float); static float4 mix(float4, float4, float);
 static float3 mix(float3, float3, float3);
 static float smoothstep(float, float, float);
@@ -109,6 +112,7 @@ static float distance(float2, float2); static float distance(float3, float3);
 static float3 cross(float3, float3);
 static bool isfinite(float); static bool3 isfinite(float3); static bool isnan(float); static bool3 isnan(float3); static bool isinf(float);
 static float select(float, float, bool); static float2 select(float2, float2, bool2); static float3 select(float3, float3, bool3);
+static int3 select(int3, int3, bool3);
 static uint popcount(uint); static uint2 popcount(uint2); static uint ctz(uint); static uint clz(uint);
 template <class T, class U> static T as_type(U);
 static void discard_fragment();
