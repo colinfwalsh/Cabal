@@ -161,6 +161,8 @@ Equal versions share a mark, so ticks that change no voxel need no new one. `MAX
 
 The server listens on the loopback address only and wants a token on every request but `/health`. It refuses requests from web pages of other origins. [SECURITY.md](../SECURITY.md) has the details.
 
+**Trying things beside a running game.** A program that wants to know what would happen copies the game into an engine of its own: `scene.save` with `voxels`, `moments: false` and `quick: true`, then `scene.load` over there. `quick` doesn't look for the shortest text, and the answer is as exact. Calls to the running game are answered between two ticks, so whatever takes long belongs into the copy. When the program comes back, the game has gone on: `expect` in `tx.batch` names what must still be true, and `voxel_hash` stands for a whole building. [examples/load_bearing/agent.py](../examples/load_bearing/agent.py) works like this.
+
 ## Ways
 
 A game names a box of the world as its ground (`ai.set_ground`), and says how large its people are. A rule, a behavior tree or an agent then says where somebody shall go (`go_to`, `ai.go_to`). `cabal_ai` has the ground, the search and the rule by which people pass each other. It knows neither entities nor voxels; `cabal_runtime` translates.
