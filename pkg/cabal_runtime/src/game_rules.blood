@@ -108,6 +108,9 @@ pub struct GameAction {
     pub lowest: Option<f64> = .None
     @std.Json(omit_empty)
     pub highest: Option<f64> = .None
+    /// Of `hold` and `let_go`: the hand. Without it, `hold` takes the nearer one that is free, and `let_go` all.
+    @std.Json(omit_empty)
+    pub joint: Option<str> = .None
     /// Of `build`.
     @std.Json(omit_empty)
     pub ticks: Option<u64> = .None
@@ -144,12 +147,12 @@ pub struct GameRule {
 
 /// The names `run_action` knows. A behavior tree action with another name is left to the host game,
 /// which finds it in `sim.events`.
-pub const GAME_ACTIONS: [str; 31] = [
+pub const GAME_ACTIONS: [str; 34] = [
     "despawn", "spawn_prefab", "set_velocity", "impulse", "move_towards", "move_away", "drive", "teleport",
     "set_data", "add_data", "set_board", "sense", "set_component", "play_clip", "stop_clip", "raise", "face",
     "explode", "set_collapse", "play_sound", "stop_sound", "turn", "build",
     "keep_moment", "go_back", "sense_load", "take_hash", "outline_last_run", "set_state",
-    "go_to", "stop_going",
+    "go_to", "stop_going", "take", "hold", "let_go",
 ]
 
 fn is_game_action(name: str) -> bool {
@@ -162,8 +165,8 @@ fn action_problem(a: GameAction) -> Option<str> {
             return .Some("action ${a.action}: ${problem}")
         }
     }
-    let needs_to = a.action == "move_towards" || a.action == "move_away" || a.action == "sense" || a.action == "face"
-    if needs_to || a.action == "teleport" && !a.to.is_empty() {
+    let needs_to = ["move_towards", "move_away", "sense", "face", "take", "hold"].any({ name => name == a.action })
+    if needs_to || (a.action == "teleport" || a.action == "let_go") && !a.to.is_empty() {
         if selector_problem(a.to) is .Some(problem) {
             return .Some("action ${a.action}: ${problem}")
         }
@@ -178,6 +181,9 @@ fn action_problem(a: GameAction) -> Option<str> {
     }
     if a.action == "go_to" && order_problem(order_of(a)) is .Some(problem) {
         return .Some("action go_to: $problem")
+    }
+    if hands_action_problem(a) is .Some(problem) {
+        return .Some("action ${a.action}: $problem")
     }
     if a.action == "turn" {
         if turn_problem(a) is .Some(problem) {
@@ -238,6 +244,7 @@ priv fn has_self(event: str) -> bool {
 
 /// Whether `a` does nothing without a self. What happens at a place, or to the whole game, doesn't need one.
 priv fn happens_to_self(a: GameAction) -> bool {
+    if a.target.starts_with("my:") { return true }
     if a.target != "self" && (!a.target.is_empty() || a.aimed == .Some(true)) {
         return false
     }
@@ -253,7 +260,7 @@ fn rule_problem(r: GameRule) -> Option<str> {
         return .Some("rule ${r.id} has no actions")
     }
     if !r.each.is_empty() {
-        if r.each == "self" || r.each == "other" {
+        if is_personal(r.each) {
             return .Some("rule ${r.id}: `each` chooses who `self` is, so it can't be ${r.each}")
         }
         if selector_problem(r.each) is .Some(problem) {
@@ -262,7 +269,7 @@ fn rule_problem(r: GameRule) -> Option<str> {
     }
     if r.on.event == "touch_began" || r.on.event == "touch_ended" {
         for side in [r.on.a.clone(), r.on.b.clone()] {
-            if side == "self" || side == "other" {
+            if is_personal(side) {
                 return .Some("rule ${r.id}: `a` becomes self and `b` becomes other, so neither can be ${side}")
             }
             if selector_problem(side) is .Some(problem) {
@@ -271,7 +278,7 @@ fn rule_problem(r: GameRule) -> Option<str> {
         }
     }
     if r.on.event == "ui_pressed" || r.on.event == "ui_changed" {
-        if r.on.a == "self" || r.on.a == "other" {
+        if is_personal(r.on.a) {
             return .Some("rule ${r.id}: `a` is the element, which becomes self, so it can't be ${r.on.a}. Use name:, tag: or id:")
         }
         if selector_problem(r.on.a) is .Some(problem) {
@@ -442,13 +449,16 @@ priv fn act_on(
         "go_to" => {
             let order = order_of(a)
             // What self and other are is known now only.
-            if order.to == "self" || order.to == "other" {
-                let .Some(goal) = (if order.to == "self" { me } else { other }) else { return .Some("go_to: there is no ${order.to} here") }
-                order.to = "id:${goal.to_u64()}"
+            if !order.to.is_empty() {
+                let .Some(goal) = lasting_selector(engine.world, order.to, me, other) else { return .Some("go_to: ${nobody_is(order.to, me)}") }
+                order.to = goal
             }
             if send_off(mut engine, id, order) is .Some(problem) { return .Some("go_to: $problem") }
         },
         "stop_going" => { let _ = call_back(mut engine, id) },
+        "take" => return take_up(mut engine, a, id, me, other),
+        "hold" => return hold_on(mut engine, a, id, me, other),
+        "let_go" => return let_hands_go(mut engine, a, id, me, other),
         "move_towards" => {
             let here = place_of(engine.world, id)
             if nearest_of(engine, a.to, here, id, me, other) is .Some((_, there, _)) {
@@ -558,7 +568,8 @@ priv fn act_on(
             if a.once.is_some() || a.seconds.is_some() {
                 return .Some("play_clip: `once` and `seconds` are for clips that came with a mesh. ${a.clip} belongs to the timeline, where `looping` of the clip says whether it starts again")
             }
-            let playing = cabal_core.AnimatorComp { clip_name: a.clip.clone(), state: a.clip.clone(), time_ns: 0, speed: 1.0, playing: true }
+            let hands: Vec<cabal_core.AnimatorHand> = if cabal_core.get_animator(engine.world, id) is .Some(old) { old.hands } else { [] }
+            let playing = cabal_core.AnimatorComp { clip_name: a.clip.clone(), state: a.clip.clone(), time_ns: 0, speed: 1.0, playing: true, hands }
             let _ = try cabal_core.set_animator(mut engine.world, id, move playing)
         },
         "stop_clip" => {
@@ -571,6 +582,16 @@ priv fn act_on(
         _ => return .Some("unknown action ${a.action}"),
     }
     .None
+}
+
+/// Why a selector that only a rule understands stands for nobody.
+priv fn nobody_is(selector: str, me: Option<cabal_core.EntityId>) -> str {
+    if !selector.starts_with("my:") { return "there is no $selector here" }
+    let key = substring(selector, 3, selector.len())
+    match me {
+        .Some(id) => "$selector needs data of entity ${id.to_u64()} under $key: the number of an entity, or a selector such as name:Gate",
+        .None => "$selector means data of self, and there is no self here",
+    }
 }
 
 /// Where something happens that needs a place: `at` alone is a place in the world, with a target it is an

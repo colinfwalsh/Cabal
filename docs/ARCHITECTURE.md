@@ -52,7 +52,7 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 1. Leases that have run out are given up.
 2. Clips, springs and animators write their properties.
 3. Rules for start, tick, every and input run, then behavior trees, then the crowd. Whoever is [on the way](#ways) takes the next step of it.
-4. Physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities. Then figures move on: their machines change state by the speed they really have and by the blows of this step, feet find their ground, figures that begin to fall get their limbs, and what hangs on a joint follows it.
+4. Physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities. Then figures move on: their machines change state by the speed they really have and by the blows of this step, feet find their ground, figures that begin to fall get their limbs, what hangs on a joint follows it, and hands reach for what they hold.
 5. Rules for touches run.
 6. Particles move.
 7. Rubble that bears too much is crushed. While a collapse is on, blows break what they hit, and the loads of buildings are calculated. If too many pieces move after that, the lightest turn to dust.
