@@ -1,0 +1,426 @@
+namespace cabal_ground
+
+// The changes of a recipe, prepared for calculating.
+//
+// Each change is a function from the height at a place to a new height there. So a height can be asked for at any place
+// and after any number of changes, and a table filled in any order holds the same bits. What a change takes from the
+// ground that it finds, such as the way of a road up a hill, is asked for once and kept here.
+
+/// No layer.
+const NO_LAYER: u32 = 255
+/// Pieces of a line. Longer lines have longer pieces.
+priv const MAX_LINE_PIECES: u64 = 4096
+/// Pieces of a line that share a box.
+priv const PIECES_IN_BOX: u64 = 8
+
+@derive(Copy, Eq)
+priv enum StepKind { Flat, Hill, River, Road, Hole, Paint }
+
+@derive(Copy, Eq)
+priv struct LinePoint {
+    x: f64
+    z: f64
+    /// Height of the bed or of the road.
+    h: f64
+}
+
+/// Part of the ground: x and z from low to high.
+@derive(Copy, Eq, Show)
+pub struct GroundArea {
+    pub low_x: f64
+    pub low_z: f64
+    pub high_x: f64
+    pub high_z: f64
+}
+
+pub const GroundArea.NOTHING: GroundArea = GroundArea {
+    low_x: std.f64.INFINITY, low_z: std.f64.INFINITY, high_x: -std.f64.INFINITY, high_z: -std.f64.INFINITY
+}
+
+pub fn GroundArea.is_empty(a: GroundArea) -> bool { !(a.low_x <= a.high_x && a.low_z <= a.high_z) }
+
+pub fn GroundArea.join(a: GroundArea, b: GroundArea) -> GroundArea {
+    GroundArea {
+        low_x: std.f64.min(a.low_x, b.low_x), low_z: std.f64.min(a.low_z, b.low_z)
+        high_x: std.f64.max(a.high_x, b.high_x), high_z: std.f64.max(a.high_z, b.high_z)
+    }
+}
+
+pub fn GroundArea.grow(a: GroundArea, by: f64) -> GroundArea {
+    GroundArea { low_x: a.low_x - by, low_z: a.low_z - by, high_x: a.high_x + by, high_z: a.high_z + by }
+}
+
+pub fn GroundArea.holds(a: GroundArea, x: f64, z: f64) -> bool {
+    x >= a.low_x && x <= a.high_x && z >= a.low_z && z <= a.high_z
+}
+
+pub fn GroundArea.meets(a: GroundArea, b: GroundArea) -> bool {
+    a.low_x <= b.high_x && b.low_x <= a.high_x && a.low_z <= b.high_z && b.low_z <= a.high_z
+}
+
+/// A prepared change.
+@derive(Eq)
+struct Step {
+    kind: StepKind
+    /// Outside of it the change does nothing.
+    area: GroundArea
+    x: f64 = 0.0
+    z: f64 = 0.0
+    /// Half of the sides of a rectangle, or the radius of a hill.
+    half_x: f64 = 0.0
+    half_z: f64 = 0.0
+    cos: f64 = 1.0
+    sin: f64 = 0.0
+    height: f64 = 0.0
+    /// The change is whole up to this distance from the rectangle or the line, and gone after `edge` more.
+    inner: f64 = 0.0
+    edge: f64 = 0.0
+    line: Vec<LinePoint> = []
+    boxes: Vec<GroundArea> = []
+    /// What it puts on the ground, or `NO_LAYER`.
+    layer: u32 = NO_LAYER
+}
+
+/// 0 to 1 without a corner at either end.
+priv fn ease(t: f64) -> f64 {
+    let x = std.f64.clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// How much of a change is left at a distance: 1 up to `inner` and 0 from `inner + edge`.
+priv fn left_at(distance: f64, inner: f64, edge: f64) -> f64 {
+    let out = distance - inner
+    if out <= 0.0 { 1.0 } else if out >= edge { 0.0 } else { 1.0 - ease(out / edge) }
+}
+
+/// Metres from the rectangle, or 0 inside of it.
+priv fn Step.from_rect(s: Step, x: f64, z: f64) -> f64 {
+    let (dx, dz) = (x - s.x, z - s.z)
+    let out_x = std.f64.max(std.f64.abs(dx * s.cos - dz * s.sin) - s.half_x, 0.0)
+    let out_z = std.f64.max(std.f64.abs(dx * s.sin + dz * s.cos) - s.half_z, 0.0)
+    std.f64.sqrt(out_x * out_x + out_z * out_z)
+}
+
+/// Where a line is nearest to a place.
+@derive(Copy)
+struct Nearest {
+    square: f64 = std.f64.INFINITY
+    h: f64 = 0.0
+}
+
+/// Compares with one more piece of the line. Of two pieces that are equally near, the first counts.
+@inline(always)
+priv fn Nearest.look(mut n: Nearest, a: LinePoint, b: LinePoint, x: f64, z: f64) {
+    let (ux, uz) = (b.x - a.x, b.z - a.z)
+    let (px, pz) = (x - a.x, z - a.z)
+    let square = ux * ux + uz * uz
+    let t = if square > 0.0 { std.f64.clamp((px * ux + pz * uz) / square, 0.0, 1.0) } else { 0.0 }
+    let (dx, dz) = (px - ux * t, pz - uz * t)
+    let far = dx * dx + dz * dz
+    if far < n.square {
+        n.square = far
+        n.h = a.h + (b.h - a.h) * t
+    }
+}
+
+/// The nearest place of the line, as long as it is near enough to matter.
+priv fn Step.from_line(s: Step, x: f64, z: f64) -> Nearest {
+    let n = Nearest {}
+    for i in 0..s.boxes.len() {
+        if !s.boxes[i].holds(x, z) { continue }
+        let end = std.num.min((i + 1) * PIECES_IN_BOX, s.line.len() - 1)
+        for k in i * PIECES_IN_BOX..end { n.look(s.line[k], s.line[k + 1], x, z) }
+    }
+    n
+}
+
+/// The height after a change with a line, from the height before it.
+priv fn Step.beside_line(s: Step, before: f64, n: Nearest) -> f64 {
+    let share = left_at(std.f64.sqrt(n.square), s.inner, s.edge)
+    let after = before + (n.h - before) * share
+    // A river only takes away.
+    if s.kind == .River { std.f64.min(before, after) } else { after }
+}
+
+/// The height after a change, from the height before it.
+priv fn Step.apply(s: Step, before: f64, x: f64, z: f64) -> f64 {
+    if !s.area.holds(x, z) { return before }
+    match s.kind {
+        .Flat => before + (s.height - before) * left_at(s.from_rect(x, z), s.inner, s.edge)
+        .Hill => before + s.height * s.bump(x, z)
+        .River => s.beside_line(before, s.from_line(x, z))
+        .Road => s.beside_line(before, s.from_line(x, z))
+        .Hole => before
+        .Paint => before
+    }
+}
+
+priv fn Step.bump(s: Step, x: f64, z: f64) -> f64 {
+    let (dx, dz) = (x - s.x, z - s.z)
+    let out = 1.0 - (dx * dx + dz * dz) / (s.half_x * s.half_x)
+    if out > 0.0 { out * out } else { 0.0 }
+}
+
+/// How much of the material of a change lies at a place, from 0 to 1.
+fn Step.cover(s: Step, x: f64, z: f64) -> f64 {
+    if s.layer == NO_LAYER || !s.area.holds(x, z) { return 0.0 }
+    // Grass grows down over the edge of a road and into a dry bed.
+    match s.kind {
+        .Flat => left_at(s.from_rect(x, z), 0.0, 0.5 * s.edge)
+        .Paint => left_at(s.from_rect(x, z), s.inner, s.edge)
+        .River => left_at(std.f64.sqrt(s.from_line(x, z).square), s.inner, 0.6 * s.edge)
+        .Road => left_at(std.f64.sqrt(s.from_line(x, z).square), 0.8 * s.inner, 0.2 * s.inner + 0.3 * s.edge)
+        .Hill => 0.0
+        .Hole => 0.0
+    }
+}
+
+// --- Preparing ---
+
+priv fn turned_rect(kind: StepKind, x: f64, z: f64, width: f64, depth: f64, turn: Option<f64>, inner: f64, edge: f64) -> Step {
+    let (sin, cos) = std.f64.sin_cos((turn ?? 0.0) * std.f64.PI / 180.0)
+    let (half_x, half_z) = (0.5 * width, 0.5 * depth)
+    let reach_x = std.f64.abs(cos) * half_x + std.f64.abs(sin) * half_z + inner + edge
+    let reach_z = std.f64.abs(sin) * half_x + std.f64.abs(cos) * half_z + inner + edge
+    Step {
+        kind, x, z, half_x, half_z, cos, sin, inner, edge
+        area: GroundArea { low_x: x - reach_x, low_z: z - reach_z, high_x: x + reach_x, high_z: z + reach_z }
+    }
+}
+
+/// A smooth curve through all points, in pieces of about `piece` metres.
+priv fn curve(points: Vec<GroundPoint>, piece: f64) -> Vec<LinePoint> {
+    let line: Vec<LinePoint> = []
+    let last = points.len() - 1
+    for i in 0..last {
+        let (b, c) = (points[i], points[i + 1])
+        // Beyond the ends the curve goes on straight.
+        let a = if i > 0 { points[i - 1] } else { GroundPoint { x: 2.0 * b.x - c.x, z: 2.0 * b.z - c.z } }
+        let d = if i + 2 <= last { points[i + 2] } else { GroundPoint { x: 2.0 * c.x - b.x, z: 2.0 * c.z - b.z } }
+        let count = std.num.max(std.f64.ceil(distance(b, c) / piece).to_u64(), 1)
+        for k in 0..count {
+            let t = k.to_f64() / count.to_f64()
+            line.push(LinePoint { x: through(a.x, b.x, c.x, d.x, t), z: through(a.z, b.z, c.z, d.z, t), h: 0.0 })
+        }
+    }
+    line.push(LinePoint { x: points[last].x, z: points[last].z, h: 0.0 })
+    line
+}
+
+/// Catmull and Rom's curve from b to c.
+priv fn through(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let slope_b = 0.5 * (c - a)
+    let slope_c = 0.5 * (d - b)
+    let rise = c - b
+    b + t * (slope_b + t * (3.0 * rise - 2.0 * slope_b - slope_c + t * (slope_b + slope_c - 2.0 * rise)))
+}
+
+priv fn way_length(points: Vec<GroundPoint>) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..points.len() { sum += distance(points[i - 1], points[i]) }
+    sum
+}
+
+/// Metres that one piece of a line is long.
+priv fn piece_length(points: Vec<GroundPoint>, reach: f64, cell: f64) -> f64 {
+    let pieces = (MAX_LINE_PIECES - MAX_GROUND_POINTS).to_f64()
+    std.f64.max(std.f64.max(cell, 0.25 * reach), way_length(points) / pieces)
+}
+
+/// Each height becomes the mean of those up to `reach` pieces before and after it. The reach shrinks towards the ends,
+/// so that those stay where they are.
+priv fn even_out(mut line: Vec<LinePoint>, reach: u64) {
+    if reach == 0 { return }
+    let count = line.len()
+    for round in 0u32..2 {
+        let sums = Vec.with_capacity<f64>(count + 1)
+        sums.push(0.0)
+        for i in 0..count { sums.push(sums[i] + line[i].h) }
+        for i in 0..count {
+            let r = std.num.min(reach, std.num.min(i, count - 1 - i))
+            line[i].h = (sums[i + r + 1] - sums[i - r]) / (2 * r + 1).to_f64()
+        }
+    }
+}
+
+/// Lets a bed fall from its higher end to the lower one without ever rising.
+priv fn let_fall(mut line: Vec<LinePoint>) {
+    let count = line.len()
+    let from_start = line[0].h >= line[count - 1].h
+    let least = std.f64.INFINITY
+    for k in 0..count {
+        let i = if from_start { k } else { count - 1 - k }
+        least = std.f64.min(least, line[i].h)
+        line[i].h = least
+    }
+}
+
+/// Boxes around the pieces of a line and everything that is up to `reach` from them.
+priv fn Step.wrap_line(mut s: Step, reach: f64) {
+    s.boxes.clear()
+    s.area = GroundArea.NOTHING
+    let pieces = s.line.len() - 1
+    for box in 0..(pieces + PIECES_IN_BOX - 1) / PIECES_IN_BOX {
+        let from = box * PIECES_IN_BOX
+        let around = GroundArea.NOTHING
+        for k in from..std.num.min(from + PIECES_IN_BOX, s.line.len() - 1) + 1 {
+            let p = s.line[k]
+            around = around.join(GroundArea { low_x: p.x, low_z: p.z, high_x: p.x, high_z: p.z })
+        }
+        s.boxes.push(around.grow(reach))
+        s.area = s.area.join(around.grow(reach))
+    }
+}
+
+/// Prepares the changes from `from` on. Those before it are in `steps`.
+priv fn prepare(r: GroundRecipe, picture: HeightGrid, mut steps: Vec<Step>, from: u64) {
+    steps.truncate(from)
+    for i in from..r.changes.len() {
+        let step = prepare_one(r, picture, steps, r.changes[i])
+        if r.changes[i].material() is .Some(material) { step.layer = (r.layer_of(material) ?? 0).to_u32() }
+        steps.push(move step)
+    }
+}
+
+/// Every corner of a triangle is at most this far from every place in it, so what is changed whole this far around a
+/// flat place leaves it level.
+priv fn GroundRecipe.across(r: GroundRecipe) -> f64 { r.cell * 1.4143 }
+
+priv fn prepare_one(r: GroundRecipe, picture: HeightGrid, steps: Vec<Step>, c: GroundChange) -> Step {
+    if c.flat is .Some(f) {
+        let s = turned_rect(.Flat, f.x, f.z, f.width, f.depth, f.turn, r.across(), f.edge)
+        s.height = f.height ?? height_after(r, picture, steps, f.x, f.z)
+        return s
+    }
+    if c.hill is .Some(h) {
+        let s = turned_rect(.Hill, h.x, h.z, 2.0 * h.radius, 2.0 * h.radius, .None, 0.0, 0.0)
+        s.height = h.height
+        return s
+    }
+    if c.river is .Some(v) {
+        let reach = 0.5 * v.width + v.bank
+        let piece = piece_length(v.points, reach, r.cell)
+        let s = Step { kind: .River, area: GroundArea.NOTHING, inner: 0.5 * v.width, edge: v.bank, line: curve(v.points, piece) }
+        for i in 0..s.line.len() { s.line[i].h = height_after(r, picture, steps, s.line[i].x, s.line[i].z) - v.depth }
+        let_fall(mut s.line)
+        // The mean of a bed that never rises doesn't rise either.
+        even_out(mut s.line, std.f64.round(2.0 * reach / piece).to_u64())
+        s.wrap_line(reach)
+        return s
+    }
+    if c.road is .Some(v) {
+        let reach = 0.5 * v.width + r.across() + v.edge
+        let piece = piece_length(v.points, reach, r.cell)
+        let s = Step { kind: .Road, area: GroundArea.NOTHING, inner: 0.5 * v.width + r.across(), edge: v.edge, line: curve(v.points, piece) }
+        for i in 0..s.line.len() { s.line[i].h = height_after(r, picture, steps, s.line[i].x, s.line[i].z) }
+        even_out(mut s.line, std.f64.round(0.5 * v.smooth / piece).to_u64())
+        s.wrap_line(reach)
+        return s
+    }
+    if c.paint is .Some(p) {
+        return turned_rect(.Paint, p.x, p.z, p.width, p.depth, p.turn, 0.0, p.edge)
+    }
+    let h = c.hole ?? Hole { x: 0.0, z: 0.0, width: 0.0, depth: 0.0 }
+    turned_rect(.Hole, h.x, h.z, h.width, h.depth, .None, 0.0, 0.0)
+}
+
+/// How many heights a change calculates anew, about. `before` changes come before it, `lines` of them with a line.
+fn GroundRecipe.change_work(r: GroundRecipe, c: GroundChange, before: u64, lines: u64) -> u64 {
+    let (cols, rows) = r.cells()
+    let all = (cols + 1) * (rows + 1)
+    let reach: f64 = 0.0
+    let points: Vec<GroundPoint> = []
+    if c.river is .Some(v) { reach = 0.5 * v.width + v.bank; points = v.points.clone() }
+    if c.road is .Some(v) { reach = 0.5 * v.width + r.across() + v.edge; points = v.points.clone() }
+    if points.is_empty() {
+        let s = prepare_one(r, HeightGrid.none(), [], GroundChange { flat: at_any_height(c.flat), ..c.clone() })
+        let (wide, deep) = ((s.area.high_x - s.area.low_x) / r.cell + 1.0, (s.area.high_z - s.area.low_z) / r.cell + 1.0)
+        return std.num.min((wide * deep).to_u64(), all) + before
+    }
+    let piece = piece_length(points, reach, r.cell)
+    let pieces = (way_length(points) / piece).to_u64() + points.len()
+    let side = (2.0 * reach + piece) / r.cell + 2.0
+    let around = std.num.min((side * side).to_u64(), all)
+    // Each piece looks at the places around it, and asks all changes before it for its height.
+    pieces * (around + before + lines * 100)
+}
+
+priv fn at_any_height(f: Option<FlatPlace>) -> Option<FlatPlace> {
+    if f is .Some(place) { .Some(FlatPlace { height: .Some(0.0), ..place.clone() }) } else { .None }
+}
+
+/// How many heights the noise and the layers cost, about. One octave takes as long as three simple changes.
+fn GroundRecipe.base_work(r: GroundRecipe) -> u64 {
+    let (cols, rows) = r.cells()
+    let each: u64 = 2
+    for w in r.waves { each += 3 * w.octaves.to_u64() }
+    for l in r.layers { each += if l.patches.is_some() { 10 } else { 1 } }
+    (cols + 1) * (rows + 1) * each
+}
+
+// --- Heights ---
+
+priv fn fractal_of(w: GroundWave) -> noise.Fractal {
+    let kind = match w.kind { .hills => noise.Sum.Fbm, .ridges => noise.Sum.Ridged, .billows => noise.Sum.Turbulence }
+    noise.Fractal { basis: noise.Basis.Perlin, kind, octaves: w.octaves, lacunarity: 2.0, gain: w.gain.to_f32() }
+}
+
+/// The height before any change.
+priv fn base_height(r: GroundRecipe, picture: HeightGrid, x: f64, z: f64) -> f64 {
+    let h = r.level
+    for i in 0..r.waves.len() {
+        let w = r.waves[i]
+        // Every wave has noise of its own. Of the three kinds, two only go up from 0, so they are moved to the middle.
+        let gen = noise.Noise { seed: r.seed.wrapping_add((i.to_u32()).wrapping_mul(0x9E37_79B9)) }
+        let value = gen.fractal2((x / w.length).to_f32(), (z / w.length).to_f32(), fractal_of(w)).value.to_f64()
+        h += w.height * (if w.kind == .hills { value } else { 2.0 * value - 1.0 })
+    }
+    if r.picture is .Some(p) {
+        h += p.low + (p.high - p.low) * picture.at((x - r.x) / r.width + 0.5, (z - r.z) / r.depth + 0.5)
+    }
+    h
+}
+
+priv fn within_limits(h: f64) -> f64 { std.f64.clamp(h, -MAX_GROUND_HEIGHT, MAX_GROUND_HEIGHT) }
+
+/// The height at any place after all of `steps`.
+priv fn height_after(r: GroundRecipe, picture: HeightGrid, steps: Vec<Step>, x: f64, z: f64) -> f64 {
+    let h = base_height(r, picture, x, z)
+    for i in 0..steps.len() { h = steps[i].apply(h, x, z) }
+    within_limits(h)
+}
+
+/// Calculates a change for the corners `from..to` of one row, of which the first has the x `low_x`. The bits are those of
+/// [[Step.apply]]. Only the pieces of a line near the row are looked at, once for all of its corners.
+fn Step.apply_row(s: Step, g: Grid, row: u64, w: Window, mut heights: Vec<f64>, at: u64, mut near: Vec<Nearest>) {
+    let z = g.z_of(row)
+    if z < s.area.low_z || z > s.area.high_z || s.kind == .Hole || s.kind == .Paint { return }
+    let (from, to) = g.cols_in(s.area.low_x, s.area.high_x, w)
+    if s.line.is_empty() {
+        for c in from..to {
+            let i = at + c - w.from_col
+            heights[i] = s.apply(heights[i], g.x_of(c), z)
+        }
+        return
+    }
+    s.look_along(g, z, w, mut near)
+    for c in from..to {
+        let i = at + c - w.from_col
+        heights[i] = s.beside_line(heights[i], near[c - w.from_col])
+    }
+}
+
+/// Finds the nearest place of the line for each corner of a row.
+priv fn Step.look_along(s: Step, g: Grid, z: f64, w: Window, mut near: Vec<Nearest>) {
+    near.clear()
+    for c in w.from_col..w.to_col { near.push(Nearest {}) }
+    for b in 0..s.boxes.len() {
+        let box = s.boxes[b]
+        if z < box.low_z || z > box.high_z { continue }
+        let (from, to) = g.cols_in(box.low_x, box.high_x, w)
+        let end = std.num.min((b + 1) * PIECES_IN_BOX, s.line.len() - 1)
+        for k in b * PIECES_IN_BOX..end {
+            for c in from..to { near[c - w.from_col].look(s.line[k], s.line[k + 1], g.x_of(c), z) }
+        }
+    }
+}
