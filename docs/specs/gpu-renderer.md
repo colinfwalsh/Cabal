@@ -103,7 +103,19 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
   - *Ray by ray,* in the 24 scenes without pictures and patterns: the light has to agree within 1 %, among voxels within 18 % because of their colours. 3 rays don't. What is thrown back differs for 27.
   - *Together,* the light of each scene's rays agrees within 0.4 %, and within 2.5 % in a scene made of nothing but patterned coats. The check allows 3 %.
   - 69 faults were put into the shader on purpose and 67 were found. The other two leave out a test that others seem to make unnecessary; no scene shows a difference.
-- Missing: the rest of bounced light, which is where the rays start, how light goes on from place to place, and how pixels take it. No picture uses it yet.
+
+**How light goes on from there** is the third part, the kernels in `cell_shaders.blood`. Following every ray further would take too many rays, so ends that lie near each other on the same surface share a patch, a *cell*, of at most 4,096. Each cell sends 16 or 32 rays of its own, whose ends belong to cells again, and seven passes over these links let light bounce as often. What would come after that is estimated.
+
+- **The same bits every time.** Threads of a GPU come in any order, so a cell isn't founded by the first ray that gets there but by the one with the lowest number, in four rounds, one for each kind of place that a cell may take. The check runs every kernel with its threads forwards, backwards and shuffled and wants the same bits.
+- **Light doesn't leak.** Two ends share a cell only if a ray between them meets nothing, so the two sides of a thin wall never do. An end that gets no cell has the light that falls on it from lamps, but none that bounced before.
+- **The dust in the air** dims light between places too. For that a frame would send its balls of dust as a tree, which takes the processor 0.13 ms for 600 balls and 0.63 ms for the most that there can be, 2,048. Frames without bounced light don't make it.
+- **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 28 scenes, about 911,000. They found about 13,000 cells.
+  - *Who shares a cell:* at most 31 rays of a scene are in another cell than in software.
+  - *The light in the cells* agrees within 0.02 % for each scene as a whole. The two scenes with patterns are 0.1 % and 0.6 % off, because the shader takes mean colours.
+  - *Everything together,* from the first ray to the last bounce, agrees within 0.3 %. The two scenes with patterns are 0.5 % and 4.1 % off.
+  - Too few places for cells do no harm: nothing is written outside of the tables.
+  - 90 faults were put into the shader on purpose and 83 were found. Of the other seven, four change nothing that a picture could show, two matter only if two different places get the same 32-bit number, and one only in thicker dust than any scene has.
+- Missing: where the rays start and how pixels take the light from there. No picture uses any of this yet, and none of it has run on a GPU.
 
 ## The player
 

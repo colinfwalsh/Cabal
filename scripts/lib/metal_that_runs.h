@@ -85,6 +85,7 @@ static int3 select(int3 no, int3 yes, bool3 which) {
     return no;
 }
 static bool any(bool3 a) { return a.x != 0 || a.y != 0 || a.z != 0; }
+static bool all(bool2 a) { return a.x != 0 && a.y != 0; }
 static bool all(bool3 a) { return a.x != 0 && a.y != 0 && a.z != 0; }
 template <class T, class U> static T as_type(U a) {
     static_assert(sizeof(T) == sizeof(U));
@@ -98,6 +99,21 @@ static uint atomic_fetch_add_explicit(volatile atomic_uint* a, uint more, memory
     uint before = a->kept;
     a->kept = before + more;
     return before;
+}
+static uint atomic_fetch_min_explicit(volatile atomic_uint* a, uint other, memory_order) {
+    uint before = a->kept;
+    a->kept = other < before ? other : before;
+    return before;
+}
+static uint atomic_load_explicit(const volatile atomic_uint* a, memory_order) { return a->kept; }
+// Every fifth try fails for no reason, as it may on a GPU.
+static bool atomic_compare_exchange_weak_explicit(volatile atomic_uint* a, uint* expected, uint wanted, memory_order, memory_order) {
+    static uint tries = 0;
+    uint before = a->kept;
+    bool good = before == *expected && ++tries % 5 != 0;
+    if (good) { a->kept = wanted; }
+    *expected = before;
+    return good;
 }
 
 // Pictures that lie in the processor's memory, layer after layer.
