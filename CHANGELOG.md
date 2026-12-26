@@ -164,6 +164,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 - A prefab could hold an `ui` that `world.spawn` refuses, or its copies more elements than a game may have. The game could then be saved, but not loaded.
 - A figure that had fallen never got up while anything beside it kept moving.
+- Whoever turned on the spot woke everything that leaned on them, in every tick, and a heap beside a person never came to rest.
 - `check_determinism.py`, `smoke_test.py` and `fuzz_engine.py` could hang for ever on a busy Mac: script and engine each waited for the other to read. The input comes from a file now.
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
 - With `cabal play`, a model that was imported again kept its old shape in the window. Now the next picture shows it.
