@@ -68,6 +68,8 @@ It is the background, it lights surfaces and haze, and it is seen in mirrors and
 
 A coarse grid of rays goes through the picture. Each ray has up to 32 steps. For each step it knows how much light the air there sends to the eye: from up to 4 suns with their shadows, from up to 16 lamps, from the sky, and from light that walls sent back. Each pixel reads that up to the distance of its own surface.
 
+A lamp counts only where the air can show it: if the densest air in its reach would take less than 1.2 % of its light over its whole range, it is left out. A wall beside such a lamp gets a hundred times as much light as the air does, and finding what stands in the way of its light took a tenth of a picture.
+
 **Sunbeams.** The shadows of the sun come from maps with exact depths (`sun_map.blood`), not from single rays. The light on a stretch of a ray is the share of the stretch that lies in the sun. So a beam has the right width from the first picture on and needs neither noise nor earlier pictures.
 
 **The dust of a break** takes part where a game has haze: the beam lights it, it dims the beam behind it, and it throws its shadow into the air and onto what the sun would have lit. Without haze it looks as it did.
