@@ -245,6 +245,13 @@ def table(results):
         tenths = [x for r in all_runs for x in r["gpu_tenths"]]
         if tenths:
             print(f"{'':39}  tenths of the runs, GPU: {min(tenths):.2f} to {max(tenths):.2f}")
+        passes = [p for r in all_runs for p in r["gpu_passes"]]
+        dearest = sorted(dict.fromkeys(p["name"] for p in passes), reverse=True,
+                         key=lambda name: max(p["in_slowest"] for p in passes if p["name"] == name))
+        for name in dearest[:6]:
+            same = [p for p in passes if p["name"] == name]
+            print(f"{'':39}  {name}: median {statistics.median(p['median'] for p in same):.2f}, "
+                  f"in the slowest pictures {statistics.median(p['in_slowest'] for p in same):.2f}")
         keys = sorted(x for r in all_runs for x in r["press_to_picture_ms"])
         if keys:
             print(f"{'':39}  from a key to its picture: median {statistics.median(keys):.1f}, worst {keys[-1]:.1f} "
@@ -257,6 +264,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--start", choices=STAGES)
     parser.add_argument("--pretend", choices=STAGES)
+    parser.add_argument("--only", metavar="TEXT", help="only the runs whose name has this in it; the stage isn't done then")
     given = parser.parse_args()
     if not given.start and not given.pretend:
         for stage in STAGES:
@@ -286,7 +294,9 @@ def main():
         sys.exit('blood is not on the PATH: export PATH="$PWD/.toolchain/blood:$PATH"')
     print(subprocess.run(["uptime"], capture_output=True, text=True).stdout.strip())
     results = []
-    todo = runs(stage)
+    todo = [r for r in runs(stage) if given.only is None or given.only.lower() in r["name"].lower()]
+    if not todo:
+        sys.exit(f"no run of this stage has {given.only!r} in its name")
     if pretend:
         # Once each is enough to try the script.
         todo = list({r["name"]: r for r in todo}.values())
@@ -316,7 +326,7 @@ def main():
     if results:
         table(results)
     print(subprocess.run(["uptime"], capture_output=True, text=True).stdout.strip())
-    if not pretend:
+    if not pretend and given.only is None:
         state["done"].append(stage)
         json.dump(state, open(STATE, "w"))
     return 0
