@@ -115,13 +115,13 @@ The path tracer has the same air, sky and dust and is the judge. Light is the me
 
 | Scene | Light | Correct | Error | FLIP | What one sees |
 | --- | --- | --- | --- | --- | --- |
-| A hazy room, sun through one hole | 0.026 | 0.028 | 12 % | 0.09 (0.12) | the glow around the hole is too weak |
-| Lamps in fog | 0.340 | 0.304 | 12 % | 0.18 (0.04) | fog far from the lamps is too bright |
+| A hazy room, sun through one hole | 0.025 | 0.028 | 12 % | 0.10 (0.12) | the glow around the hole is too weak |
+| Lamps in fog | 0.339 | 0.304 | 12 % | 0.17 (0.04) | fog far from the lamps is too bright |
 | A house in haze at noon | 0.748 | 0.745 | 2.2 % | 0.05 (0.03) | hardly anything |
 | The same with a low sun | 0.480 | 0.490 | 4.0 % | 0.09 (0.04) | rooms behind the hole and the windows are too bright |
-| Dust that falls through a beam | 0.020 | 0.022 | 32 % | 0.12 (0.11) | the glow around the hole is too weak, more so than in haze |
-| Mirrors under a sky | 0.246 | 0.247 | 3.3 % | 0.05 (0.02) | a rough golden ball is a little too bright |
-| A room lit by the sky through a hole | 0.015 | 0.014 | 8.2 % | 0.04 (0.03) | nothing that stands out from the noise |
+| Dust that falls through a beam | 0.020 | 0.022 | 34 % | 0.13 (0.11) | the glow around the hole is too weak, more so than in haze |
+| Mirrors under a sky | 0.246 | 0.247 | 3.5 % | 0.05 (0.02) | a rough golden ball is a little too bright |
+| A room lit by the sky through a hole | 0.014 | 0.014 | 6.2 % | 0.03 (0.03) | nothing that stands out from the noise |
 | The mill under a sky, noon | 0.264 | 0.264 | 0.1 % | 0.01 (0.01) | nothing |
 | The same with a low sun | 0.067 | 0.067 | 0.2 % | 0.01 (0.01) | nothing |
 
@@ -144,7 +144,9 @@ The same in [Load-bearing](../../examples/load_bearing/README.md), whose hall ha
 | the mill falls, half a second after its walls break | 0.115 | 0.114 | 5.9 % | 0.11 (0.05) | chips, which only the software shows |
 | the same six seconds later, when dust covers the yard | 0.100 | 0.094 | 15 % | 0.15 (0.05) | the dust is about a fifth too bright and its edge is too sharp |
 
-`cabal_bench calm` moves the camera, or a brick through the beam, and compares pictures that follow each other. In the mill with a hole in its wall the mean FLIP value between neighbours is 0.017 with haze and 0.015 without while the camera moves, and 0.006 and 0.003 while the brick falls. The bounced light of rooms that are lit through a hole flickers more than that, with and without haze: 0.043 and 0.046 in the hazy room.
+The two tables of moments are older than the last change of the bounced light, which chose other directions for its rays. Dark rooms may be a few points better or worse today.
+
+`cabal_bench calm` moves the camera, or a brick through the beam, and compares pictures that follow each other. In the mill with a hole in its wall the mean FLIP value between neighbours is 0.014 with haze and 0.021 without while the camera moves, and 0.006 and 0.003 while the brick falls. In a room that is lit through a hole the bounced light holds still while the brick falls, 0.004 with haze and 0.001 without. While the camera moves it still flickers more than anything else, 0.032 and 0.034.
 
 ## What it costs in software
 

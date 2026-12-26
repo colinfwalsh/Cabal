@@ -83,6 +83,8 @@ pub struct GameState {
     moments: MomentState
     /// What rules leave for the end of the tick that runs.
     late: LateWork
+    /// The ground that people find their way on, and who is on the way where.
+    ways: Ways
 }
 
 pub fn GameState.new() -> GameState {
@@ -111,6 +113,7 @@ pub fn GameState.new() -> GameState {
         builds: []
         moments: MomentState {}
         late: LateWork {}
+        ways: Ways {}
     }
 }
 
@@ -149,13 +152,32 @@ priv fn entity_number(text: str) -> Option<u64> {
     raw
 }
 
+/// Whether `selector` means something only to a rule, which knows who self and other are.
+fn is_personal(selector: str) -> bool { selector == "self" || selector == "other" || selector.starts_with("my:") }
+
+/// The selector that `my:KEY` stands for: what the data of `me` have under KEY, the number of an entity or a selector.
+priv fn own_selector(w: cabal_core.World, selector: str, me: Option<cabal_core.EntityId>) -> Option<str> {
+    let kept = cabal_core.get_data(w, me?, substring(selector, 3, selector.len()))?
+    if kept.as_u64() is .Some(raw) { return .Some("id:$raw") }
+    let value = kept.as_str()?
+    if is_personal(value) || selector_problem(value).is_some() { .None } else { .Some(value) }
+}
+
+/// `selector` as somebody can keep it who doesn't know who self and other are. `.None` if it means nobody now.
+fn lasting_selector(w: cabal_core.World, selector: str, me: Option<cabal_core.EntityId>, other: Option<cabal_core.EntityId>) -> Option<str> {
+    if !is_personal(selector) { return .Some(selector.clone()) }
+    if selector.starts_with("my:") { return own_selector(w, selector, me) }
+    let who = if selector == "self" { me? } else { other? }
+    .Some("id:${who.to_u64()}")
+}
+
 /// Why `text` can't select entities, or `.None` when it can.
 pub fn selector_problem(text: str) -> Option<str> {
     if text == "self" || text == "other" {
         return .None
     }
     let .Ok(pair) = (try text.split_once(":")) else {
-        return .Some("\"${text}\" doesn't select entities; use self, other, id:7, name:Player or tag:coin")
+        return .Some("\"${text}\" doesn't select entities; use self, other, id:7, name:Player, tag:coin or my:KEY")
     }
     match pair.before {
         "id" => if entity_number(pair.after) is .None {
@@ -163,7 +185,8 @@ pub fn selector_problem(text: str) -> Option<str> {
         },
         "name" => {},
         "tag" => {},
-        _ => return .Some("\"${text}\": use id:, name: or tag:"),
+        "my" => {},
+        _ => return .Some("\"${text}\": use id:, name:, tag: or my:"),
     }
     if pair.after.is_empty() {
         return .Some("\"${text}\" names nothing after the colon")
@@ -190,6 +213,7 @@ fn select_entities(
             "id" => if entity_number(pair.after) is .Some(raw) {
                 one = .Some(cabal_core.EntityId.from_u64(raw))
             },
+            "my" => if own_selector(w, selector, me) is .Some(kept) { return select_entities(w, kept, .None, .None) },
             _ => {},
         }
     }
@@ -266,13 +290,16 @@ fn check_problem(c: GameCheck) -> Option<str> {
     if c.check != "input" && c.check != "event" && c.check != "tick" && !(c.check == "heard" && c.of.is_empty()) {
         selectors.push(c.of.clone())
     }
-    if c.check == "touching" || (c.check == "near" && !c.to.is_empty()) {
+    if c.check == "touching" || ((c.check == "near" || c.check == "has_way" || c.check == "holding") && !c.to.is_empty()) {
         selectors.push(c.to.clone())
     }
     for s in selectors {
         if selector_problem(s) is .Some(problem) {
             return .Some("check ${c.check}: ${problem}")
         }
+    }
+    if c.check == "voxel_hash" && !(c.value is .Some(.Str { .. })) {
+        return .Some("check voxel_hash: `value` must be a string, the `hash` that voxel.describe gave")
     }
     if c.value_of.is_some() && c.value.is_some() {
         return .Some("check ${c.check}: give either `value` or `value_of`, not both")
@@ -285,6 +312,9 @@ fn check_problem(c: GameCheck) -> Option<str> {
     }
     if c.check == "near" && c.to.is_empty() && c.at is .None {
         return .Some("check near: say near what, with `to` or `at`")
+    }
+    if c.check == "has_way" && goal_problem(c.to, c.at, .Some(c.within)) is .Some(problem) {
+        return .Some("check has_way: $problem")
     }
     .None
 }
@@ -357,6 +387,12 @@ priv fn building_answer(engine: Engine, c: GameCheck, id: cabal_core.EntityId) -
         let count = standing_voxels(engine, volume)
         return CheckAnswer { holds: compare_numbers(count.to_f64(), c.op, wanted_number(c)), actual: "entity ${raw} has ${count} voxels" }
     }
+    if c.check == "voxel_hash" {
+        let .Ok(hash) = try cabal_voxel.volume_hash(engine.voxels, volume) else {
+            return CheckAnswer { holds: false, actual: "entity ${raw} has no voxels" }
+        }
+        return CheckAnswer { holds: c.value == .Some(std.json.Value.Str { value: hash.clone() }), actual: "entity ${raw} has the voxels ${hash}" }
+    }
     let .Some(place) = volume_place(engine, id) else {
         return CheckAnswer { holds: false, actual: "entity ${raw} has no voxels" }
     }
@@ -384,6 +420,9 @@ priv fn answer_for(
     let raw = id.to_u64()
     match c.check {
         "exists" => CheckAnswer { holds: true, actual: "entity ${raw} exists" },
+        "going" => going_answer(engine, id),
+        "has_way" => way_answer(engine, c, id, me, other),
+        "holding" => holding_answer(engine, c, id, me, other),
         "near" => {
             let here = place_of(engine.world, id)
             let nearest = std.f64.INFINITY
@@ -433,7 +472,7 @@ priv fn answer_for(
             }
             CheckAnswer { holds: grounded, actual: "entity ${raw} is ${if grounded { "" } else { "not " }}on the ground" }
         },
-        "height" | "voxels" => building_answer(engine, c, id),
+        "height" | "voxels" | "voxel_hash" => building_answer(engine, c, id),
         "animating" | "clip_over" | "hit" => match cabal_core.get_animator(engine.world, id) {
             .Some(anim) => figure_answer(engine, c, id, anim),
             .None => CheckAnswer { holds: false, actual: "entity ${raw} has no animator" },

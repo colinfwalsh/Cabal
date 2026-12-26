@@ -68,7 +68,7 @@ build/cabal_cli screenshot orb_run.game.json shot.png --width 640 --height 400 -
 build/cabal_cli describe --category physics            # methods with their parameters
 ```
 
-[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into. [examples/mill](examples/mill/README.md) is a mill that charges bring down, and a script that makes it survive them by following the engine's advice. [examples/load_bearing](examples/load_bearing/README.md) is a game of seven shots around that mill, from its first brick to the steel that holds it. [examples/walker](examples/walker/README.md) is a person who walks over stairs, a ramp and rubble, and the place to start a character of your own.
+[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into. [examples/mill](examples/mill/README.md) is a mill that charges bring down, and a script that makes it survive them by following the engine's advice. [examples/load_bearing](examples/load_bearing/README.md) is a game of seven shots around that mill, from its first brick to the steel that holds it. [examples/walker](examples/walker/README.md) is a person who walks over stairs, a ramp and rubble, and the place to start a character of your own. [examples/millhands](examples/millhands/README.md) is forty people at work in the mill, who find their way out when the horn sounds.
 
 | Command | What it does |
 | --- | --- |
@@ -113,7 +113,7 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 | `pkg/cabal_metal` | the driver for the GPU of a Mac: checked lists of passes, windows, keys and gamepads |
 | `pkg/cabal_play` | a person's game while it runs: ticks against the clock, input, the free camera, what a picture shows between two ticks |
 | `pkg/cabal_media` | clips, springs, audio analysis; the engine uses the first two |
-| `pkg/cabal_ai` | navigation mesh, crowds, behavior trees |
+| `pkg/cabal_ai` | navigation mesh, ground of several levels and ways over it, crowds, behavior trees |
 | `pkg/cabal_vfx` | particles, terrain, inverse kinematics |
 | `pkg/cabal_anim` | skeletons, clips and poses |
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
