@@ -1,0 +1,583 @@
+namespace cabal_render
+
+// The ground in the software renderer. It is one item that stands last in the list, and its own space is the world.
+// Patches from `cabal_ground` become triangles. Light, colour and slope of a pixel come from the table itself, so that a
+// hill looks the same whether it is drawn with fine triangles or with coarse ones.
+
+/// `DrawItem.volume` of the ground.
+priv const GROUND_VOLUME: u64 = NO_VOLUME - 1
+/// `EntityTally.instance` of the ground, which is no entity and stands in no report.
+priv const GROUND_INSTANCE: u64 = std.u64.MAX
+/// Rays towards a lamp begin so many metres above a surface.
+priv const GROUND_LIFT: f64 = 0.004
+/// So many pixels wide is a quad at most, where nothing hides that it gets coarser.
+priv const GROUND_QUAD_PX: f64 = 12.0
+/// Patches that one block sets up.
+priv const GROUND_CUT: u64 = 32
+/// Triangles of one patch. A triangle's number is that of its patch times this, plus its place in the patch.
+priv const PATCH_TRIANGLES: u64 = 128
+/// The numbers of walls around holes begin here, and the lowest bits are the side they look to (`side_toward`).
+priv const GROUND_WALL: u32 = 0x8000_0000
+/// How far the walls of a hole are drawn below its edge. A cellar has walls of its own.
+priv const WALL_DEPTH: f64 = 12.0
+/// Up to this level a patch leaves out its holes.
+priv const HOLE_LEVELS: u32 = 4
+/// A layer with less than this share isn't read.
+priv const LEAST_SHARE: f64 = 0.02
+/// Layers whose score is lower than the best by this much don't show from near.
+priv const LAYER_BAND: f64 = 0.2
+/// Metres that one repeat of a picture covers if the material doesn't say.
+priv const GROUND_REPEAT: f64 = 2.0
+/// Where the ground is no steeper than this, pictures lie on it from above; below the second number only from the sides.
+priv const LEVEL_FROM: f64 = 0.86
+priv const STEEP_FROM: f64 = 0.62
+
+/// What one layer of the ground looks like.
+@derive(Copy)
+priv struct GroundCoat {
+    /// A material of the game.
+    coat: Option<VoxelCoat>
+    /// Or a built-in one.
+    recipe: u64 = NO_SURFACE_SLOT
+    mean: SurfaceSample
+}
+
+/// The ground as one picture shows it. Its heights are in `MeshLibrary.ground`.
+priv struct PlacedGround {
+    /// Its place among the items, or `NO_ITEM`.
+    item: u64
+    /// The camera in the world.
+    eye: cabal_ground.P3
+    detail: cabal_ground.GroundDetail
+    patches: Vec<cabal_ground.GroundPatch>
+    coats: Vec<GroundCoat>
+}
+
+priv fn no_ground() -> PlacedGround {
+    let none = cabal_ground.GroundPicture.none()
+    PlacedGround { item: NO_ITEM, eye: cabal_ground.P3 { x: 0.0, y: 0.0, z: 0.0 }, detail: none.detail(1.0), patches: [], coats: [] }
+}
+
+@inline(always)
+priv fn point3(v: Vec3r) -> cabal_ground.P3 { cabal_ground.P3 { x: v.x, y: v.y, z: v.z } }
+
+@inline(always)
+priv fn vector3(p: cabal_ground.P3) -> Vec3r { Vec3r { x: p.x, y: p.y, z: p.z } }
+
+/// A place near the camera, in the world.
+@inline(always)
+priv fn ground_place(g: PlacedGround, at: Vec3r) -> cabal_ground.P3 {
+    cabal_ground.P3 { x: g.eye.x + at.x, y: g.eye.y + at.y, z: g.eye.z + at.z }
+}
+
+/// The ground of the library in front of a camera. It becomes item number `item`.
+priv fn place_ground(library: MeshLibrary, mut surfaces: SurfaceCache, p: Projection, cam: CameraFrame, item: u64) -> PlacedGround {
+    let eye = point3(cam.origin)
+    let detail = library.ground.detail(GROUND_QUAD_PX * p.tan_y / p.half_h)
+    let planes: Vec<cabal_ground.GroundPlane> = []
+    for (n, least) in [
+        (cam.forward, p.near)
+        (cam.forward.scale(-1.0), -p.far)
+        (cam.right.add(cam.forward.scale(p.tan_x)), 0.0)
+        (cam.right.scale(-1.0).add(cam.forward.scale(p.tan_x)), 0.0)
+        (cam.up.add(cam.forward.scale(p.tan_y)), 0.0)
+        (cam.up.scale(-1.0).add(cam.forward.scale(p.tan_y)), 0.0)
+    ] {
+        planes.push(cabal_ground.GroundPlane { normal: point3(n), offset: -n.dot(cam.origin) - least })
+    }
+    let patches: Vec<cabal_ground.GroundPatch> = []
+    library.ground.patches(detail, eye, planes, mut patches)
+    let coats: Vec<GroundCoat> = []
+    for layer in library.ground.ground.recipe.layers { coats.push(ground_coat(library, mut surfaces, layer.material)) }
+    PlacedGround { item, eye, detail, patches, coats }
+}
+
+priv fn ground_coat(library: MeshLibrary, mut surfaces: SurfaceCache, material: str) -> GroundCoat {
+    if library.material_named(material) is .Some(number) {
+        let own = library.store.materials[number.to_u64()].repeat_m
+        let c = voxel_coat(library, number, .Some(own ?? GROUND_REPEAT), RgbColor.new(1.0, 1.0, 1.0), .None, .None)
+        return GroundCoat { coat: .Some(c), mean: mean_of_coat(library, c) }
+    }
+    let recipe = recipe_slot(mut surfaces, material)
+    let mean = if recipe != NO_SURFACE_SLOT { surfaces.recipes[recipe].mean } else { bare_ground() }
+    GroundCoat { coat: .None, recipe, mean }
+}
+
+/// Whether any material of the ground may be shiny somewhere.
+priv fn ground_may_mirror(g: PlacedGround, library: MeshLibrary) -> bool {
+    for coat in g.coats {
+        if if coat.coat is .Some(c) { coat_may_mirror(library, c.material, c.roughness) } else { coat.recipe != NO_SURFACE_SLOT } { return true }
+    }
+    false
+}
+
+/// Ground without layers, or with a material that nobody has made.
+priv fn bare_ground() -> SurfaceSample { SurfaceSample { color: RgbColor.new(0.32, 0.29, 0.24), roughness: 0.95, metallic: 0.0, ao: 1.0 } }
+
+/// The ground as an item, so that rays and pixels can name it.
+priv fn ground_item(library: MeshLibrary, cam: CameraFrame, entity: u64) -> DrawItem {
+    let to_world = affine_from_trs(cam.origin.scale(-1.0), Quatr.identity(), Vec3r.new(1.0, 1.0, 1.0))
+    let (low, high) = ground_box(library)
+    DrawItem {
+        entity
+        mesh: MESH_BOX
+        volume: GROUND_VOLUME
+        to_view: affine_mul(view_rotation(cam), to_world)
+        normal_to_world: affine_normal_matrix(to_world)
+        unit_m: Vec3r.new(1.0, 1.0, 1.0)
+        shaft: 0.0
+        mirrored: false
+        center: affine_point(to_world, low.add(high).scale(0.5))
+        radius: high.sub(low).length() * 0.5
+        to_world
+        tint: RgbColor.new(1.0, 1.0, 1.0)
+        roughness: .None
+        metallic: .None
+        emissive: RgbColor {}
+        recipe: NO_SURFACE_SLOT
+        texture: NO_SURFACE_SLOT
+        see_through: false
+    }
+}
+
+/// All that is drawn of the ground, in the world.
+priv fn ground_box(library: MeshLibrary) -> (Vec3r, Vec3r) {
+    let a = library.ground.ground.area()
+    let (low, high) = library.ground.range()
+    (Vec3r { x: a.low_x, y: low - WALL_DEPTH, z: a.low_z }, Vec3r { x: a.high_x, y: high + 1.0e-3, z: a.high_z })
+}
+
+/// Sets up the patches from `first` to before `end`.
+@overflow(wrap)
+priv fn set_up_ground(mut out: Vec<ReadyTriangle>, mut sides: SeenSides, mut scratch: RasterScratch, f: PreparedFrame, library: MeshLibrary, first: u64, end: u64) -> u64 {
+    let ground: view PlacedGround = f.rays.ground
+    let to_view = f.rays.items[ground.item].to_view
+    let g: view cabal_ground.GroundPicture = library.ground
+    let side = cabal_ground.PATCH_QUADS
+    let submitted: u64 = 0
+    let corners: Vec<Vec3r> = Vec.with_capacity((side + 1) * (side + 1))
+    let verts: Vec<ScreenVertex> = Vec.with_capacity((side + 1) * (side + 1))
+    for index in first..std.num.min(end, ground.patches.len()) {
+        let patch = ground.patches[index]
+        corners.truncate(0)
+        verts.truncate(0)
+        for j in 0..side + 1 {
+            let row = std.num.min(patch.row.to_u64() + (j << patch.level), g.ground.grid.rows)
+            for i in 0..side + 1 {
+                let col = std.num.min(patch.col.to_u64() + (i << patch.level), g.ground.grid.cols)
+                let at = Vec3r { x: g.ground.grid.x_of(col), y: library.ground.drawn_height(ground.detail, ground.eye, patch, i, j), z: g.ground.grid.z_of(row) }
+                corners.push(at)
+                verts.push(project_vertex(f.projection, affine_point(to_view, at)))
+            }
+        }
+        let holes = patch.has_hole && patch.level <= HOLE_LEVELS
+        for j in 0..side {
+            for i in 0..side {
+                let k = j * (side + 1) + i
+                let number = (index * PATCH_TRIANGLES + (j * side + i) * 2).to_u32()
+                if holes && has_hole_in(g, patch, i, j) {
+                    submitted += set_up_torn_quad(mut out, mut sides, mut scratch, f.projection, to_view, g, patch, [corners[k], corners[k + 1], corners[k + side + 1], corners[k + side + 2]], i, j, number)
+                    continue
+                }
+                submitted += 2
+                set_up_ground_triangle(mut out, mut sides, mut scratch, f.projection, verts[k], verts[k + side + 1], verts[k + 1], number)
+                set_up_ground_triangle(mut out, mut sides, mut scratch, f.projection, verts[k + side + 2], verts[k + 1], verts[k + side + 1], number + 1)
+            }
+        }
+    }
+    submitted
+}
+
+@inline(always)
+priv fn set_up_ground_triangle(mut out: Vec<ReadyTriangle>, mut sides: SeenSides, mut scratch: RasterScratch, p: Projection, a: ScreenVertex, b: ScreenVertex, c: ScreenVertex, triangle: u32) {
+    if (a.flags & b.flags & c.flags & (CLIP_GUARD - 1u32)) != 0u32 { return }
+    let k = TriangleKey { triangle, double_sided: false, mirrored: false }
+    if ((a.flags | b.flags | c.flags) & (CLIP_NEAR | CLIP_GUARD)) != 0u32 {
+        set_up_clipped(mut out, mut sides, mut scratch, p, a, b, c, k)
+    } else {
+        set_up_triangle(mut out, mut sides, p, a, b, c, k)
+    }
+}
+
+/// The cells under a quad: the first of them, and the ones after the last.
+@inline(always)
+priv fn cells_of_quad(g: cabal_ground.GroundPicture, patch: cabal_ground.GroundPatch, i: u64, j: u64) -> (u64, u64, u64, u64) {
+    let (col, row) = (patch.col.to_u64() + (i << patch.level), patch.row.to_u64() + (j << patch.level))
+    let wide = 1u64 << patch.level
+    (col, row, std.num.min(col + wide, g.ground.grid.cols), std.num.min(row + wide, g.ground.grid.rows))
+}
+
+priv fn has_hole_in(g: cabal_ground.GroundPicture, patch: cabal_ground.GroundPatch, i: u64, j: u64) -> bool {
+    let (col, row, end_col, end_row) = cells_of_quad(g, patch, i, j)
+    for r in row..end_row {
+        for c in col..end_col { if !g.has_cell(c, r) { return true } }
+    }
+    false
+}
+
+/// A quad with holes, cell by cell. The cells lie on its two triangles, so they meet the quads beside it. Answers how
+/// many triangles there were.
+priv fn set_up_torn_quad(
+    mut out: Vec<ReadyTriangle>,
+    mut sides: SeenSides,
+    mut scratch: RasterScratch,
+    p: Projection,
+    to_view: Affine3,
+    g: cabal_ground.GroundPicture,
+    patch: cabal_ground.GroundPatch,
+    corners: [Vec3r; 4],
+    i: u64,
+    j: u64,
+    number: u32,
+) -> u64 {
+    let (col, row, end_col, end_row) = cells_of_quad(g, patch, i, j)
+    let share = 1.0 / (1u64 << patch.level).to_f64()
+    let heights = [corners[0].y, corners[1].y, corners[2].y, corners[3].y]
+    let count: u64 = 0
+    for r in row..end_row {
+        for c in col..end_col {
+            // North-west, north-east, south-west, south-east, seen from above with −z in the north.
+            let at: Vec<Vec3r> = Vec.with_capacity(4)
+            for n in 0..4u64 {
+                let (cc, rr) = (c + (n & 1), r + (n >> 1))
+                let (u, v) = ((cc - col).to_f64() * share, (rr - row).to_f64() * share)
+                let y = if u + v <= 1.0 {
+                    heights[0] + u * (heights[1] - heights[0]) + v * (heights[2] - heights[0])
+                } else {
+                    heights[3] + (1.0 - u) * (heights[2] - heights[3]) + (1.0 - v) * (heights[1] - heights[3])
+                }
+                at.push(Vec3r { x: g.ground.grid.x_of(cc), y, z: g.ground.grid.z_of(rr) })
+            }
+            if g.has_cell(c, r) {
+                let v = [project_vertex(p, affine_point(to_view, at[0])), project_vertex(p, affine_point(to_view, at[1])), project_vertex(p, affine_point(to_view, at[2])), project_vertex(p, affine_point(to_view, at[3]))]
+                set_up_ground_triangle(mut out, mut sides, mut scratch, p, v[0], v[2], v[1], number)
+                set_up_ground_triangle(mut out, mut sides, mut scratch, p, v[3], v[1], v[2], number + 1)
+                count += 2
+                continue
+            }
+            // Walls look into the hole, towards the side with the number.
+            for (stands, a, b, side) in [
+                (c > 0 && g.has_cell(c.saturating_sub(1), r), 2u64, 0u64, 1u32)
+                (c + 1 < g.ground.grid.cols && g.has_cell(c + 1, r), 1, 3, 0)
+                (r > 0 && g.has_cell(c, r.saturating_sub(1)), 0, 1, 5)
+                (r + 1 < g.ground.grid.rows && g.has_cell(c, r + 1), 3, 2, 4)
+            ] {
+                if !stands { continue }
+                let down = Vec3r { x: 0.0, y: -WALL_DEPTH, z: 0.0 }
+                // `a` is the left end for someone in the hole who looks at the wall.
+                let v = [project_vertex(p, affine_point(to_view, at[a])), project_vertex(p, affine_point(to_view, at[b])), project_vertex(p, affine_point(to_view, at[a].add(down))), project_vertex(p, affine_point(to_view, at[b].add(down)))]
+                set_up_ground_triangle(mut out, mut sides, mut scratch, p, v[0], v[2], v[1], GROUND_WALL | side)
+                set_up_ground_triangle(mut out, mut sides, mut scratch, p, v[3], v[1], v[2], GROUND_WALL | side)
+                count += 2
+            }
+        }
+    }
+    count
+}
+
+/// The ground at one point.
+@derive(Copy)
+priv struct GroundPoint {
+    /// Relative to the camera, on the ground itself and not on the triangle that stands for it.
+    position: Vec3r
+    face: Vec3r
+    /// Without the bumps of a material.
+    smooth: Vec3r
+    shares: simd<f32, 4>
+    tone: f64
+}
+
+/// The point of the ground above or below `at`, for a sample `width` metres wide. Someone who looks along `seen` has
+/// that width across the view, and more of it on ground that they see from the side. `wall` is the side to which a wall
+/// of a hole looks.
+priv fn ground_point(p: RayScene, library: MeshLibrary, at: Vec3r, width: f64, seen: Option<Vec3r>, wall: Option<u64>) -> GroundPoint {
+    let world = ground_place(p.ground, at)
+    let stand = library.ground.ground.stand(world.x, world.z)
+    let wide = width
+    if seen is .Some(dir) {
+        if stand is .Some((_, face)) { wide /= std.f64.sqrt(std.f64.max(-vector3(face).dot(dir) / dir.length(), 0.05)) }
+    }
+    let look = library.ground.look(world.x, world.z, wide)
+    if wall is .Some(side) {
+        let n = side_normal(side)
+        return GroundPoint { position: at, face: n, smooth: n, shares: look.shares, tone: look.tone.to_f64() }
+    }
+    let smooth = vector3(look.normal)
+    let .Some((height, face)) = stand else { return GroundPoint { position: at, face: smooth, smooth, shares: look.shares, tone: look.tone.to_f64() } }
+    GroundPoint { position: Vec3r { x: at.x, y: height - p.ground.eye.y, z: at.z }, face: vector3(face), smooth, shares: look.shares, tone: look.tone.to_f64() }
+}
+
+priv fn side_normal(side: u64) -> Vec3r {
+    let way = if side & 1 == 1 { 1.0 } else { -1.0 }
+    match side >> 1 {
+        0 => Vec3r { x: way, y: 0.0, z: 0.0 }
+        1 => Vec3r { x: 0.0, y: way, z: 0.0 }
+        _ => Vec3r { x: 0.0, y: 0.0, z: way }
+    }
+}
+
+/// What the ground looks like at a point, with the normal that is lit. `right` and `down` lead to the neighbouring samples.
+priv fn ground_look(p: RayScene, library: MeshLibrary, at: GroundPoint, right: Vec3r, down: Vec3r) -> VoxelPoint {
+    let coats: [GroundCoat] = p.ground.coats.view_of()
+    if coats.is_empty() { return VoxelPoint { s: bare_ground(), emissive: RgbColor {}, normal: at.smooth } }
+    let point = layers_look(p, library, coats, at, right, down)
+    point.s.color = toned_color(point.s.color, at.tone)
+    point
+}
+
+/// Light places are drier and so warmer, dark ones cooler. In the mean over the ground the colour stays as it is.
+@inline(always)
+priv fn toned_color(c: RgbColor, tone: f64) -> RgbColor {
+    let by = 2.0 * tone - 1.0
+    RgbColor.new(c.r * (1.0 + 0.55 * by), c.g * (1.0 + 0.42 * by), c.b * (1.0 + 0.2 * by))
+}
+
+@inline(always)
+priv fn layers_look(p: RayScene, library: MeshLibrary, coats: [GroundCoat], at: GroundPoint, right: Vec3r, down: Vec3r) -> VoxelPoint {
+    let world = vector3(ground_place(p.ground, at.position))
+    let shares = std.simd.f32x4.to_array(at.shares)
+    // Most of the ground has one layer.
+    for l in 0..std.num.min(coats.len(), 4) {
+        if shares[l] <= 1.0f32 - LEAST_SHARE.to_f32() { continue }
+        let (top, along_x, along_z) = projections(at.smooth)
+        return layer_look(p, library, coats[l], at.smooth, world, right, down, top, along_x, along_z).0
+    }
+    blend_layers(p, library, coats, shares, at, world, right, down)
+}
+
+@inline(never)
+priv fn blend_layers(p: RayScene, library: MeshLibrary, coats: [GroundCoat], shares: [f32; 4], at: GroundPoint, world: Vec3r, right: Vec3r, down: Vec3r) -> VoxelPoint {
+    let width = 0.5 * (right.length() + down.length())
+    // From far away a pixel shows many stones and the grass between them: there layers mix by their shares alone.
+    let far = std.f64.clamp(width * 4.0, 0.0, 1.0)
+    let (top, along_x, along_z) = projections(at.smooth)
+    let seen: [VoxelPoint; 4] = [VoxelPoint { s: bare_ground(), emissive: RgbColor {}, normal: at.smooth }; 4]
+    let scores: [f64; 4] = [0.0; 4]
+    let best = 0.0
+    let read: u64 = 0
+    let last: u64 = 0
+    for l in 0..std.num.min(coats.len(), 4) {
+        let share = shares[l].to_f64()
+        if share < LEAST_SHARE { continue }
+        let (point, height) = layer_look(p, library, coats[l], at.smooth, world, right, down, top, along_x, along_z)
+        seen[l] = point
+        scores[l] = share * (0.15 + height)
+        best = std.f64.max(best, scores[l])
+        read += 1
+        last = l
+    }
+    if read < 2 { return seen[last] }
+    let least = best * (1.0 - LAYER_BAND) * (1.0 - far)
+    let sum = 0.0
+    let weights: [f64; 4] = [0.0; 4]
+    for l in 0..4u64 {
+        weights[l] = std.f64.max(scores[l] - least, 0.0)
+        sum += weights[l]
+    }
+    for l in 0..4u64 { weights[l] /= sum }
+    mix_points(seen, weights, at.smooth)
+}
+
+/// How much of a picture is laid from above, along x and along z.
+@inline(always)
+priv fn projections(n: Vec3r) -> (f64, f64, f64) {
+    let top = std.f64.clamp((n.y - STEEP_FROM) / (LEVEL_FROM - STEEP_FROM), 0.0, 1.0)
+    if top >= 1.0 { return (1.0f64, 0.0f64, 0.0f64) }
+    let (x, z) = (n.x * n.x, n.z * n.z)
+    // Sharp enough that most places read one side.
+    let along_x = std.f64.clamp((x - z) / (x + z + 1.0e-12) * 2.0 + 0.5, 0.0, 1.0)
+    (top, (1.0 - top) * along_x, (1.0 - top) * (1.0 - along_x))
+}
+
+/// One layer, and how high its surface stands there, from 0 to 1. The height is in the alpha of the colour picture.
+@inline(always)
+priv fn layer_look(p: RayScene, library: MeshLibrary, coat: GroundCoat, n: Vec3r, world: Vec3r, right: Vec3r, down: Vec3r, top: f64, along_x: f64, along_z: f64) -> (VoxelPoint, f64) {
+    if top >= 1.0 { return laid_layer(p, library, coat, 3, n, world, right, down) }
+    lay_three_ways(p, library, coat, n, world, right, down, top, along_x, along_z)
+}
+
+@inline(never)
+priv fn lay_three_ways(p: RayScene, library: MeshLibrary, coat: GroundCoat, n: Vec3r, world: Vec3r, right: Vec3r, down: Vec3r, top: f64, along_x: f64, along_z: f64) -> (VoxelPoint, f64) {
+    let points: [VoxelPoint; 4] = [VoxelPoint { s: coat.mean, emissive: RgbColor {}, normal: n }; 4]
+    let height = 0.0
+    let weights = [top, along_x, along_z, 0.0]
+    for (k, side) in [(0u64, 3u64), (1, if n.x > 0.0 { 1 } else { 0 }), (2, if n.z > 0.0 { 5 } else { 4 })] {
+        if weights[k] <= 0.0 { continue }
+        let (point, h) = laid_layer(p, library, coat, side, n, world, right, down)
+        points[k] = point
+        height += h * weights[k]
+    }
+    (mix_points(points, weights, n), height)
+}
+
+@inline(always)
+priv fn laid_layer(p: RayScene, library: MeshLibrary, coat: GroundCoat, side: u64, n: Vec3r, world: Vec3r, right: Vec3r, down: Vec3r) -> (VoxelPoint, f64) {
+    let .Some(c) = coat.coat else {
+        if coat.recipe == NO_SURFACE_SLOT { return (VoxelPoint { s: coat.mean, emissive: RgbColor {}, normal: n }, 0.5) }
+        let (u, v) = along_side(side, world)
+        let s = sample_recipe_filtered(p.surfaces.recipes[coat.recipe], u, v, std.f64.max(right.length(), down.length()))
+        return (VoxelPoint { s, emissive: RgbColor {}, normal: n }, 0.5)
+    }
+    let m: view SurfaceMaterial = library.store.materials[c.material.to_u64()]
+    let read = read_material(m, library.store.textures, lay_on_side(side, world, right, down, c.repeat_m))
+    let (s, emissive) = coated_sample(c, m, read)
+    let normal = if m.normal_map.is_some() { lean_normal(n, right_on_side(side), 1.0, read.lean) } else { n }
+    (VoxelPoint { s, emissive, normal }, if m.color_map.is_some() { read.alpha } else { 0.5 })
+}
+
+/// `weights` make 1 together.
+priv fn mix_points(points: [VoxelPoint; 4], weights: [f64; 4], n: Vec3r) -> VoxelPoint {
+    let out = VoxelPoint { s: SurfaceSample { color: RgbColor {}, roughness: 0.0, metallic: 0.0, ao: 0.0 }, emissive: RgbColor {}, normal: Vec3r {} }
+    for k in 0..4u64 {
+        let w = weights[k]
+        if w <= 0.0 { continue }
+        let q = points[k]
+        out.s.color = add_color(out.s.color, scale_color(q.s.color, w))
+        out.s.roughness += q.s.roughness * w
+        out.s.metallic += q.s.metallic * w
+        out.s.ao += q.s.ao * w
+        out.emissive = add_color(out.emissive, scale_color(q.emissive, w))
+        out.normal = out.normal.add(q.normal.scale(w))
+    }
+    let length = out.normal.length()
+    out.normal = if length > 1.0e-9 { out.normal.scale(1.0 / length) } else { n }
+    out
+}
+
+/// `step_along` for a normal that may turn away from the viewer, as at the top of a hill.
+@inline(always)
+priv fn step_on_ground(dir: Vec3r, z: f64, face: Vec3r, turn: Vec3r) -> Vec3r {
+    turn.sub(dir.scale(face.dot(turn) / std.f64.min(face.dot(dir), -0.01 * dir.length()))).scale(z)
+}
+
+/// The ground at a pixel.
+priv fn ground_hit(f: PreparedFrame, library: MeshLibrary, front: Front, i: u64, dir: Vec3r) -> SurfaceHit {
+    let p: view RayScene = f.rays
+    let z = 1.0 / front.inv_depth
+    let (to_right, to_below) = pixel_turns(f.camera, f.projection)
+    let wall: Option<u64> = if front.triangle >= GROUND_WALL { .Some((front.triangle & 7).to_u64()) } else { .None }
+    let at = ground_point(p, library, dir.scale(z), z * f.projection.tan_y / f.projection.half_h, .Some(dir), wall)
+    let point = ground_look(p, library, at, step_on_ground(dir, z, at.smooth, to_right), step_on_ground(dir, z, at.smooth, to_below))
+    SurfaceHit {
+        pixel: i
+        item: p.ground.item
+        position: at.position
+        normal: point.normal
+        smooth: at.smooth
+        face: at.face
+        to_viewer: dir.normalize().scale(-1.0)
+        base: point.s.color
+        metallic: point.s.metallic
+        roughness: point.s.roughness
+        emissive: point.emissive
+        ao: point.s.ao
+        alpha: 1.0
+    }
+}
+
+/// The ground where a ray met it.
+priv fn ground_path_surface(p: RayScene, library: MeshLibrary, hit: PathHit, origin: Vec3r, dir: Vec3r, footprint: f64, turns: Option<(Vec3r, Vec3r)>) -> PathSurface {
+    let wall: Option<u64> = if hit.triangle >= GROUND_WALL.to_u64() { .Some(hit.triangle & 7) } else { .None }
+    let at = ground_point(p, library, origin.add(dir.scale(hit.t)), footprint, .None, wall)
+    let (right, down) = if turns is .Some(t) {
+        (step_on_ground(dir, hit.t, at.smooth, t.0), step_on_ground(dir, hit.t, at.smooth, t.1))
+    } else { even_steps(at.smooth, footprint) }
+    let point = ground_look(p, library, at, right, down)
+    PathSurface {
+        skip: NO_ITEM
+        origin: at.position.add(at.face.scale(path_lift(at.position)))
+        normal: if point.normal.dot(dir) > -1.0e-4 * dir.length() { at.face } else { point.normal }
+        face: at.face
+        base: point.s.color
+        metallic: point.s.metallic
+        roughness: point.s.roughness
+        emissive: point.emissive
+        ao: point.s.ao
+    }
+}
+
+/// Where a ray meets the ground. It starts at a place near the camera.
+priv fn meet_ground(g: PlacedGround, library: MeshLibrary, origin: Vec3r, dir: Vec3r, t_min: f64, mut best: PathHit) {
+    let length = dir.length()
+    if !(length > 0.0) { return }
+    let unit = dir.scale(1.0 / length)
+    let start = ground_place(g, origin.add(dir.scale(t_min)))
+    let most = if best.t < std.f64.INFINITY { (best.t - t_min) * length } else { 1.0e7 }
+    let .Some(hit) = library.ground.ground.ray(start, point3(unit), most) else { return }
+    let t = t_min + hit.distance / length
+    if !(t < best.t) { return }
+    best = PathHit { t, item: g.item, triangle: if hit.normal.y == 0.0 { GROUND_WALL.to_u64() | side_toward(vector3(hit.normal)) } else { 0 }, b1: 0.0, b2: 0.0, from_behind: false }
+}
+
+/// How much light of a lamp the ground lets through to a place near the camera. `dir` has the length 1.
+@inline(always)
+priv fn past_ground(p: RayScene, library: MeshLibrary, at: Vec3r, dir: Vec3r, distance: f64) -> f64 {
+    if p.ground.item == NO_ITEM { 1.0 } else { light_past_ground(p.ground, library, at, dir, distance) }
+}
+
+priv fn light_past_ground(g: PlacedGround, library: MeshLibrary, at: Vec3r, dir: Vec3r, distance: f64) -> f64 {
+    let from = ground_place(g, at)
+    if !(distance < std.f64.INFINITY) { return library.ground.sunlight(from, point3(dir)) }
+    if library.ground.ground.ray(from, point3(dir), distance).is_some() { 0.0 } else { 1.0 }
+}
+
+// --- The air ---
+
+/// The metres of a step of air for each look at the shade of the hills in it, and the most looks at one step.
+priv const HILL_LOOK_M: f64 = 12.0
+priv const MAX_HILL_LOOKS: f64 = 4.0
+
+/// The part of a ray from the camera that the shade of hills can cross, from where to where in lengths of `dir`. The
+/// second number isn't greater than the first if there is none. Only the light that the ground knows throws one into
+/// the air.
+priv fn way_under_hills(g: PlacedGround, library: MeshLibrary, toward: Vec3r, dir: Vec3r, end: f64) -> (f64, f64) {
+    if g.item == NO_ITEM || !library.ground.knows_sun(point3(toward)) { return (end, end) }
+    library.ground.way_in_shade(g.eye, point3(dir), 0.0, end)
+}
+
+/// Takes the light of the sun from the parts of a ray from the camera that lie in the shade of hills.
+priv fn hide_behind_hills(g: PlacedGround, library: MeshLibrary, toward: Vec3r, dir: Vec3r, mut parts: LitParts) {
+    let count = parts.ends.len()
+    if count == 0u64 { return }
+    let (t0, t1) = way_under_hills(g, library, toward, dir, parts.ends[count - 1u64])
+    if !(t1 > t0) { return }
+    let long = dir.length()
+    let from = 0.0
+    for k in 0..count {
+        let to = parts.ends[k]
+        if from >= t1 { return }
+        if to > t0 && parts.lit[k] > 0.0 {
+            let looks = std.f64.clamp(std.f64.ceil((to - from) * long / HILL_LOOK_M), 1.0, MAX_HILL_LOOKS)
+            let step = (to - from) / looks
+            let sum = 0.0
+            for i in 0..looks.to_u64() { sum += library.ground.sunlight_in_air(ground_place(g, dir.scale(from + (i.to_f64() + 0.5) * step))) }
+            parts.lit[k] = parts.lit[k] * sum / looks
+        }
+        from = to
+    }
+}
+
+/// How much of the light from `toward` gets over the hills to a place in the air.
+priv fn hills_let_past(g: PlacedGround, library: MeshLibrary, toward: Vec3r, at: Vec3r) -> f64 {
+    if g.item == NO_ITEM || !library.ground.knows_sun(point3(toward)) { return 1.0 }
+    library.ground.sunlight_in_air(ground_place(g, at))
+}
+
+/// Where the sunlight through a place high in the air ends on the ground, in metres along the way to the sun from the
+/// camera. Minus infinity if it doesn't, infinity if a hill has held it back before.
+priv fn light_ends_on_ground(g: PlacedGround, library: MeshLibrary, at: Vec3r, toward: Vec3r) -> f64 {
+    if g.item == NO_ITEM { return -std.f64.INFINITY }
+    if light_past_ground(g, library, at, toward, std.f64.INFINITY) < 0.5 { return std.f64.INFINITY }
+    if library.ground.ground.ray(ground_place(g, at), point3(toward.scale(-1.0)), 1000.0) is .Some(hit) { at.dot(toward) - hit.distance } else { -std.f64.INFINITY }
+}
+
+/// The surface under a pixel of the ground, as a start for rays.
+priv fn ground_below(p: RayScene, library: MeshLibrary, front: Front, dir: Vec3r) -> (Vec3r, Vec3r, Vec3r) {
+    let at = dir.scale(1.0 / front.inv_depth)
+    if front.triangle >= GROUND_WALL {
+        let n = side_normal((front.triangle & 7).to_u64())
+        return (at, n, n)
+    }
+    let point = ground_point(p, library, at, 0.0, .None, .None)
+    (point.position, point.smooth, point.face)
+}

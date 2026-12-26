@@ -229,6 +229,9 @@ The interface of a game comes last, over the finished picture: `cabal_ui` makes 
 - **Queries walk over the cells** (`rays.blood`) and skip what lies lower than the ray with a pyramid of the highest places.
 - **An entity stands for the ground** through a collider of the shape `Ground`, so friction, layers, touches and rules work as with any other. `ground.set` makes that entity.
 - **An edit moves what lies there:** loose bodies that would be inside the new ground are lifted onto it. Things that don't move stay.
+- **Pictures draw patches** (`patches.blood`): squares of 8 × 8 quads whose cells double with the distance. Between two sizes a corner glides from the one height to the other, so there is no crack and no jump. A pixel then takes its face, normal and layers from the full table (`picture.blood`, `soft_ground.blood`), not from the triangle.
+- **Where layers meet, the higher surface shows.** The alpha of a colour texture is that height, so stones stick out of grass. Steep places are laid out in three directions. A slow light and dark hides the repeats.
+- **The sun has a table** (`sun.blood`): how high the shade reaches over each corner. Pixels, haze and dust read it. Other lights ask a ray.
 
 ## Voxels
 
