@@ -13,6 +13,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Play tests** in `*.test.json` files: `cabal test`. A test with `continues` goes on where the one above it ended.
 - **Recordings** that replay a session and compare the state after every call.
 - **Trying things beside a running game:** `scene.save` with `moments: false` and `quick: true` holds the game for a sixth of the time, and an engine that loads the answer goes on with the same bits.
+- **Changes that notice others:** `tx.batch` takes `expect`, checks that must hold before its first call, or nothing changes. `voxel.describe` names the voxels of a building with a `hash`, and the check `voxel_hash` compares it.
 - **Rewinding:** `sim.keep_states` keeps the game at every nth tick of the last 900, `sim.rewind` goes back to one of them, `sim.list_states` lists them. Recordings contain it.
 - **Project files:** save and load games below one folder.
 - **`render.screenshot`** from a software renderer, with views for depth, normals and entity ids, and `render.pick`.
