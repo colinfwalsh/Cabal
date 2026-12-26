@@ -28,9 +28,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1968 unit and property tests | every package |
+| 1970 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. The 67 of the evacuation have only been compared on macOS so far. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse and 8 of an evacuation: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 | `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
@@ -251,19 +251,19 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 | A crowd of 100 objects | 0.74 | 0.74 | 0.5% | 0.02 |
 | One million triangles | 0.62 | 0.62 | 0.5% | 0.02 |
 | 4,096 lamps | 0.34 | 0.34 | 1.2% | 0.03 |
-| Mirrors | 0.41 | 0.41 | 2.5% | 0.03 |
+| Mirrors | 0.41 | 0.41 | 2.1% | 0.03 |
 | White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
-| A room, lit only through a hole in its wall | 0.134 | 0.132 | 4.0% | 0.12 |
+| A room, lit only through a hole in its wall | 0.134 | 0.132 | 3.6% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
-| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 20% | 0.38 |
-| A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.0% | 0.11 |
-| A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
+| The same room, closed, with a small glowing ball | 0.15 | 0.12 | 30% | 0.42 |
+| A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.2% | 0.11 |
+| A house of voxels after an explosion | 0.35 | 0.35 | 0.4% | 0.02 |
 
 Seven more scenes have haze, dust or a sky. [The spec](specs/effects-and-weather.md#how-right-it-is) has their numbers.
 
 In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
-- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives uneven walls, though places near each other share what they found. A glowing thing whose entity carries a `light` doesn't have this problem. A sharp mirror can show that as soft blotches.
+- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives uneven walls, though places near each other share what they found. How wrong it is depends on where the rays happen to go: with five choices of their directions the room in the table was 19 to 30% off. The same goes for a sunlit spot below a small hole in a dark room: with 16 places for one hole of 40 cm the light in the room was 0.6 to 1.65 times what the path tracer finds, 1.06 on average. A glowing thing whose entity carries a `light` doesn't have this problem. A sharp mirror can show that as soft blotches.
 - **Distant brickwork of voxels shows faint waves** where a brick is only one or two pixels wide.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
