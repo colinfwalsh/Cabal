@@ -5,8 +5,8 @@ namespace cabal_runtime
 //     { entity_id: u64, mass?: f64[0..], kind: 'box' | 'sphere', points?: Vec<Vec3Data> }
 //
 // `name?` marks an optional parameter. A type is `str`, `bool`, `u32`, `u64`, `i64`, `f64`, `json`
-// (anything), `Vec<T>`, `{ .. }`, a quoted literal, a type named in `api_types()`, or several of
-// those joined with `|`. A number may carry an inclusive range: `u32[1..2048]`, `f64[0..]`.
+// (anything), `Vec<T>`, `Map<T>` (an object with names of the caller's choice), `{ .. }`, a quoted literal, a type
+// named in `api_types()`, or several of those joined with `|`. A number may carry an inclusive range: `u32[1..2048]`, `f64[0..]`.
 // One text gives the documentation, the JSON Schema and the check made on every call, so the three
 // can't drift apart.
 
@@ -18,6 +18,8 @@ pub enum ApiType {
     /// `whole` numbers can't be negative unless `signed`.
     Number { whole: bool, signed: bool, low: Option<f64>, high: Option<f64> },
     List { item: Vec<ApiType> },
+    /// An object whose fields the caller names, all of one type.
+    Map { item: Vec<ApiType> },
     Object { fields: Vec<ApiField> },
     Named { name: str },
     Literal { text: str },
@@ -45,6 +47,11 @@ pub struct ParamProblem {
     pub problem: str = ""
     pub did_you_mean: str = ""
     pub accepted: Vec<str> = []
+    /// Of an unknown field: the component that it is in, and whose it is, such as `entity 7 "Lamp"`.
+    @std.Json(omit_empty)
+    pub component: str = ""
+    @std.Json(omit_empty)
+    pub owner: str = ""
 }
 
 struct NotationReader {
@@ -179,11 +186,11 @@ fn NotationReader.single(mut r: NotationReader) -> ApiType fails { ApiNotationEr
         "u32" => r.number(true, false, .Some(LARGEST_U32))?,
         "i64" => r.number(true, true, .None)?,
         "f64" => r.number(false, true, .None)?,
-        "Vec" => {
+        "Vec" | "Map" => {
             r.expect("<")?
             let item = r.kind()?
             r.expect(">")?
-            ApiType.List { item: [item] }
+            if name == "Map" { ApiType.Map { item: [item] } } else { ApiType.List { item: [item] } }
         },
         _ => ApiType.Named { name },
     }
@@ -237,6 +244,9 @@ pub fn ApiCatalog.build() -> ApiCatalog fails { ApiNotationError } {
 /// A catalog of other methods that use the engine's types, for a protocol on top of the engine.
 pub fn ApiCatalog.of(methods: Vec<ApiMethod>) -> ApiCatalog fails { ApiNotationError } {
     let catalog = ApiCatalog { methods: Map.new(), params: Map.new(), types: Map.new() }
+    for (name, notation) in file_types() {
+        let _ = catalog.types.insert(name.clone(), parse_api_type(notation)?)
+    }
     for t in api_types() {
         let _ = catalog.types.insert(t.name.clone(), parse_api_type(t.notation)?)
     }
@@ -266,8 +276,11 @@ priv const LARGEST_U32: f64 = 4294967295.0
 
 /// Types whose fields a schema only tells in words, because they stand beside it already. The engine checks them like
 /// all others.
-priv const TOLD_IN_WORDS: [(str, str); 1] = [
+priv const TOLD_IN_WORDS: [(str, str); 4] = [
     ("UiTall", "A second layout, for pictures taller than wide: any field from anchor to justify, size, text_align"),
+    ("RecipeModule", "Steps under a name of your choice, for the step `place`: {params?, steps}"),
+    ("AnimatorMotion", "Where the machine is in its movements. The engine writes it"),
+    ("FollowGlide", "The rest of a way into the hand. The engine writes it"),
 ]
 
 priv fn push_schema(mut out: str, kind: ApiType, types: Map<str, ApiType>, depth: u64) {
@@ -294,6 +307,11 @@ priv fn push_schema(mut out: str, kind: ApiType, types: Map<str, ApiType>, depth
             for one in item {
                 push_schema(mut out, one, types, depth)
             }
+            out.push("}")
+        },
+        .Map { item } => {
+            out.push("{\"type\":\"object\",\"additionalProperties\":")
+            push_schema(mut out, item[0], types, depth)
             out.push("}")
         },
         .Literal { text } => {
@@ -497,7 +515,7 @@ priv fn describe_type(kind: ApiType) -> str {
             text
         },
         .List { .. } => "an array",
-        .Object { .. } => "an object",
+        .Map { .. } | .Object { .. } => "an object",
         .Named { name } => "a ${name}",
         .Literal { text } => "\"${text}\"",
         .OneOf { options } => {
@@ -544,6 +562,7 @@ fn sample_value(kind: ApiType, types: Map<str, ApiType>, depth: u64 = 0) -> str 
             }
             "[${std.text.join(parts, ",")}]"
         },
+        .Map { .. } => "{}",
         .Named { name } => match types.get_view(name) {
             .Some(inner) => sample_value(inner, types, depth + 1),
             .None => "null",
@@ -698,6 +717,16 @@ priv fn rotation_problem(v: std.json.Value, path: str) -> Option<ParamProblem> {
     .Some(ParamProblem { param: path.clone(), problem })
 }
 
+/// What to say about the field `given` at `param`, where only `fields` are known.
+fn ParamProblem.unknown_field(param: str, given: str, fields: Vec<ApiField>, types: Map<str, ApiType>) -> ParamProblem {
+    let accepted: Vec<str> = Vec.with_capacity(fields.len())
+    for f in fields {
+        accepted.push(f.name.clone())
+    }
+    let did_you_mean = name_or_place(given, accepted, fields, types)
+    ParamProblem { param: param.clone(), problem: UNKNOWN_FIELD.clone(), did_you_mean, accepted }
+}
+
 /// `.None` when `v` fits `kind`, otherwise the first thing wrong with it.
 pub fn check_api_value(kind: ApiType, v: std.json.Value, types: Map<str, ApiType>, path: str) -> Option<ParamProblem> {
     match kind {
@@ -743,6 +772,17 @@ pub fn check_api_value(kind: ApiType, v: std.json.Value, types: Map<str, ApiType
             }
             .None
         },
+        .Map { item } => {
+            let .Object { keys, values } = v else {
+                return .Some(wrong_kind(path, kind, v))
+            }
+            for i in 0u64..keys.len() {
+                if check_api_value(item[0], values[i], types, child_path(path, keys[i])) is .Some(problem) {
+                    return .Some(problem)
+                }
+            }
+            .None
+        },
         .Named { name } => {
             let .Some(inner) = types.get_view(name) else {
                 return .None
@@ -755,7 +795,14 @@ pub fn check_api_value(kind: ApiType, v: std.json.Value, types: Map<str, ApiType
                 return .Some(ParamProblem { param: path.clone(), problem: "must be a string; for entity ${id} write \"id:${id}\"" })
             }
             if check_api_value(inner, v, types, path) is .Some(problem) {
+                problem.tell_owner(name, v, path, types)
                 return .Some(problem)
+            }
+            if name == "GameAction" && type_set_by(v, types) is .Some(set) && v.get_view("value") is .Some(value) {
+                if check_api_value(.Named { name: set }, value, types, child_path(path, "value")) is .Some(problem) {
+                    problem.in_component(given_str(v, "component") ?? "", types)
+                    return .Some(problem)
+                }
             }
             if name == "QuatData" { rotation_problem(v, path) } else { .None }
         },
@@ -823,16 +870,7 @@ pub fn check_api_value(kind: ApiType, v: std.json.Value, types: Map<str, ApiType
                     }
                 }
                 let .Some(fi) = known else {
-                    let accepted: Vec<str> = []
-                    for f in fields {
-                        accepted.push(f.name.clone())
-                    }
-                    return .Some(ParamProblem {
-                        param: child_path(path, keys[i])
-                        problem: "is not a known parameter"
-                        did_you_mean: name_or_place(keys[i], accepted, fields, types)
-                        accepted
-                    })
+                    return .Some(ParamProblem.unknown_field(child_path(path, keys[i]), keys[i], fields, types))
                 }
                 // A null stands for "left out", which only an optional parameter may be.
                 if values[i].is_null() && fields[fi].optional {
@@ -921,6 +959,14 @@ priv fn without_null_options(v: std.json.Value, kind: ApiType, types: Map<str, A
             }
             try { std.json.Value.parse("[${std.text.join(parts, ",")}]")? } catch { std.json.Bad { .. } => v.clone() }
         },
+        .Map { item } => {
+            let .Object { keys, values } = v else { return v.clone() }
+            let out = std.json.object()
+            for i in 0u64..keys.len() {
+                out.push(keys[i].clone(), without_null_options(values[i], item[0], types))
+            }
+            out.finish()
+        },
         .Object { fields } => {
             let .Object { keys, values } = v else { return v.clone() }
             let out = std.json.object()
@@ -968,6 +1014,12 @@ pub fn ApiCatalog.check_call(catalog: ApiCatalog, method: str, params: Option<st
     }
     if check_api_value(kind, value, catalog.types, "") is .Some(problem) {
         problem.method = method.clone()
+        if problem.problem == UNKNOWN_FIELD {
+            if !problem.param.contains(".") { problem.problem = "is not a known parameter" }
+            // The name of what isn't there yet stands beside its components.
+            let name = given_str(value, "name") ?? ""
+            if !problem.component.is_empty() && problem.owner.is_empty() && !name.is_empty() { problem.owner = entity_in_words(.None, name) }
+        }
         fail ParamProblemError.Rejected { problem }
     }
     if holds_null(value) && !null_resets(method) { without_null_options(value, kind, catalog.types) } else { value }
@@ -991,8 +1043,13 @@ pub enum ParamProblemError {
 }
 
 /// One sentence a reader (or a model) can act on.
-pub fn ParamProblem.sentence(p: ParamProblem) -> str {
-    let text = if p.param.is_empty() { "${p.method}: ${p.problem}" } else { "${p.method}: `${p.param}` ${p.problem}" }
+pub fn ParamProblem.sentence(p: ParamProblem) -> str { "${p.method}: ${p.without_method()}" }
+
+/// The same without the name of the method, for a file.
+pub fn ParamProblem.without_method(p: ParamProblem) -> str {
+    let text = if p.param.is_empty() { p.problem.clone() } else { "`${p.param}` ${p.problem}" }
+    if !p.component.is_empty() { text.push(" of `${p.component}`") }
+    if !p.owner.is_empty() { text.push(" in ${p.owner}") }
     if !p.did_you_mean.is_empty() {
         text.push("; did you mean `${p.did_you_mean}`?")
     } else if !p.accepted.is_empty() && !p.problem.starts_with("must be") {

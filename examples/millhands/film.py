@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Plays the story of the mill once, with the inputs that a player has, and films it: 40 seconds with 30 pictures each.
+"""Plays the story of the mill once, with the inputs that a player has, and films it: 52 seconds with 30 pictures each.
 
-    examples/millhands/film.py build/cabal_cli build/millhands-film              # 1,200 pictures and sound.wav
+    examples/millhands/film.py build/cabal_cli build/millhands-film              # 1,560 pictures and sound.wav
     examples/millhands/film.py build/cabal_cli build/millhands-film --every 30   # a picture every half second, to try something
 
 Any program that makes a film of numbered pictures and a sound can put them together, for example
@@ -13,14 +13,18 @@ import array
 import base64
 import json
 import os
+import shutil
 import sys
+import tempfile
 import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.dont_write_bytecode = True
 
-from build import GAME, Engine, at  # noqa: E402
+from build import GAME, Engine, at, mill, script  # noqa: E402
+
+look = script("demo_look", "..", "load_bearing", "look.py")
 
 TICKS = 60  # In a second.
 BEFORE = 300  # Ticks that pass before the film begins, so that everybody is in the middle of something.
@@ -30,22 +34,26 @@ LOUDER = 9  # Steps and presses are quiet beside the horn. Before something loud
 # None is the view of the player. BOARD are the shots that show the texts on the screen.
 SHOTS = [
     (0.0, (-8.8, 3.0, -8.9), (-7.4, 2.7, -8.7), (1.5, 0.6, 0.5), (2.2, 0.6, -0.5)),
-    (4.6, (0.4, 1.8, -5.5), (1.0, 1.75, -5.1), (4.6, 0.9, -3.4), (4.6, 0.9, -1.6)),
-    (8.4, (-5.6, 1.7, 5.2), (-4.7, 1.6, 5.4), (-2.6, 1.0, 8.6), (-1.4, 1.0, 8.6)),
-    (11.4, (-5.7, 1.8, 1.7), (-5.4, 1.6, 2.0), (-4.0, 1.1, 4.2), (-4.1, 1.9, 4.2)),
-    (14.3, None, None, None, None),
-    (18.7, (8.8, 3.0, 4.6), (8.6, 2.9, 3.4), (-1.0, 0.7, -4.0), (-1.0, 0.7, -5.0)),
-    (19.7, (5.6, 2.5, -17.0), (5.0, 2.3, -16.4), (0.0, 1.9, -10.5), (0.0, 1.6, -10.5)),
-    (22.2, (-3.4, 2.3, -4.2), (-2.6, 2.3, -3.6), (0.4, 1.0, -9.6), (3.0, 1.0, -5.0)),
-    (25.4, (6.9, 2.5, 0.4), (6.7, 2.5, 0.0), (8.6, 0.9, 4.2), (9.0, 0.9, 4.0)),
-    (28.8, (17.0, 2.6, 0.0), (17.8, 2.8, 0.2), (10.5, 0.9, 4.2), (11.8, 0.9, 4.2)),
-    (33.6, (32.5, 2.6, -0.5), (33.2, 2.8, 0.2), (25.0, 1.0, 3.4), (26.0, 1.0, 3.8)),
-    (37.4, (-8.8, 3.0, -8.9), (-8.2, 2.9, -8.8), (1.5, 0.6, 0.5), (1.5, 0.6, 0.5)),
+    (4.2, (0.4, 1.8, -5.5), (1.0, 1.75, -5.1), (4.6, 0.9, -3.4), (4.6, 0.9, -1.6)),
+    (7.4, (-5.6, 1.7, 5.2), (-4.7, 1.6, 5.4), (-2.6, 1.0, 8.6), (-1.4, 1.0, 8.6)),
+    (10.4, (-5.7, 1.8, 1.7), (-5.4, 1.6, 2.0), (-4.0, 1.1, 4.2), (-4.1, 1.9, 4.2)),
+    (13.0, None, None, None, None),
+    (14.1, (-3.4, 1.9, -1.9), (-3.7, 1.8, -1.8), (-8.6, 1.1, 0.6), (-8.6, 1.1, 0.4)),
+    (17.0, (0.0, 2.3, -9.4), (0.0, 2.2, -9.0), (-0.4, 2.4, -1.0), (-0.4, 2.2, -1.0)),
+    (19.6, (4.9, 1.9, -17.0), (4.5, 1.9, -16.4), (0.0, 1.8, -10.5), (0.0, 1.4, -10.5)),
+    (20.8, (0.2, 2.7, -1.8), (0.1, 2.7, -2.2), (0.1, 1.0, -10.0), (0.3, 1.0, -9.6)),
+    (24.0, (3.4, 2.1, 6.7), (3.7, 2.0, 6.6), (9.6, 1.3, 2.8), (10.0, 1.2, 3.2)),
+    (26.6, (17.5, 2.0, 7.6), (18.0, 2.0, 7.4), (10.5, 1.3, 3.6), (11.5, 1.2, 3.4)),
+    (29.2, (1.1, 2.1, -3.4), (1.3, 2.1, -3.2), (-0.1, 0.9, -10.4), (0.0, 0.9, -10.0)),
+    (33.2, (30.6, 2.6, 10.6), (31.2, 2.7, 10.0), (21.5, 0.9, 3.8), (22.5, 0.9, 3.6)),
+    (37.8, (16.4, 1.6, 6.8), (15.7, 1.4, 6.2), (12.6, 0.9, 3.4), (12.9, 0.8, 3.7)),
+    (43.4, (33.5, 3.0, -3.5), (33.5, 3.1, -3.0), (24.0, 0.9, 3.4), (22.5, 1.5, 3.4)),
+    (48.6, (-8.8, 3.0, -8.9), (-8.2, 2.9, -8.8), (1.5, 0.6, 0.5), (1.5, 0.6, 0.5)),
 ]
-BOARD = (4, 11)
-END = 40.0
+BOARD = (4, 15)
+END = 52.0
 # When what is pressed, and for how long.
-INPUTS = [(14.9, "strike", 1, 0.05), (15.9, "yaw", -0.85, 1.3), (18.3, "horn", 1, 0.05), (20.0, "rubble", 1, 0.05)]
+INPUTS = [(14.0, "strike", 1, 0.05), (17.4, "horn", 1, 0.05), (19.8, "rubble", 1, 0.05)]
 
 
 def between(one, other, part):
@@ -72,13 +80,55 @@ def louder(sound, channels, rate):
     return made
 
 
+# What the film borrows from "Load-bearing": its bricks, boards, gravel and pasture, its hills and its clouds.
+SCENERY = ["land", "village", "trees_far", "clouds"]
+
+
+def stage(folder):
+    """A project with the figures and sounds of this game and the pictures and models of "Load-bearing". They are 6 MB, and
+    only the film wears them, so the game itself doesn't carry them."""
+    for name in ("figures", "sounds"):
+        shutil.copytree(os.path.join(HERE, name), os.path.join(folder, name))
+    shutil.copy(os.path.join(HERE, "cabal.project.json"), folder)
+    os.makedirs(os.path.join(folder, "models"))
+    for name in SCENERY:
+        shutil.copy(os.path.join(HERE, "..", "load_bearing", "models", f"{name}.glb"), os.path.join(folder, "models"))
+    shutil.copytree(os.path.join(HERE, "..", "load_bearing", "textures"), os.path.join(folder, "textures"))
+
+
+def dress(call):
+    """Everything here is only seen: nobody walks another way because of it."""
+    for name in sorted({surface[key] for surface in look.SURFACES for key in surface if key.endswith("_texture")}):
+        call("project.import_texture", path=f"textures/{name}.png")
+    for surface in look.SURFACES:
+        call("material.set", **surface)
+    for material in mill.MATERIALS:
+        if material["name"] in look.LOOKS:
+            call("voxel.set_material", **material, look=look.LOOKS[material["name"]])
+    for name in SCENERY:
+        call("project.import_mesh", path=f"models/{name}.glb")
+    for name in SCENERY:
+        call("world.spawn", **look.model(f"Scenery {name}", name, (0, -0.1, 0), shadows=False, material="trees" if "trees" in name else None))
+    for side in ("south", "north", "west", "east"):
+        entity = call("world.query", name=f"Field {side}")["matches"][0]["entity_u64"]
+        call("world.set_component", entity_id=entity, component="mesh_renderer", value={"material_slug": "pasture", "color": at_colour(1)})
+
+
+def at_colour(light):
+    return {"r": light, "g": light, "b": light, "a": 1}
+
+
 class Film:
-    def __init__(self, binary, folder, every):
-        self.engine, self.folder, self.every = Engine(binary, "--project", HERE), folder, every
+    def __init__(self, binary, folder, every, span):
+        self.stage = tempfile.TemporaryDirectory(prefix="millhands-film-")
+        stage(self.stage.name)
+        self.engine, self.folder, self.every = Engine(binary, "--project", self.stage.name), folder, every
+        self.first, self.last = (tick(second) for second in span)
         self.call, self.now, self.eye = self.engine.call, 0, {}
         self.sound, self.fading = array.array("h"), array.array("h")
         with open(GAME) as file:
             self.call("scene.load", scene=json.load(file))
+        dress(self.call)
         self.step(BEFORE)
         self.camera = self.call("world.query", name="Eye")["matches"][0]["entity_u64"]
 
@@ -102,11 +152,10 @@ class Film:
         name = "film.wav"
         place = {} if shot[1] is None else {"listener": {"position": at(*shot[1]), "look_at": at(*shot[3])}}
         self.call("project.listen", path=name, ticks=ticks + 1, most=0, **place)
-        path = os.path.join(HERE, name)
+        path = os.path.join(self.stage.name, name)
         with wave.open(path) as file:
             self.shape = (file.getnchannels(), file.getsampwidth(), file.getframerate())
             samples = array.array("h", file.readframes(file.getnframes()))
-        os.remove(path)
         fade, wanted = (round(count * self.shape[2] / TICKS) * self.shape[0] for count in (1, ticks))
         samples.extend([0] * (wanted + fade - len(samples)))
         for i, before in enumerate(self.fading):
@@ -129,7 +178,7 @@ class Film:
                 self.eye = {}
             self.listen(shot, end - start)
             while self.now < end:
-                if self.now % self.every == 0:
+                if self.now % self.every == 0 and self.first <= self.now < self.last:
                     self.draw(shot, (self.now - cuts[number]) / (cuts[number + 1] - cuts[number]))
                 self.step(1)
                 self.now += 1
@@ -138,9 +187,10 @@ class Film:
             file.setsampwidth(self.shape[1])
             file.setframerate(self.shape[2])
             file.writeframes(louder(self.sound, self.shape[0], self.shape[2]).tobytes())
-        story = self.call("world.get_data", entity_id=self.call("world.query", name="Story")["matches"][0]["entity_u64"])["data"]
-        print(f"{self.now // self.every} pictures. Inside at the end: {story['inside']}, near: {story['near']}")
+        shift = self.call("world.get_data", entity_id=self.call("world.query", name="Shift")["matches"][0]["entity_u64"])["data"]
+        print(f"{self.now // self.every} pictures. Inside at the end: {shift['inside']}, near: {shift['near']}")
         self.engine.end()
+        self.stage.cleanup()
 
 
 if __name__ == "__main__":
@@ -148,6 +198,8 @@ if __name__ == "__main__":
     parser.add_argument("binary")
     parser.add_argument("folder", help="where the pictures and the sound go")
     parser.add_argument("--every", type=int, default=2, help="ticks from one picture to the next: 2 are 30 pictures a second")
+    parser.add_argument("--span", type=float, nargs=2, default=(0, END), metavar=("FROM", "TO"),
+                        help="only the pictures between these seconds. Begin with a shot, or the eye has to get used to the light first")
     given = parser.parse_args()
     os.makedirs(given.folder, exist_ok=True)
-    Film(given.binary, given.folder, given.every).play()
+    Film(given.binary, given.folder, given.every, given.span).play()

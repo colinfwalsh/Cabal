@@ -40,7 +40,7 @@ A material's `look` says what it gives off: `dust` and `chips` from 0 to 1, `dus
 
 ## Dust
 
-`soft_dust.blood`. Each record has up to 8 balls of it that fly off, slow down, grow, rise a little, sink and thin out. A ball is thickest in the middle and has no edge. New dust needs about a quarter of a second to get thick, so no ball is there all at once. The sun lights it, and other dust and walls shade it.
+`soft_dust.blood`. Each record has up to 8 balls of it that fly off, slow down, grow, rise a little, sink and thin out. A ball is thickest in the middle and has no edge. New dust needs about a quarter of a second to get thick, so no ball is there all at once. The sun lights it, and other dust and walls shade it. For each lamp a ball looks at up to 40 places for what stands in the way. They stand still in the world and count less towards the rim, so a ball that drifts behind an edge loses the light little by little.
 
 **Much dust is heavy and rolls outwards** (`dust_flow.blood`). What falls pushes the air out of its way. So the dust of many breaks close together sinks and runs along the ground, away from where most of it is, up to 14 m. Above the ground it goes less far, and a single blow has nothing that pushes it. It follows from the records of the picture's tick alone.
 
@@ -115,13 +115,13 @@ The path tracer has the same air, sky and dust and is the judge. Light is the me
 
 | Scene | Light | Correct | Error | FLIP | What one sees |
 | --- | --- | --- | --- | --- | --- |
-| A hazy room, sun through one hole | 0.026 | 0.028 | 12 % | 0.09 (0.12) | the glow around the hole is too weak |
-| Lamps in fog | 0.340 | 0.304 | 12 % | 0.18 (0.04) | fog far from the lamps is too bright |
+| A hazy room, sun through one hole | 0.025 | 0.028 | 12 % | 0.10 (0.12) | the glow around the hole is too weak |
+| Lamps in fog | 0.339 | 0.304 | 12 % | 0.17 (0.04) | fog far from the lamps is too bright |
 | A house in haze at noon | 0.748 | 0.745 | 2.2 % | 0.05 (0.03) | hardly anything |
 | The same with a low sun | 0.480 | 0.490 | 4.0 % | 0.09 (0.04) | rooms behind the hole and the windows are too bright |
-| Dust that falls through a beam | 0.020 | 0.022 | 32 % | 0.12 (0.11) | the glow around the hole is too weak, more so than in haze |
-| Mirrors under a sky | 0.246 | 0.247 | 3.3 % | 0.05 (0.02) | a rough golden ball is a little too bright |
-| A room lit by the sky through a hole | 0.015 | 0.014 | 8.2 % | 0.04 (0.03) | nothing that stands out from the noise |
+| Dust that falls through a beam | 0.020 | 0.022 | 34 % | 0.13 (0.11) | the glow around the hole is too weak, more so than in haze |
+| Mirrors under a sky | 0.246 | 0.247 | 3.5 % | 0.05 (0.02) | a rough golden ball is a little too bright |
+| A room lit by the sky through a hole | 0.014 | 0.014 | 6.2 % | 0.03 (0.03) | nothing that stands out from the noise |
 | The mill under a sky, noon | 0.264 | 0.264 | 0.1 % | 0.01 (0.01) | nothing |
 | The same with a low sun | 0.067 | 0.067 | 0.2 % | 0.01 (0.01) | nothing |
 
@@ -144,7 +144,9 @@ The same in [Load-bearing](../../examples/load_bearing/README.md), whose hall ha
 | the mill falls, half a second after its walls break | 0.115 | 0.114 | 5.9 % | 0.11 (0.05) | chips, which only the software shows |
 | the same six seconds later, when dust covers the yard | 0.100 | 0.094 | 15 % | 0.15 (0.05) | the dust is about a fifth too bright and its edge is too sharp |
 
-`cabal_bench calm` moves the camera, or a brick through the beam, and compares pictures that follow each other. In the mill with a hole in its wall the mean FLIP value between neighbours is 0.017 with haze and 0.015 without while the camera moves, and 0.006 and 0.003 while the brick falls. The bounced light of rooms that are lit through a hole flickers more than that, with and without haze: 0.043 and 0.046 in the hazy room.
+The two tables of moments are older than the last change of the bounced light, which chose other directions for its rays. Dark rooms may be a few points better or worse today.
+
+`cabal_bench calm` moves the camera, or a brick through the beam, and compares pictures that follow each other. In the mill with a hole in its wall the mean FLIP value between neighbours is 0.014 with haze and 0.021 without while the camera moves, and 0.006 and 0.003 while the brick falls. In a room that is lit through a hole the bounced light holds still while the brick falls, 0.004 with haze and 0.001 without. While the camera moves it still flickers more than anything else, 0.032 and 0.034.
 
 ## What it costs in software
 
@@ -174,7 +176,7 @@ Everything below is written, planned and checked on the processor, and Apple's c
 
 - **No light that walls send back, and nothing holds back the light of the sky.** So a closed room isn't dark on the GPU, and "first light" won't look there as it does in a screenshot. This is the largest gap.
 - Light doesn't go astray in dust: its shadow is one number between that of a wide cloud and that of a narrow beam, so a narrow beam gets through too much.
-- Dust in haze is lit by the simpler formulas for dust in clear air. The light on a ball is known at four points, and a roof above it doesn't hold back light of the sky.
+- Dust in haze is lit by the simpler formulas for dust in clear air. The light of the sky and of the sun on a ball is known at four points, that of a lamp at up to 40, and a roof above it doesn't hold back light of the sky.
 - No chips. They would need a list of small boxes for each picture, about 16,000 at most, with their places from the processor, and one more draw call; the rays that let them lie on rubble cost the processor time in every picture.
 
 **What it would cost is an estimate, not a measurement.** At 1280 × 720 there are 14,651 rays and 469,000 steps, with 4 to 9 million reads of shadow maps, about 7.5 million tests of boxes at most and 15 million of lamps at most. That should take 0.3 to 0.5 ms on a GPU of the M1 class, so the budget of 0.5 ms is realistic and tight. The rays need 9.6 MB.
