@@ -49,6 +49,9 @@ pub enum SoundCommand {
     Slide(SoundSlide)
     Rubble(SoundRubble)
     Listen(SoundListener)
+    Way(SoundWay)
+    NoWay(u64)
+    Room(SoundRoom)
     GroupVolume(SoundGroup, f64)
     MasterVolume(f64)
 }
@@ -107,10 +110,9 @@ priv struct Playing {
     tail: f64
     /// From 0 to 1, while it is taken away or comes back.
     fade: f32
-    left: f32
-    right: f32
-    to_left: f32
-    to_right: f32
+    mix: Place
+    /// Where that goes in `ramp` blocks.
+    mix_to: Place
     ramp: u32
 }
 
@@ -132,6 +134,8 @@ pub struct SoundMixer {
     priv hits: Vec<SoundHit>
     priv breaks: Vec<SoundBreak>
     priv blasts: Blasts
+    priv desk: Desk
+    priv echo: Echo
     priv slides: Vec<SoundSlide>
     priv rubbles: Vec<SoundRubble>
     /// What was told once and hasn't arrived yet.
@@ -226,7 +230,7 @@ pub fn SoundMixer.new() -> SoundMixer {
         banks: Vec.filled(BANKS + BEDS, silent_bank())
         hits: Vec.with_capacity(MOST_KEPT_HITS)
         breaks: Vec.with_capacity(MAX_SOUND_BREAKS)
-        blasts: no_blasts()
+        blasts: no_blasts(), desk: new_desk(), echo: no_echo()
         strikes: Vec.filled(MOST_STRIKES, no_strike)
         free
         slides: Vec.with_capacity(MAX_SOUND_SLIDES), rubbles: Vec.with_capacity(MAX_SOUND_RUBBLES)
@@ -291,6 +295,9 @@ pub fn SoundMixer.tell(mut m: SoundMixer, command: SoundCommand) -> bool {
         .Slide(slide) => m.slide(slide),
         .Rubble(what) => m.rubble(what),
         .Listen(listener) => m.listen_from(listener),
+        .Way(way) => m.way(way),
+        .NoWay(slot) => m.no_way(slot),
+        .Room(room) => m.room(room),
         .GroupVolume(group, volume) => m.set_group_volume(group, volume),
         .MasterVolume(volume) => m.set_master_volume(volume),
     }
@@ -334,7 +341,7 @@ pub fn SoundMixer.play(mut m: SoundMixer, source: SoundSource) -> bool {
         // Longer than any clip lasts is over, and a loop goes round.
         age: least(s.age_frames, 1 << 40), aimed: false
         way: 0.0, way_to: 0.0, asked: 0.0, glides: 0, wait: 0.0, come: 0.0, tail: 0.0
-        fade: 0.0f32, left: 0.0f32, right: 0.0f32, to_left: 0.0f32, to_right: 0.0f32, ramp: 0
+        fade: 0.0f32, mix: NO_PLACE, mix_to: NO_PLACE, ramp: 0
     }
     if there {
         let old = m.playing[i]
@@ -623,6 +630,8 @@ priv fn SoundMixer.make_block(mut m: SoundMixer) {
     if any { m.mix_sources() }
     let bodies = m.mix_bodies()
     let bangs = m.mix_blasts()
+    if m.cut_bands() { any = true }
+    if m.mix_room() { any = true }
     let from = m.master
     m.master = m.master_to
     if any || bodies || bangs {
@@ -682,16 +691,17 @@ priv fn SoundMixer.choose_voices(mut m: SoundMixer) {
         let s = p.source
         if p.done || (ends && p.tail <= 0.0) { continue }
         let group = m.volume_of(s.group)
-        let gain = s.volume.to_f32() * group * (if s.spatial { m.nearness(s.at, s.max_distance) } else { 1.0f32 })
-        let (l, r) = if s.spatial {
-            m.sides_of(s.at)
-        } else if m.clips[s.clip].stereo {
-            (1.0f32, 1.0f32)
+        let gain = s.volume.to_f32() * group
+        let was = p.mix_to.clear
+        if s.spatial {
+            p.mix_to = m.place_of(s.at, s.max_distance, gain)
+            // What was stopped ends where it was, and not in front of a wall that is told for others.
+            if ends { p.mix_to.clear = was }
+            gain = gain * m.nearness(s.at, s.max_distance) * loud_of(p.mix_to.clear)
         } else {
-            (0.70710677f32, 0.70710677f32)
+            let side = if m.clips[s.clip].stereo { gain } else { gain * 0.70710677f32 }
+            p.mix_to = Place { left: side, right: side, room: 0.0f32, clear: ALL_CLEAR }
         }
-        p.to_left = gain * l
-        p.to_right = gain * r
         p.ramp = 5
         let loud = gain * m.clips[s.clip].level * (if p.chosen { 1.25f32 } else { 1.0f32 })
         // What arrives later than in the next tick needs no voice yet.
@@ -703,7 +713,7 @@ priv fn SoundMixer.choose_voices(mut m: SoundMixer) {
     }
     for i in 0u64..BANKS {
         if !m.banks[i].alive { continue }
-        let loud = loudness_ahead(m.banks[i]) * m.volume_effects * m.nearness(m.banks[i].at, 0.0) * (if m.banks[i].chosen { 1.25f32 } else { 1.0f32 })
+        let loud = loudness_ahead(m.banks[i]) * m.volume_effects * m.nearness(m.banks[i].at, 0.0) * m.banks[i].passes * (if m.banks[i].chosen { 1.25f32 } else { 1.0f32 })
         if loud >= UNHEARD || m.banks[i].fresh {
             m.keys.push(key_of(HIT_PRIORITY, loud, MAX_SOUND_SOURCES + i))
         }
@@ -779,18 +789,14 @@ priv fn SoundMixer.mix_one(mut m: SoundMixer, mut p: Playing) {
         return
     }
     if p.fade == 0.0f32 {
-        p.left = p.to_left
-        p.right = p.to_right
+        p.mix = p.mix_to
     }
     // The first sample of a recording is played as it is. Everything else that comes in the middle fades.
     let from = if starts && p.chosen { 1.0f32 } else { p.fade }
     let to = if p.chosen { 1.0f32 } else { (from - 0.5f32).max(0.0f32) }
-    let left = p.left
-    let right = p.right
+    let mix = p.mix
     if p.ramp > 0 {
-        let part = 1.0f32 / p.ramp.to_f32()
-        left = p.left + (p.to_left - p.left) * part
-        right = p.right + (p.to_right - p.right) * part
+        mix = place_toward(mix, p.mix_to, 1.0f32 / p.ramp.to_f32())
         p.ramp = p.ramp - 1
     }
     let looping = s.looping
@@ -811,25 +817,20 @@ priv fn SoundMixer.mix_one(mut m: SoundMixer, mut p: Playing) {
         }
     }
     if stereo && !s.spatial {
-        add_scaled(m.side_a, p.left * from, left * to, mut m.mix_left)
-        add_scaled(m.side_b, p.right * from, right * to, mut m.mix_right)
-    } else {
-        add_scaled(m.side_a, p.left * from, left * to, mut m.mix_left)
-        add_scaled(m.side_a, p.right * from, right * to, mut m.mix_right)
-    }
-    if m.measuring {
-        let l = (p.left * from + left * to) * 0.5f32
-        let r = (p.right * from + right * to) * 0.5f32
-        if stereo && !s.spatial {
+        add_scaled(m.side_a, p.mix.left * from, mix.left * to, mut m.mix_left)
+        add_scaled(m.side_b, p.mix.right * from, mix.right * to, mut m.mix_right)
+        if m.measuring {
+            let l = (p.mix.left * from + mix.left * to) * 0.5f32
+            let r = (p.mix.right * from + mix.right * to) * 0.5f32
             m.note_heard(false, s.id, s.at, l * l, r * r)
-        } else {
-            m.note_heard(false, s.id, s.at, l * l + r * r, 0.0f32)
         }
+    } else {
+        m.add_voice(place_times(p.mix, from), place_times(mix, to))
+        if m.measuring { m.note_voice(false, s.id, s.at, place_times(p.mix, from), place_times(mix, to)) }
     }
     p.place = next
     p.done = !looping && next >= m.clips[s.clip].frames << 32
-    p.left = left
-    p.right = right
+    p.mix = mix
     p.fade = to
     settle_place(mut p)
 }
@@ -851,13 +852,15 @@ priv fn add_scaled(block: [f32], from: f32, to: f32, mut mix: [f32]) {
 
 /// Gives a strike of this block its voice, or its bed. Without either it counts as rubble.
 fn SoundMixer.strike(mut m: SoundMixer, strike: Strike, frame: u64) {
-    let heard = strike.amp * m.nearness(strike.at, 0.0)
-    if heard < UNHEARD { return }
+    let arrives = strike.amp * m.nearness(strike.at, 0.0)
+    if arrives < UNHEARD { return }
+    let passes = loud_of(m.clear_from(strike.at))
+    if arrives * passes < UNHEARD { return }
     if strike.bed {
         m.pour(strike)
         return
     }
-    let i = if m.free.is_empty() { NONE } else { m.voice_for(strike, heard) }
+    let i = if m.free.is_empty() { NONE } else { m.voice_for(strike, passes) }
     if i == NONE {
         m.lost = m.lost + 1
         m.pour(as_rubble(strike, m.timbres[strike.material], 1.0))
@@ -867,7 +870,7 @@ fn SoundMixer.strike(mut m: SoundMixer, strike: Strike, frame: u64) {
     let s = strike
     s.frame = frame
     m.strikes[slot] = s
-    m.join(slot, i, heard)
+    m.join(slot, i, arrives)
 }
 
 /// Moves a voice towards a strike by how loud it makes the voice beside what that already has, and gives what
@@ -905,10 +908,11 @@ priv fn SoundMixer.join(mut m: SoundMixer, slot: u64, i: u64, heard: f32) {
 
 /// The voice for a strike: that of the same body, or of one that sounds alike, or a free one, or that of the
 /// quietest if it is quieter, or of the most similar body of the same material. `NONE` if none is left.
-fn SoundMixer.voice_for(mut m: SoundMixer, s: Strike, heard: f32) -> u64 {
+/// `passes` is how much of it comes through the walls.
+fn SoundMixer.voice_for(mut m: SoundMixer, s: Strike, passes: f32) -> u64 {
     let free = NONE
     let quiet = NONE
-    let quietest = heard
+    let quietest = s.amp * m.nearness(s.at, 0.0) * passes
     let alike = NONE
     let apart: f64 = 1000.0
     let taken: u64 = 0
@@ -930,7 +934,7 @@ fn SoundMixer.voice_for(mut m: SoundMixer, s: Strike, heard: f32) -> u64 {
                 alike = i
             }
         }
-        let loud = loudness_ahead(m.banks[i]) * m.nearness(m.banks[i].at, 0.0)
+        let loud = loudness_ahead(m.banks[i]) * m.nearness(m.banks[i].at, 0.0) * m.banks[i].passes
         if loud < quietest && m.banks[i].strikes == NONE {
             quietest = loud
             quiet = i
@@ -950,6 +954,7 @@ fn SoundMixer.voice_for(mut m: SoundMixer, s: Strike, heard: f32) -> u64 {
     }
     let far = length_of(way_from(s.at, m.listener.at))
     tune_bank(mut m.banks[i], m.timbres[s.material], s, far)
+    m.banks[i].passes = passes
     i
 }
 
@@ -992,32 +997,21 @@ priv fn SoundMixer.mix_body(mut m: SoundMixer, i: u64) {
     }
     lift_bank(mut m.banks[i], mut m.side_a)
     settle_bank(mut m.banks[i])
-    let gain = m.nearness(m.banks[i].at, 0.0) * m.volume_effects
-    let (l, r) = m.sides_of(m.banks[i].at)
-    let from_left = m.banks[i].left
-    let from_right = m.banks[i].right
-    let left = gain * l
-    let right = gain * r
+    let mix = m.place_of(m.banks[i].at, 0.0, m.volume_effects)
+    m.banks[i].passes = loud_of(mix.clear)
+    let was = m.banks[i].mix
     if m.banks[i].fresh {
-        from_left = left
-        from_right = right
+        was = mix
         m.banks[i].fresh = false
     } else {
         // Halfway in every block, so that what moves in steps of a tick is heard to glide.
-        left = from_left + (left - from_left) * 0.5f32
-        right = from_right + (right - from_right) * 0.5f32
+        mix = place_toward(was, mix, 0.5f32)
     }
     let from = m.banks[i].fade
     let to = if m.banks[i].chosen { (from + 0.5f32).min(1.0f32) } else { (from - 0.5f32).max(0.0f32) }
-    add_scaled(m.side_a, from_left * from, left * to, mut m.mix_left)
-    add_scaled(m.side_a, from_right * from, right * to, mut m.mix_right)
-    if m.measuring {
-        let half_l = (from_left * from + left * to) * 0.5f32
-        let half_r = (from_right * from + right * to) * 0.5f32
-        m.note_heard(true, m.banks[i].owner, m.banks[i].at, half_l * half_l + half_r * half_r, 0.0f32)
-    }
-    m.banks[i].left = left
-    m.banks[i].right = right
+    m.add_voice(place_times(was, from), place_times(mix, to))
+    if m.measuring { m.note_voice(true, m.banks[i].owner, m.banks[i].at, place_times(was, from), place_times(mix, to)) }
+    m.banks[i].mix = mix
     m.banks[i].fade = to
     let over = m.banks[i].moving == 0 && m.banks[i].grains == 0
     if over || to == 0.0f32 {
