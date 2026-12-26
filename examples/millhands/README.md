@@ -77,6 +77,7 @@ call("ai.set_ground", min=…, max=…)
 - **What starts the horn and the way back in** is any trigger: `horn_on=people.topic("out")` instead of a key.
 - **The game raises `struck`** when the player hits something, and `crash` when the door that everybody knows is blocked. Those nearby duck, and those on their way turn round.
 - **The entity `Shift`** says how it stands: `state` is `work`, `horn` or `empty`, `inside` and `near` are numbers. `people.NOBODY_NEAR` is the check for the lock of a charge.
+- **If a building comes down among them,** give a collision group that the game doesn't use otherwise, as `zone_group=4`. The zone that says who is near then looks at the people and the player only. Without it, it also looks at every falling piece, which takes 6 ms of each tick in a big collapse.
 - **Keep the ways free.** The people and what they carry stop a hammer and a player like everything else. Put carts and brooms where the player doesn't have to pass.
 
 The names of all the parameters stand at the top of `Shift` in `people.py`. `examples/millhands/small_game.py build/cabal_cli` builds a second game this way and plays it, in three seconds.

@@ -164,7 +164,7 @@ def horn(name, x, y, z):
 # ------------------------------------------------------------------------------------------------- what they work with
 
 # Racks and crates are in a group of their own. Whoever has tried so many times to get out from among them isn't held by them any more.
-EVERYTHING, LOOSE, TRIES = 0xFFFFFFFF, 2, 3
+EVERYTHING, ANYBODY, LOOSE, TRIES = 0xFFFFFFFF, 1, 2, 3
 CRATE = 0.35
 
 
@@ -768,16 +768,19 @@ class Shift:
     middle, walls, danger       the middle of the building, and how far from it "inside" and "near" reach along x and z
     door            the door that they know: its place `at`, what is `inside` of it, where those run who `know` it, and
                     where the foreman stands to `guide` them. Without it nobody runs to a blocked door
+    zone_group      a collision group, such as 4, for the people and the player. The zone "Danger" then looks at nothing else. Without
+                    it the zone also looks at every piece of a building that comes down in it, in every tick
     falls           `who` falls on the way out `beyond` some line, and who `helps` them once they are past another one `near` it
     """
 
     def __init__(self, seed, outside, gates, horns, carts=(), racks=(), begin=None, waiting=False, levers=(), lever_z=0, shaft=(3.15, 0, 18), hatches=(), winch_z=0, talks=(), sweeps=(),
-                 foreman=None, heard_from=(0, 5, 0), horn_on=pressed("horn"), clear_on=pressed("clear"), with_horn=(), after_horn=(), middle=(0, 0, 0), walls=10, danger=17.5, door=None, falls=None):
+                 foreman=None, heard_from=(0, 5, 0), horn_on=pressed("horn"), clear_on=pressed("clear"), with_horn=(), after_horn=(), middle=(0, 0, 0), walls=10, danger=17.5, door=None, falls=None, zone_group=None):
         self.rng = random.Random(seed)
         self.outside, self.gates, self.horns, self.carts, self.racks, self.begin, self.waiting = outside, gates, horns, carts, racks, begin, waiting
         self.levers, self.lever_z, self.shaft, self.hatches, self.winch_z = levers, lever_z, shaft, hatches, winch_z
         self.talks, self.sweeps, self.foreman, self.heard_from, self.horn_on, self.clear_on = talks, sweeps, foreman, heard_from, horn_on, clear_on
         self.with_horn, self.after_horn, self.middle, self.walls, self.danger, self.door, self.falls = with_horn, after_horn, middle, walls, danger, door, falls
+        self.zone_group = zone_group
         self.markers, self.crowd, self.crates, self.brooms = [], [], [], []
         if len(racks) > 2 * len(carts):
             sys.exit(f"{len(racks)} racks need {(len(racks) + 1) // 2} carts, not {len(carts)}: a cart has the crates of two racks")
@@ -785,6 +788,8 @@ class Shift:
             if not any(beyond(gate, place) > AROUND for gate, _, _ in gates.values()):
                 sys.exit(f"outside {place}: must lie more than {AROUND} m beyond the line of a gate, or they are there before they are through")
         self.people()
+        for one in self.crowd if zone_group else ():
+            one["components"]["collider"]["group"] = ANYBODY | zone_group
         self.old_crates = self.loose_crates()
 
     def on_cart(self, k):
@@ -904,9 +909,10 @@ class Shift:
     def ways(self):
         """What they and the rules find their ways with."""
         size, there = self.danger, 0 if self.waiting else len(self.crowd)
+        only = {"mask": self.zone_group} if self.zone_group else {}
         out = [thing("Shift", self.middle, data={"state": "empty" if self.waiting else "work", "inside": there, "near": there, "door": "open"}),
                # Whatever touches it is near the walls. It is as high as a tower.
-               thing("Danger", (self.middle[0], self.middle[1] + 12, self.middle[2]), collider={"shape": {"Box": {"half_extents": at(size, 13, size)}}, "is_trigger": True})]
+               thing("Danger", (self.middle[0], self.middle[1] + 12, self.middle[2]), collider={"shape": {"Box": {"half_extents": at(size, 13, size)}}, "is_trigger": True, **only})]
         if self.door:
             (x, z), (guide_x, guide_z), (known_x, known_z) = (self.door[key] for key in ("at", "guide", "known"))
             out += [thing("Main door", (x, 1.2, z)), thing("Before the door", (guide_x, 0, guide_z)), thing("The door they know", (known_x, 0, known_z))]
@@ -972,6 +978,8 @@ class Shift:
             call("media.add_clip", clip=one)
         for tree in trees():
             call("ai.register_bt", tree=tree)
+        if self.zone_group:
+            call("world.set_component", entity_id=ids[PLAYER.removeprefix("name:")], component="collider", value={"group": ANYBODY | self.zone_group})
 
     def build(self, engine):
         """Everything of theirs in one go, for a game that has nothing to put in between."""
