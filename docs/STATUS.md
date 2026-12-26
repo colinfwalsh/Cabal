@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1843 unit and property tests | every package |
+| 1844 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 578 answers of four sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse: saved there and loaded into another engine, the game goes on with the same hashes |
@@ -97,7 +97,7 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a 
 
 `cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
 
-**No window has been opened on a display yet.** A test program ran out of time on 2026-12-24, and [the rules for the GPU](specs/gpu-renderer.md#checks) then allow no more runs until a person has looked. The cause was a build without `--release`, not the GPU.
+**No window has been opened on a display yet.** The small tests on the GPU come first, and the first of them that shows voxels gave a wrong picture on 2026-12-25. The cause is found and removed, but that has [not been tried on a GPU yet](specs/gpu-renderer.md#checks). After such a stop a person has to agree before anything runs again.
 
 | Goal | Result |
 | --- | --- |
