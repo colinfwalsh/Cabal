@@ -136,6 +136,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- The experimental GPU renderer drew voxels with the wrong triangles since it knows haze. A picture on a GPU hasn't confirmed the correction yet.
 - What lies evenly on a building presses evenly. Several contacts in one cube of 8 voxels were added up at the one that was pushed the hardest, often a corner, so a joint could seem to carry up to four times its load.
 - Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
 - `procedural_materials: false` had no effect on the software renderer.
