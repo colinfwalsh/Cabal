@@ -1,0 +1,162 @@
+namespace cabal_render
+
+// An eye that gets used to how bright a picture is.
+//
+// What it does depends on what it saw before, and the game must not: its state and its hash are the same whether
+// anybody looks or not. So whoever looks keeps the eye. The game only says how its eye works (`EyeConfig`, part of
+// `PostProcessConfig`). A picture without a past (`SoftRenderOptions.eye_was`) shows what an eye sees that has been
+// looking at it for long; the same scene from the same place then always gives the same picture. Who draws one
+// picture after the other passes on what the last one answered, `SoftFrame.eye`, and how much of the game's time
+// has gone by since. No clock is read.
+//
+// The brightness is counted in whole numbers, so it doesn't depend on who counted which rows, and everything after
+// that uses + - * / alone.
+
+/// How the eye gets used to the brightness of a picture.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EyeConfig {
+    /// How much of a difference in brightness the eye makes up: with 1 a cellar looks as bright as a street at noon,
+    /// with 0 the eye does nothing.
+    pub makes_up: f64 = 0.8
+    /// The least and the most that it multiplies light with.
+    pub least: f64 = 0.1
+    pub most: f64 = 30.0
+    /// Seconds after which it has made up two thirds of the way, when it gets darker and when it gets brighter.
+    pub to_dark_sec: f64 = 1.5
+    pub to_bright_sec: f64 = 0.4
+    /// The share of the light that scatters in the eye. It makes a soft glow around what is bright.
+    pub glare: f64 = 0.0
+}
+
+/// What an eye saw before.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EyeWas {
+    /// What it multiplied light with: `SoftFrame.eye` of the picture before.
+    pub eye: f64
+    /// How much of the game's time has gone by since then, in seconds.
+    pub sec: f64
+}
+
+/// The most that an eye may multiply light with. Its least is one part of this.
+pub const MAX_EYE: f64 = 1000.0
+/// The longest time in seconds that an eye may take for two thirds of the way.
+pub const MAX_EYE_SEC: f64 = 600.0
+
+/// The brightness that the eye leaves as it is.
+priv const EYE_REST: f64 = 0.18
+/// The darkest and the brightest light are left out of the average, one pixel in this many each: a small window in a
+/// dark room shall not make the room black.
+priv const EYE_LEAVES_OUT: u64 = 10
+/// Light is counted between 2 to the power of this and that. What is darker or brighter counts as this and that.
+priv const EYE_LOWEST: i64 = -13i64
+priv const EYE_HIGHEST: i64 = 11i64
+/// Four for each doubling.
+priv const EYE_BINS: u64 = 96
+
+/// How many pixels are how bright.
+priv struct EyeCount {
+    /// Pixels between two steps of brightness.
+    pixels: Vec<u64>
+    /// Where they lie between these steps, added up: from 0 at the lower one to 2^30 at the upper one.
+    above: Vec<u64>
+}
+
+priv fn no_eye_count() -> EyeCount { EyeCount { pixels: Vec.filled(EYE_BINS, 0u64), above: Vec.filled(EYE_BINS, 0u64) } }
+
+priv fn check_eye(eye: EyeConfig) fails { SoftRenderError } {
+    if eye_problem(eye) is .Some(problem) { fail SoftRenderError.InvalidOptions { detail: "eye.$problem" } }
+}
+
+/// What is wrong with this eye: a sentence that begins with the name of the field.
+pub fn eye_problem(eye: EyeConfig) -> Option<str> {
+    for (name, value, least, most) in [
+        ("makes_up", eye.makes_up, 0.0f64, 1.0f64),
+        ("least", eye.least, 1.0 / MAX_EYE, MAX_EYE),
+        ("most", eye.most, 1.0 / MAX_EYE, MAX_EYE),
+        ("to_dark_sec", eye.to_dark_sec, 0.0, MAX_EYE_SEC),
+        ("to_bright_sec", eye.to_bright_sec, 0.0, MAX_EYE_SEC),
+        ("glare", eye.glare, 0.0, MAX_GLARE),
+    ] {
+        if !(value >= least && value <= most) { return .Some("$name is $value; it must be from $least to $most") }
+    }
+    if eye.least > eye.most { return .Some("least is ${eye.least} and `most` is ${eye.most}; least must not be above most") }
+    .None
+}
+
+priv fn check_eye_was(was: EyeWas) fails { SoftRenderError } {
+    if !(was.eye >= 1.0 / MAX_EYE && was.eye <= MAX_EYE) {
+        fail SoftRenderError.InvalidOptions { detail: "eye_was.eye is ${was.eye}; pass on what the picture before answered, from ${1.0 / MAX_EYE} to ${MAX_EYE}" }
+    }
+    if !(was.sec >= 0.0) { fail SoftRenderError.InvalidOptions { detail: "eye_was.sec is ${was.sec}; it is the time since the picture before and must be at least 0" } }
+}
+
+/// Counts the pixels of the rows `first..end`.
+@overflow(wrap)
+priv fn count_light(all: LightRows, w: u64, first: u64, end: u64) -> EyeCount {
+    let count = no_eye_count()
+    let lowest = std.f64.from_bits((1023i64 + EYE_LOWEST).to_u64() << 52)
+    // The last number below the upper end.
+    let highest = std.f64.from_bits(((1023i64 + EYE_HIGHEST).to_u64() << 52) - 1u64)
+    let before = (1023i64 + EYE_LOWEST).to_u64() << 2
+    for y in first..end {
+        let row: [f64] = all.parts[y / all.rows].view_of()
+        let from = y % all.rows * w * 3u64
+        for x in 0..w {
+            let k = from + 3u64 * x
+            let light = 0.2126 * row[k] + 0.7152 * row[k + 1u64] + 0.0722 * row[k + 2u64]
+            // What is no number counts as dark.
+            let bits = (if light > lowest { lesser(light, highest) } else { lowest }).to_bits()
+            let bin = (bits >> 50) - before
+            count.pixels[bin] += 1u64
+            count.above[bin] += (bits >> 20) & 0x3fff_ffffu64
+        }
+    }
+    count
+}
+
+priv fn add_count(mut c: EyeCount, more: EyeCount) {
+    for bin in 0..EYE_BINS {
+        c.pixels[bin] += more.pixels[bin]
+        c.above[bin] += more.above[bin]
+    }
+}
+
+/// How bright the picture is: the average of the logarithms, without the darkest and the brightest tenth. A picture
+/// without pixels counts as one that the eye leaves as it is.
+priv fn brightness_of(count: EyeCount) -> f64 {
+    let all: u64 = 0
+    for n in count.pixels { all += n }
+    let left_out = all / EYE_LEAVES_OUT
+    let (from, to) = (left_out, all - left_out)
+    let (sum, kept, below) = (0.0f64, 0.0f64, 0u64)
+    for bin in 0..EYE_BINS {
+        let n = count.pixels[bin]
+        let share = std.num.min(below + n, to).saturating_sub(std.num.max(below, from))
+        below += n
+        if share == 0u64 { continue }
+        let power = std.f64.from_bits((1023i64 + EYE_LOWEST + (bin / 4u64).to_i64()).to_u64() << 52)
+        let part = count.above[bin].to_f64() / (n.to_f64() * 1073741824.0)
+        sum += share.to_f64() * log_of(power * (1.0 + 0.25 * ((bin % 4u64).to_f64() + part)))
+        kept += share.to_f64()
+    }
+    if kept > 0.0 { faded_or_grown(sum / kept) } else { EYE_REST }
+}
+
+/// e to the power of `x`, which may be below zero.
+priv fn faded_or_grown(x: f64) -> f64 { if x < 0.0 { faded(-x) } else { 1.0 / faded(x) } }
+
+/// What the eye multiplies light with when it has looked at a picture of this brightness for long.
+priv fn eye_at_rest(eye: EyeConfig, brightness: f64) -> f64 {
+    std.f64.clamp(faded_or_grown(eye.makes_up * log_of(EYE_REST / brightness)), eye.least, eye.most)
+}
+
+/// The same for an eye that saw something else before.
+priv fn eye_now(eye: EyeConfig, was: Option<EyeWas>, brightness: f64) -> f64 {
+    let rest = eye_at_rest(eye, brightness)
+    let .Some(before) = was else { return rest }
+    // An eye that has got used to the dark multiplies more.
+    let takes = if rest > before.eye { eye.to_dark_sec } else { eye.to_bright_sec }
+    if takes <= 0.0 { return rest }
+    let from = std.f64.clamp(before.eye, eye.least, eye.most)
+    rest * faded_or_grown(log_of(from / rest) * faded(before.sec / takes))
+}

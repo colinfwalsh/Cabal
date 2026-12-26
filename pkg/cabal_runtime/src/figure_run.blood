@@ -1,0 +1,697 @@
+namespace cabal_runtime
+
+// Figures from tick to tick: how far their clips are, when a machine goes from one state to another, and which markers
+// a clip passed. Nothing here needs a pose. It runs after physics, because a walk follows how fast the body
+// really moved and not how fast it was told to.
+
+/// Changes that can be under way at once in the whole body or in a layer. A transition waits when there are as many.
+pub const MAX_CHANGES_AT_ONCE: u64 = 4
+/// How much faster than it was made a walk may play to keep up with the ground.
+const MOST_HURRY: f64 = 2.0
+priv const MAX_FIGURE_SPEED: f64 = 100.0
+/// A round of a mix.
+priv const ROUND: u64 = 1_000_000_000
+
+/// What a tick did to a figure.
+struct FigureStep {
+    anim: cabal_core.AnimatorComp
+    /// Topics, each with its payload.
+    raised: Vec<(str, str)> = []
+    problems: Vec<str> = []
+}
+
+/// What the states of a figure go by in this tick.
+struct FigurePace {
+    dt: f64
+    /// How fast the body moves, as seen from the figure and in the measure of its model.
+    velocity: cabal_core.Vec3Data
+    /// `speed` of the component.
+    factor: f64
+}
+
+/// How many nanoseconds, or billionths of a round, a tick adds.
+priv fn per_tick(rate: f64, dt: f64) -> u64 {
+    std.f64.min(std.f64.floor(dt * 1.0e9 * std.f64.max(rate, 0.0) + 0.5), 8.64e13).to_u64()
+}
+
+// --- How fast the body moves ---
+
+/// How fast the entity really moves in the world: as its rigid body does, or the nearest one above it. Without a body
+/// nobody knows. A body that something carries from place to place has this speed only until the end of the tick.
+fn real_velocity(engine: Engine, id: cabal_core.EntityId) -> cabal_core.Vec3Data {
+    let .Some(body) = carrying_body(engine.world, id) else { return cabal_core.Vec3Data.zero() }
+    if engine.physics.velocity_of(body.to_u64()) is .Some(v) { return from_vec3f(v) }
+    match cabal_core.get_rigid_body(engine.world, body) {
+        .Some(rb) => rb.linear_vel,
+        .None => cabal_core.Vec3Data.zero(),
+    }
+}
+
+priv fn per_scale(v: f64, scale: f64) -> f64 {
+    let x = v / scale.abs()
+    if std.f64.is_finite(x) { std.f64.clamp(x, -MAX_BLEND_AT, MAX_BLEND_AT) } else { 0.0 }
+}
+
+fn pace_of(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, velocity: cabal_core.Vec3Data) -> FigurePace {
+    let place = cabal_core.compute_world_transform(engine.world, id)
+    let v = place.rotation.normalized().conjugate().rotate(velocity)
+    FigurePace {
+        dt: engine.fixed_dt
+        velocity: cabal_core.Vec3Data.new(per_scale(v.x, place.scale.x), per_scale(v.y, place.scale.y), per_scale(v.z, place.scale.z))
+        factor: std.f64.clamp(anim.speed, 0.0, MAX_FIGURE_SPEED)
+    }
+}
+
+/// The number that a mix follows, or what is wrong with it.
+priv fn number_for(engine: Engine, id: cabal_core.EntityId, s: MachineState, pace: FigurePace) -> f64 fails { FigureProblem } {
+    let v = pace.velocity
+    match s.by {
+        "" => 0.0,
+        "speed" => std.f64.sqrt(v.x * v.x + v.z * v.z),
+        "forward" => 0.0 - v.z,
+        "sideways" => v.x + 0.0,
+        "rise" => v.y + 0.0,
+        _ => {
+            let key = substring(s.by, 5, s.by.len())
+            let found = cabal_core.get_data(engine.world, id, key)
+            if found is .Some(value) {
+                if value.as_f64() is .Some(x) { return std.f64.clamp(x, -MAX_BLEND_AT, MAX_BLEND_AT) }
+                if value.as_bool() is .Some(yes) { return if yes { 1.0 } else { 0.0 } }
+            }
+            fail FigureProblem { text: "the state '${s.name}' follows ${s.by}, and entity ${id.to_u64()} has no number '$key' in its data" }
+        },
+    }
+}
+
+struct FigureProblem { text: str }
+
+/// A smoothed number that comes this close is there.
+priv const NEAR_ENOUGH: f64 = 0.01
+
+// --- One state ---
+
+/// Rounds in a second for the clips of a mix that go in step, and 0 if none of them counts. Over the ground they go as
+/// fast as the figure really moves, so that a foot stays where it is while the body passes over it.
+priv fn mix_rate(s: MachineState, model: cabal_anim.Model, value: f64, real: f64, factor: f64) -> f64 {
+    let weights = blend_weights(s.blend, value)
+    let (sum, seconds, stride) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..weights.len() {
+        if weights[i] == 0.0 || s.runs_alone(i) { continue }
+        let length = clip_length_ns(model, s.blend[i].clip).to_f64() / 1.0e9
+        sum += weights[i]
+        seconds += weights[i] * length
+        stride += weights[i] * made_speed(s, i, model) * length
+    }
+    if !(sum > 0.0) { return 0.0 }
+    let made = sum / seconds
+    if !s.follows_ground() { return made * factor }
+    std.f64.min(real.abs() / stride, made * MOST_HURRY)
+}
+
+/// How fast the figure of a clip in a mix walks, as its feet show it, or else as the machine says.
+priv fn made_speed(s: MachineState, i: u64, model: cabal_anim.Model) -> f64 {
+    let said = s.blend[i].at.abs()
+    let .Some(clip) = model.find_clip(s.blend[i].clip) else { return said }
+    if clip >= model.steps.len() { return said }
+    let v = model.steps[clip].speed
+    let measured = if s.by == "speed" { std.f64.sqrt(v.x * v.x + v.z * v.z) } else if s.by == "forward" { v.z.abs() } else if s.by == "sideways" { v.x.abs() } else { 0.0 }
+    if measured > 0.1 * said { measured } else { said }
+}
+
+/// A state a tick later. `number` is what its mix follows.
+priv fn moved_on(s: MachineState, model: cabal_anim.Model, play: cabal_core.AnimatorPlay, number: f64, pace: FigurePace) -> cabal_core.AnimatorPlay {
+    let next = play.clone()
+    if s.blend.is_empty() {
+        let length = clip_length_ns(model, s.clip)
+        let once = s.once ?? false
+        next.rate = if once && play.time_ns >= length { 0.0 } else { (s.speed ?? 1.0) * pace.factor }
+        next.time_ns = play.time_ns.saturating_add(per_tick(next.rate, pace.dt))
+        if once { next.time_ns = std.num.min(next.time_ns, length) }
+        return next
+    }
+    next.value = play.value + (number - play.value) * (pace.dt / ((s.smooth ?? USUAL_SMOOTH_SECONDS) + pace.dt))
+    // It never quite gets there, and standing still would take seconds to look like it.
+    if !std.f64.is_finite(next.value) || (next.value - number).abs() < NEAR_ENOUGH { next.value = number }
+    next.rate = mix_rate(s, model, next.value, number, pace.factor)
+    next.phase = if next.rate == 0.0 && only_stands(s, next.value) { 0 } else { (play.phase % ROUND + per_tick(next.rate, pace.dt)) % ROUND }
+    next.time_ns = play.time_ns.saturating_add(per_tick(pace.factor, pace.dt))
+    next
+}
+
+/// Whether nothing but the clip for standing still shows. The next step then begins at the start of its clip.
+priv fn only_stands(s: MachineState, value: f64) -> bool {
+    let weights = blend_weights(s.blend, value)
+    for i in 0..weights.len() {
+        if weights[i] == 1.0 { return s.runs_alone(i) }
+    }
+    false
+}
+
+/// A state as it begins. From one walk to another the feet keep their step.
+priv fn begun_state(s: MachineState, model: cabal_anim.Model, number: f64, pace: FigurePace, from: MachineState, left: cabal_core.AnimatorPlay) -> cabal_core.AnimatorPlay {
+    let play = cabal_core.AnimatorPlay { state: s.name.clone() }
+    if s.blend.is_empty() {
+        play.rate = (s.speed ?? 1.0) * pace.factor
+        return play
+    }
+    play.value = number
+    if s.follows_ground() && from.follows_ground() { play.phase = left.phase % ROUND }
+    play.rate = mix_rate(s, model, number, number, pace.factor)
+    play
+}
+
+/// Whether the one clip of a state has played to its end at least once.
+fn MachineState.has_played(s: MachineState, model: cabal_anim.Model, play: cabal_core.AnimatorPlay) -> bool {
+    !s.clip.is_empty() && play.time_ns >= clip_length_ns(model, s.clip)
+}
+
+/// The topics of the markers that a state passed on the way from `before` to `after`, in the order of the machine. In a
+/// mix only the clip that has at least half of the weight counts, so that two walks don't step twice.
+priv fn passed_markers(m: AnimatorMachine, s: MachineState, model: cabal_anim.Model, before: cabal_core.AnimatorPlay, after: cabal_core.AnimatorPlay, mut out: Vec<(str, str)>) {
+    if m.markers.is_empty() { return }
+    let clip = s.clip.clone()
+    let by_phase = false
+    if !s.blend.is_empty() {
+        let weights = blend_weights(s.blend, after.value)
+        for i in 0..weights.len() {
+            if weights[i] >= 0.5 {
+                clip = s.blend[i].clip.clone()
+                by_phase = !s.runs_alone(i)
+                break
+            }
+        }
+    }
+    let length = clip_length_ns(model, clip)
+    let (from, to) = if by_phase { (before.phase % ROUND, after.phase % ROUND) } else { (before.time_ns, after.time_ns) }
+    let round = if by_phase { ROUND } else { length }
+    let ends = !by_phase && (s.once ?? false)
+    let whole = !by_phase && to - std.num.min(from, to) >= round
+    for mark in m.markers {
+        // The clip can be another one than when the machine was made, or gone.
+        if mark.clip != clip || mark.at * 1.0e9 > length.to_f64() + 1.0 { continue }
+        let at = if by_phase { (mark.at * 1.0e9 / length.to_f64() * ROUND.to_f64() + 0.5).to_u64() } else { (mark.at * 1.0e9 + 0.5).to_u64() }
+        let passed = if ends {
+            from < to && at >= from && (at < to || to >= length)
+        } else if from == to {
+            false
+        } else {
+            let (a, b, x) = (from % round, to % round, at % round)
+            whole || (if a < b { x >= a && x < b } else { x >= a || x < b })
+        }
+        if passed { out.push((mark.raise.clone(), mark.clip.clone())) }
+    }
+}
+
+// --- Changes ---
+
+/// Seconds in whole ticks, at least one unless they are 0.
+priv fn change_ticks(seconds: f64, dt: f64) -> u32 {
+    if !(seconds > 0.0) { return 0 }
+    std.f64.clamp(std.f64.floor(seconds / dt + 0.5), 1.0, 1.0e6).to_u32()
+}
+
+/// Lets what `left` showed fade within `of` ticks.
+priv fn add_change(mut changes: Vec<cabal_core.AnimatorChange>, move left: cabal_core.AnimatorPlay, move begun: cabal_core.AnimatorPlay, of: u32) {
+    if of == 0 {
+        changes.clear()
+        return
+    }
+    let last = changes.len()
+    if last > 0 && changes[last - 1].ticks == 0 {
+        // Nobody has seen the state in between.
+        changes[last - 1].begun = begun
+        changes[last - 1].of = of
+        return
+    }
+    changes.push(cabal_core.AnimatorChange { ticks: 0, of, left, begun })
+    drop_oldest(mut changes)
+}
+
+priv fn drop_oldest(mut changes: Vec<cabal_core.AnimatorChange>) {
+    while changes.len() > MAX_CHANGES_AT_ONCE { let _ = try changes.remove(0) }
+}
+
+priv fn run_changes(mut changes: Vec<cabal_core.AnimatorChange>) {
+    drop_oldest(mut changes)
+    for i in 0..changes.len() { changes[i].ticks = changes[i].ticks.saturating_add(1) }
+    changes.retain { c => c.ticks < c.of }
+}
+
+/// What a check of a transition finds. What the figure itself plays is taken from `anim`, which is further than what
+/// the world has.
+fn check_of_figure(engine: Engine, c: GameCheck, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp) -> CheckAnswer {
+    if c.of == "self" && is_figure_check(c.check) {
+        let answer = figure_answer(engine, c, id, anim)
+        return CheckAnswer { holds: answer.holds != c.negate, actual: answer.actual }
+    }
+    evaluate_check(engine, c, .Some(id), .None, engine.game.tick_seq)
+}
+
+/// A limp state shows what was before for a moment longer, so that the limbs start from there and not from rest.
+priv fn MachineState.seconds_to_reach(s: MachineState, seconds: f64) -> f64 {
+    if s.limp ?? false { std.f64.max(seconds, USUAL_CHANGE_SECONDS) } else { seconds }
+}
+
+/// The first transition that happens now: the place of the state it leads to, and its seconds.
+priv fn due_transition(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, states: [MachineState], transitions: [MachineTransition], now: u64, over: bool) -> Option<(u64, f64)> {
+    for t in transitions {
+        if t.from.is_empty() {
+            if t.to == states[now].name { continue }
+        } else if t.from != states[now].name {
+            continue
+        }
+        let holds = if t.when.is_empty() { over } else { true }
+        for c in t.when {
+            if !check_of_figure(engine, c, id, anim).holds {
+                holds = false
+                break
+            }
+        }
+        if holds { return .Some((state_place(states, "", t.to), t.seconds ?? USUAL_CHANGE_SECONDS)) }
+    }
+    .None
+}
+
+// --- Machines ---
+
+/// What the engine keeps of a figure, with everything that the machine has and nothing else, whoever wrote it.
+priv fn motion_of(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, m: AnimatorMachine, model: cabal_anim.Model, pace: FigurePace) -> cabal_core.AnimatorMotion {
+    let motion = if anim.motion is .Some(kept) { kept.clone() } else {
+        let s: view MachineState = m.states[state_place(m.states, m.start, anim.state)]
+        let start = begun_state(s, model, number_or_zero(engine, id, s, pace), pace, s, cabal_core.AnimatorPlay {})
+        cabal_core.AnimatorMotion { rate: start.rate, value: start.value }
+    }
+    let old = std.mem.replace(mut motion.layers, [])
+    for l in m.layers {
+        let found: Option<u64> = for i in 0..old.len() { if old[i].name == l.name { break .Some(i) } } else { .None }
+        if found is .Some(i) {
+            let layer = old[i].clone()
+            layer.state = l.states[state_place(l.states, l.start, layer.state)].name.clone()
+            layer.share = std.f64.clamp(layer.share, 0.0, 1.0)
+            motion.layers.push(move layer)
+            continue
+        }
+        let s: view MachineState = l.states[state_place(l.states, l.start, "")]
+        let layer = cabal_core.AnimatorLayer { name: l.name.clone(), state: s.name.clone() }
+        if s.shows() {
+            layer.shown = begun_state(s, model, number_or_zero(engine, id, s, pace), pace, s, cabal_core.AnimatorPlay {})
+            layer.share = 1.0
+        }
+        motion.layers.push(move layer)
+    }
+    motion
+}
+
+/// Whether a state has clips. One of a layer that has none leaves the joints to the layers below.
+fn MachineState.shows(s: MachineState) -> bool { !s.clip.is_empty() || !s.blend.is_empty() }
+
+fn missing_clip(s: MachineState, name: str, model: cabal_anim.Model) -> Option<str> {
+    let wanted: Vec<str> = []
+    if !s.clip.is_empty() { wanted.push(s.clip.clone()) }
+    for b in s.blend { wanted.push(b.clip.clone()) }
+    for clip in wanted {
+        if model.find_clip(clip) is .Some(_) { continue }
+        let known: Vec<str> = []
+        for c in model.clips { known.push(c.name.clone()) }
+        return .Some("the state '${s.name}' plays '$clip', and the model '$name' has no such clip. ${known_names(clip, known)}")
+    }
+    .None
+}
+
+/// Puts the body into another state.
+priv fn change_body(mut anim: cabal_core.AnimatorComp, mut motion: cabal_core.AnimatorMotion, move begun: cabal_core.AnimatorPlay, of: u32) {
+    let left = cabal_core.AnimatorPlay { state: anim.state.clone(), time_ns: anim.time_ns, phase: motion.phase, rate: motion.rate, value: motion.value }
+    show_body(mut anim, mut motion, begun)
+    add_change(mut motion.changes, left, begun, of)
+}
+
+priv fn show_body(mut anim: cabal_core.AnimatorComp, mut motion: cabal_core.AnimatorMotion, play: cabal_core.AnimatorPlay) {
+    anim.state = play.state.clone()
+    anim.time_ns = play.time_ns
+    motion.phase = play.phase
+    motion.rate = play.rate
+    motion.value = play.value
+}
+
+/// Puts a layer into another state. It fades in and out against the layers below, and between two clips of its own it
+/// changes as the body does.
+priv fn change_layer(mut layer: cabal_core.AnimatorLayer, s: MachineState, move begun: cabal_core.AnimatorPlay, of: u32) {
+    layer.state = s.name.clone()
+    layer.time_ns = 0
+    let step = if of == 0 { 1.0 } else { 1.0 / of.to_f64() }
+    if !s.shows() {
+        layer.step = 0.0 - step
+        if of == 0 { layer.share = 0.0 }
+        return
+    }
+    if layer.share > 0.0 {
+        let left = std.mem.replace(mut layer.shown, begun.clone())
+        add_change(mut layer.changes, move left, move begun, of)
+    } else {
+        layer.changes.clear()
+        layer.shown = begun
+    }
+    layer.step = if layer.share < 1.0 { step } else { 0.0 }
+    if of == 0 { layer.share = 1.0 }
+}
+
+priv fn number_or_zero(engine: Engine, id: cabal_core.EntityId, s: MachineState, pace: FigurePace) -> f64 {
+    let .Ok(number) = try number_for(engine, id, s, pace) else { return 0.0 }
+    number
+}
+
+priv fn number_or_note(engine: Engine, id: cabal_core.EntityId, s: MachineState, pace: FigurePace, mut problems: Vec<str>) -> f64 {
+    try { number_for(engine, id, s, pace)? } catch {
+        e => {
+            problems.push(e.text)
+            0.0
+        },
+    }
+}
+
+/// A figure with a machine, a tick later.
+priv fn run_machine(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, m: AnimatorMachine, model: cabal_anim.Model, hit: f64) -> FigureStep {
+    let velocity = real_velocity(engine, id)
+    let step = FigureStep { anim: anim.clone() }
+    let pace = pace_of(engine, id, anim, velocity)
+    let motion = motion_of(engine, id, anim, m, model, pace)
+    motion.hit = hit
+    let mesh = mesh_of(engine.world, id)
+
+    let now = state_place(m.states, m.start, anim.state)
+    let s: view MachineState = m.states[now]
+    if missing_clip(s, mesh, model) is .Some(problem) { step.problems.push(problem) }
+    run_changes(mut motion.changes)
+    let before = cabal_core.AnimatorPlay { state: s.name.clone(), time_ns: anim.time_ns, phase: motion.phase, rate: motion.rate, value: motion.value }
+    let after = moved_on(s, model, before, number_or_note(engine, id, s, pace, mut step.problems), pace)
+    passed_markers(m, s, model, before, after, mut step.raised)
+    if (s.once ?? false) && s.has_played(model, after) && !s.has_played(model, before) { step.raised.push(("clip_finished", s.clip.clone())) }
+    show_body(mut step.anim, mut motion, after)
+
+    for i in 0..m.layers.len() {
+        let l: view MachineLayer = m.layers[i]
+        let layer = motion.layers[i].clone()
+        run_changes(mut layer.changes)
+        let share = std.f64.clamp(layer.share + layer.step, 0.0, 1.0)
+        // A sum of steps ends beside 0 and 1.
+        if layer.step < 0.0 && share < 1.0e-9 { share = 0.0 }
+        if layer.step > 0.0 && share > 1.0 - 1.0e-9 { share = 1.0 }
+        layer.share = share
+        if share == 0.0 || share == 1.0 { layer.step = 0.0 }
+        layer.time_ns = layer.time_ns.saturating_add(per_tick(pace.factor, pace.dt))
+        let shown: Option<u64> = for k in 0..l.states.len() { if l.states[k].name == layer.shown.state { break .Some(k) } } else { .None }
+        if share == 0.0 && layer.step == 0.0 && !l.states[state_place(l.states, l.start, layer.state)].shows() {
+            layer.shown = cabal_core.AnimatorPlay {}
+            layer.changes.clear()
+        } else if shown is .Some(k) {
+            let ls: view MachineState = l.states[k]
+            if missing_clip(ls, mesh, model) is .Some(problem) { step.problems.push(problem) }
+            let later = moved_on(ls, model, layer.shown, number_or_note(engine, id, ls, pace, mut step.problems), pace)
+            if ls.name == layer.state {
+                passed_markers(m, ls, model, layer.shown, later, mut step.raised)
+                if (ls.once ?? false) && ls.has_played(model, later) && !ls.has_played(model, layer.shown) { step.raised.push(("clip_finished", ls.clip.clone())) }
+            }
+            layer.shown = later
+        }
+        motion.layers[i] = layer
+    }
+
+    // Checks see the figure as it is after this tick.
+    step.anim.motion = .Some(motion.clone())
+    if motion.changes.len() < MAX_CHANGES_AT_ONCE {
+        let over = if s.limp ?? false { lies_still(engine, id) } else { s.has_played(model, after) }
+        if due_transition(engine, id, step.anim, m.states, m.transitions, now, over) is .Some((to, seconds)) {
+            let next: view MachineState = m.states[to]
+            let begun = begun_state(next, model, number_or_note(engine, id, next, pace, mut step.problems), pace, s, after)
+            change_body(mut step.anim, mut motion, move begun, change_ticks(next.seconds_to_reach(seconds), pace.dt))
+        }
+    }
+    for i in 0..m.layers.len() {
+        let l: view MachineLayer = m.layers[i]
+        if motion.layers[i].changes.len() >= MAX_CHANGES_AT_ONCE { continue }
+        let at = state_place(l.states, l.start, motion.layers[i].state)
+        let over = l.states[at].has_played(model, motion.layers[i].shown)
+        if due_transition(engine, id, step.anim, l.states, l.transitions, at, over) is .Some((to, seconds)) {
+            let next: view MachineState = l.states[to]
+            let begun = begun_state(next, model, number_or_note(engine, id, next, pace, mut step.problems), pace, l.states[at], motion.layers[i].shown)
+            change_layer(mut motion.layers[i], next, move begun, change_ticks(seconds, pace.dt))
+        }
+    }
+    // The feet go by what the body does now.
+    let body_state: view MachineState = m.states[state_place(m.states, m.start, step.anim.state)]
+    if body_state.limp ?? false {
+        // They stay as they are until the limbs are bodies, which start from there.
+        step.anim.motion = .Some(motion)
+        return step
+    }
+    let play = cabal_core.AnimatorPlay { state: body_state.name.clone(), time_ns: step.anim.time_ns, phase: motion.phase, rate: motion.rate, value: motion.value }
+    motion.feet = run_feet(engine, id, m, model, body_state, play, motion.feet, is_aloft(engine, id), velocity)
+    motion.hips = hips_after(motion.hips, model, foot_goals(engine, id, model, motion.feet, cabal_core.Vec3Data.zero()), pace.dt)
+    step.anim.motion = .Some(motion)
+    step
+}
+
+/// Whether the body that carries a figure has no ground. One without legs loses touch for a tick now and then.
+fn is_aloft(engine: Engine, id: cabal_core.EntityId) -> bool {
+    let .Some(carrier) = carrying_body(engine.world, id) else { return false }
+    let .Some(body) = engine.physics.get_body(carrier.to_u64()) else { return false }
+    if !(body.kind is .Dynamic) || body.grounded { return false }
+    let has_legs = if cabal_core.get_rigid_body(engine.world, carrier) is .Some(rb) { (rb.step_height ?? 0.0) > 0.0 } else { false }
+    has_legs || body.velocity.y.abs() > 0.5
+}
+
+/// A figure that plays a clip of its mesh without a machine, a tick later. The clip starts again at its end, unless
+/// `once` says that it stops there.
+priv fn run_clip(engine: Engine, anim: cabal_core.AnimatorComp, model: cabal_anim.Model) -> FigureStep {
+    let step = FigureStep { anim: anim.clone() }
+    let length = clip_length_ns(model, anim.clip_name)
+    let by = per_tick(anim.speed.abs(), engine.fixed_dt)
+    let forward = anim.speed >= 0.0
+    let over = false
+    if anim.once ?? false {
+        let now = time_in_clip(anim.time_ns, length)
+        let was_over = if forward { now == length } else { now == 0 }
+        step.anim.time_ns = if forward { std.num.min(now + by, length) } else { now.saturating_sub(by) }
+        over = if forward { step.anim.time_ns == length } else { step.anim.time_ns == 0 }
+        if over && !was_over { step.raised.push(("clip_finished", anim.clip_name.clone())) }
+    } else {
+        let now = anim.time_ns % length
+        step.anim.time_ns = (if forward { now + by % length } else { now + length - by % length }) % length
+    }
+    if anim.motion is .Some(kept) {
+        let motion = kept.clone()
+        run_changes(mut motion.changes)
+        step.anim.motion = if motion.changes.is_empty() { .None } else { .Some(motion) }
+    }
+    if over && step.anim.motion is .None { step.anim.playing = false }
+    step
+}
+
+/// Lets the game count on the file that a mesh has now, if it doesn't count on one yet.
+priv fn count_on_model(mut engine: Engine, mesh: str) {
+    if !engine.game.figures.model_file(mesh).is_empty() { return }
+    let file = engine.meshes.model_file(mesh)
+    if !file.is_empty() { engine.game.figures.set_model(GameModel { name: mesh.clone(), sha256: file }) }
+}
+
+/// Why a figure can't move: there is no such machine, or no model for it.
+fn figure_obstacle(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, mesh: str) -> Option<str> {
+    let raw = id.to_u64()
+    if !anim.machine.is_empty() && engine.game.figures.machine_of(anim.machine) is .None {
+        return .Some("entity ${raw} has the animation machine '${anim.machine}', which the game doesn't have. ${known_names(anim.machine, engine.game.figures.machine_names())}")
+    }
+    let model: view cabal_anim.Model = figure_model(engine, mesh)
+    if model.skeleton.joints() > 0 { return .None }
+    let file = engine.game.figures.model_file(mesh)
+    if !file.is_empty() {
+        return .Some("entity ${raw} stands still: the game counts on the file of '$mesh' with the SHA-256 $file, and nobody has it. Import that file again, or change to the one that is there with animator.set_model")
+    }
+    .Some("entity ${raw} has the animation machine '${anim.machine}', but ${if mesh.is_empty() { "no mesh" } else { "its mesh '$mesh' has no joints" }}. Import a .glb with joints and clips, and name it in mesh_renderer.mesh_asset")
+}
+
+fn FigureState.machine_names(s: FigureState) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in s.machines { out.push(m.name.clone()) }
+    out
+}
+
+/// Moves the figures on by a tick and puts what hangs on them where their joints are. `contacts` are those of the tick.
+fn run_figures(mut engine: Engine, contacts: Vec<cabal_physics.Contact>) {
+    let hits = hits_on_figures(engine, contacts)
+    let falls: Vec<BegunFall> = []
+    for id in cabal_core.query_playing_animators(engine.world) {
+        let raw = id.to_u64()
+        let .Some(anim) = cabal_core.get_animator(engine.world, id) else { continue }
+        if !anim.playing || !is_figure(engine, id, anim) { continue }
+        let mesh = mesh_of(engine.world, id)
+        count_on_model(mut engine, mesh)
+        if figure_obstacle(engine, id, anim, mesh) is .Some(problem) {
+            engine.note_problem(.Some(raw), problem)
+            continue
+        }
+        let step = if engine.game.figures.machine_of(anim.machine) is .Some(at) {
+            let hit = hit_on(engine, hits, id)
+            run_machine(engine, id, anim, engine.game.figures.machines[at], figure_model(engine, mesh), hit.change.length())
+        } else {
+            run_clip(engine, anim, figure_model(engine, mesh))
+        }
+        let FigureStep { anim: next, raised, problems } = step
+        if is_limp(engine, next) && !lies_down(engine, raw) { falls.push(BegunFall { id, before: anim, hit: hit_on(engine, hits, id) }) }
+        let _ = try cabal_core.set_animator(mut engine.world, id, move next)
+        for (topic, payload) in raised { engine.game.raise(topic, .Some(raw), payload) }
+        for problem in problems { engine.note_problem(.Some(raw), "entity ${raw}: ${problem}") }
+    }
+    run_falls(mut engine, move falls)
+    place_followers(mut engine)
+}
+
+// --- What rules do and ask ---
+
+/// Lets an entity play a clip of its mesh. What it showed before fades within `seconds`; one that showed nothing yet
+/// begins at once.
+fn play_model_clip(mut engine: Engine, id: cabal_core.EntityId, clip: str, once: Option<bool>, given: Option<f64>) {
+    let old = cabal_core.get_animator(engine.world, id) ?? cabal_core.AnimatorComp {}
+    let shown = figure_model(engine, mesh_of(engine.world, id)).find_clip(old.clip_name) is .Some(_)
+    let seconds = if shown { given ?? USUAL_CHANGE_SECONDS } else { 0.0 }
+    let changes: Vec<cabal_core.AnimatorChange> = if old.motion is .Some(m) { m.changes } else { [] }
+    let left = cabal_core.AnimatorPlay { state: old.clip_name.clone(), time_ns: old.time_ns, rate: if old.playing { old.speed } else { 0.0 } }
+    add_change(mut changes, move left, cabal_core.AnimatorPlay { state: clip.clone(), rate: 1.0 }, change_ticks(seconds, engine.fixed_dt))
+    let next = cabal_core.AnimatorComp {
+        clip_name: clip.clone()
+        speed: 1.0
+        playing: true
+        once: if once == .Some(true) { once } else { .None }
+        motion: if changes.is_empty() { .None } else { .Some(cabal_core.AnimatorMotion { changes }) }
+    }
+    let _ = try cabal_core.set_animator(mut engine.world, id, move next)
+}
+
+/// Puts a figure, or one of its layers, into a state of its machine. Nothing happens if it is in it already.
+fn set_figure_state(mut engine: Engine, id: cabal_core.EntityId, state: str, layer: str, seconds: f64) -> Option<str> {
+    let raw = id.to_u64()
+    let .Some(anim) = cabal_core.get_animator(engine.world, id) else {
+        return .Some("set_state: entity ${raw} has no animator. Give it one with a `machine`")
+    }
+    if anim.machine.is_empty() { return .Some("set_state: the animator of entity ${raw} has no `machine`. Name one there, or play a single clip with play_clip") }
+    let mesh = mesh_of(engine.world, id)
+    if figure_obstacle(engine, id, anim, mesh) is .Some(problem) { return .Some("set_state: $problem") }
+    let .Some(at) = engine.game.figures.machine_of(anim.machine) else { return .None }
+    let problem = ""
+    let next = anim.clone()
+    {
+        let m: view AnimatorMachine = engine.game.figures.machines[at]
+        let model: view cabal_anim.Model = figure_model(engine, mesh)
+        let pace = pace_of(engine, id, anim, real_velocity(engine, id))
+        let motion = motion_of(engine, id, anim, m, model, pace)
+        let now = state_place(m.states, m.start, anim.state)
+        next.state = m.states[now].name.clone()
+        if layer.is_empty() {
+            if named_state(m.states, state) is .Some(to) {
+                if to == now { return .None }
+                let s: view MachineState = m.states[to]
+                let begun = begun_state(s, model, number_or_zero(engine, id, s, pace), pace, m.states[now], body_play(anim, .Some(m)))
+                change_body(mut next, mut motion, move begun, change_ticks(s.seconds_to_reach(seconds), pace.dt))
+            } else {
+                problem = "the machine '${m.name}' has no state '$state'. ${known_names(state, state_names(m.states))}"
+            }
+        } else if layer_place(m, layer) is .Some(i) {
+            let l: view MachineLayer = m.layers[i]
+            if named_state(l.states, state) is .Some(to) {
+                let from = state_place(l.states, l.start, motion.layers[i].state)
+                if to == from { return .None }
+                let s: view MachineState = l.states[to]
+                let begun = begun_state(s, model, number_or_zero(engine, id, s, pace), pace, l.states[from], motion.layers[i].shown)
+                change_layer(mut motion.layers[i], s, move begun, change_ticks(seconds, pace.dt))
+            } else {
+                problem = "the layer '$layer' of the machine '${m.name}' has no state '$state'. ${known_names(state, state_names(l.states))}"
+            }
+        } else {
+            problem = "the machine '${m.name}' has no layer '$layer'. ${known_names(layer, layer_names(m))}"
+        }
+        next.motion = .Some(motion)
+    }
+    if !problem.is_empty() { return .Some("set_state: $problem") }
+    count_on_model(mut engine, mesh)
+    let _ = try cabal_core.set_animator(mut engine.world, id, move next)
+    .None
+}
+
+fn named_state(states: [MachineState], name: str) -> Option<u64> {
+    for i in 0..states.len() { if states[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn state_names(states: [MachineState]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in states { out.push(s.name.clone()) }
+    out
+}
+
+fn layer_place(m: AnimatorMachine, name: str) -> Option<u64> {
+    for i in 0..m.layers.len() { if m.layers[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn layer_names(m: AnimatorMachine) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in m.layers { out.push(l.name.clone()) }
+    out
+}
+
+fn is_figure_check(check: str) -> bool { check == "animating" || check == "clip_over" || check == "hit" }
+
+/// What a check about animation finds for an entity, before `negate`.
+fn figure_answer(engine: Engine, c: GameCheck, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp) -> CheckAnswer {
+    let raw = id.to_u64()
+    let mesh = mesh_of(engine.world, id)
+    let layer = c.layer ?? ""
+    let .Some(at) = engine.game.figures.machine_of(anim.machine) else {
+        if !anim.machine.is_empty() { return CheckAnswer { holds: false, actual: "the game has no animation machine '${anim.machine}'" } }
+        if !layer.is_empty() { return CheckAnswer { holds: false, actual: "entity ${raw} has no animation machine, so it has no layer '$layer'" } }
+        if c.check == "hit" { return CheckAnswer { holds: false, actual: "entity ${raw} has no animation machine, so nobody measures its hits. touch_began tells who touches it" } }
+        if c.check == "animating" {
+            let what = if anim.playing { "plays '${anim.clip_name}'" } else { "plays nothing" }
+            return CheckAnswer { holds: anim.playing && anim.clip_name == c.name, actual: "entity ${raw} $what" }
+        }
+        let model: view cabal_anim.Model = figure_model(engine, mesh)
+        let length = if model.find_clip(anim.clip_name) is .Some(_) { clip_length_ns(model, anim.clip_name) } else {
+            for clip in engine.sequencer.clips { if clip.name == anim.clip_name { break clip.duration_ns } } else { 0 }
+        }
+        return CheckAnswer { holds: anim.time_ns >= length, actual: "'${anim.clip_name}' is at ${anim.time_ns.to_f64() / 1.0e9} of ${length.to_f64() / 1.0e9} seconds" }
+    }
+    let m: view AnimatorMachine = engine.game.figures.machines[at]
+    let model: view cabal_anim.Model = figure_model(engine, mesh)
+    if c.check == "hit" {
+        let hit = if anim.motion is .Some(motion) { motion.hit } else { 0.0 }
+        return CheckAnswer { holds: compare_numbers(hit, c.op, wanted_number(c)), actual: "a blow changed the speed of entity ${raw} by $hit" }
+    }
+    if layer.is_empty() {
+        if c.check == "clip_over" && (m.states[state_place(m.states, m.start, anim.state)].limp ?? false) {
+            let still = lies_still(engine, id)
+            return CheckAnswer { holds: still, actual: "entity ${raw} ${if still { "lies still" } else { "has fallen and still moves" }}" }
+        }
+        return state_answer(c, model, m.states, m.states[state_place(m.states, m.start, anim.state)], body_play(anim, .Some(m)), "entity ${raw}")
+    }
+    let .Some(i) = layer_place(m, layer) else {
+        return CheckAnswer { holds: false, actual: "the machine '${m.name}' has no layer '$layer'. ${known_names(layer, layer_names(m))}" }
+    }
+    let l: view MachineLayer = m.layers[i]
+    let running = cabal_core.AnimatorLayer {}
+    if anim.motion is .Some(motion) {
+        for one in motion.layers { if one.name == layer { running = one.clone() } }
+    }
+    state_answer(c, model, l.states, l.states[state_place(l.states, l.start, running.state)], running.shown, "the layer '$layer' of entity ${raw}")
+}
+
+priv fn state_answer(c: GameCheck, model: cabal_anim.Model, states: [MachineState], now: MachineState, play: cabal_core.AnimatorPlay, who: str) -> CheckAnswer {
+    if c.check == "animating" {
+        if now.name != c.name && named_state(states, c.name) is .None {
+            return CheckAnswer { holds: false, actual: "$who is in '${now.name}', and there is no state '${c.name}'. ${known_names(c.name, state_names(states))}" }
+        }
+        return CheckAnswer { holds: now.name == c.name, actual: "$who is in '${now.name}'" }
+    }
+    if now.clip.is_empty() { return CheckAnswer { holds: false, actual: "$who is in '${now.name}', which has no single clip that could be over" } }
+    let length = clip_length_ns(model, now.clip)
+    let time = if play.state == now.name { play.time_ns } else { 0 }
+    CheckAnswer { holds: time >= length, actual: "$who has played '${now.clip}' for ${time.to_f64() / 1.0e9} of ${length.to_f64() / 1.0e9} seconds" }
+}

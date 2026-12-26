@@ -1,6 +1,6 @@
 # Spec: GPU renderer and player
 
-**Status:** stages 1 and 2 are done on a Mac, behind `cabal screenshot --gpu-experimental`, and buildings of voxels are drawn. Stage 3, the window, is written and tested without a display; [what has to be measured](#what-is-open) before it counts as done is listed. **Why:** no Cabal game can be played at 60 frames per second with the engine's own drawing.
+**Status:** stages 1 and 2 are done on a Mac, behind `cabal screenshot --gpu-experimental`, and buildings of voxels are drawn. Stage 3, the window, opens and draws on a display, but nobody has played in it yet; [what is still open](#what-is-open) before it counts as done is listed. **Why:** no Cabal game can be played at 60 frames per second with the engine's own drawing.
 
 ## Decisions
 
@@ -13,7 +13,7 @@
 
 1. **Offscreen on Metal.** Instanced opaque meshes, depth, metal/roughness shading, sky light, up to 32 lights, tone mapping. *Done.*
 2. **Shadows and anti-aliasing.** 4× multisampling and [shadow maps](#shadows). *Done.*
-3. **[The player](#the-player).** *Written, not yet seen on a display.*
+3. **[The player](#the-player).** *Runs in a window. Nobody has played in it yet.*
 4. **[Textures and transparency](textures.md#on-the-gpu).** *Written, has never run on a GPU.*
 5. **Linux and browsers** through WebGPU. The shaders move to one source at that point.
 
@@ -32,7 +32,7 @@
 
 `GpuScene` (`gpu_scene.blood`) keeps meshes, materials and instances on the GPU. `show` compares a scene with what is there and sends the difference: an unchanged scene sends 0 bytes, a thing that moves sends its row of 128 bytes. Things that turn up twice, such as equal meshes and materials, are there once. Positions are split into two numbers of 32 bits, so that something 4,700 km from the middle of the world is still drawn in its place.
 
-[The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. It has never run on a GPU. `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor, and `scripts/check_texture_shader.py` does so for [textures](textures.md). `scripts/check_shaders.sh` compiles every shader with Apple's compiler. Where that is missing, clang++ reads them with a stand-in for Metal's library, which finds wrong names and types but proves nothing about a GPU.
+[The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. Games that show one were drawn on a hidden screen without an error, but no test compares the interface in a picture from a GPU. `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor, `scripts/check_texture_shader.py` does so for [textures](textures.md), and `scripts/check_skin_shader.py` for [figures](#figures). `scripts/check_shaders.sh` compiles every shader with Apple's compiler. Where that is missing, clang++ reads them with a stand-in for Metal's library, which finds wrong names and types but proves nothing about a GPU.
 
 Which things a view sees is decided on the GPU, for the camera and for each shadow map: one pass finds the visible instances in groups of 64, one counts them, one lists them, and the draws take their counts from that list.
 
@@ -42,11 +42,21 @@ Which things a view sees is decided on the GPU, for the camera and for each shad
 | Materials | 65,536 |
 | Meshes, and parts of them with a material of their own | 8,192 |
 | Lights | 32 |
+| Vertices with joints: kept, and moved in one picture | 2,097,152 and 1,000,000 |
+| Joints of all figures in one picture | 262,144 |
 | Passes of a frame | 256 |
 | Texels, parts of glass in one picture, and voxels as built | 512 MiB, 4,096 and 256 MiB |
 | Clusters of voxel faces that are kept, and in one picture | 524,288 and 131,072 |
 
 What is beyond a limit is left out, and a warning in the picture's result says what.
+
+## Figures
+
+A mesh with [joints](models-and-animation.md) is kept once, as in its file, with four joints and weights for each vertex. Each figure has a row of 48 bytes for each joint that moves its mesh. The vertex shader mixes them and bends the vertex, for the camera, for the shadows and for the picture of ids. A figure that moves sends these rows and its own row, one that stands still sends nothing, and many figures of one mesh are one draw. Culling uses a sphere around the bent figure. Patterns and pictures that are measured in metres stay on the skin where they are in the file.
+
+There is no compute pass that writes the bent vertices to a buffer. One would pay off when several passes read them again, for motion vectors or for rays through triangles; the renderer has neither.
+
+`scripts/check_skin_shader.py` runs the vertex shaders and the lookup of patterns on the processor, with the tables that the driver would send, and compares them with the software renderer: 16 figures with 5 or 20 joints, some mirrored, some at rest. Places agree within 0.02 mm. On a GPU one figure in two moments of a step was drawn, [as in software](#checks). How long many figures take there isn't measured.
 
 ## Voxels
 
@@ -87,16 +97,24 @@ Not measured: a level larger than the mill, the search for the right volume amon
 - **Agents.** `--http PORT` serves the same API as `serve --http`, with the same token and the same rules about who may write. Calls run between ticks. A long one holds the game but not the window, where the free camera still moves. While a transaction is open the game stands still, for at most 10 seconds.
 - **Recording.** `--record FILE` writes a file that `cabal replay` plays to the same hash. Before it has more commands than fit, it is saved and the game goes on without it.
 - **The window.** At most two pictures are on their way to the display, because each one more would show a key later. A hidden window draws nothing, a new size or another display counts from the next picture, and after the computer slept the game goes on where it was. After a failed frame the window closes with a message. A computer without Metal 4 or without a display plays without a window and says so.
-- **Measuring.** `--bench OUT.json` writes the best, median, 99th percentile and worst time of each part of a picture. `--hidden` draws to a layer that isn't on any display, `--no-gpu` draws nothing, and `--pace N` takes N pictures a second by the clock instead of as many as possible. Those two are silent unless `--pace` is given. `--press NAME@FROM:TO` holds a key or an input inside the program, never in the system, from the same tick on at every pace.
+- **Measuring.** `--bench OUT.json` writes the best, median, 99th percentile and worst time of each part of a picture. `gpu_passes` says what each pass of the GPU added, and what it added in the slowest twentieth of the pictures. `--hidden` draws to a layer that isn't on any display, `--no-gpu` draws nothing, and `--pace N` takes N pictures a second by the clock instead of as many as possible. Those two are silent unless `--pace` is given. `--press NAME@FROM:TO` holds a key or an input inside the program, never in the system, from the same tick on at every pace.
 
 ### What is open
 
-None of this is measured, because a test ran out of time on 2026-12-24 and the rule is to stop then. `scripts/gpu_runs.py` has the runs in their order; see [Checks](#checks).
+`scripts/gpu_runs.py` has the runs in their order, and [Checks](#checks) has what they gave. Not measured:
 
-- The window on a display: that it opens, takes keys, mouse and gamepad, and gets through a new size, another display and sleep.
-- The times of the mill at 1920 × 1080, standing and collapsing, and the time from a key to its picture.
-- Whether the slow state appears at 60 and at 120 pictures per second. It decides whether the mill takes 0.7 or 3 ms.
+- A window that a person can see: that it takes keys, mouse and gamepad, and gets through a new size, another display and sleep. So far a program pressed the keys. On 2026-12-25 four windows drew behind others, which covered them, and a fifth drew in front for ten seconds while the mill came down: 839 of its 847 pictures got to the display, which shows 85 a second, and none was late.
+- **A key that takes four pictures.** In that window 16 keys were pressed. Ten were on the display after 34 ms, which is three of its pictures, and six after 46 ms, which is four. The goal is three. A tick every 16.7 ms and a picture every 11.8 ms don't keep in step, and pictures lie between the last two ticks, so some keys wait longer.
 - An hour of drawing without growing memory. Without drawing it doesn't grow.
+
+### What happens before a game begins
+
+What takes long belongs into the first picture, because the clock of the game starts once that has been sent:
+
+- **Patterns of materials** are painted in blocks of 32 rows by the `Painter`, on several threads and with the same bits for any number of them. `orb_run` has five such materials. On one thread they took 340 of the 395 ms until its first picture; now that is there after 100 ms.
+- **The pipelines for dust** are in the first frame of a window that shows voxels. The driver makes a pipeline when a frame first lists it. Before, that was when the first wall fell, and once a picture took 103 ms there, 98 of them for sending it. In the five collapses since, no picture took more than 31 ms to send, and that one was the 311th, long after the first dust. That is no proof, because macOS keeps pipelines that it has made once.
+
+Pipelines for glass and for materials with holes are still made when the first such thing appears.
 
 ## Shadows
 
@@ -110,7 +128,7 @@ The shader reads 4 × 4 texels around a point and compares each with the depth t
 
 ## Dust
 
-Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. They have never run on a GPU; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Chips aren't drawn.
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Chips aren't drawn.
 
 ## Lockups
 
@@ -140,10 +158,68 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 | A machine without a GPU, or a program built without the headers of Metal 4, answers with a clear error | the second is tested, with `-DCABAL_NO_METAL4`. The first is written for Linux and not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
 
-**The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. A window that draws all the time has to be measured by itself.
+**The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. In the mill it didn't appear: in all runs on 2026-12-25, at 60 and 120 pictures a second and as fast as possible, the tenths of the standing mill's runs were all between 1.68 and 1.75 ms. `first_light` does change between two speeds, 6.9 and 9.3 ms, within a run. Haze, shadow maps and the search for what is visible take the same time in both; everything that goes over all pixels takes 1.7 times as long. That is more than the 0.7 to 0.8 ms above, which are of a view inside.
 
 **The run that was stopped:** on 2026-12-24 the test with 100,000 instances didn't end within 20 seconds. It had been built without `--release`, where the processor needs 1.7 s for each copy of a picture; the same test without a GPU runs out of time too. The system log has no GPU error from that time. The test is now three, one for each number of instances, and each prints how long it waited, calculated and drew, and gives up by itself.
 
-`scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. It has only run with `--pretend`, which uses no GPU.
+On 2026-12-25 the small picture of a figure was stopped in the same way, on a computer with 40 programs waiting for a processor. The first of its two pictures had come back from the GPU, 0.53 % off as before, and the log has no GPU error. The time had gone into the software renderer's pictures. `scripts/gpu_runs.py` now runs all tests with `--release`, where that part takes 2 seconds instead of 9.
+
+`scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
+
+**The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. That was the dust of that day; its shader has changed since and hasn't run again. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%. 
+
+Haze, a sky, the eye, textures and the interface ran on it for the first time that evening. The table says how far their pictures are from the software renderer's, and how much the thing itself changes the picture, so that a missing one would be noticed. For textures the software picture has one sample a pixel, for the others it is averaged from several.
+
+| | Size | Different | It makes |
+| --- | --- | --- | --- |
+| Haze with a sunbeam | 64 × 64, 320 × 180 | 0.32 %, 0.25 % | 9.7 %, 12.4 % |
+| Lamps in fog | 320 × 180 | 0.18 % | 14.4 % |
+| A building in the haze of the evening | 320 × 180 | 0.26 % | 9.8 % |
+| A sky and what mirrors it | 64 × 64, 320 × 180 | 0.47 %, 0.13 % | 19.1 %, 19.6 % |
+| An eye that gets used to the light | 64 × 64 | 0.31 % | 6.8 % |
+| Models with textures, glass and a grid with holes | 64 × 64 | 0.54 % | 19.1 % |
+| Voxels with textures | 64 × 64 | 1.24 % | 17.9 % |
+| The interface of `orb_run` | 64 × 64, 640 × 360 | no colour by more than 1 of 255 | |
+
+Games on a hidden screen at 1920 × 1080, with other programs running (load 5 to 9). The times of the GPU and the processor are the median and the slowest hundredth of the run in the middle:
+
+| | Runs of 600 ticks | GPU, ms | Processor, ms | Pictures after the first with more than 16.7 ms on the processor |
+| --- | --- | --- | --- | --- |
+| `orb_run` | 1 | 1.5 and 1.5 | 0.2 and 7.6 | 2 of 599 |
+| `powder_house` | 1 | 1.5 and 1.6 | 0.2 and 0.3 | none |
+| The mill, as fast as possible | 5 | 1.7 and 1.8 | 0.3 and 0.8 | 1 of 2,995 |
+| The mill, 60 pictures a second | 6 | 1.7 and 1.7 | 0.3 and 1.5 | 2 of 3,598 |
+| The mill, 120 pictures a second | 5 | 1.7 and 1.7 | 0.3 and 1.0 | none |
+| The mill coming down, 60 a second | 5 | 3.5 and 3.9 | 4.6 and 9.0 | 4 of 2,996 |
+
+Four more games followed at a load of 20 to 40, 60 pictures a second. That load says little about the processor, whose slowest hundredth was between 14 and 110 ms. The GPU hardly notices it; here are both runs of each game:
+
+| | GPU, ms: median | the slowest hundredth |
+| --- | --- | --- |
+| `walker`, a figure with skin and clips | 3.3 and 3.3 | 3.4 and 3.6 |
+| `load_bearing`, while the mill is built | 2.6 and 2.7 | 2.9 and 4.3 |
+| `mill_textured`, coming down | 3.6 and 4.1 | 5.0 and 5.0 |
+| `first_light`, a sunbeam in haze | 5.9 and 6.5 | 12.3 and 12.6 |
+
+Each game ended with the same hash as without the GPU.
+
+**Where the time goes in `first_light`** was measured once the report listed passes, at a load of 5 to 12 and with a haze that looks faster into the sun's maps. The slowest hundredth is now 9.4 ms in both runs:
+
+| Pass | GPU, ms: fast | slow |
+| --- | --- | --- |
+| Light in the air | 3.2 | 3.2 |
+| Counting the light of all pixels, for the eye | 1.1 | 2.0 |
+| Scene | 1.1 | 1.9 |
+| Adding up those counts | 0.3 | 0.6 |
+| Dust, and the light behind it | 0.3 | 0.6 |
+| All others together | 0.8 | 1.0 |
+
+The eye takes up to 2.6 ms for a single number. It counts with one thread for each row of the picture, far fewer than the GPU could run at once. That is the next thing to make faster.
+
+At a load of 12 to 14 the times on the GPU were the same, but the processor's weren't: in two of five collapses the simulation got so little of it that the slowest hundredth took 55 and 72 ms and the game fell up to 0.65 s behind. The other three stayed below 14 ms. All five ended with the same hash, so the work was the same. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms.
+
+Two things stopped these runs. The first picture of voxels was 3.5% off: when haze was added, its settings got the slot in a frame's list where the voxels' triangles were noted, so buildings were drawn with the settings of the haze as corners. The triangles have no slot any more, and a test without a GPU looks at every draw of a frame. Later the test of dust drew two sizes in one program and met the fault of macOS that the next paragraph describes. It is two tests now.
+
+The GPU takes four samples a pixel and the software renderer one. Where a small picture is full of edges, that alone makes 1.9%, so the tests of dust compare with a software picture that is drawn four times as wide and high and averaged.
 
 After a change to the shaders or the driver, first run the test "a small picture" with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. In macOS 27.3 the second of these stops a program whose textures get other sizes from one frame to the next, with `unrecognized selector … enumerateBufferIndices`; `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` avoids it and keeps the other checks.

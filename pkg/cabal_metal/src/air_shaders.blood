@@ -1,0 +1,749 @@
+namespace cabal_metal
+
+// The shaders for air, sky and the eye. `gpu_air.blood` in `pkg/cabal_render` describes the passes and the tables.
+// Thickness, scattering, sky and eye follow the formulas of `soft_air.blood`, `air_dust.blood`, `soft_sky.blood` and
+// `soft_eye.blood` there: change both or neither. How the light in the air is gathered differs. The GPU has shadow maps
+// and no rays, so it looks at 8 parts of each step where the software follows the edge of a shadow exactly, and the
+// light of the sky comes through roofs. `scripts/check_air_shader.py` runs this text on the processor.
+
+/// Stands before the shaders of a scene, which use it.
+priv const AIR_SHADERS: str = """
+constant uint NONE = 0xFFFFFFFFu;
+
+// ---------------------------------------------------------------------------------------------- air and sky
+
+struct AirHead {
+    uint wide, high, side, boxes;         // rays across and down, pixels from ray to ray, boxes of denser air
+    uint is_hazy, has_sky, sun, spare;    // sun: row of the light that throws the shadow of dust, or NONE
+    uint box_row, sky_row, shade_row, shade_wide; // where in the buffer boxes, sky and shadow of dust begin
+    uint shade_high, spare0, spare1, spare2;
+    float4 haze;       // density at its foot, height of its foot, height over which it thins out, one divided by that
+    float4 color;      // of the air, and how much it scatters forward
+    float4 shade_x;    // the plane that the shadow of dust falls on: its first direction and where it begins
+    float4 shade_y;
+    float4 shade_z;    // toward the light, and where the dust begins
+    float4 shade_fit;  // squares and layers per metre
+    float4 sky_sun;    // toward the sun, and the height of the horizon in a unit direction
+    float4 sky_side;   // the level direction toward the sun
+    float4 sky_disc;   // light of the sun's disc
+    float4 sky_even[6]; // the blurred sky
+};
+
+// The density is smaller by `per_soft` for each metre toward a side.
+struct AirBox {
+    packed_float3 low;
+    float density;
+    packed_float3 high;
+    float spare0;
+    packed_float3 soft;
+    float spare1;
+    packed_float3 per_soft;
+    float spare2;
+};
+
+// What the air between the camera and the end of each step adds, and how much of the light behind it gets through.
+// The last one has no end. `parts` says for each step which of its 8 parts the light comes from, 4 bits for each: so
+// none of the light behind a wall gets in front of it.
+struct AirRay {
+    float4 upto[AIR_STEPS + 1];
+    uint parts[AIR_STEPS];
+};
+
+// How the eye of a picture gets used to its light.
+struct EyeHead {
+    float makes_up, least, most;
+    float to_dark_sec, to_bright_sec; // how long it takes to get used to the dark, and to light
+    float was, sec;                   // what it multiplied light with in the picture before, and how long ago that was
+    uint has_past;
+};
+
+// What a pass does with the levels of the light that scatters in the eye. They lie one after another in a buffer.
+struct GlareStep {
+    uint from_wide, from_high, from_first; // the level that is read: pixels along both sides, and where it begins
+    uint to_wide, to_high, to_first;       // the level that is written, or the one that is shown
+    float finer, coarser;                  // the shares of the light that these two spread
+    float keeps;                           // how much of the light arrives where it should
+    float unused[3];
+};
+
+// The light that scattered to a pixel of the picture, from the first level.
+static float3 scattered_to(constant GlareStep& s, const device float4* levels, uint2 pixel) {
+    float2 at = max((float2(pixel) + 0.5) / float(GLARE_SIDE) - 0.5, float2(0.0));
+    uint2 last = uint2(s.to_wide, s.to_high) - 1;
+    uint2 a = min(uint2(at), last), b = min(a + 1, last);
+    float2 part = at - float2(a);
+    float3 upper = mix(levels[a.y * s.to_wide + a.x].rgb, levels[a.y * s.to_wide + b.x].rgb, part.x);
+    float3 lower = mix(levels[b.y * s.to_wide + a.x].rgb, levels[b.y * s.to_wide + b.x].rgb, part.x);
+    return mix(upper, lower, part.y) * s.coarser;
+}
+
+// Density of the haze at a height.
+static float haze_at(const device AirHead& h, float y) {
+    float up = y - h.haze.y;
+    return up < 0.0 ? 0.0 : h.haze.x * exp(-up * h.haze.w);
+}
+
+// Mean of a density that goes from `d0` to `d1` as a power of e, where the exponent changes by little.
+static float mean_over_short(float d0, float d1, float u) {
+    return 0.5 * (d0 + d1) * (1.0 - u * u / 12.0);
+}
+
+// Haze between its foot and the height `y`, where its density is `d`, per square metre of ground.
+static float haze_below(const device AirHead& h, float y, float d) {
+    float up = y - h.haze.y;
+    if (up <= 0.0) { return 0.0; }
+    float u = up * h.haze.w;
+    return u < 0.1 ? up * mean_over_short(h.haze.x, d, u) : h.haze.z * (h.haze.x - d);
+}
+
+// Mean density of the haze on a straight way between two heights.
+static float mean_haze(const device AirHead& h, float y0, float y1) {
+    float d0 = haze_at(h, y0);
+    float d1 = haze_at(h, y1);
+    if (min(y0, y1) >= h.haze.y) {
+        float u = (y1 - y0) * h.haze.w;
+        return abs(u) < 0.1 ? mean_over_short(d0, d1, u) : (d0 - d1) / u;
+    }
+    if (max(y0, y1) <= h.haze.y) { return 0.0; }
+    return (haze_below(h, y1, d1) - haze_below(h, y0, d0)) / (y1 - y0);
+}
+
+// Density of a box at a place in it.
+static float box_density(const device AirBox& b, float3 at) {
+    float3 part = clamp(min(at - float3(b.low), float3(b.high) - at) * float3(b.per_soft), 0.0, 1.0);
+    return b.density * part.x * part.y * part.z;
+}
+
+// The integral over the density of a box on the way `o + t * d`, for `t` between two numbers. Between the planes where
+// its soft parts begin, the density is a polynomial of degree 3, for which two places a stretch are exact.
+static float through_box(const device AirBox& b, float3 o, float3 d, float from, float to) {
+    float3 low = b.low;
+    float3 high = b.high;
+    for (uint i = 0; i < 3; i++) {
+        if (abs(d[i]) < 1e-7) {
+            if (o[i] <= low[i] || o[i] >= high[i]) { return 0.0; }
+            continue;
+        }
+        float p = (low[i] - o[i]) / d[i];
+        float q = (high[i] - o[i]) / d[i];
+        from = max(from, min(p, q));
+        to = min(to, max(p, q));
+    }
+    if (!(to > from)) { return 0.0; }
+
+    float3 inner_low = low + float3(b.soft);
+    float3 inner_high = high - float3(b.soft);
+    float cuts[8];
+    cuts[0] = from;
+    uint n = 1;
+    for (uint i = 0; i < 6; i++) {
+        uint a = i / 2;
+        if (abs(d[a]) < 1e-7) { continue; }
+        float t = ((i % 2 == 0 ? inner_low[a] : inner_high[a]) - o[a]) / d[a];
+        if (!(t > from && t < to)) { continue; }
+        uint k = n;
+        while (k > 1 && cuts[k - 1] > t) {
+            cuts[k] = cuts[k - 1];
+            k--;
+        }
+        cuts[k] = t;
+        n++;
+    }
+    cuts[n] = to;
+    float sum = 0.0;
+    for (uint k = 0; k < n; k++) {
+        float middle = 0.5 * (cuts[k + 1] + cuts[k]);
+        float half_way = 0.5 * (cuts[k + 1] - cuts[k]);
+        float aside = half_way * 0.57735027;
+        sum += half_way * (box_density(b, o + d * (middle - aside)) + box_density(b, o + d * (middle + aside)));
+    }
+    return sum;
+}
+
+// How much the boxes take on a way.
+static float through_boxes(const device uint* air, float3 o, float3 d, float from, float to) {
+    const device AirHead& h = *(const device AirHead*)air;
+    const device AirBox* boxes = (const device AirBox*)(air + h.box_row);
+    float sum = 0.0;
+    for (uint i = 0; i < MAX_AIR_BOXES; i++) {
+        if (i >= h.boxes) { break; }
+        sum += through_box(boxes[i], o, d, from, to);
+    }
+    return sum;
+}
+
+// How much air there is between two places on a way: what is left of light is e to the power of minus this.
+static float through_air(const device uint* air, float3 o, float3 d, float from, float to) {
+    const device AirHead& h = *(const device AirHead*)air;
+    return mean_haze(h, o.y + d.y * from, o.y + d.y * to) * (to - from) + through_boxes(air, o, d, from, to);
+}
+
+// The share of the main light that dust leaves at a place.
+static float left_by_dust(const device uint* air, float3 at) {
+    const device AirHead& h = *(const device AirHead*)air;
+    if (h.sun == NONE) { return 1.0; }
+    float x = (dot(h.shade_x.xyz, at) - h.shade_x.w) * h.shade_fit.x;
+    float y = (dot(h.shade_y.xyz, at) - h.shade_y.w) * h.shade_fit.x;
+    float z = (h.shade_z.w - dot(h.shade_z.xyz, at)) * h.shade_fit.y;
+    if (!(x > 0.0 && y > 0.0 && z > 0.0 && x < float(h.shade_wide - 1) && y < float(h.shade_high - 1))) { return 1.0; }
+    z = min(z, float(SHADE_LAYERS));
+    uint cx = min(uint(x), h.shade_wide - 2);
+    uint cy = min(uint(y), h.shade_high - 2);
+    uint k = min(uint(z), SHADE_LAYERS - 1);
+    float fx = x - float(cx);
+    float fy = y - float(cy);
+    float fz = z - float(k);
+    float sum = 0.0;
+    for (uint i = 0; i < 4; i++) {
+        uint column = h.shade_row + ((cy + i / 2) * h.shade_wide + cx + i % 2) * SHADE_LAYERS;
+        float before = k == 0 ? 0.0 : as_type<float>(air[column + k - 1]);
+        float after = as_type<float>(air[column + k]);
+        sum += (i % 2 == 0 ? 1.0 - fx : fx) * (i / 2 == 0 ? 1.0 - fy : fy) * (before + (after - before) * fz);
+    }
+    return exp(-DUST_HOLDS * sum);
+}
+
+// The share of a light that air and dust leave at a place. Haze doesn't dim lights far away: their colour says how
+// bright they are here.
+static float left_of_light(const device uint* air, uint row, bool is_far, float3 at, float3 dir, float metres) {
+    const device AirHead& h = *(const device AirHead*)air;
+    if (h.is_hazy == 0) { return 1.0; }
+    if (!is_far) { return exp(-through_air(air, at, dir, 0.0, metres)); }
+    float left = h.boxes == 0 ? 1.0 : exp(-through_boxes(air, at, dir, 0.0, AIR_END));
+    return row == h.sun ? left * left_by_dust(air, at) : left;
+}
+
+// How much brighter air is than if it scattered evenly, where `c` is the cosine of the angle between the direction one
+// looks in and the one toward the light. The mean over all directions is 1.
+static float scattered_onward(float forward, float c) {
+    float s = 1.0 + forward * forward - 2.0 * forward * c;
+    return (1.0 - forward * forward) / (s * sqrt(s));
+}
+
+// The sky without the disc of the sun. The table has it at `VIEW_ABOVE` heights above the horizon and `VIEW_BELOW` below,
+// toward the sun, to its side and away from it, and each time in three parts: from air, from dust, and the rest.
+static float3 light_of_sky(const device uint* air, float3 dir) {
+    const device AirHead& h = *(const device AirHead*)air;
+    const device float4* seen = (const device float4*)(air + h.sky_row);
+    float horizon = h.sky_sun.w;
+    bool above = dir.y >= horizon;
+    uint rows = above ? VIEW_ABOVE : VIEW_BELOW;
+    float height = above ? (dir.y - horizon) / (1.0 - horizon) : (horizon - dir.y) / (1.0 + horizon);
+    float u = sqrt(clamp(height, 0.0, 1.0)) * float(rows - 1);
+    uint i = min(uint(u), rows - 2);
+    float level_part = length(dir.xz);
+    float toward = level_part > 1e-6 ? dot(dir.xz, h.sky_side.xz) / level_part : 0.0;
+    float w = clamp((1.0 - toward) * 0.5, 0.0, 1.0) * float(VIEW_SIDES - 1);
+    uint j = min(uint(w), VIEW_SIDES - 2);
+    float across = w - float(j);
+    float down = u - float(i);
+    uint k = 3 * (((above ? 0 : VIEW_ABOVE) + i) * VIEW_SIDES + j);
+    float c = dot(dir, h.sky_sun.xyz);
+    float of_air = 0.75 * (1.0 + c * c);
+    float of_dust = scattered_onward(SKY_FORWARD, c);
+    float3 sum = float3(0.0);
+    for (uint n = 0; n < 4; n++) {
+        uint at = k + 3 * (n % 2 + n / 2 * VIEW_SIDES);
+        float share = (n % 2 == 0 ? 1.0 - across : across) * (n / 2 == 0 ? 1.0 - down : down);
+        sum += (seen[at].rgb * of_air + seen[at + 1].rgb * of_dust + seen[at + 2].rgb) * share;
+    }
+    return sum;
+}
+
+// Light around a scene without a sky: brighter above than below.
+static float surroundings(float up, float blur) {
+    float t = saturate(0.5 + 0.5 * up / (0.08 + 0.92 * blur));
+    return mix(0.8, 2.3, t * t * (3.0 - 2.0 * t));
+}
+
+static float3 sky_color(float3 dir, float3 ambient) {
+    float3 low = float3(0.06, 0.08, 0.12) + ambient * 0.5;
+    float3 high = float3(0.22, 0.34, 0.62) + ambient * 0.85;
+    return max(mix(low, high, saturate(0.5 * (dir.y + 1.0))), 0.0);
+}
+
+// The sky behind everything, with the sun.
+static float3 sky_behind(const device uint* air, float3 dir, float3 ambient) {
+    const device AirHead& h = *(const device AirHead*)air;
+    if (h.has_sky == 0) { return sky_color(dir, ambient); }
+    float3 off = (dir - h.sky_sun.xyz) / SUN_ANGLE;
+    return light_of_sky(air, dir) + h.sky_disc.rgb * clamp((1.2 - dot(off, off)) * 2.5, 0.0, 1.0);
+}
+
+// The sky, blurred so that its first harmonics have the factor `first` and its second ones `second`.
+static float3 blurred_sky(const device uint* air, float3 dir, float first, float second) {
+    const device AirHead& h = *(const device AirHead*)air;
+    float x = dot(dir, h.sky_side.xyz);
+    float y = dir.y;
+    float3 one = h.sky_even[1].rgb * x + h.sky_even[2].rgb * y;
+    float3 two = h.sky_even[3].rgb * (x * y) + h.sky_even[4].rgb * (3.0 * y * y - 1.0) + h.sky_even[5].rgb * (2.0 * x * x + y * y - 1.0);
+    return max(h.sky_even[0].rgb + one * first + two * second, 0.0);
+}
+
+// The sky in a surface of this roughness that mirrors what is in the direction `ahead`.
+static float3 sky_mirrored(const device uint* air, float3 ahead, float roughness) {
+    float slope = roughness * roughness;
+    float first = exp(-slope * slope);
+    float square = first * first;
+    float second = square * square;
+    float3 c = blurred_sky(air, ahead, first, second);
+    float fine = second * second * second;
+    if (fine < 0.02) { return c; }
+    return max(c + (light_of_sky(air, ahead) - blurred_sky(air, ahead, 1.0, 1.0)) * fine, 0.0);
+}
+
+// The light of the sky that air sends on to somebody who looks along `look`.
+static float3 sky_in_air(const device uint* air, float3 look, float3 ambient) {
+    const device AirHead& h = *(const device AirHead*)air;
+    float forward = min(h.color.w, 0.6);
+    if (h.has_sky == 0) { return ambient * (1.55 + 1.12356 * forward * look.y); }
+    return blurred_sky(air, look, forward, forward * forward);
+}
+
+// The first `n` of the 8 parts of a step together.
+static uint first_parts(uint parts, uint n) {
+    uint p = n < 8 ? parts & ((1u << (4 * n)) - 1) : parts;
+    return (((p & 0x0F0F0F0Fu) + ((p >> 4) & 0x0F0F0F0Fu)) * 0x01010101u) >> 24;
+}
+
+// The air on one ray up to the share `s` of step `k`.
+static float4 air_on_ray(const device AirRay& r, uint k, float s) {
+    float4 from = k == 0 ? float4(0.0, 0.0, 0.0, 1.0) : r.upto[k - 1];
+    float4 to = r.upto[k];
+    float lit = s;
+    uint parts = k < AIR_STEPS ? r.parts[k] : 0;
+    if (parts != 0) {
+        uint n = min(uint(s * 8.0), 7u);
+        float before = float(first_parts(parts, n));
+        float with = float(first_parts(parts, n + 1));
+        lit = (before + (with - before) * (s * 8.0 - float(n))) / float(first_parts(parts, 8));
+    }
+    return float4(mix(from.rgb, to.rgb, lit), mix(from.a, to.a, s));
+}
+
+// The air between the camera and a surface `z` metres in front of it at the place `at` of the picture, in pixels: its
+// light, and in w how much of the light behind gets through.
+static float4 air_until(const device uint* air, const device AirRay* rays, float2 at, float z) {
+    const device AirHead& h = *(const device AirHead*)air;
+    float2 place = at / float(h.side);
+    uint x = min(uint(max(place.x, 0.0)), h.wide - 2);
+    uint y = min(uint(max(place.y, 0.0)), h.high - 2);
+    float2 part = clamp(place - float2(float(x), float(y)), 0.0, 1.0);
+
+    // Step k ends at a depth of 2 * (1.2^(k + 1) - 1) metres.
+    uint k = AIR_STEPS;
+    float s = 1.0;
+    float last = AIR_NEAR * (exp2(float(AIR_STEPS) * AIR_GROWS) - 1.0);
+    if (z < last) {
+        k = min(uint(max(log2(1.0 + z / AIR_NEAR) / AIR_GROWS, 0.0)), AIR_STEPS - 1);
+        float begins = AIR_NEAR * (exp2(float(k) * AIR_GROWS) - 1.0);
+        float ends = AIR_NEAR * (exp2(float(k + 1) * AIR_GROWS) - 1.0);
+        s = clamp((z - begins) / (ends - begins), 0.0, 1.0);
+    } else {
+        s = 1.0 - last / z;
+    }
+    const device AirRay* row = rays + (y * h.wide + x);
+    float4 above = mix(air_on_ray(row[0], k, s), air_on_ray(row[1], k, s), part.x);
+    float4 below = mix(air_on_ray(row[h.wide], k, s), air_on_ray(row[h.wide + 1], k, s), part.x);
+    return mix(above, below, part.y);
+}
+
+// A surface behind air. Without air nothing changes.
+static float3 seen_through_air(float3 light, const device uint* air, const device AirRay* rays, float2 at, float z) {
+    const device AirHead& h = *(const device AirHead*)air;
+    if (h.is_hazy == 0) { return light; }
+    float4 a = air_until(air, rays, at, z);
+    return light * a.w + a.rgb;
+}
+"""
+
+/// Stands behind the shaders of a scene, whose frame, lights and views it reads.
+priv const AIR_PASSES: str = """
+// ---------------------------------------------------------------------------------------------- light in the air
+
+// Whether light gets to a place in the air, by one look at a shadow map.
+static bool is_open(depth2d_array<float> maps, constant View* views, constant Light& light, float3 at) {
+    float side = float(maps.get_width());
+    for (uint n = 0; n < 6; n++) {
+        if (n >= light.map_count) { break; }
+        uint k = min(light.first_map + n, maps.get_array_size() - 1);
+        constant View& v = views[1 + k];
+        float4 p = float4(at, 1.0);
+        float w = dot(v.w, p);
+        if (!(w > 0.0)) { continue; }
+        float3 c = float3(dot(v.x, p), dot(v.y, p), dot(v.z, p)) / w;
+        if (max(abs(c.x), abs(c.y)) > 1.0 - 4.0 / side || !(c.z > 0.0 && c.z < 1.0)) { continue; }
+        return c.z >= maps.read(uint2(float2(0.5 + 0.5 * c.x, 0.5 - 0.5 * c.y) * side), k);
+    }
+    return true;
+}
+
+// One map of a sun along a ray. These maps have no perspective: where the ray is in the map changes evenly with depth.
+struct SunOnRay {
+    float3 at, more;     // the place in the map for a depth of 0, and what each metre of depth adds
+    float begins, ends;  // the depths between which this map is the one to look at
+    uint map;            // or NONE where no map has the ray: the air counts as lit there
+};
+
+// The map to look at for the depth `z` of a ray: the first one that has this place.
+static SunOnRay sun_on_ray(depth2d_array<float> maps, constant View* views, constant Light& light, float3 dir, float z) {
+    float edge = 1.0 - 4.0 / float(maps.get_width());
+    SunOnRay r;
+    r.at = float3(0.0);
+    r.more = float3(0.0);
+    r.begins = -1e30;
+    r.ends = 1e30;
+    r.map = NONE;
+    for (uint n = 0; n < 6; n++) {
+        if (n >= light.map_count) { break; }
+        uint k = min(light.first_map + n, maps.get_array_size() - 1);
+        constant View& v = views[1 + k];
+        float3 at = float3(v.x.w, v.y.w, v.z.w);
+        float3 more = float3(dot(v.x.xyz, dir), dot(v.y.xyz, dir), dot(v.z.xyz, dir));
+        // A ray along a side of the map never gets to that side.
+        for (uint i = 0; i < 3; i++) { if (abs(more[i]) < 1e-9) { more[i] = 1e-9; } }
+        float3 low = (float3(-edge, -edge, 0.0) - at) / more;
+        float3 high = (float3(edge, edge, 1.0) - at) / more;
+        float3 first = min(low, high);
+        float3 last = max(low, high);
+        float enters = max(first.x, max(first.y, first.z));
+        float leaves = min(last.x, min(last.y, last.z));
+        if (enters >= leaves) { continue; }
+        if (z < enters) {
+            r.ends = min(r.ends, enters);
+        } else if (z > leaves) {
+            r.begins = max(r.begins, leaves);
+        } else {
+            r.at = at;
+            r.more = more;
+            r.begins = max(r.begins, enters);
+            r.ends = min(r.ends, leaves);
+            r.map = k;
+            break;
+        }
+    }
+    return r;
+}
+
+// `is_open` for a sun and the depth `z` of a ray. `r` is what the look before found, which mostly still holds.
+static bool is_sunny(depth2d_array<float> maps, constant View* views, constant Light& light, float3 dir, thread SunOnRay& r, float z) {
+    if (z < r.begins || z > r.ends) { r = sun_on_ray(maps, views, light, dir, z); }
+    if (r.map == NONE) { return true; }
+    float3 c = r.at + r.more * z;
+    return c.z >= maps.read(uint2(float2(0.5 + 0.5 * c.x, 0.5 - 0.5 * c.y) * float(maps.get_width())), r.map);
+}
+
+// The share of the way from `from` to `to` that a sun reaches, where it reaches one of the two ends. The place where
+// its shadow begins is found by halving, so that a beam gets wider and narrower without steps.
+static float share_in_light(depth2d_array<float> maps, constant View* views, constant Light& light, float3 dir, thread SunOnRay& r, float from, float to, bool is_open_first) {
+    float low = from;
+    float high = to;
+    for (uint n = 0; n < AIR_HALVINGS; n++) {
+        float middle = 0.5 * (low + high);
+        if (is_sunny(maps, views, light, dir, r, middle) == is_open_first) { low = middle; } else { high = middle; }
+    }
+    float share = (0.5 * (low + high) - from) / (to - from);
+    return is_open_first ? share : 1.0 - share;
+}
+
+// How brightly a lamp of strength 1 lights the air at a place, for somebody who looks along `look`.
+static float lamp_in_air(const device uint* air, depth2d_array<float> maps, constant View* views, constant Light& light, uint row,
+                         float3 place, float range, float3 at, float3 look) {
+    const device AirHead& h = *(const device AirHead*)air;
+    float3 d = place - at;
+    float metres = length(d);
+    if (metres >= range || !(metres > 1e-6)) { return 0.0; }
+    float3 toward = d / metres;
+    float power = (1.0 - metres / range) / (1.0 + 0.15 * metres * metres);
+    if (light.kind > 1) {
+        float c = -dot(toward, float3(light.axis));
+        if (c <= light.cos_outer) { return 0.0; }
+        if (c < light.cos_inner) { power *= (c - light.cos_outer) / (light.cos_inner - light.cos_outer); }
+    }
+    if (light.map_count > 0 && !is_open(maps, views, light, at)) { return 0.0; }
+    return power * left_of_light(air, row, false, at, toward, metres) * scattered_onward(h.color.w, dot(look, toward));
+}
+
+// Finds the air on one ray of the grid. Its rays go through the corners of squares of pixels.
+kernel void light_air(uint t [[thread_position_in_grid]],
+                      constant Frame& f [[buffer(3)]],
+                      constant Light* lights [[buffer(6)]],
+                      constant View* views [[buffer(7)]],
+                      const device uint* air [[buffer(27)]],
+                      device AirRay* rays [[buffer(30)]],
+                      depth2d_array<float> shadow_maps [[texture(3)]]) {
+    const device AirHead& h = *(const device AirHead*)air;
+    if (t >= h.wide * h.high) { return; }
+    float2 at = float2(float(t % h.wide), float(t / h.wide)) * float(h.side);
+    float2 ndc = float2(at.x / f.origin.w * 2.0 - 1.0, 1.0 - at.y / f.origin_rest.w * 2.0);
+    float3 dir = f.forward.xyz + f.right.xyz * (ndc.x * f.right.w) + f.up.xyz * (ndc.y * f.up.w);
+    float metres = length(dir); // for one metre of depth
+    float3 look = dir / metres;
+    float3 around = sky_in_air(air, look, f.ambient.rgb);
+
+    // What stays the same along the ray.
+    float suns[MAX_AIR_SUNS];
+    bool was_open[MAX_AIR_SUNS];
+    SunOnRay seen[MAX_AIR_SUNS];
+    uint count = 0;
+    for (uint i = 0; i < 32; i++) {
+        if (i >= f.lights || count >= MAX_AIR_SUNS) { break; }
+        constant Light& light = lights[i];
+        if (light.kind != 0) { continue; }
+        suns[count] = 0.25 * scattered_onward(h.color.w, dot(look, float3(light.axis)));
+        seen[count] = sun_on_ray(shadow_maps, views, light, dir, f.forward.w);
+        was_open[count] = is_sunny(shadow_maps, views, light, dir, seen[count], f.forward.w);
+        count++;
+    }
+
+    float3 sum = float3(0.0);
+    float left = 1.0;
+    float begins = 0.0;
+    for (uint k = 0; k < AIR_STEPS; k++) {
+        float ends = AIR_NEAR * (exp2(float(k + 1) * AIR_GROWS) - 1.0);
+        float part = (ends - begins) / 8.0;
+        // The light that the air of each part gets, for a colour of white.
+        float3 source[8];
+        for (uint e = 0; e < 8; e++) { source[e] = around; }
+        uint sun = 0;
+        uint lamps = 0;
+        for (uint i = 0; i < 32; i++) {
+            if (i >= f.lights) { break; }
+            constant Light& light = lights[i];
+            if (light.kind == 0) {
+                if (sun >= MAX_AIR_SUNS) { continue; }
+                float3 color = float3(light.color) * suns[sun];
+                bool open = was_open[sun];
+                // Boxes and dust change slowly. Each half of the step has one value.
+                float halves[2];
+                for (uint n = 0; n < 2; n++) {
+                    halves[n] = left_of_light(air, i, true, dir * (begins + (ends - begins) * (0.25 + 0.5 * float(n))), light.axis, AIR_END);
+                }
+                SunOnRay r = seen[sun];
+                if (r.map == NONE && begins >= r.begins && ends <= r.ends) {
+                    for (uint e = 0; e < 8; e++) { source[e] += color * halves[e / 4]; }
+                    was_open[sun] = true;
+                    sun++;
+                    continue;
+                }
+                // Far away the parts are long, and a beam could lie between two looks.
+                uint looks = clamp(uint(ceil(part / AIR_LOOK)), 1u, AIR_LOOKS);
+                float stretch = part / float(looks);
+                for (uint e = 0; e < 8; e++) {
+                    float lit = 0.0;
+                    for (uint n = 0; n < looks; n++) {
+                        float from = begins + part * float(e) + stretch * float(n);
+                        bool open_next = is_sunny(shadow_maps, views, light, dir, r, from + stretch);
+                        if (open == open_next) {
+                            lit += open ? 1.0 : 0.0;
+                        } else {
+                            lit += share_in_light(shadow_maps, views, light, dir, r, from, from + stretch, open);
+                        }
+                        open = open_next;
+                    }
+                    source[e] += color * (halves[e / 4] * lit / float(looks));
+                }
+                was_open[sun] = open;
+                seen[sun] = r;
+                sun++;
+                continue;
+            }
+
+            // The part of the ray within the range of the lamp.
+            if (lamps >= MAX_AIR_LAMPS) { continue; }
+            lamps++;
+            float3 place = from_camera(f, light.position, light.position_rest);
+            float range = light.range > 0.0 ? light.range : 1e5;
+            float middle = dot(place, look);
+            float aside = dot(place, place) - middle * middle;
+            float half_way = range * range - aside;
+            if (!(half_way > 0.0)) { continue; }
+            half_way = sqrt(half_way);
+            float enters = (middle - half_way) / metres;
+            float leaves = (middle + half_way) / metres;
+            if (enters >= ends || leaves <= begins) { continue; }
+            for (uint e = 0; e < 8; e++) {
+                float from = max(begins + part * float(e), enters);
+                float to = min(begins + part * float(e + 1), leaves);
+                if (!(to > from)) { continue; }
+                float lit = lamp_in_air(air, shadow_maps, views, light, i, place, range, dir * (0.5 * (from + to)), look);
+                source[e] += float3(light.color) * (0.25 * lit * (to - from) / part);
+            }
+        }
+
+        // What each part adds and takes.
+        float thick = through_air(air, float3(0.0), dir, begins, ends) * metres / 8.0;
+        float lost = thick < 0.01 ? thick * (1.0 - thick * (0.5 - thick / 6.0)) : 1.0 - exp(-thick);
+        float bright[8];
+        float most = 0.0;
+        for (uint e = 0; e < 8; e++) {
+            float3 more = source[e] * h.color.rgb * (left * lost);
+            sum += more;
+            bright[e] = more.r + more.g + more.b;
+            most = max(most, bright[e]);
+            left -= left * lost;
+        }
+        uint parts = 0;
+        if (most > 0.0) {
+            for (uint e = 0; e < 8; e++) { parts |= uint(bright[e] / most * 15.0 + 0.5) << (4 * e); }
+        }
+        rays[t].upto[k] = float4(sum, left);
+        rays[t].parts[k] = parts;
+        begins = ends;
+    }
+
+    // Behind the last step the air goes on without end and without shadows.
+    float3 source = around;
+    uint sun = 0;
+    for (uint i = 0; i < 32; i++) {
+        if (i >= f.lights || sun >= MAX_AIR_SUNS) { break; }
+        if (lights[i].kind != 0) { continue; }
+        source += float3(lights[i].color) * suns[sun];
+        sun++;
+    }
+    float after = left * exp(-min(through_air(air, float3(0.0), look, begins * metres, AIR_END), 80.0));
+    rays[t].upto[AIR_STEPS] = float4(sum + source * h.color.rgb * (left - after), after);
+}
+
+// ---------------------------------------------------------------------------------------------- the eye
+
+// The part of the bin that a pixel is in, and behind the comma where in it.
+static float bin_of(float3 light) {
+    float bright = dot(light, float3(0.2126, 0.7152, 0.0722));
+    // What is no number counts as dark.
+    float lowest = exp2(EYE_LOWEST);
+    if (!(bright > lowest)) { return 0.0; }
+    uint bits = as_type<uint>(bright) - as_type<uint>(lowest);
+    return min(float(bits >> 5) / 65536.0, float(EYE_BINS) - 0.0001);
+}
+
+// Counts the pixels of one row of the picture: for each bin how many there are, and how far they are above its lower
+// end together, in parts of 65536.
+kernel void count_light(uint t [[thread_position_in_grid]],
+                        device uint2* counts [[buffer(29)]],
+                        texture2d_array<float> hdr [[texture(4)]]) {
+    if (t >= hdr.get_height()) { return; }
+    uint2 bins[EYE_BINS];
+    for (uint i = 0; i < EYE_BINS; i++) { bins[i] = uint2(0); }
+    for (uint x = 0; x < hdr.get_width(); x++) {
+        float bin = bin_of(clean(hdr.read(uint2(x, t), 0).rgb));
+        uint i = min(uint(bin), EYE_BINS - 1);
+        bins[i] += uint2(1, uint((bin - float(i)) * 65536.0));
+    }
+    for (uint i = 0; i < EYE_BINS; i++) { counts[t * EYE_BINS + i] = bins[i]; }
+}
+
+// Adds up one bin over all rows. The second number is the mean place within the bin, from 0 to 1.
+kernel void add_light(uint t [[thread_position_in_grid]],
+                      constant Frame& f [[buffer(3)]],
+                      const device uint2* counts [[buffer(29)]],
+                      device float2* bins [[buffer(28)]]) {
+    if (t >= EYE_BINS) { return; }
+    uint pixels = 0;
+    float above = 0.0;
+    for (uint y = 0; y < uint(f.origin_rest.w); y++) {
+        uint2 c = counts[y * EYE_BINS + t];
+        pixels += c.x;
+        above += float(c.y) / 65536.0;
+    }
+    bins[t] = float2(float(pixels), above / max(float(pixels), 1.0));
+}
+
+// The brightness of a picture: the mean of the logarithms to base 2, without the darkest and the brightest tenth.
+static float brightness_of(const device float2* bins) {
+    float all = 0.0;
+    for (uint i = 0; i < EYE_BINS; i++) { all += bins[i].x; }
+    float from = floor(all / EYE_LEAVES_OUT);
+    float to = all - from;
+    float sum = 0.0;
+    float kept = 0.0;
+    float below = 0.0;
+    for (uint i = 0; i < EYE_BINS; i++) {
+        float share = max(min(below + bins[i].x, to) - max(below, from), 0.0);
+        below += bins[i].x;
+        sum += share * (EYE_LOWEST + float(i / 4) + log2(1.0 + 0.25 * (float(i % 4) + bins[i].y)));
+        kept += share;
+    }
+    return kept > 0.0 ? sum / kept : log2(EYE_REST);
+}
+
+// What the eye multiplies light with. The answer is in x, and in y what it would come to if nothing changed.
+static float2 eye_now(constant EyeHead& e, float brightness) {
+    float rest = clamp(exp2(e.makes_up * (log2(EYE_REST) - brightness)), e.least, e.most);
+    if (e.has_past == 0) { return float2(rest, rest); }
+    // An eye that has got used to the dark multiplies more.
+    float takes = rest > e.was ? e.to_dark_sec : e.to_bright_sec;
+    if (takes <= 0.0) { return float2(rest, rest); }
+    float from = clamp(e.was, e.least, e.most);
+    return float2(rest * exp2(log2(from / rest) * exp(-min(e.sec / takes, 80.0))), rest);
+}
+
+kernel void set_eye(uint t [[thread_position_in_grid]],
+                    constant EyeHead& eye [[buffer(27)]],
+                    const device float2* bins [[buffer(28)]],
+                    device float4* result [[buffer(30)]]) {
+    if (t > 0) { return; }
+    float brightness = brightness_of(bins);
+    result[0] = float4(eye_now(eye, brightness), brightness, 0.0);
+}
+
+// ---------------------------------------------------------------------------------------------- light that scatters in it
+
+// The first level: the mean of a square of pixels.
+kernel void gather_glare(uint t [[thread_position_in_grid]],
+                         constant GlareStep& s [[buffer(22)]],
+                         device float4* levels [[buffer(14)]],
+                         texture2d_array<float> hdr [[texture(4)]]) {
+    if (t >= s.to_wide * s.to_high) { return; }
+    uint2 from = uint2(t % s.to_wide, t / s.to_wide) * GLARE_SIDE;
+    uint2 end = min(from + GLARE_SIDE, uint2(hdr.get_width(), hdr.get_height()));
+    float3 sum = float3(0.0);
+    for (uint y = from.y; y < end.y; y++) {
+        for (uint x = from.x; x < end.x; x++) { sum += clean(hdr.read(uint2(x, y), 0).rgb); }
+    }
+    levels[s.to_first + t] = float4(sum / float((end.x - from.x) * (end.y - from.y)), 0.0);
+}
+
+// A level with half as many pixels along both sides. Each looks at four by four.
+kernel void shrink_glare(uint t [[thread_position_in_grid]],
+                         constant GlareStep& s [[buffer(22)]],
+                         device float4* levels [[buffer(14)]]) {
+    if (t >= s.to_wide * s.to_high) { return; }
+    uint2 from = uint2(t % s.to_wide, t / s.to_wide) * 2;
+    float4 sum = float4(0.0);
+    for (uint j = 0; j < 4; j++) {
+        uint y = min(max(from.y + j, 1u) - 1, s.from_high - 1);
+        for (uint i = 0; i < 4; i++) {
+            uint x = min(max(from.x + i, 1u) - 1, s.from_wide - 1);
+            float weight = (i == 0 || i == 3 ? 0.125 : 0.375) * (j == 0 || j == 3 ? 0.125 : 0.375);
+            sum += levels[s.from_first + y * s.from_wide + x] * weight;
+        }
+    }
+    levels[s.to_first + t] = sum;
+}
+
+// Which pixel of a level of `count` the pixel `i` of the next finer one looks at, from the nearest to the farthest.
+static uint coarse_pixel(uint i, uint k, uint count) {
+    int side = i % 2 == 0 ? -1 : 1;
+    int away = k == 0 ? 0 : k == 1 ? side : k == 2 ? -side : 2 * side;
+    return uint(clamp(int(i / 2) + away, 0, int(count) - 1));
+}
+
+constant float SPREAD[4] = { 0.4375, 0.3125, 0.1875, 0.0625 };
+
+// Lays a level over the next finer one, of which its share stays.
+kernel void spread_glare(uint t [[thread_position_in_grid]],
+                         constant GlareStep& s [[buffer(22)]],
+                         device float4* levels [[buffer(14)]]) {
+    if (t >= s.to_wide * s.to_high) { return; }
+    float4 sum = float4(0.0);
+    for (uint j = 0; j < 4; j++) {
+        uint y = coarse_pixel(t / s.to_wide, j, s.from_high);
+        for (uint i = 0; i < 4; i++) {
+            uint x = coarse_pixel(t % s.to_wide, i, s.from_wide);
+            sum += levels[s.from_first + y * s.from_wide + x] * (SPREAD[i] * SPREAD[j]);
+        }
+    }
+    levels[s.to_first + t] = levels[s.to_first + t] * s.finer + sum * s.coarser;
+}
+"""

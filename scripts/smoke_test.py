@@ -21,6 +21,7 @@ EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "exampl
 RUIN = os.path.join(os.path.dirname(EXAMPLE), "powder_house")
 MILL = os.path.join(os.path.dirname(EXAMPLE), "mill")
 LOAD_BEARING = os.path.join(os.path.dirname(EXAMPLE), "load_bearing")
+WALKER = os.path.join(os.path.dirname(EXAMPLE), "walker")
 MCP_VERSION = "2026-07-28"
 META = {"io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}
 FLOOR = {"name": "Floor", "position": {"x": 0, "y": -0.5, "z": 0},
@@ -34,8 +35,8 @@ def environment(**more):
     return {**{k: v for k, v in os.environ.items() if k != "CABAL_TOKEN"}, **more}
 
 
-def cabal(*args, stdin=""):
-    return subprocess.run([BINARY, *args], input=stdin, capture_output=True, text=True, timeout=60, env=environment())
+def cabal(*args, stdin="", timeout=60):
+    return subprocess.run([BINARY, *args], input=stdin, capture_output=True, text=True, timeout=timeout, env=environment())
 
 
 def tool_call(number, name, arguments):
@@ -58,8 +59,9 @@ class Commands(unittest.TestCase):
         self.assertIn("nam", done.stdout + done.stderr)
 
     def test_the_examples_pass_their_tests(self):
-        for folder in (EXAMPLE, RUIN, MILL, LOAD_BEARING):
-            done = cabal("test", "--project", folder)
+        for folder in (EXAMPLE, RUIN, MILL, LOAD_BEARING, WALKER):
+            # Load-bearing takes about 25 seconds. The limit is for a game that hangs, not for a busy computer.
+            done = cabal("test", "--project", folder, timeout=240)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_a_folder_without_tests_fails(self):

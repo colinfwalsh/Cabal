@@ -31,7 +31,7 @@ priv const MAX_DUST_TILES: u64 = 4096
 pub const MAX_GPU_DUST_TILE_BALLS: u64 = 256
 
 /// `DustHead` and `DustBall` in the shaders.
-priv const DUST_HEAD_WORDS: u64 = 16
+priv const DUST_HEAD_WORDS: u64 = 20
 priv const DUST_BALL_WORDS: u64 = 12
 /// `DustLight` in the shaders.
 priv const DUST_LIGHT_BYTES: u64 = 32
@@ -42,9 +42,23 @@ priv const AT_DUST_LIGHT: u32 = 29
 priv const AT_BILLOWS: u32 = 6
 priv const AT_DUST_PICTURE: u32 = 7
 
-/// The limits and sizes above, for the text of the shaders.
+/// Metres after which both kinds of billows repeat themselves in all directions: `LARGE_BILLOWS` and `SMALL_BILLOWS`
+/// times this are multiples of `BILLOW_SIDE`, also with `FLAT_BILLOWS`. The shaders have no numbers for places far away.
+priv const BILLOWS_REPEAT: f64 = 3200.0
+
+/// The limits and sizes above and the numbers of the software renderer's dust, for the text of the shaders.
 pub fn dust_limits() -> str {
-    "constant uint MAX_DUST_BALLS = $MAX_GPU_DUST_BALLS;\nconstant uint MAX_DUST_TILE_BALLS = $MAX_GPU_DUST_TILE_BALLS;\nconstant uint DUST_HEAD_WORDS = $DUST_HEAD_WORDS;\nconstant uint BILLOW_SIDE = $BILLOW_SIDE;\n"
+    let out: Vec<str> = []
+    for (name, value) in [
+        ("MAX_DUST_BALLS", MAX_GPU_DUST_BALLS), ("MAX_DUST_TILE_BALLS", MAX_GPU_DUST_TILE_BALLS), ("DUST_HEAD_WORDS", DUST_HEAD_WORDS)
+        ("BILLOW_SIDE", BILLOW_SIDE), ("DUST_SLICES", DUST_SLICES), ("DUST_STEPS", DUST_STEPS)
+    ] { out.push("constant uint $name = $value;\n") }
+    for (name, value) in [
+        ("LARGE_BILLOWS", LARGE_BILLOWS), ("SMALL_BILLOWS", SMALL_BILLOWS), ("FLAT_BILLOWS", FLAT_BILLOWS)
+        ("TEARS_LOW", TEARS_LOW), ("TEARS_HIGH", TEARS_HIGH), ("TORN_HEIGHT", TORN_HEIGHT)
+        ("RELIEF", RELIEF), ("CREASES", CREASES), ("ALL_HIDDEN", ALL_HIDDEN), ("LEAST_VEIL", LEAST_VEIL)
+    ] { out.push("constant float $name = $value;\n") }
+    std.text.join(out, "")
 }
 
 /// Bytes of one row of what lies in a slot of this file. The dust has its head and at least one ball.
@@ -70,6 +84,10 @@ priv struct DustPlan {
     tile: u64
     tiles_wide: u64
     tiles_high: u64
+    /// Depth where the dust begins and where it ends, and how the stretches of a ray lie between them.
+    near: f64
+    far: f64
+    even: f64
     /// For each tile where its balls begin in `lists`, and at the end how many there are in all.
     starts: Vec<u32>
     lists: Vec<u32>
@@ -96,8 +114,9 @@ priv fn plan_gpu_dust(camera: CameraFrame, p: Projection, move balls: Vec<DustBa
     let (wide, high) = ((p.width + cell - 1u64) / cell, (p.height + cell - 1u64) / cell)
     let tile = DUST_TILE
     while ((wide + tile - 1u64) / tile) * ((high + tile - 1u64) / tile) > MAX_DUST_TILES { tile *= 2 }
+    let (near, far) = dust_reach(camera, p, balls)
     let out = DustPlan {
-        balls: [], cell, wide, high, tile
+        balls: [], cell, wide, high, tile, near, far, even: evenly_spaced(near, far)
         tiles_wide: (wide + tile - 1u64) / tile
         tiles_high: (high + tile - 1u64) / tile
         starts: [], lists: []
@@ -160,15 +179,18 @@ priv fn plan_gpu_dust(camera: CameraFrame, p: Projection, move balls: Vec<DustBa
 }
 
 /// Everything about the dust that the shaders read: `DustHead`, the balls, the starts of the lists and the lists.
-priv fn DustPlan.words(d: DustPlan, sun: Option<(u64, Vec3r)>) -> Vec<u32> {
+priv fn DustPlan.words(d: DustPlan, origin: Vec3r, sun: Option<(u64, Vec3r)>) -> Vec<u32> {
     let starts = DUST_HEAD_WORDS + d.balls.len() * DUST_BALL_WORDS
     let lists = starts + d.starts.len()
     let out: Vec<u32> = Vec.with_capacity(lists + d.lists.len())
     let (row, toward) = if sun is .Some((which, dir)) { (which.to_u32(), dir) } else { (NO_ROW, Vec3r { x: 0.0, y: 1.0, z: 0.0 }) }
     for n in [d.balls.len(), d.wide, d.high, d.cell, d.tile, d.tiles_wide, d.tiles_high, starts, lists, d.lists.len()] { out.push(n.to_u32()) }
-    for w in [row, 0u32, bits(toward.x), bits(toward.y), bits(toward.z), 0u32] { out.push(w) }
+    out.push(row)
+    let from = [origin.x, origin.y, origin.z]
+    for x in mut from { x -= BILLOWS_REPEAT * std.f64.floor(x / BILLOWS_REPEAT) }
+    for x in [d.even, toward.x, toward.y, toward.z, d.near, from[0], from[1], from[2], d.far] { out.push(bits(x)) }
     for b in d.balls {
-        for x in [b.center.x, b.center.y, b.center.z, b.radius, b.shift.x, b.shift.y, b.shift.z, b.thick, b.color.r, b.color.g, b.color.b, 0.0] { out.push(bits(x)) }
+        for x in [b.center.x, b.center.y, b.center.z, b.radius, b.moved.x, b.moved.y, b.moved.z, b.thick, b.color.r, b.color.g, b.color.b, b.floor] { out.push(bits(x)) }
     }
     for n in d.starts { out.push(n) }
     for n in d.lists { out.push(n) }
@@ -210,29 +232,48 @@ priv fn add_billows(mut dust: GpuDust, mut numbers: GpuNumbers, mut list: FrameL
     place
 }
 
+/// The colour of a voxel material where it broke.
+priv fn inside_color(inside: [RgbColor], material: u8) -> RgbColor {
+    if material.to_u64() < inside.len() { inside[material.to_u64()] } else { WHITE }
+}
+
+@derive(Copy)
+priv struct DustPipelines {
+    light: u64
+    draw: u64
+    lay: u64
+}
+
+priv fn add_dust_pipelines(mut list: FrameList) -> DustPipelines {
+    let lighting = kernel(17, "light_dust", [AT_FRAME, AT_LIGHTS, AT_VIEWS, AT_AIR, AT_DUST], [AT_DUST_LIGHT])
+    lighting.slots.push(PipelineSlot { slot: AT_SHADOW_MAPS, stages: STAGE_COMPUTE, texture: true })
+    DustPipelines {
+        light: list.pipeline(move lighting)
+        draw: list.pipeline(cover(18, "dust_fragment", slots_of(STAGE_FRAGMENT, [AT_FRAME, AT_DUST, AT_DUST_LIGHT], [], [AT_HDR, AT_BILLOWS]), .Rgba16Float))
+        lay: list.pipeline(cover(19, "veil_fragment", slots_of(STAGE_FRAGMENT, [AT_DUST], [], [AT_HDR, AT_DUST_PICTURE]), .Rgba16Float))
+    }
+}
+
 /// Adds the passes that lay dust over the light of a scene, which is the texture in `AT_HDR`, and puts the result
-/// there. A scene without dust in view gets none.
-priv fn add_dust(mut dust: GpuDust, mut numbers: GpuNumbers, mut list: FrameList, mut s: SceneSlots, inside: [RgbColor], scene: SoftScene, camera: CameraFrame, p: Projection) {
+/// there. A scene without dust in view gets none. `ready` are its pipelines if the frame lists them already.
+priv fn add_dust(mut dust: GpuDust, mut numbers: GpuNumbers, mut list: FrameList, mut s: SceneSlots, ready: Option<DustPipelines>, inside: [RgbColor], scene: SoftScene, lights: [SoftLight], camera: CameraFrame, p: Projection) {
     if scene.puffs.is_empty() { return }
     let balls: Vec<DustBall> = []
+    let flows = dust_flows(scene.puffs)
     for i in 0..scene.puffs.len() {
         let puff: view SoftPuff = scene.puffs[i]
-        let color = if puff.material.to_u64() < inside.len() { inside[puff.material.to_u64()] } else { WHITE }
-        if is_usable_puff(puff) { place_puff_dust(camera, p, puff, i, color, mut balls) }
+        if is_usable_puff(puff) { place_puff_dust(camera, p, puff, i, flows[i], inside_color(inside, puff.material), mut balls) }
     }
     if balls.is_empty() { return }
     let plan = plan_gpu_dust(camera, p, move balls)
     if plan.balls.is_empty() { return }
 
-    s.buffers[AT_DUST.to_u64()] = list.constants("dust", plan.words(dust_sun(scene.lights, camera)))
+    s.buffers[AT_DUST.to_u64()] = list.constants("dust", plan.words(camera.origin, dust_sun(lights, camera)))
     s.buffers[AT_DUST_LIGHT.to_u64()] = list.buffer("light of dust", plan.balls.len() * DUST_LIGHT_BYTES)
     s.textures[AT_BILLOWS.to_u64()] = add_billows(mut dust, mut numbers, mut list)
 
-    let lighting = kernel(17, "light_dust", [AT_FRAME, AT_LIGHTS, AT_VIEWS, AT_DUST], [AT_DUST_LIGHT])
-    lighting.slots.push(PipelineSlot { slot: AT_SHADOW_MAPS, stages: STAGE_COMPUTE, texture: true })
-    let light = list.pipeline(move lighting)
-    let draw = list.pipeline(cover(18, "dust_fragment", slots_of(STAGE_FRAGMENT, [AT_FRAME, AT_DUST, AT_DUST_LIGHT], [], [AT_HDR, AT_BILLOWS]), .Rgba16Float))
-    let lay = list.pipeline(cover(19, "veil_fragment", slots_of(STAGE_FRAGMENT, [AT_DUST], [], [AT_HDR, AT_DUST_PICTURE]), .Rgba16Float))
+    let pipes = ready ?? add_dust_pipelines(mut list)
+    let (light, draw, lay) = (pipes.light, pipes.draw, pipes.lay)
 
     let groups = (plan.balls.len() + BATCH_SIZE - 1u64) / BATCH_SIZE
     list.passes.push(FramePass {

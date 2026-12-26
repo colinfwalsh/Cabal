@@ -150,6 +150,8 @@ priv struct PlayEnd {
     display_rate: u64 = 0
     /// When the first picture was shown, on the clock of the screen.
     first_shown_ns: Option<u64> = .None
+    /// When the first picture was seen to be finished, on the same clock.
+    first_done_ns: Option<u64> = .None
     last_shown_ns: u64 = 0
     /// Pictures that came more than one and a half times later than the display could show them.
     late: u64 = 0
@@ -164,9 +166,14 @@ priv struct PlayEnd {
     times: cabal_play.FrameTimes
 }
 
-priv fn PlayEnd.finished(mut end: PlayEnd, run: cabal_metal.GpuRun) {
+priv fn PlayEnd.finished(mut end: PlayEnd, run: cabal_metal.GpuRun, now_ns: u64) {
+    if end.first_done_ns.is_none() { end.first_done_ns = .Some(now_ns) }
     // The first picture is frame 0. There may be more pictures than room for their times.
-    if run.frame < end.times.pictures { end.times.add(run.frame, .Gpu, run.gpu_ns) }
+    if run.frame >= end.times.pictures { return }
+    end.times.add(run.frame, .Gpu, run.gpu_ns)
+    let spans: Vec<cabal_play.PassSpan> = []
+    for s in run.steps { spans.push(cabal_play.PassSpan { name: s.name.clone(), begin_ns: s.begin_ns, end_ns: s.end_ns }) }
+    end.times.add_passes(run.frame, spans)
 }
 
 priv fn PlayEnd.shown(mut end: PlayEnd, seen: Vec<cabal_metal.ShownFrame>, picture_ns: u64) {
@@ -326,6 +333,8 @@ priv fn play_pictures(
         .None => 0xFFFF_FFFF_FFFF_FFFFu64,
     }
     let before = start
+    // Up to where the time is given to the game.
+    let given = start
     let idle_from = start
     let unspent: u64 = 0
     let tick_cost: u64 = 0
@@ -343,15 +352,7 @@ priv fn play_pictures(
     loop {
         if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { break }
         if plan.ticks is .Some(n) { if end.ticks >= n { break } }
-        if gpu.device.in_flight() >= PICTURES_AHEAD {
-            match (try gpu.device.finish()) {
-                .Ok(run) => end.finished(run),
-                .Err(e) => {
-                    end.error = .Some(e.message.clone())
-                    break
-                },
-            }
-        }
+        if gpu.device.in_flight() >= PICTURES_AHEAD && !take_done(mut gpu, mut end) { break }
         if plan.pace is .Some(n) {
             for _ in 0..cabal_metal.MAX_NAPS {
                 let nap = cabal_metal.nap_ns(due.saturating_sub(cabal_metal.MetalC.now_ns())) / 1000
@@ -385,7 +386,8 @@ priv fn play_pictures(
 
         let whole = now - before
         before = now
-        unspent += if plan.fast { tick_ns } else { whole }
+        unspent += if plan.fast { tick_ns } else { now - given }
+        given = now
         let picture_ns = if plan.fast { tick_ns } else if end.display_rate > 0 { 1_000_000_000 / end.display_rate } else { 0 }
         let seconds = std.num.min(if plan.fast { tick_ns } else { whole }, 100_000_000).to_f64() / 1.0e9
         // While a long call has the game, what plays goes on.
@@ -457,6 +459,7 @@ priv fn play_pictures(
         }
 
         let sending = cabal_metal.MetalC.now_ns()
+        gpu.eye.now = .Some(session.moment())
         match (try gpu.present(session.scene(), size.0, size.1, options)) {
             .Ok(frame) => {
                 if end.pressed_ns is .Some(at) {
@@ -483,6 +486,8 @@ priv fn play_pictures(
         let waited = ready.saturating_sub(idle_from)
         idle_from = done
         end.pictures += 1
+        // For the first picture materials are painted and shaders translated. The game begins after that.
+        if end.pictures == 1 { given = done }
         end.shown(screen.shown(), picture_ns_of(end.display_rate))
         if end.times.is_full() {
             if plan.ticks.is_some() { break }
@@ -498,13 +503,25 @@ priv fn play_pictures(
     }
     end.seconds = (cabal_metal.MetalC.now_ns() - start).to_f64() / 1.0e9
     while end.error.is_none() && gpu.device.in_flight() > 0 {
-        match (try gpu.device.finish()) {
-            .Ok(run) => end.finished(run),
-            .Err(e) => { end.error = .Some(e.message.clone()) },
-        }
+        let _ = take_done(mut gpu, mut end)
     }
     end.shown(screen.shown(), picture_ns_of(end.display_rate))
     end
+}
+
+/// Waits for the oldest picture that is on its way. False if the GPU failed; `end` says why.
+priv fn take_done(mut gpu: cabal_metal.GpuRenderer, mut end: PlayEnd) -> bool needs { cabal_metal.MetalC } {
+    try {
+        let run = gpu.device.finish()?
+        gpu.saw(run)?
+        end.finished(run, cabal_metal.MetalC.now_ns())
+        true
+    } catch {
+        e => {
+            end.error = .Some(e.message.clone())
+            false
+        }
+    }
 }
 
 priv fn picture_ns_of(display_rate: u64) -> u64 { if display_rate == 0 { 0 } else { 1_000_000_000 / display_rate } }
@@ -556,7 +573,8 @@ priv struct PlayReport {
     ticks: u64
     pictures: u64
     seconds: f64
-    /// From the program's start until the first picture was on the display or, without one, finished.
+    /// From the program's start until the first picture was on the display or, if nobody saw one, finished. 0
+    /// without a GPU.
     first_picture_ms: f64
     /// Ticks that began more than a tick too late, and the longest that one took, with what it says to the sound.
     late_ticks: u64
@@ -572,6 +590,9 @@ priv struct PlayReport {
     /// The median time of the graphics processor in each tenth of the measurement.
     @std.Json(omit_empty)
     gpu_tenths: Option<Vec<f64>>
+    /// What each pass of the graphics processor added to the pictures. Without a GPU there are none.
+    @std.Json(omit_empty)
+    gpu_passes: Option<Vec<cabal_play.PassTimes>>
     sound: PlayedSound
     /// The tick and the hash of the game at the end. The same ticks and keys give the same hash in every mode.
     end_tick: u64
@@ -620,6 +641,9 @@ priv fn play_game(o: Options, plan: PlayPlan, output: cabal_speakers.SoundOutput
     let .Some(host) = open_host(o.project ?? ".") else { return 1 }
     if run_calls(mut host, [load_call(plan.file)]).is_none() { return 1 }
     if unknown_press(plan.presses, host.engine) is .Some(why) { return usage_error("cabal: ${why}") }
+    for (path, format) in [(o.bench.clone(), REPORT_FORMAT), (o.record.clone(), cabal_runtime.RECORDING_FORMAT)] {
+        if path is .Some(p) && (try host.check_report(p, format)) is .Err(e) { return failed(e.message) }
+    }
     if o.record.is_some() && run_calls(mut host, [("sim.start_recording", "{}")]).is_none() { return 1 }
     match (try open_pictures(plan, o.behind)) {
         .Ok((gpu, screen)) => play_loaded(o, plan, output, watcher, move host, move gpu, move screen, begin),
@@ -712,7 +736,7 @@ priv fn play_loaded(
         }) ?? "a call still has the game"
         if saved == "" { say_recorded(path) } else { code = failed("the recording isn't saved: ${saved}") }
     }
-    let first = end.first_shown_ns ?? begin_ns
+    let first = end.first_shown_ns ?? end.first_done_ns ?? begin_ns
     let wrote = e.take_turn(10_000_000_000, { server =>
         let status = (try server.host.call("engine.status", "{}")).ok() ?? "null"
         let report = PlayReport {
@@ -737,6 +761,7 @@ priv fn play_loaded(
             press_to_picture_ms: end.press_to_picture_ms.clone()
             parts: if o.bench.is_some() { Option.Some(end.times.all()) } else { .None }
             gpu_tenths: if o.bench.is_some() { Option.Some(end.times.tenths(.Gpu)) } else { .None }
+            gpu_passes: if o.bench.is_some() { Option.Some(end.times.passes()) } else { .None }
             sound: spoken.played()
             end_tick: server.host.engine.world.tick
             end_hash: cabal_runtime.game_hash(server.host.engine)
@@ -805,9 +830,9 @@ priv fn bench_text(path: str, plan: PlayPlan, end: PlayEnd, report: PlayReport) 
     let what = match plan.mode { .Window => "a window", .Hidden => "pictures that nobody sees", .NoGpu => "no pictures, only the processor's part of them" }
     let lines: Vec<str> = ["${end.pictures} pictures, ${end.ticks} ticks in ${two(end.seconds)} s: ${what}, ${how}"]
     let all = end.times.all()
-    lines.push("ms            best   median      99 %    worst   above 16.7")
+    lines.push("ms            best   median      99 %    worst   at picture   above 16.7")
     for (name, p) in [("simulation", all.simulation), ("preparing", all.preparing), ("sending", all.sending), ("processor", all.processor), ("GPU", all.gpu), ("waiting", all.waiting), ("whole", all.whole)] {
-        lines.push("${left(name, 10)}${right(two(p.best), 8)}${right(two(p.median), 9)}${right(two(p.p99), 10)}${right(two(p.worst), 9)}${right("${p.above_16_7}", 13)}")
+        lines.push("${left(name, 10)}${right(two(p.best), 8)}${right(two(p.median), 9)}${right(two(p.p99), 10)}${right(two(p.worst), 9)}${right("${p.worst_picture}", 13)}${right("${p.above_16_7}", 13)}")
     }
     let sound = report.sound
     lines.push("${report.late_ticks} ticks began late; the slowest took ${two(report.slowest_tick_ms)} ms")

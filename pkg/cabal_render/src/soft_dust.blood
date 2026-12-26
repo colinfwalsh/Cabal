@@ -11,13 +11,31 @@ namespace cabal_render
 pub const MAX_PUFF_BALLS: u64 = 8
 
 /// Area in square metres that a cubic metre of broken material can hide as dust.
-priv const DUST_AREA: f64 = 260.0
+priv const DUST_AREA: f64 = 150.0
+
+/// How much paler than the material dust is that has no colour of its own.
+priv const DUST_PALE: f64 = 0.75
+
+/// How much of its height heavy dust loses, and how much thinner dust is that is much higher than `TORN_HEIGHT`.
+priv const DUST_SINKS: f64 = 0.7
+priv const THIN_ABOVE: f64 = 0.8
 
 /// More than this doesn't hide more, but would stop the thinning out for a while.
-priv const THICKEST_DUST: f64 = 5.0
+priv const THICKEST_DUST: f64 = 1.6
+
+/// How much of its thickness new dust lacks, and how soon it has it, as a power of e in a second. So no ball is there
+/// all at once.
+priv const NEW_DUST_LACKS: f64 = 0.7
+priv const NEW_DUST_PACE: f64 = 9.0
 
 /// Distances at which a ray knows about the dust. They are closer together near the camera.
 priv const DUST_SLICES: u64 = 24
+
+/// How much of a ball's way its billows take with it. The rest of the way they change.
+priv const DUST_CARRIES: f64 = 0.6
+
+/// A surface isn't lit if the dust in front of it lets less than this part of its light through.
+priv const LOST_IN_DUST: f64 = 0.001
 
 /// Dust that holds back less than this part of the light isn't drawn.
 priv const LEAST_VEIL: f64 = 0.002
@@ -31,9 +49,6 @@ priv const MAX_DUST_CROSSINGS: u64 = 3_000_000
 /// Rays that cross no dust.
 priv const NO_HAZE: u32 = std.u32.MAX
 
-/// Side of the cube of random numbers that makes billows.
-priv const BILLOW_SIDE: u64 = 32
-
 /// A ball of dust. Places are relative to the camera.
 @derive(Copy)
 priv struct DustBall {
@@ -42,9 +57,12 @@ priv struct DustBall {
     radius: f64
     /// How much light it holds back for each metre through its middle.
     thick: f64
-    /// Where in the cube of random numbers it is.
-    shift: Vec3r
+    /// How far it has come from where it broke, and the height of the ground below it.
+    moved: Vec3r
+    floor: f64
     color: RgbColor
+    /// How fast light that wanders through it fades, for each of its three colours. Only in air.
+    fades: simd<f64, 4>
     box: PixelBox
     /// Light from the sky and from lamps that it sends to the camera, and that of the main light.
     even: RgbColor
@@ -77,6 +95,9 @@ priv struct Haze {
     /// Depth where the dust begins and where it ends.
     near: f64
     far: f64
+    /// How much of the way from `near` to `far` the distances are evenly spaced; the rest of it they grow. So dust far
+    /// away isn't cut more coarsely than dust close by.
+    even: f64
     rows: Vec<HazeRows>
 }
 
@@ -104,7 +125,7 @@ priv struct ScatteredPuffs {
 /// Puffs in one block of `PictureStep.Scatter`.
 priv const SCATTER_PUFFS: u64 = 4
 
-priv fn no_haze() -> Haze { Haze { cell: 0, wide: 0, high: 0, near: 0.0, far: 1.0, rows: [] } }
+priv fn no_haze() -> Haze { Haze { cell: 0, wide: 0, high: 0, near: 0.0, far: 1.0, even: 0.0, rows: [] } }
 
 priv fn no_debris() -> Debris { Debris { balls: [], main: .None, billows: [], chips: [], haze: no_haze(), deepest: [] } }
 
@@ -113,12 +134,16 @@ priv fn no_debris() -> Debris { Debris { balls: [], main: .None, billows: [], ch
 /// The dust of all puffs in view, still without light.
 priv fn place_dust(f: PreparedFrame, puffs: [SoftPuff]) -> Debris {
     let out = no_debris()
+    let flows = dust_flows(puffs)
     for i in 0..puffs.len() {
         let p: view SoftPuff = puffs[i]
         if !is_usable_puff(p) { continue }
-        place_puff_dust(f.camera, f.projection, p, i, f.rays.looks[p.material.to_u64()].inside.color, mut out.balls)
+        place_puff_dust(f.camera, f.projection, p, i, flows[i], f.rays.looks[p.material.to_u64()].inside.color, mut out.balls)
     }
     if out.balls.len() == 0u64 { return out }
+    if f.rays.air.on {
+        for b in mut out.balls { b.fades = std.simd.f64x4.splat(WANDERS_FADE) * fading_within(b.color, f.rays.air.forward) }
+    }
     out.main = main_light(f.lights)
     out.billows = new_billows()
     out.haze = plan_haze(f, out.balls)
@@ -141,20 +166,36 @@ priv fn main_light(lights: [PreparedLight]) -> Option<(u64, Vec3r)> {
 }
 
 /// The dust of one puff in view. `inside` is the colour of its material where it broke. The GPU's picture has the same.
-priv fn place_puff_dust(camera: CameraFrame, view_of: Projection, p: SoftPuff, index: u64, inside: RgbColor, mut out: Vec<DustBall>) {
+priv fn place_puff_dust(camera: CameraFrame, view_of: Projection, p: SoftPuff, index: u64, flow: DustFlow, inside: RgbColor, mut out: Vec<DustBall>) {
+    let all: Vec<DustBall> = []
+    balls_of_puff(camera.origin, p, index, flow, inside, mut all)
+    for b in all {
+        let .Some(box) = pixels_of_ball(camera, view_of, b.center, b.radius) else { continue }
+        let ball = b
+        ball.box = box
+        out.push(ball)
+    }
+}
+
+/// The dust of one puff for a camera at `camera`, without the pixels that it covers.
+priv fn balls_of_puff(camera: Vec3r, p: SoftPuff, index: u64, flow: DustFlow, inside: RgbColor, mut out: Vec<DustBall>) {
     if p.age_sec >= p.dust_sec || !(p.dust > 0.0) { return }
     let amount = lesser(p.dust, 1.0) * p.volume
     let many: u64 = if amount < 0.02 { 2 } else if amount < 0.1 { 3 } else if amount < 0.4 { 4 } else if amount < 1.5 { 6 } else { MAX_PUFF_BALLS }
-    let color = p.dust_color ?? mix_color(inside, RgbColor { r: 0.6, g: 0.55, b: 0.48 }, 0.5)
+    let color = p.dust_color ?? mix_color(inside, RgbColor { r: 0.6, g: 0.55, b: 0.48 }, DUST_PALE)
     let t = p.age_sec
     // At first it thins out slowly, and at the end it goes without a jump.
     let left = 1.0 - t / p.dust_sec
     let hides = DUST_AREA * amount / many.to_f64() * left * left
+    let grown = 1.0 - NEW_DUST_LACKS * faded(NEW_DUST_PACE * t)
     // As wide as a cube of what broke, which says how large the cloud gets.
     let wide = cube_root(amount)
     let slowed = way_with_drag(1.1, t)
     let push = p.push.length()
-    let middle = p.position.sub(camera.origin)
+    let middle = p.position.sub(camera)
+    let ground = (p.floor ?? p.position.y) - camera.y
+    let flown = 1.0 - faded(FLOW_PACE * t)
+    let nowhere = PixelBox { left: 0, right: 0, top: 0, bottom: 0 }
     for i in 0..many {
         let d = throw_dice(p.seed, 1000u64 + i)
         let from = roll_within_ball(mut d).scale(0.7 * p.radius)
@@ -163,13 +204,16 @@ priv fn place_puff_dust(camera: CameraFrame, view_of: Projection, p: SoftPuff, i
         let center = middle.add(from).add(speed.scale(slowed))
         center.y += roll_between(mut d, 0.5, 1.2) * (1.0 - faded(0.6 * t)) - roll_between(mut d, 0.07, 0.12) * t
         let radius = 0.3 * p.radius + roll_between(mut d, 0.2, 0.35) + (0.4 + roll_between(mut d, 1.4, 2.4) * wide) * (1.0 - faded(1.1 * t)) + 0.35 * std.f64.sqrt(t)
-        if p.floor is .Some(y) { center.y = greater(center.y, y - camera.origin.y + 0.3 * radius) }
-        let shift = Vec3r { x: roll_between(mut d, 0.0, 32.0), y: roll_between(mut d, 0.0, 32.0), z: roll_between(mut d, 0.0, 32.0) }
+        // Heavy dust sinks, and what is low rolls outwards. What stays above gets thinner.
+        center.y -= DUST_SINKS * flow.heavy * flown * greater(center.y - ground, 0.0)
+        if p.floor is .Some(_) { center.y = greater(center.y, ground + 0.05 * radius) }
+        let high = greater(center.y - ground, 0.0)
+        let low = 1.0 / (1.0 + high * high / (FLOW_HEIGHT * FLOW_HEIGHT))
+        center = center.add(flow.out.scale(flown * low * roll_between(mut d, 0.5, 1.5)))
         // All of a ball that is this thick in its middle hides `hides` square metres.
-        let through = lesser(hides * 1.1 / (radius * radius), THICKEST_DUST)
+        let through = lesser(hides * 1.1 / (radius * radius), THICKEST_DUST) * grown * (1.0 - THIN_ABOVE * high * high / (high * high + TORN_HEIGHT * TORN_HEIGHT))
         if through < 0.004 { continue }
-        let .Some(box) = pixels_of_ball(camera, view_of, center, radius) else { continue }
-        out.push(DustBall { puff: index, center, radius, thick: through / (radius * 1.0667), shift, color, box, even: RgbColor {}, lit: RgbColor {} })
+        out.push(DustBall { puff: index, center, radius, thick: through / (radius * 1.0667), moved: center.sub(middle).scale(DUST_CARRIES), floor: ground, color, fades: std.simd.f64x4.splat(0.0), box: nowhere, even: RgbColor {}, lit: RgbColor {} })
     }
 }
 
@@ -177,82 +221,37 @@ priv fn place_puff_dust(camera: CameraFrame, view_of: Projection, p: SoftPuff, i
 priv fn plan_haze(f: PreparedFrame, balls: [DustBall]) -> Haze {
     let p: view Projection = f.projection
     let covered: u64 = 0
-    let near = p.far
-    let far = p.near
-    for b in balls {
-        covered += pixels_in(b.box)
-        let depth = b.center.dot(f.camera.forward)
-        near = lesser(near, depth - b.radius)
-        far = greater(far, depth + b.radius)
-    }
+    for b in balls { covered += pixels_in(b.box) }
     // The same number of rays in a picture of any size, so that the dust looks the same.
     let cell = std.num.max(p.height / 144u64, 1u64)
     while covered / (cell * cell) > MAX_DUST_CROSSINGS { cell += 1u64 }
-    near = greater(near, p.near)
+    let (near, far) = dust_reach(f.camera, p, balls)
     Haze {
         cell
         wide: (p.width + cell - 1u64) / cell + 1u64
         high: (p.height + cell - 1u64) / cell + 1u64
         near
-        far: greater(lesser(far, p.far), near + 0.001)
+        far
+        even: evenly_spaced(near, far)
         rows: []
     }
 }
 
-/// A cube of numbers that change smoothly and fit together at opposite sides.
-priv fn new_billows() -> Vec<f32> {
-    let side = BILLOW_SIDE
-    let sum: Vec<f64> = Vec.filled(side * side * side, 0.0)
-    let share = 0.5
-    let step: u64 = 8
-    while step >= 2 {
-        let many = side / step
-        let d = throw_dice(0x44757374, step)
-        let knots: Vec<f64> = Vec.with_capacity(many * many * many)
-        for _ in 0..many * many * many { knots.push(roll(mut d)) }
-        for z in 0..side {
-            let (z0, z1, fz) = between_knots(z, step, many)
-            for y in 0..side {
-                let (y0, y1, fy) = between_knots(y, step, many)
-                for x in 0..side {
-                    let (x0, x1, fx) = between_knots(x, step, many)
-                    let near = mix(mix(knots[(z0 * many + y0) * many + x0], knots[(z0 * many + y0) * many + x1], fx), mix(knots[(z0 * many + y1) * many + x0], knots[(z0 * many + y1) * many + x1], fx), fy)
-                    let far = mix(mix(knots[(z1 * many + y0) * many + x0], knots[(z1 * many + y0) * many + x1], fx), mix(knots[(z1 * many + y1) * many + x0], knots[(z1 * many + y1) * many + x1], fx), fy)
-                    sum[(z * side + y) * side + x] += share * mix(near, far, fz)
-                }
-            }
-        }
-        share *= 0.6
-        step /= 2
+/// The depths where the dust begins and where it ends.
+priv fn dust_reach(camera: CameraFrame, p: Projection, balls: [DustBall]) -> (f64, f64) {
+    let near = p.far
+    let far = p.near
+    for b in balls {
+        let depth = b.center.dot(camera.forward)
+        near = lesser(near, depth - b.radius)
+        far = greater(far, depth + b.radius)
     }
-    // From 0 to 1, with most of it used.
-    let out: Vec<f32> = Vec.with_capacity(sum.len())
-    for v in sum { out.push(within_unit((v / 0.98 - 0.5) * 1.9 + 0.5).to_f32()) }
-    out
+    near = greater(near, p.near)
+    (near, greater(lesser(far, p.far), near + 0.001))
 }
 
-priv fn between_knots(at: u64, step: u64, many: u64) -> (u64, u64, f64) {
-    let f = (at % step).to_f64() / step.to_f64()
-    (at / step, (at / step + 1u64) % many, f * f * (3.0 - 2.0 * f))
-}
-
-/// The billows at a place, which may be anywhere.
-@overflow(wrap)
-priv fn billow_at(billows: [f32], x: f64, y: f64, z: f64) -> f64 {
-    let (x0, y0, z0) = (std.f64.floor(x), std.f64.floor(y), std.f64.floor(z))
-    let (fx, fy, fz) = (x - x0, y - y0, z - z0)
-    let last = BILLOW_SIDE - 1u64
-    // Positive, for places that are not farther away than a million cells.
-    let (ix, iy, iz) = ((x0 + 1048576.0).to_u64() & last, (y0 + 1048576.0).to_u64() & last, (z0 + 1048576.0).to_u64() & last)
-    let jx = (ix + 1u64) & last
-    let a = iz * 1024u64 + iy * 32u64
-    let b = iz * 1024u64 + ((iy + 1u64) & last) * 32u64
-    let c = ((iz + 1u64) & last) * 1024u64 + iy * 32u64
-    let e = ((iz + 1u64) & last) * 1024u64 + ((iy + 1u64) & last) * 32u64
-    let near = mix(mix(billows[a + ix].to_f64(), billows[a + jx].to_f64(), fx), mix(billows[b + ix].to_f64(), billows[b + jx].to_f64(), fx), fy)
-    let far = mix(mix(billows[c + ix].to_f64(), billows[c + jx].to_f64(), fx), mix(billows[e + ix].to_f64(), billows[e + jx].to_f64(), fx), fy)
-    mix(near, far, fz)
-}
+/// `Haze.even` between two depths.
+priv fn evenly_spaced(near: f64, far: f64) -> f64 { 2.0 * near / (near + far) }
 
 // --- What is behind a surface ---
 
@@ -319,7 +318,9 @@ priv fn light_on_dust(f: PreparedFrame, library: MeshLibrary, debris: Debris, in
     let ball: view DustBall = debris.balls[index]
     let up = Vec3r { x: 0.0, y: 1.0, z: 0.0 }
     let (free, open, sunny) = (0.0f64, 0.0f64, 0.0f64)
-    for v in DUST_POINTS {
+    // In air, the rays find out themselves how much light comes from the sun and from around.
+    let is_in_air = f.rays.air.on
+    if !is_in_air { for v in DUST_POINTS {
         let at = ball.center.add(v.scale(ball.radius))
         if !shadows {
             free += 1.0
@@ -334,13 +335,17 @@ priv fn light_on_dust(f: PreparedFrame, library: MeshLibrary, debris: Debris, in
         if debris.main is .Some((which, dir)) && (!f.lights[which].cast_shadows || is_way_open(f, library, at, dir, std.f64.INFINITY, mut room)) {
             sunny += 1.0
         }
-    }
+    } }
     if free == 0.0 { free = 1.0 }
 
     // Other dust in the way takes light too. Much of it is scattered on, so that a cloud never gets black.
-    let even = scale_color(tint_color(ball.color, f.rays.ambient), surroundings(0.3, 1.0) * (0.3 + 0.7 * open / free) * (0.55 + 0.45 * faded(0.35 * dust_ahead(debris.balls, index, up))))
+    let around = if f.rays.sky.on { blurred_sky(f.rays.sky, up, 0.2, 0.0) } else { scale_color(f.rays.sky.ambient, surroundings(0.3, 1.0)) }
+    let even = scale_color(tint_color(ball.color, around), (0.3 + 0.7 * open / free) * (0.55 + 0.45 * faded(0.35 * dust_ahead(debris.balls, index, up))))
     let lit = RgbColor {}
-    if debris.main is .Some((which, dir)) {
+    if is_in_air {
+        even = RgbColor {}
+        if debris.main is .Some((which, _)) { lit = scale_color(tint_color(sent_on(ball.color, f.rays.air.forward), f.lights[which].color), 0.25) }
+    } else if debris.main is .Some((which, dir)) {
         let through = 0.18 + 0.82 * faded(0.55 * dust_ahead(debris.balls, index, dir))
         // Dust sends most light on in the direction that it came with.
         let cos = -ball.center.dot(dir) / greater(ball.center.length(), 1.0e-6)
@@ -378,7 +383,7 @@ priv fn dust_ahead(balls: [DustBall], index: u64, dir: Vec3r) -> f64 {
 // --- The rays ---
 
 /// Rows of rays in block `block`.
-priv fn veil_rows(f: PreparedFrame, debris: Debris, block: u64) -> HazeRows {
+priv fn veil_rows(f: PreparedFrame, g: AirGrid, field: AirField, debris: Debris, block: u64) -> HazeRows {
     let h: view Haze = debris.haze
     let out = HazeRows { starts: [], values: [] }
     let first = block * VEIL_ROWS
@@ -391,6 +396,10 @@ priv fn veil_rows(f: PreparedFrame, debris: Debris, block: u64) -> HazeRows {
     }
     // Four numbers for each stretch between two distances: how much dust, and its light times that.
     let sums: Vec<f64> = Vec.filled(DUST_SLICES * 4u64, 0.0)
+    let here: Vec<DustHere> = Vec.filled(DUST_SLICES, no_dust_here())
+    let light_here = plain_dust_light()
+    let reader = AirReader {}
+    let is_in_air = f.rays.air.on
     for gy in first..end {
         let y = (gy * h.cell).to_f64()
         for gx in 0..h.wide {
@@ -405,37 +414,187 @@ priv fn veil_rows(f: PreparedFrame, debris: Debris, block: u64) -> HazeRows {
             for i in near {
                 let b: view DustBall = debris.balls[i]
                 if gx * h.cell + h.cell < b.box.left || gx * h.cell > b.box.right + h.cell { continue }
-                if cross_ball(h, debris, b, dir, upto, mut sums) { any = true }
+                if cross_ball(h, debris, b, dir, upto, is_in_air, mut here) { any = true }
             }
             if !any {
                 out.starts.push(NO_HAZE)
                 continue
             }
             out.starts.push(out.values.len().to_u32())
-            let clear = 1.0
-            let light = RgbColor {}
-            for k in 0..DUST_SLICES {
-                let much = sums[k * 4u64]
-                if much > 0.0 {
-                    let through = faded(much)
-                    let sent = clear * (1.0 - through) / much
-                    light = add_color(light, RgbColor { r: sums[k * 4u64 + 1u64] * sent, g: sums[k * 4u64 + 2u64] * sent, b: sums[k * 4u64 + 3u64] * sent })
-                    clear *= through
-                    for j in 0..4u64 { sums[k * 4u64 + j] = 0.0 }
-                }
-                out.values.push(clear.to_f32())
-                out.values.push(light.r.to_f32())
-                out.values.push(light.g.to_f32())
-                out.values.push(light.b.to_f32())
+            if is_in_air { find_dust_light(f, g, field, debris, x, y, dir, here, mut light_here) }
+            tear_dust(h, debris, f.camera.origin, dir, light_here, mut here, mut sums)
+            if is_in_air {
+                let at_x = std.num.min(gx * h.cell, f.projection.width - 1u64)
+                let at_y = std.num.min(gy * h.cell, f.projection.height - 1u64)
+                lay_into_air(h, g, at_x, at_y, mut reader, mut sums, mut out.values)
+                continue
             }
+            lay_alone(mut sums, mut out.values)
         }
     }
     out
 }
 
-/// Adds the dust of a ball along a ray to `sums`, unless it begins behind the depth `upto`. Says whether there was
+/// Appends the values of a ray whose dust doesn't hang in air, and empties `sums`.
+priv fn lay_alone(mut sums: Vec<f64>, mut values: Vec<f32>) {
+    let clear = 1.0
+    let light = RgbColor {}
+    for k in 0..DUST_SLICES {
+        let much = sums[k * 4u64]
+        if much > 0.0 {
+            let through = faded(much)
+            let sent = clear * (1.0 - through) / much
+            light = add_color(light, RgbColor { r: sums[k * 4u64 + 1u64] * sent, g: sums[k * 4u64 + 2u64] * sent, b: sums[k * 4u64 + 3u64] * sent })
+            clear *= through
+            for j in 0..4u64 { sums[k * 4u64 + j] = 0.0 }
+        }
+        values.push(clear.to_f32())
+        values.push(light.r.to_f32())
+        values.push(light.g.to_f32())
+        values.push(light.b.to_f32())
+    }
+}
+
+// Light that met several grains, after Wrenninge: each time there is less of it, it goes deeper into the cloud, and its
+// direction counts less.
+priv const AGAIN_PART: f64 = 0.6
+priv const AGAIN_LEFT: f64 = 0.4
+priv const AGAIN_FORWARD: f64 = 0.5
+// Light that wandered for long inside a thick cloud comes from all sides alike.
+priv const WANDERS_PART: f64 = 2.2
+/// How much of the light's fading in endless depth counts. A cloud has sides, where light comes in too.
+priv const WANDERS_FADE: f64 = 0.5
+/// How much of what theory says about endless depth counts in a cloud.
+priv const STAYS_PART: f64 = 0.7
+/// Where light comes into a cloud, much of what wanders there leaves it again. This share is missing at the edge, and
+/// `EDGE_FADES` says how soon it is there, for each unit of dust. After the theory of diffusion for endless depth.
+priv const LEAVES_EDGE: f64 = 0.6
+priv const EDGE_FADES: f64 = 0.4
+/// Behind so much dust nobody sees anything, even if the billows leave little of it.
+priv const NO_FARTHER: f64 = 16.0
+/// How soon a cloud is thick enough for it.
+priv const AGAIN_NEEDS: f64 = 0.2
+
+/// The light that falls on dust along a ray, for each stretch between two distances.
+priv struct DustLight {
+    /// How much of the sun's light a grain sends to the viewer, and how much of it after it met other grains.
+    sun: Vec<f64>
+    again: Vec<RgbColor>
+    /// How much of it wanders into the cloud here, and through how much dust.
+    wanders: Vec<f64>
+    through: Vec<f64>
+    /// Light from everywhere else, or nothing if each ball knows it for itself.
+    around: Vec<RgbColor>
+    /// That of `SoftAir`.
+    forward: f64
+    /// The last stretch that is known. Nobody sees dust farther behind.
+    last: u64
+    /// Room for looking into the light of the sun.
+    parts: LitParts
+}
+
+/// Dust without air: each ball knows its light.
+priv fn plain_dust_light() -> DustLight {
+    DustLight { sun: Vec.filled(DUST_SLICES, 1.0), again: Vec.filled(DUST_SLICES, RgbColor {}), wanders: Vec.filled(DUST_SLICES, 0.0), through: Vec.filled(DUST_SLICES, 0.0), around: [], forward: 0.0, last: DUST_SLICES - 1u64, parts: LitParts { ends: [], lit: [], part: 0 } }
+}
+
+/// Finds the light on dust that hangs in air along the ray `dir` through `x`, `y`.
+priv fn find_dust_light(f: PreparedFrame, g: AirGrid, field: AirField, debris: Debris, x: f64, y: f64, dir: Vec3r, here: [DustHere], mut light: DustLight) {
+    let h: view Haze = debris.haze
+    // As far as there is dust and light gets through it. The billows tear holes into it, so this is generous.
+    let (last, thick) = (0u64, 0.0f64)
+    for k in 0..DUST_SLICES {
+        if !(here[k].much > 0.0) { continue }
+        thick += here[k].much
+        last = std.num.min(k + 1u64, DUST_SLICES - 1u64)
+        if thick > NO_FARTHER { break }
+    }
+    light.last = last
+    light.parts.ends.truncate(0)
+    light.parts.lit.truncate(0)
+    for k in 0..last + 2u64 {
+        light.parts.ends.push(if k == 0u64 { h.near } else { slice_end(h, k - 1u64) })
+        light.parts.lit.push(0.0)
+    }
+    let shadows = NO_MAP
+    if debris.main is .Some((which, _)) {
+        for sun in g.suns { if sun.light == which { shadows = sun.map } }
+    }
+    let cos = if debris.main is .Some((_, toward)) { dir.dot(toward) / dir.length() } else { 0.0 }
+    let forward = f.rays.air.forward
+    light.forward = forward
+    let once = scattered_onward(forward, cos)
+    let twice = AGAIN_PART * scattered_onward(AGAIN_FORWARD * forward, cos)
+    if shadows != NO_MAP { walk_light(g.maps[shadows], Vec3r { x: 0.0, y: 0.0, z: 0.0 }, dir, mut light.parts) }
+    let knots = knots_at(field, g, field.to_viewer.view_of(), x / f.projection.width.to_f64(), y / f.projection.height.to_f64(), light.parts.ends[last + 1u64])
+    light.around.truncate(0)
+    let knot: u64 = 1
+    for k in 0..last + 1u64 {
+        let (from, to) = (light.parts.ends[k], light.parts.ends[k + 1u64])
+        let middle = 0.5 * (from + to)
+        let lit = if shadows == NO_MAP { 1.0 } else { light.parts.lit[k + 1u64] / (to - from) }
+        light.sun[k] = 0.0
+        light.again[k] = RgbColor {}
+        light.wanders[k] = 0.0
+        // Dust reads the light of its own stretch and of one next to it.
+        if !(here[k].much > 0.0 || k > 0u64 && here[k - 1u64].much > 0.0 || k + 1u64 < DUST_SLICES && here[k + 1u64].much > 0.0) {
+            light.around.push(RgbColor {})
+            continue
+        }
+        let (before, all, aside) = if f.rays.air.dust.on { dust_on_way(f.rays.air.dust, dir.scale(middle)) } else { (0.0f64, 0.0f64, std.simd.f32x4.splat(0.0)) }
+        let turned = std.simd.f32x4.to_array(aside)
+        if lit > 0.0 || turned[3] > 0.0 {
+            let straight = faded(before)
+            light.sun[k] = lit * once * straight
+            let thick = 1.0 - faded(AGAIN_NEEDS * all)
+            if f.rays.air.dust.stray.is_empty() {
+                let left = lit * faded(AGAIN_LEFT * before) * thick * twice
+                light.again[k] = RgbColor { r: left, g: left, b: left }
+                light.wanders[k] = thick * WANDERS_PART * lit
+            } else {
+                // Light that has met grains comes from farther around than the edge of a shadow is wide, and `aside` knows
+                // from where. It has faded on its way.
+                let here = lit * straight
+                let left = RgbColor { r: here + turned[0].to_f64(), g: here + turned[1].to_f64(), b: here + turned[2].to_f64() }
+                light.again[k] = scale_color(tint_color(left, add_color(RgbColor { r: twice, g: twice, b: twice }, scale_color(f.rays.air.dust.stays, STAYS_PART * (1.0 - LEAVES_EDGE * faded(EDGE_FADES * before))))), thick)
+            }
+            light.through[k] = before
+        }
+        while knot + 1u64 < AIR_KNOTS && knot_depth(g, knot) < middle { knot += 1u64 }
+        let before = knot_depth(g, knot - 1u64)
+        let part = std.f64.clamp((middle - before) / (knot_depth(g, knot) - before), 0.0, 1.0)
+        light.around.push(add_color(scale_color(knots[knot - 1u64], 1.0 - part), scale_color(knots[knot], part)))
+    }
+}
+
+/// Appends the values of a ray whose dust hangs in air, and empties `sums`. A pixel has its air already when it gets
+/// its dust. So the light that is added is all that the two send together, less what the air alone sends through the
+/// dust.
+priv fn lay_into_air(h: Haze, g: AirGrid, px: u64, py: u64, mut reader: AirReader, mut sums: Vec<f64>, mut values: Vec<f32>) {
+    let before = std.simd.f32x4.to_array(air_at(g, px, py, h.near, mut reader))
+    let clear = 1.0
+    let all = [before[0].to_f64(), before[1].to_f64(), before[2].to_f64()]
+    for k in 0..DUST_SLICES {
+        let after = std.simd.f32x4.to_array(air_at(g, px, py, slice_end(h, k), mut reader))
+        let much = sums[k * 4u64]
+        let through = if much > 0.0 { faded(much) } else { 1.0 }
+        let sent = if much > 0.0 { clear * (1.0 - through) / much * 0.5 * (before[3] + after[3]).to_f64() } else { 0.0 }
+        // Half of the stretch's dust is in front of its air.
+        let half = 0.5 * clear * (1.0 + through)
+        clear *= through
+        values.push(clear.to_f32())
+        for i in 0..3u64 {
+            all[i] += sums[k * 4u64 + 1u64 + i] * sent + (after[i] - before[i]).to_f64() * half
+            values.push((all[i] - after[i].to_f64() * clear).to_f32())
+        }
+        for j in 0..4u64 { sums[k * 4u64 + j] = 0.0 }
+        before = after
+    }
+}
+
+/// Adds the dust of a ball along a ray to `here`, unless it begins behind the depth `upto`. Says whether there was
 /// any.
-priv fn cross_ball(h: Haze, debris: Debris, b: DustBall, dir: Vec3r, upto: f64, mut sums: Vec<f64>) -> bool {
+priv fn cross_ball(h: Haze, debris: Debris, b: DustBall, dir: Vec3r, upto: f64, is_in_air: bool, mut here: Vec<DustHere>) -> bool {
     let a = dir.length_sq()
     let along = dir.dot(b.center)
     let square = b.radius * b.radius
@@ -446,37 +605,44 @@ priv fn cross_ball(h: Haze, debris: Debris, b: DustBall, dir: Vec3r, upto: f64, 
     if middle + half <= h.near || middle - half >= upto { return false }
     // 1 in the middle of the ball, 0 at its edge.
     let q = half * half * a / square
-    let most = 2.4 * b.thick * half * std.f64.sqrt(a)
-    if most * q * std.f64.sqrt(q) < LEAST_VEIL { return false }
+    let most = b.thick * half * std.f64.sqrt(a)
+    if 2.4 * most * q * std.f64.sqrt(q) < LEAST_VEIL { return false }
 
-    // Billows, seen on the side of the ball toward the camera.
-    let seen = dir.scale(middle - 0.5 * half).sub(b.center).scale(1.0 / b.radius)
-    let turn = 8.0
-    let coarse = billow_at(debris.billows, seen.x * turn + b.shift.x, seen.y * turn + b.shift.y, seen.z * turn + b.shift.z)
-    let fine = billow_at(debris.billows, seen.x * 19.0 - b.shift.y, seen.y * 19.0 - b.shift.z, seen.z * 19.0 - b.shift.x)
-    let bumps = 0.65 * coarse + 0.35 * fine
-    let dense = q - 0.75 * bumps
-    if dense <= 0.0 { return false }
-    let total = most * dense * std.f64.sqrt(dense)
-
-    let color = b.even
-    if debris.main is .Some((_, toward)) {
-        color = add_color(color, scale_color(b.lit, (0.68 + 0.32 * seen.dot(toward)) * (1.12 - 0.3 * bumps)))
+    // In air, the shadow of the dust makes the difference between the sides.
+    let side = 1.0
+    if !is_in_air && debris.main is .Some((_, toward)) {
+        side = 0.68 + 0.32 * dir.scale(middle - 0.5 * half).sub(b.center).dot(toward) / b.radius
     }
+    let lit = std.simd.f64x4.from_array([b.lit.r * side, b.lit.g * side, b.lit.b * side, 0.0])
+    let even = std.simd.f64x4.from_array([b.even.r, b.even.g, b.even.b, 0.0])
+    let color = std.simd.f64x4.from_array([b.color.r, b.color.g, b.color.b, 0.0])
+    let moved = std.simd.f64x4.from_array([b.moved.x, b.moved.y, b.moved.z, 0.0])
     let first = slice_at(h, middle - half)
     let last = slice_at(h, middle + half)
     // What is behind the camera doesn't count.
-    let before = if middle - half < h.near { dust_until((h.near - middle) / half) } else { -8.0 / 15.0 }
+    let from = greater((h.near - middle) / half, -1.0)
+    let before = from * (1.0 - from * from / 3.0)
     for k in first..last + 1u64 {
-        let upto = if k == last { 1.0 } else { greater(lesser((slice_end(h, k) - middle) / half, 1.0), -1.0) }
-        let sum = dust_until(upto)
-        let much = total * (sum - before)
+        let to = if k == last { 1.0 } else { greater(lesser((slice_end(h, k) - middle) / half, 1.0), from) }
+        let sum = to * (1.0 - to * to / 3.0)
+        let much = most * q * (sum - before)
         before = sum
+        let u = 0.5 * (from + to)
+        from = to
         if much <= 0.0 { continue }
-        sums[k * 4u64] += much
-        sums[k * 4u64 + 1u64] += much * color.r
-        sums[k * 4u64 + 2u64] += much * color.g
-        sums[k * 4u64 + 3u64] += much * color.b
+        let deep = middle + half * u
+        let share = std.simd.f64x4.splat(much)
+        let s = here[k]
+        s.much += much
+        s.deep += much * deep
+        s.high += much * (dir.y * deep - b.floor)
+        s.outside *= 1.0 - q * (1.0 - u * u)
+        s.moved = s.moved + share * moved
+        s.color = s.color + share * color
+        s.even = s.even + share * even
+        s.lit = s.lit + share * lit
+        s.fades = s.fades + share * b.fades
+        here[k] = s
     }
     true
 }
@@ -493,8 +659,12 @@ priv fn dust_until(u: f64) -> f64 {
 @inline(always)
 priv fn slice_end(h: Haze, k: u64) -> f64 {
     let u = (k + 1u64).to_f64() / DUST_SLICES.to_f64()
-    h.near + (h.far - h.near) * u * u
+    h.near + (h.far - h.near) * u * (h.even + (1.0 - h.even) * u)
 }
+
+/// The depth halfway through stretch `k`.
+@inline(always)
+priv fn slice_middle(h: Haze, k: u64) -> f64 { 0.5 * ((if k == 0u64 { h.near } else { slice_end(h, k - 1u64) }) + slice_end(h, k)) }
 
 /// The stretch in which a depth is.
 @inline(always)
@@ -502,7 +672,17 @@ priv fn slice_at(h: Haze, z: f64) -> u64 {
     let u = (z - h.near) / (h.far - h.near)
     if !(u > 0.0) { return 0 }
     if u >= 1.0 { return DUST_SLICES - 1u64 }
-    std.num.min((std.f64.sqrt(u) * DUST_SLICES.to_f64()).to_u64(), DUST_SLICES - 1u64)
+    let part = 2.0 * u / (h.even + std.f64.sqrt(h.even * h.even + 4.0 * (1.0 - h.even) * u))
+    std.num.min((part * DUST_SLICES.to_f64()).to_u64(), DUST_SLICES - 1u64)
+}
+
+/// The stretch in which a depth is, and how much of that stretch is in front of it.
+@inline(always)
+priv fn within_slice(h: Haze, z: f64) -> (u64, f64) {
+    if z >= h.far { return (DUST_SLICES - 1u64, 1.0) }
+    let k = slice_at(h, z)
+    let from = if k == 0u64 { h.near } else { slice_end(h, k - 1u64) }
+    (k, within_unit((z - from) / (slice_end(h, k) - from)))
 }
 
 /// The dust in front of a surface at the depth `z` in a pixel.
@@ -514,15 +694,7 @@ priv fn haze_at(h: Haze, px: u64, py: u64, z: f64) -> HazeHere {
     let y = (py.to_f64() + 0.5) / size
     let (gx, gy) = (px / h.cell, py / h.cell)
     let (fx, fy) = (x - gx.to_f64(), y - gy.to_f64())
-    // Between which two distances.
-    let u = (z - h.near) / (h.far - h.near)
-    let (k, part) = if u >= 1.0 {
-        (DUST_SLICES - 1u64, 1.0f64)
-    } else {
-        let k = std.num.min((std.f64.sqrt(u) * DUST_SLICES.to_f64()).to_u64(), DUST_SLICES - 1u64)
-        let from = if k == 0u64 { h.near } else { slice_end(h, k - 1u64) }
-        (k, within_unit((z - from) / (slice_end(h, k) - from)))
-    }
+    let (k, part) = within_slice(h, z)
     out.clear = 0.0
     for (dy, wy) in [(0u64, 1.0 - fy), (1u64, fy)] {
         let rows: view HazeRows = h.rows[(gy + dy) / VEIL_ROWS]
@@ -583,7 +755,7 @@ priv fn sort_chips(mut debris: Debris, pixels: u64) {
 }
 
 /// Lays chips and dust over rows of light that begin with row `first` of the picture.
-priv fn draw_debris(mut light: Vec<f64>, first: u64, f: PreparedFrame, debris: Debris) {
+priv fn draw_debris(mut light: Vec<f64>, first: u64, f: PreparedFrame, air: AirGrid, debris: Debris) {
     let w = f.projection.width
     let end = first + light.len() / (w * 3u64)
     for c in debris.chips {
@@ -604,6 +776,6 @@ priv fn draw_debris(mut light: Vec<f64>, first: u64, f: PreparedFrame, debris: D
         }
     }
     for c in debris.chips {
-        if c.box.top < end && c.box.bottom > first { draw_chip(mut light, first, f, debris.haze, c) }
+        if c.box.top < end && c.box.bottom > first { draw_chip(mut light, first, f, air, debris.haze, c) }
     }
 }

@@ -1,8 +1,10 @@
 namespace cabal_metal
 
 // The shaders for dust. `gpu_dust.blood` in `pkg/cabal_render` describes the passes and the tables, and the formulas are
-// those of `soft_dust.blood` there: change both or neither. Two things differ, because the GPU has shadow maps and no
-// rays. It doesn't know whether a roof is above some dust, and a place within a wall counts as one in the shade.
+// those of `soft_dust.blood` and `soft_billows.blood` there: change both or neither. `scripts/check_air_shader.py` compares
+// them. Two things differ, because the GPU has shadow maps and no rays. It doesn't know whether a roof is above some dust,
+// and a place within a wall counts as one in the shade. A third is missing: in air, the software's dust also scatters light
+// that has gone astray in it.
 
 priv const DUST_SHADERS: str = """
 // ---------------------------------------------------------------------------------------------- dust
@@ -10,18 +12,21 @@ priv const DUST_SHADERS: str = """
 struct DustHead {
     uint balls, wide, high, cell;             // the size of the small picture, pixels of the whole one for one of it
     uint tile, tiles_wide, tiles_high, starts; // where in the buffer the starts of the tiles' lists are
-    uint lists, listed, sun, spare0;          // where the lists are, how long they are, row of the main light or NONE
+    uint lists, listed, sun;                  // where the lists are, how long they are, row of the main light or NONE
+    float even;                               // how much of the way from `near` to `far` the stretches are evenly long
     packed_float3 toward;                     // the main light
-    uint spare1;
+    float near;                               // the depth where the dust begins
+    packed_float3 origin;                     // the camera's place, less whole periods of the billows
+    float far;                                // the depth where the dust ends
 };
 
 struct DustBall {
     packed_float3 center; // relative to the camera
     float radius;
-    packed_float3 shift;  // where in the billows it is
+    packed_float3 moved;  // how far its billows have come with it
     float thick;
     packed_float3 color;
-    float spare;
+    float floor;          // height of the ground below it, relative to the camera
 };
 
 struct DustLight {
@@ -54,6 +59,7 @@ kernel void light_dust(uint t [[thread_position_in_grid]],
                        constant Frame& f [[buffer(3)]],
                        constant Light* lights [[buffer(6)]],
                        constant View* views [[buffer(7)]],
+                       const device uint* air [[buffer(27)]],
                        const device uint* dust [[buffer(28)]],
                        device DustLight* result [[buffer(29)]],
                        depth2d_array<float> shadow_maps [[texture(3)]]) {
@@ -63,7 +69,8 @@ kernel void light_dust(uint t [[thread_position_in_grid]],
     float3 center = balls[t].center;
     float3 color = balls[t].color;
     float radius = balls[t].radius;
-    float3 even = color * f.ambient.rgb * surroundings(0.3, 1.0) * (0.55 + 0.45 * exp(-0.35 * dust_ahead(balls, head.balls, t, float3(0.0, 1.0, 0.0))));
+    float3 around = ((const device AirHead*)air)->has_sky != 0 ? blurred_sky(air, float3(0.0, 1.0, 0.0), 0.2, 0.0) : f.ambient.rgb * surroundings(0.3, 1.0);
+    float3 even = color * around * (0.55 + 0.45 * exp(-0.35 * dust_ahead(balls, head.balls, t, float3(0.0, 1.0, 0.0))));
     float3 lit = float3(0.0);
     for (uint k = 0; k < 32; k++) {
         if (k >= f.lights) { break; }
@@ -108,18 +115,27 @@ kernel void light_dust(uint t [[thread_position_in_grid]],
     result[t].lit = float4(lit, 0.0);
 }
 
-// The billows at a place. A texel has the number of its own layer in red and that of the next one in green.
-static float billow(texture2d_array<float> billows, float3 at) {
+// The billows at a place in metres, `per` of their texels for each. A texel has the number of its own layer in red and
+// that of the next one in green.
+static float billow(texture2d_array<float> billows, float3 at, float per) {
     constexpr sampler wrapped(address::repeat, filter::linear);
-    float layer = floor(at.z);
-    float4 v = billows.sample(wrapped, (at.xy + 0.5) / float(BILLOW_SIDE), uint(int(layer)) & (BILLOW_SIDE - 1), level(0.0));
-    return mix(v.r, v.g, at.z - layer);
+    float3 q = at * float3(per, per * FLAT_BILLOWS, per);
+    float layer = floor(q.z);
+    float4 v = billows.sample(wrapped, (q.xy + 0.5) / float(BILLOW_SIDE), uint(int(layer)) & (BILLOW_SIDE - 1), level(0.0));
+    return mix(v.r, v.g, q.z - layer);
 }
 
-// How much of a ball's dust a ray has crossed, from -8/15 where it comes in to 8/15 where it leaves.
-static float dust_until(float u) {
-    float s = u * u;
-    return u * (1.0 - s * (2.0 / 3.0 - s * 0.2));
+// The depth at which a stretch of a ray ends, and the stretch in which a depth is.
+static float dust_slice_end(const device DustHead& h, uint k) {
+    float u = float(k + 1) / float(DUST_SLICES);
+    return h.near + (h.far - h.near) * u * (h.even + (1.0 - h.even) * u);
+}
+
+static uint dust_slice_at(const device DustHead& h, float z) {
+    float u = (z - h.near) / (h.far - h.near);
+    if (!(u > 0.0)) { return 0; }
+    if (u >= 1.0) { return DUST_SLICES - 1; }
+    return min(uint(2.0 * u / (h.even + sqrt(h.even * h.even + 4.0 * (1.0 - h.even) * u)) * float(DUST_SLICES)), DUST_SLICES - 1);
 }
 
 // The pixel of the whole picture that one of the small picture looks through.
@@ -127,7 +143,8 @@ static uint2 dust_pixel(uint2 p, uint cell, texture2d_array<float> whole) {
     return min(p * cell + cell / 2, uint2(whole.get_width(), whole.get_height()) - 1);
 }
 
-// The light of the dust, and in alpha how much of the light behind it gets through.
+// The light of the dust, and in alpha how much of the light behind it gets through. First the dust of all balls is
+// added up for each stretch of the ray, and then the billows tear what there is: `cross_ball` and `tear_dust`.
 fragment float4 dust_fragment(float4 at [[position]],
                               constant Frame& f [[buffer(3)]],
                               const device uint* dust [[buffer(28)]],
@@ -150,7 +167,23 @@ fragment float4 dust_fragment(float4 at [[position]],
     float3 dir = f.forward.xyz + f.right.xyz * (ndc.x * f.right.w) + f.up.xyz * (ndc.y * f.up.w);
     float nearness = hdr.read(pixel, 0).a;
     float upto = nearness > 0.0 ? 1.0 / nearness : INFINITY;
+    if (upto <= head.near) { return float4(light, clear); }
     float a = dot(dir, dir);
+    float3 toward = head.sun != NONE ? float3(head.toward) : float3(0.0, 1.0, 0.0);
+    // The stretch in which the surface is. Nobody sees the dust behind it.
+    uint limit = dust_slice_at(head, upto);
+
+    // Sums, in which each ball counts by how much dust it has there.
+    float4 ways[DUST_SLICES];     // how far it has moved, and how much dust there is
+    float4 evens[DUST_SLICES];    // the light from the sky and from lamps, and the depth
+    float4 lits[DUST_SLICES];     // the main light, and the height above the ground
+    float outside[DUST_SLICES];   // not a sum: 1 at the edges of the balls, 0 in the middle of one of them
+    for (uint s = 0; s < DUST_SLICES; s++) {
+        ways[s] = float4(0.0);
+        evens[s] = float4(0.0);
+        lits[s] = float4(0.0);
+        outside[s] = 1.0;
+    }
     for (uint n = 0; n < MAX_DUST_TILE_BALLS; n++) {
         if (first + n >= end) { break; }
         uint i = min(dust[head.lists + first + n], head.balls - 1);
@@ -162,26 +195,74 @@ fragment float4 dust_fragment(float4 at [[position]],
         if (!(disc > 0.0)) { continue; }
         float part = sqrt(disc) / a;
         float middle = along / a;
-        if (middle + part <= f.forward.w || middle - part >= upto) { continue; }
+        if (middle + part <= head.near || middle - part >= upto) { continue; }
         // 1 in the middle of the ball, 0 at its edge.
         float q = part * part * a / square;
-        float most = 2.4 * b.thick * part * sqrt(a);
-        if (most * q * sqrt(q) < 0.002) { continue; }
+        float most = b.thick * part * sqrt(a);
+        if (2.4 * most * q * sqrt(q) < LEAST_VEIL) { continue; }
 
-        // Billows, seen on the side of the ball toward the camera.
-        float3 seen = (dir * (middle - 0.5 * part) - center) / b.radius;
-        float3 shift = b.shift;
-        float bumps = 0.65 * billow(billows, seen * 8.0 + shift) + 0.35 * billow(billows, seen * 19.0 - shift.yzx);
-        float dense = q - 0.75 * bumps;
-        if (dense <= 0.0) { continue; }
-        float to = dust_until(clamp((upto - middle) / part, -1.0, 1.0));
-        float from = dust_until(clamp((f.forward.w - middle) / part, -1.0, 1.0));
-        float through = exp(-most * dense * sqrt(dense) * (to - from));
-        float3 color = shine[i].even.rgb;
-        if (head.sun != NONE) { color += shine[i].lit.rgb * ((0.68 + 0.32 * dot(seen, float3(head.toward))) * (1.12 - 0.3 * bumps)); }
-        light += color * (clear * (1.0 - through));
-        clear *= through;
-        if (clear < 0.002) { break; }
+        float side = head.sun != NONE ? 0.68 + 0.32 * dot(dir * (middle - 0.5 * part) - center, toward) / b.radius : 1.0;
+        float3 even = shine[i].even.rgb;
+        float3 lit = shine[i].lit.rgb * side;
+        uint last = dust_slice_at(head, middle + part);
+        // What is behind the camera doesn't count.
+        float from = max((head.near - middle) / part, -1.0);
+        float before = from * (1.0 - from * from / 3.0);
+        for (uint s = dust_slice_at(head, middle - part); s < DUST_SLICES; s++) {
+            if (s > last || s > limit) { break; }
+            float to = s == last ? 1.0 : max(min((dust_slice_end(head, s) - middle) / part, 1.0), from);
+            float sum = to * (1.0 - to * to / 3.0);
+            float much = most * q * (sum - before);
+            before = sum;
+            float u = 0.5 * (from + to);
+            from = to;
+            if (much <= 0.0) { continue; }
+            float deep = middle + part * u;
+            ways[s] += float4(float3(b.moved), 1.0) * much;
+            evens[s] += float4(even, deep) * much;
+            lits[s] += float4(lit, dir.y * deep - b.floor) * much;
+            outside[s] *= 1.0 - q * (1.0 - u * u);
+        }
+    }
+
+    float so_far = 0.0;
+    for (uint s = 0; s < DUST_SLICES; s++) {
+        if (s > limit || so_far > ALL_HIDDEN) { break; }
+        if (!(ways[s].w > 0.0)) { continue; }
+        float one = 1.0 / ways[s].w;
+        float inner = 1.0 - outside[s];
+        float3 start = float3(head.origin) - ways[s].xyz * one;
+        float tears = mix(TEARS_LOW, TEARS_HIGH, saturate(lits[s].w * one / TORN_HEIGHT));
+        float each = ways[s].w / inner * 2.4 / float(DUST_STEPS);
+        float begins = s == 0 ? head.near : dust_slice_end(head, s - 1);
+        float ends = dust_slice_end(head, s);
+        float apart = (ends - begins) / float(DUST_STEPS);
+        // The dust in front hides the dust behind it, also within one stretch.
+        float much = 0.0, seen = 0.0, left = 1.0, sunny = 0.0;
+        for (uint i = 0; i < DUST_STEPS; i++) {
+            float deep = evens[s].w * one + (float(i) - 0.5 * float(DUST_STEPS - 1)) * apart;
+            float3 here = start + dir * deep;
+            float large = billow(billows, here, LARGE_BILLOWS);
+            float bumps = 0.65 * large + 0.35 * billow(billows, here, SMALL_BILLOWS);
+            float dense = inner - tears * bumps;
+            if (dense <= 0.0) { continue; }
+            float here_is = each * dense * sqrt(dense);
+            float through = exp(-here_is);
+            float share = left * (1.0 - through);
+            left *= through;
+            much += here_is;
+            // The side of a lump toward the light is brighter, and the creases are darker.
+            float ahead = billow(billows, here + toward * 0.9, LARGE_BILLOWS);
+            seen += share;
+            sunny += share * clamp(1.0 + RELIEF * (ahead - large), 0.3, 1.7) * (0.4 + 0.6 * (1.0 - CREASES * bumps * inner));
+        }
+        if (!(much > 0.0) || !(seen > 0.0)) { continue; }
+        // Of the stretch with the surface, only the part in front of it counts.
+        float shown = s == limit ? saturate((upto - begins) / (ends - begins)) : 1.0;
+        float held = shown * (1.0 - left);
+        light += (evens[s].rgb * one + lits[s].rgb * (one * sunny / seen)) * (clear * held);
+        clear *= 1.0 - held;
+        so_far += much;
     }
     return float4(light, clear);
 }

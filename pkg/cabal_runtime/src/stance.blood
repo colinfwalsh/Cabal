@@ -1,0 +1,221 @@
+namespace cabal_runtime
+
+// Legs that carry a body: a capsule with `step_height` is held above the ground, so that it walks over what is low.
+// This runs right before physics takes its step. Where the feet are drawn is up to `figure_feet.blood`.
+
+/// How firmly legs hold a body at its height, per second. A step up is climbed in about a fifth of a second.
+priv const LEG_SPRING: f64 = 15.0
+/// Who is thrown higher than this above the place where legs stand, in metres, jumps.
+priv const JUMPS: f64 = 0.05
+/// The cosine of the steepest slope that legs stand on, about 50 degrees.
+const STEEPEST_GROUND: f64 = 0.64
+/// Legs feel for the ground this wide, as a share of the capsule's radius.
+priv const SOLE_SHARE: f64 = 0.6
+/// How much faster legs may make the ground below them in a tick, in metres per second. A person on a light stone
+/// would else push it through the floor.
+priv const MOST_PRESSED: f64 = 0.5
+/// Slower than this (metres per second) the legs let sleeping ground sleep.
+priv const STANDS_STILL: f64 = 0.05
+
+/// How far a body on legs stays away from an edge that is too high for it. Physics lets things touch from 2 cm on.
+priv const EDGE_ROOM: f64 = 0.04
+
+/// Ground below a body on legs.
+struct Footing {
+    entity_id: u64
+    point: cabal_physics.Vec3f
+    normal: cabal_physics.Vec3f
+    /// How much too low the body is above it. Below zero it is too high.
+    sunk: f64
+    /// Not steeper than what legs stand on.
+    firm: bool
+    /// The normal is that of the ground and not that of an edge.
+    even: bool
+}
+
+/// Holds up every body of `walkers` that has ground below its legs and gives back which ones those are.
+/// `let_walkers_go` must follow when the step is done.
+fn hold_walkers(mut engine: Engine, walkers: [u64]) -> Vec<u64> {
+    let held: Vec<u64> = []
+    for raw in walkers {
+        if hold_walker(mut engine, raw) { held.push(raw) } else { note_lift(mut engine, raw, 0.0) }
+    }
+    held
+}
+
+fn let_walkers_go(mut engine: Engine, held: [u64]) {
+    for raw in held {
+        let .Some(link) = engine.body_links.lookup(raw) else { continue }
+        let .Some(rb) = link.rigid_body else { continue }
+        let _ = engine.physics.let_go(raw, rb.use_gravity)
+        if engine.physics.get_body(raw) is .Some(body) { note_lift(mut engine, raw, body.velocity.y) }
+    }
+}
+
+/// Remembers how fast legs let a body rise. What it has on top of that in the next tick came from somebody else.
+priv fn note_lift(mut engine: Engine, raw: u64, lifted: f64) {
+    if engine.body_links.lookup(raw) is .Some(link) && link.lifted != lifted {
+        let _ = engine.body_links.insert(raw, BodyLink { lifted, ..link })
+    }
+}
+
+priv fn hold_walker(mut engine: Engine, raw: u64) -> bool {
+    let .Some(link) = engine.body_links.lookup(raw) else { return false }
+    let .Some(rb) = link.rigid_body else { return false }
+    let legs = leg_room(link.rigid_body, link.collider, link.transform.scale)
+    if !(legs > 0.0) { return false }
+    let .Some(body) = engine.physics.get_body(raw) else { return false }
+    let .Capsule { radius, half_height } = body.shape else { return false }
+    let dt = engine.fixed_dt
+    let pull = if rb.use_gravity { -engine.physics.config.gravity.y * rb.gravity_scale } else { 0.0 }
+    let low = cabal_physics.Vec3f { y: body.position.y - half_height, ..body.position }
+    let .Some(ground) = footing_below(engine, raw, low, radius, legs, legs) else {
+        // Nothing touches a body that stands on legs, so nothing else wakes it when its ground is gone.
+        if body.sleeping { let _ = engine.physics.wake_body(raw) }
+        return false
+    }
+
+    let under = ground_motion(engine, ground.entity_id, ground.point)
+    let v = stopped_by_edges(engine, body, low, radius)
+    if v != body.velocity { let _ = engine.physics.set_velocity(raw, v) }
+    let (vx, vz) = (v.x - under.x, v.z - under.z)
+    // On a slope the ground comes closer by as much as the body walks up.
+    let climb = if ground.even { -(ground.normal.x * vx + ground.normal.z * vz) / ground.normal.y } else { 0.0 }
+    let goal = under.y + climb
+    if ground.sunk < 0.0 {
+        // The feet reach down to the next step, but a body that comes falling lands before its legs push.
+        let sinking = goal - v.y
+        if sinking > 0.0 && sinking * sinking > 2.0 * std.f64.max(pull, 1.0) * (legs + ground.sunk) { return false }
+    }
+    // One step of a spring that never swings over, taken from its end so that any length of tick is stable.
+    let k = LEG_SPRING * dt
+    let pushed = (v.y + k * LEG_SPRING * ground.sunk + 2.0 * k * goal) / (1.0 + 2.0 * k + k * k)
+    let falls = v.y - pull * dt
+    // Legs push and never pull. Who stood a tick ago, on ground that they still reach, takes a step and doesn't fall.
+    if !(pushed > falls) {
+        // Legs that climb a stone give the body a swing. That is no jump, which comes from outside.
+        let thrown = v.y - link.lifted
+        let hops = thrown > 0.0 && thrown * thrown > 2.0 * std.f64.max(pull, 1.0) * (std.f64.max(ground.sunk, 0.0) + JUMPS)
+        if !body.grounded || hops { return false }
+        return engine.physics.hold_up(raw, cabal_physics.Vec3f { y: falls, ..v })
+    }
+    let rests = under.length() < 1.0e-6 && ground.sunk.abs() < 1.0e-4 && (v.y - goal).abs() < 1.0e-3 && vx * vx + vz * vz < 1.0e-12
+    if body.sleeping && rests { return false }
+    // What is left is less than anybody sees, and without it the body can fall asleep.
+    if rests { pushed = goal }
+
+    let (nx, nz) = (v.x, v.z)
+    if ground.firm {
+        // Friction as between solid things: at most so much, and never past standing still on the ground.
+        let speed = std.f64.sqrt(vx * vx + vz * vz)
+        let grip = friction_with(engine, body.friction, ground.entity_id) * (pushed - falls)
+        let kept = if speed > grip { 1.0 - grip / speed } else { 0.0 }
+        nx = under.x + vx * kept
+        nz = under.z + vz * kept
+    } else {
+        // Too steep: nobody walks up here, and whoever stands here slides down.
+        let level = std.f64.sqrt(ground.normal.x * ground.normal.x + ground.normal.z * ground.normal.z)
+        let (dx, dz) = (ground.normal.x / level, ground.normal.z / level)
+        let away = vx * dx + vz * dz
+        let slides = std.f64.max(away, 0.0) + pull * dt * level * std.f64.max(ground.normal.y, 0.0)
+        nx += dx * (slides - away)
+        nz += dz * (slides - away)
+    }
+    let after = cabal_physics.Vec3f { x: nx, y: pushed, z: nz }
+    if !engine.physics.hold_up(raw, after) { return false }
+    let felt = cabal_physics.Vec3f { x: v.x - nx, y: falls - pushed, z: v.z - nz }
+    press_ground(mut engine, ground, felt.scale(body.mass), vx * vx + vz * vz + (pushed - goal) * (pushed - goal))
+    true
+}
+
+/// The velocity of a body on legs without what would take it up an edge. An edge above the legs meets the round end
+/// of the capsule, and somebody who keeps walking against it would be lifted over it.
+priv fn stopped_by_edges(engine: Engine, body: cabal_physics.BodyState, low: cabal_physics.Vec3f, radius: f64) -> cabal_physics.Vec3f {
+    let v = body.velocity
+    let level = cabal_physics.Vec3f { y: 0.0, ..v }
+    let speed = level.length()
+    if !(speed > 1.0e-3) { return v }
+    let filter = cabal_physics.QueryFilter { include_triggers: false, ignore: .Some(body.entity_id), family: .Some(body.entity_id) }
+    let far = 2.0 * speed * engine.fixed_dt + 2.0 * EDGE_ROOM
+    let .Some(hit) = engine.physics.spherecast_with(engine.voxels, low, level, radius * 0.98, far, filter) else { return v }
+    let n = hit.normal
+    let across = std.f64.sqrt(n.x * n.x + n.z * n.z)
+    if !(n.y > 0.02) || !(across > 0.02) { return v }
+    // Something light is pushed away instead.
+    if engine.physics.get_body(hit.entity_id) is .Some(b) && b.kind is .Dynamic && b.mass < body.mass { return v }
+    let into = -(v.x * n.x + v.z * n.z) / across
+    // It may come as close as leaves a little room, so that the two never touch.
+    let room = std.f64.max(hit.distance * into / speed - EDGE_ROOM, 0.0) / engine.fixed_dt
+    if into <= room { return v }
+    let less = (into - room) / across
+    cabal_physics.Vec3f { x: v.x + n.x * less, y: v.y, z: v.z + n.z * less }
+}
+
+/// What the legs push off from is pushed itself.
+priv fn press_ground(mut engine: Engine, ground: Footing, impulse: cabal_physics.Vec3f, motion_sq: f64) {
+    let .Some(b) = engine.physics.get_body(ground.entity_id) else { return }
+    if !(b.kind is .Dynamic) || b.is_trigger { return }
+    if b.sleeping && motion_sq < STANDS_STILL * STANDS_STILL { return }
+    let most = b.mass * MOST_PRESSED
+    let given = impulse.length()
+    let part = if given > most { most / given } else { 1.0 }
+    let _ = engine.physics.apply_impulse_at(ground.entity_id, impulse.scale(part), ground.point)
+}
+
+/// How fast a place on a body moves.
+fn ground_motion(engine: Engine, id: u64, at: cabal_physics.Vec3f) -> cabal_physics.Vec3f {
+    let .Some(b) = engine.physics.get_body(id) else { return cabal_physics.Vec3f.ZERO }
+    if b.kind is .Static { return cabal_physics.Vec3f.ZERO }
+    let centre = engine.physics.center_of_mass(id) ?? b.position
+    b.velocity.add(b.angular_velocity.cross(at.sub(centre)))
+}
+
+/// Friction between two bodies, mixed as physics mixes it.
+priv fn friction_with(engine: Engine, own: f64, ground: u64) -> f64 {
+    let .Some(b) = engine.physics.get_body(ground) else { return own }
+    std.f64.sqrt(std.f64.max(own * b.friction, 0.0))
+}
+
+/// The ground below the round lower end of a capsule at `low`, whose legs are `legs` long, at most `reach` below
+/// the place where its feet are.
+priv fn footing_below(engine: Engine, raw: u64, low: cabal_physics.Vec3f, radius: f64, legs: f64, reach: f64) -> Option<Footing> {
+    let down = cabal_physics.Vec3f { x: 0.0, y: -1.0, z: 0.0 }
+    let filter = cabal_physics.QueryFilter { include_triggers: false, ignore: .Some(raw), family: .Some(raw) }
+    let sole = radius * SOLE_SHARE
+    let stands = radius + legs - sole
+    let hit = engine.physics.spherecast_with(engine.voxels, low, down, sole, stands + reach, filter)?
+    let found = Footing {
+        entity_id: hit.entity_id
+        point: hit.point
+        normal: hit.normal
+        sunk: stands - hit.distance
+        firm: true
+        even: true
+    }
+    if hit.normal.y >= STEEPEST_GROUND { return .Some(found) }
+    // An edge has no slope of its own. What counts is what it is the edge of, which lies beyond it.
+    let (ox, oz) = (hit.point.x - low.x, hit.point.z - low.z)
+    let far = std.f64.sqrt(ox * ox + oz * oz)
+    if far > 1.0e-6 {
+        let inward = 0.02 / far
+        let above = cabal_physics.Vec3f { x: hit.point.x + ox * inward, y: hit.point.y + 0.2, z: hit.point.z + oz * inward }
+        if engine.physics.raycast_with(engine.voxels, above, down, 0.25, filter) is .Some(top) {
+            let flat = top.normal.y >= STEEPEST_GROUND && (top.point.y - hit.point.y).abs() < 0.03
+            if flat { return .Some(Footing { even: false, ..found }) }
+        }
+    }
+    // Beside something steep there may be good ground right below.
+    if engine.physics.raycast_with(engine.voxels, low, down, radius + legs + reach, filter) is .Some(flat) {
+        if flat.normal.y >= STEEPEST_GROUND {
+            return .Some(Footing {
+                entity_id: flat.entity_id
+                point: flat.point
+                normal: flat.normal
+                sunk: radius + legs - flat.distance
+                firm: true
+                even: true
+            })
+        }
+    }
+    .Some(Footing { firm: false, even: false, ..found })
+}

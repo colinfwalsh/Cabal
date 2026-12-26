@@ -23,6 +23,13 @@ pub struct MeshResolution {
     pub source: MeshSource
 }
 
+/// One clip of a mesh.
+@derive(Eq, Show, std.Json)
+pub struct ClipStats {
+    pub name: str
+    pub seconds: f64
+}
+
 /// Measured facts about one mesh in a library.
 @derive(Eq, Show, std.Json)
 pub struct MeshStats {
@@ -40,6 +47,11 @@ pub struct MeshStats {
     /// Textures and their memory, with all smaller copies.
     pub textures: u64
     pub texture_bytes: u64
+    /// Joints that move it, and its clips. A mesh without joints has neither.
+    @std.Json(omit_empty)
+    pub joints: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub clips: Vec<ClipStats> = []
     /// What the importer ignored or approximated, e.g. unknown extensions or line primitives.
     pub warnings: Vec<str>
 }
@@ -109,6 +121,28 @@ priv struct SoftMesh {
     /// Triangle hierarchy for shadow rays; empty for analytic shapes.
     bvh: Bvh
     warnings: Vec<str>
+    /// Joints that move it, if it has any.
+    skin: Vec<MeshSkin> = []
+}
+
+/// Box and sphere around vertices.
+priv struct VertexBounds {
+    low: Vec3r
+    high: Vec3r
+    center: Vec3r
+    radius: f64
+}
+
+priv fn vertex_bounds(positions: [f32]) -> VertexBounds {
+    let bounds = aabb_empty()
+    let vertex_count = positions.len() / 3u64
+    for v in 0..vertex_count { bounds = aabb_grow(bounds, vec3_at(positions, v)) }
+    let low = Vec3r.new(bounds.min_x, bounds.min_y, bounds.min_z)
+    let high = Vec3r.new(bounds.max_x, bounds.max_y, bounds.max_z)
+    let center = low.add(high).scale(0.5)
+    let r2: f64 = 0.0
+    for v in 0..vertex_count { r2 = std.f64.max(r2, vec3_at(positions, v).sub(center).length_sq()) }
+    VertexBounds { low, high, center, radius: std.f64.sqrt(r2) }
 }
 
 priv const MESH_BOX: u64 = 0
@@ -135,6 +169,13 @@ pub struct MeshLibrary {
     priv registered: Map<str, u64>
     /// Materials of the game by name: places in `store.materials`.
     priv named: Map<str, u32>
+    /// What `model_of` gives for a mesh in which nothing can move.
+    priv no_model: cabal_anim.Model = cabal_anim.Model {}
+    /// The oldest first.
+    priv replaced: Vec<ReplacedModel> = []
+    /// How often another mesh took the place of one with the same name. Who keeps copies of meshes makes them again
+    /// when this number changes.
+    priv replacements: u64 = 0
 }
 
 /// A copy with the same meshes and no voxels, which may be large and belong to one game.
@@ -145,6 +186,8 @@ pub fn MeshLibrary.without_voxels(l: MeshLibrary) -> MeshLibrary {
         meshes: l.meshes.clone()
         registered: l.registered.clone()
         named: l.named.clone()
+        replaced: l.replaced.clone()
+        replacements: l.replacements
     }
 }
 
@@ -487,14 +530,7 @@ priv fn finish_soft_mesh(
     upper_cap_vertices: u64,
     move warnings: Vec<str>,
 ) -> SoftMesh {
-    let bounds = aabb_empty()
-    let vertex_count = positions.len() / 3u64
-    for v in 0..vertex_count { bounds = aabb_grow(bounds, vec3_at(positions, v)) }
-    let bounds_min = Vec3r.new(bounds.min_x, bounds.min_y, bounds.min_z)
-    let bounds_max = Vec3r.new(bounds.max_x, bounds.max_y, bounds.max_z)
-    let center = bounds_min.add(bounds_max).scale(0.5)
-    let r2: f64 = 0.0
-    for v in 0..vertex_count { r2 = std.f64.max(r2, vec3_at(positions, v).sub(center).length_sq()) }
+    let bounds = vertex_bounds(positions)
     let meshlets = build_meshlets(positions, mut indices, submeshes)
     let bvh = if shape == ShadowShape.Triangles {
         build_bvh(triangle_boxes(positions, indices))
@@ -513,10 +549,10 @@ priv fn finish_soft_mesh(
         textures: []
         see_through: false
         meshlets
-        bounds_min
-        bounds_max
-        center
-        radius: std.f64.sqrt(r2)
+        bounds_min: bounds.low
+        bounds_max: bounds.high
+        center: bounds.center
+        radius: bounds.radius
         unit_space: shape != ShadowShape.Triangles
         shape
         upper_cap_vertices
@@ -618,6 +654,13 @@ pub fn MeshLibrary.mesh_stats(lib: MeshLibrary, mesh_asset: str) -> MeshStats {
 priv fn stats_for_mesh(mesh: SoftMesh, source: MeshSource, store: TextureStore) -> MeshStats {
     let texture_bytes: u64 = 0
     for t in mesh.textures { texture_bytes += store.textures[t.to_u64()].bytes.len() }
+    let clips: Vec<ClipStats> = []
+    let joints: Option<u64> = .None
+    if mesh.skin.len() > 0 {
+        let model: view cabal_anim.Model = mesh.skin[0].model
+        joints = .Some(model.skeleton.joints())
+        for c in model.clips { clips.push(ClipStats { name: c.name.clone(), seconds: c.seconds }) }
+    }
     MeshStats {
         mesh_name: mesh.name.clone()
         source
@@ -630,6 +673,8 @@ priv fn stats_for_mesh(mesh: SoftMesh, source: MeshSource, store: TextureStore) 
         scales_to_half_extents: mesh.unit_space
         textures: mesh.textures.len()
         texture_bytes
+        joints
+        clips
         warnings: mesh.warnings.clone()
     }
 }
@@ -661,7 +706,7 @@ pub fn MeshLibrary.register_glb_with(
     bytes: [u8],
     budget: GlbImportBudget,
 ) -> MeshStats fails { MeshImportError } {
-    let ImportedGlb { asset, surfaces, primitive_material, warnings, .. } = import_glb(name, bytes, budget)?
+    let ImportedGlb { asset, surfaces, primitive_material, rig, warnings, .. } = import_glb(name, bytes, budget)?
     let used: Vec<bool> = Vec.filled(surfaces.materials.len(), false)
     for m in primitive_material { if m is .Some(at) { used[at] = true } }
     for i in 0..used.len() {
@@ -669,6 +714,7 @@ pub fn MeshLibrary.register_glb_with(
             push_warning(mut warnings, "transparent material '${surfaces.materials[i].name}' is drawn opaque")
         }
     }
+    let skin = skin_of_import(rig, asset, bytes)?
     // The mesh that this one replaces gives its places back.
     let (old_bytes, old_textures, old_materials) = held_by_mesh(lib, name)
     let new = unpack_surfaces(surfaces, used, bytes, MAX_TEXTURE_STORE_BYTES - (lib.store.bytes() - old_bytes))?
@@ -692,7 +738,7 @@ pub fn MeshLibrary.register_glb_with(
         let at: Option<u64> = if m is .Some(i) { place[i] } else { .None }
         of_primitive.push(if at is .Some(i) { .Some(kept[i]) } else { .None })
     }
-    store_mesh(mut lib, name, asset, of_primitive, numbers, warnings)
+    store_mesh(mut lib, name, asset, skin, of_primitive, numbers, warnings)
 }
 
 /// Bytes, textures and materials in the store that belong to the mesh `name`.
@@ -750,6 +796,9 @@ pub fn MeshLibrary.register_mesh(
         for v in p.normals {
             if !std.f32.is_finite(v) { fail MeshImportError.NonFiniteData { detail: "primitive $pi has an unusable normal" } }
         }
+        if p.joints.len() + p.weights.len() > 0 {
+            fail MeshImportError.UnsupportedFormat { detail: "primitive $pi has joints, but only a .glb brings the skeleton that they need. Register it with register_glb" }
+        }
         check_vertex_numbers(p.uvs, verts, 2, "primitive $pi uvs")?
         check_vertex_numbers(p.uvs_1, verts, 2, "primitive $pi uvs_1")?
         check_vertex_numbers(p.tangents, verts, 4, "primitive $pi tangents")?
@@ -765,7 +814,7 @@ pub fn MeshLibrary.register_mesh(
         }
     }
     drop_surfaces(mut lib, name)
-    store_mesh(mut lib, name, asset, Vec.filled(asset.primitives.len(), Option<u32>.None), [], [])
+    store_mesh(mut lib, name, asset, [], Vec.filled(asset.primitives.len(), Option<u32>.None), [], [])
 }
 
 /// Checks a list that has `width` numbers for each vertex, or none at all.
@@ -780,11 +829,13 @@ priv fn check_vertex_numbers(numbers: [f32], vertices: u64, width: u64, label: s
 }
 
 /// Merges a validated asset's primitives into one mesh and stores it. `surfaces` has a place in the store for
-/// each primitive that needs one, and `textures` are those of the store that go with the mesh.
+/// each primitive that needs one, and `textures` are those of the store that go with the mesh. A mesh with a
+/// `skin` is stored as it stands at rest.
 priv fn store_mesh(
     mut lib: MeshLibrary,
     name: str,
     asset: MeshAsset,
+    move skin: Vec<MeshSkin>,
     surfaces: [Option<u32>],
     move textures: Vec<u32>,
     move warnings: Vec<str>,
@@ -822,7 +873,14 @@ priv fn store_mesh(
     pad_vertex_numbers(mut uvs, vertices * 2)
     pad_vertex_numbers(mut uvs_1, vertices * 2)
     pad_vertex_numbers(mut tangents, vertices * 4)
+    if skin.len() > 0 {
+        let rest = pose_vertices(skin[0], skin[0].model.matrices(NO_SLOT, 0.0))
+        positions = std.mem.replace(mut rest.positions, [])
+        normals = std.mem.replace(mut rest.normals, [])
+        tangents = std.mem.replace(mut rest.tangents, [])
+    }
     let mesh = finish_soft_mesh(name, positions, normals, indices, submeshes, ShadowShape.Triangles, 0, warnings)
+    mesh.skin = skin
     mesh.uvs = uvs
     mesh.uvs_1 = uvs_1
     mesh.tangents = tangents
@@ -833,7 +891,10 @@ priv fn store_mesh(
     let stats = stats_for_mesh(mesh, MeshSource.Registered, lib.store)
     if lib.registered.get_view(name) is .Some(id) {
         let slot: u64 = id.to_owned()
+        let file: str = if mesh.skin.len() > 0 { mesh.skin[0].sha256.clone() } else { "" }
+        keep_replaced_model(mut lib, slot, file)
         lib.meshes[slot] = mesh
+        lib.replacements += 1
     } else {
         lib.registered.insert(name.clone(), lib.meshes.len())
         lib.meshes.push(mesh)

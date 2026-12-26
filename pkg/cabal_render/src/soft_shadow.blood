@@ -16,6 +16,8 @@ priv struct ShadowCaster {
     to_local: Affine3
     center: Vec3r
     radius: f64
+    /// The box around it, which is far smaller than the sphere around something long or flat.
+    bounds: BvhNode
 }
 
 /// Shadow ray in a caster's local space. The direction is not normalized, so `t` keeps its world
@@ -27,8 +29,10 @@ priv struct LocalRay {
     t_max: f64
 }
 
-priv fn overlap(near: f64, far: f64, t_max: f64) -> bool {
-    greater(near, 0.0) <= lesser(far, t_max)
+/// Whether a ray passes a surface of a shape that it enters at `near` and leaves at `far`. Between the two nothing stops
+/// it, so a lamp in a hollow ball lights the ball's inside.
+priv fn passes_surface(near: f64, far: f64, t_max: f64) -> bool {
+    near <= far && (near > 0.0 && near < t_max || far > 0.0 && far < t_max)
 }
 
 /// Parameter interval in which `|o + t d| <= half`, possibly empty.
@@ -62,7 +66,7 @@ priv fn sphere_span(r: LocalRay, center_y: f64) -> (f64, f64) {
 
 priv fn ray_hits_sphere(r: LocalRay, center_y: f64) -> bool {
     let (near, far) = sphere_span(r, center_y)
-    overlap(near, far, r.t_max)
+    passes_surface(near, far, r.t_max)
 }
 
 @inline(always)
@@ -75,7 +79,7 @@ priv fn box_span(r: LocalRay) -> (f64, f64) {
 
 priv fn ray_hits_box(r: LocalRay) -> bool {
     let (near, far) = box_span(r)
-    overlap(near, far, r.t_max)
+    passes_surface(near, far, r.t_max)
 }
 
 /// Solid cylinder of radius 1 about the Y axis between `-half` and `half`.
@@ -91,7 +95,7 @@ priv fn cylinder_span(r: LocalRay, half: f64) -> (f64, f64) {
 
 priv fn ray_hits_cylinder(r: LocalRay, half: f64) -> bool {
     let (near, far) = cylinder_span(r, half)
-    overlap(near, far, r.t_max)
+    passes_surface(near, far, r.t_max)
 }
 
 /// Solid cone with its apex at `y = 1` and a base of radius 1 at `y = -1`. A steep ray meets the
@@ -126,7 +130,7 @@ priv fn cone_spans(r: LocalRay) -> ((f64, f64), (f64, f64)) {
 
 priv fn ray_hits_cone(r: LocalRay) -> bool {
     let ((n0, f0), (n1, f1)) = cone_spans(r)
-    overlap(n0, f0, r.t_max) || overlap(n1, f1, r.t_max)
+    passes_surface(n0, f0, r.t_max) || passes_surface(n1, f1, r.t_max)
 }
 
 /// Flat unit square at zero on one axis; `o`/`d` are along that axis, the rest span the square.
@@ -183,24 +187,48 @@ priv fn ray_hits_triangles(
     false
 }
 
-/// True when `caster` blocks the segment that starts at `origin` and runs `t_max` along unit `dir`.
+/// True when `caster`, one of `items`, blocks the segment that starts at `origin` and runs `t_max` along unit `dir`.
 priv fn caster_blocks(
     caster: ShadowCaster,
+    items: [DrawItem],
     library: MeshLibrary,
     origin: Vec3r,
     dir: Vec3r,
     t_max: f64,
     mut stack: Vec<NodeAhead>,
 ) -> bool {
-    // Most candidates miss: reject against the bounding sphere before changing space.
-    let to_center = caster.center.sub(origin)
-    let along = lesser(greater(to_center.dot(dir), 0.0), t_max)
-    if to_center.sub(dir.scale(along)).length_sq() > caster.radius * caster.radius { return false }
+    if !ray_hits_node(caster.bounds, bvh_ray(origin, dir, 0.0, t_max)) { return false }
+    caster_in_the_way(caster, items, library, origin, dir, t_max, mut stack)
+}
+
+/// `caster_blocks` for a ray that is known to meet the caster's box.
+priv fn caster_in_the_way(
+    caster: ShadowCaster,
+    items: [DrawItem],
+    library: MeshLibrary,
+    origin: Vec3r,
+    dir: Vec3r,
+    t_max: f64,
+    mut stack: Vec<NodeAhead>,
+) -> bool {
     let r = LocalRay { o: affine_point(caster.to_local, origin), d: affine_vector(caster.to_local, dir), t_max }
     if caster.volume != NO_VOLUME {
         return library.voxels.trace(caster.volume, voxel_point(r.o), voxel_point(r.d), t_max).is_some()
     }
-    shape_blocks(caster.shape, caster.shaft, library, library.meshes[caster.mesh], caster.see_through, caster.coat, r, mut stack)
+    shape_blocks(caster.shape, caster.shaft, library, mesh_of(library, items[caster.item]), caster.see_through, caster.coat, r, mut stack)
+}
+
+/// Whether a place lies in the solid of a built-in shape. One that shows its inside or lets light through is hollow.
+priv fn caster_holds(caster: ShadowCaster, place: Vec3r) -> bool {
+    match caster.shape {
+        .PlaneXz | .QuadXy | .Triangles => { return false }
+        .Box | .Sphere | .Capsule | .Cylinder | .Cone => {}
+    }
+    if caster.see_through { return false }
+    if caster.coat is .Some(c) && c.two_sided { return false }
+    let up = LocalRay { o: affine_point(caster.to_local, place), d: Vec3r { x: 0.0, y: 1.0, z: 0.0 }, t_max: std.f64.INFINITY }
+    let (near, far) = shape_span(caster.shape, caster.shaft, up)
+    near <= 0.0 && far >= 0.0
 }
 
 /// True when a ray in the shape's own space meets it before `r.t_max`, from either side.
@@ -219,7 +247,11 @@ priv fn shape_blocks(
     match shape {
         .Box => ray_hits_box(r)
         .Sphere => ray_hits_sphere(r, 0.0)
-        .Capsule => ray_hits_cylinder(r, shaft) || ray_hits_sphere(r, shaft) || ray_hits_sphere(r, -shaft)
+        .Capsule => {
+            // Not each of its three parts: they have surfaces within the others.
+            let (near, far) = shape_span(shape, shaft, r)
+            passes_surface(near, far, r.t_max)
+        }
         .Cylinder => ray_hits_cylinder(r, 1.0)
         .Cone => ray_hits_cone(r)
         .PlaneXz => ray_hits_square(r.o.y, r.d.y, r.o.x, r.d.x, r.o.z, r.d.z, r.t_max)

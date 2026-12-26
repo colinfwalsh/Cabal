@@ -1,25 +1,25 @@
 # Status
 
-As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.** It is a tested simulation engine with an unusually good interface for agents and a large gap in presentation: drawing, characters and platforms.
+As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.** It is a tested simulation engine with an unusually good interface for agents and a large gap in presentation: drawing on a GPU and platforms.
 
 ## Compared with Unity and Unreal
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 174 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 182 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
-| Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, textures, transparency, anti-aliasing |
-| Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | the shaders for textures and glass are written and have never run on a GPU. Skins, animation, compressed textures, other formats |
-| Animation | clips, eases and springs on properties, inverse kinematics; skeletons and blending of poses as library code that no method reaches | skinned models, clips from files, state machines |
+| Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping, capsules on legs that walk over steps and rubble | compound shapes, convex hulls, triangle meshes, height fields, vehicles |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark and in which light scatters | proof that a person can play in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs draws games on the GPU, but [nobody has seen its window yet](#a-game-in-a-window). The bounced light and the mirrors on the GPU, so closed rooms are bright there; chips on the GPU; clouds and weather |
+| Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | textures and glass have run on [one GPU](specs/gpu-renderer.md#checks), an M4 Max. Morph targets, compressed textures, other formats |
+| Animation | clips, eases and springs on properties, inverse kinematics; models with joints and clips from `.glb`, drawn in software; state machines with mixes, layers, markers and smooth transitions; entities that hang on a joint; feet that stay where they stand, on stairs, slopes and rubble; figures that fall as bodies on joints and get up | many figures at once on a GPU: one has been drawn there, [as in software](specs/gpu-renderer.md#figures) |
 | Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
 | Input | keys, mouse and gamepad set a game's inputs, by a mapping in the game file | touch, more than one gamepad, changing the keys while playing |
-| [Interface in the game](specs/interface.md) | text with values of the game, bars, pictures, buttons and menus, laid out alike at every size; mouse, keys and gamepad in `cabal play`; `ui.tree` and `ui.press` for agents, checks for play tests | proof on a GPU and a display, fields to type in, lists that scroll, scripts such as Arabic and Hindi |
+| [Interface in the game](specs/interface.md) | text with values of the game, bars, pictures, buttons and menus, laid out alike at every size; mouse, keys and gamepad in `cabal play`; `ui.tree` and `ui.press` for agents, checks for play tests | a look at it on a display, fields to type in, lists that scroll, scripts such as Arabic and Hindi |
 | Navigation | one-level mesh, paths, crowds | several levels, links, updates by tile |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest in [a heap of rubble that has all their mass](specs/rubble.md); characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them, with chips and dust where something broke | the GPU draws no chips, and its dust has never run on a GPU |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest in [a heap of rubble that has all their mass](specs/rubble.md); characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them, with chips and dust where something broke | the GPU draws no chips, and the darkest dust is too light there |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -28,11 +28,13 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1650 unit and property tests | every package |
+| 1894 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 539 answers of three sessions, identical to the last bit on macOS arm64, Linux arm64 and Linux x86-64, computed sounds included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_determinism.py` | 578 answers of four sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
+| `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
+| `fuzz_files.py` | damaged pictures, models, figures with joints and clips, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
 
@@ -50,6 +52,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.1 ms at worst |
+| Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.7 ms; [more numbers](specs/models-and-animation.md#cost) |
 | Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
 | Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
 | Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
@@ -94,16 +97,16 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a 
 
 `cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
 
-**No window has been opened on a display yet.** A test program ran out of time on 2026-12-24, and [the rules for the GPU](specs/gpu-renderer.md#checks) then allow no more runs until a person has looked. The cause was a build without `--release`, not the GPU.
+**On 2026-12-25 it drew on the GPU for the first time**: [runs of seven games on a screen that nobody sees](specs/gpu-renderer.md#checks) and five in windows, without an error. One of the five was in front, and 839 of its 847 pictures got to the display. Nobody has played yet. If the GPU reports an error, a person has to agree before anything runs there again.
 
 | Goal | Result |
 | --- | --- |
-| The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | not measured |
-| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The slowest tick of the simulation alone takes 14 ms with one thread and 5 ms with 8. In `cabal play --no-gpu` on a computer whose other programs kept every core busy, single ticks took 54 and 166 ms, and the game fell behind for up to 0.4 s |
-| From a key to the picture in at most 3 pictures | not measured |
-| First picture of the mill in under 1 s | not measured. Loading and the processor's part take 64 to 150 ms, without the GPU's pipelines |
+| The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | nearly, on a hidden screen. The GPU takes 1.7 ms. On the processor 2 of 3,598 pictures took longer at a load of 5 to 9, and 15 of 3,600 at 12 to 14 |
+| The mill coming down: 99% of the pictures within 16.7 ms | yes on a hidden screen, as long as the computer isn't busy with something else: 9 ms on the processor and 3.9 ms on the GPU, which work at the same time. At a load of 12 to 14 on 14 cores that held in three of five runs; in the other two the processor needed 55 and 72 ms, and the game fell behind for up to 0.65 s |
+| From a key to the picture in at most 3 pictures | not always: 10 of 16 keys took 3 pictures (34 ms on a display with 85 a second), the other 6 took 4 (46 ms) |
+| First picture of the mill in under 1 s | yes: 73 to 146 ms on a hidden screen, 184 to 452 ms in five windows |
 | Memory doesn't grow in 60 minutes of play | holds without drawing: the mill 67 to 72 MB, `orb_run` 59 to 61 MB. With drawing not measured |
-| Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not measured |
+| Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not in the mill. `first_light` changes between 6.9 and 9.3 ms |
 
 Measured on an M4 Max without the GPU, 900 ticks with the charges in the west from tick 1, 30, 60 or 90, the middle of five runs each, at a load of 45 to 7; at most 3 of the 900 ticks took more than 16.7 ms. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
 
@@ -226,9 +229,12 @@ One thread, 5 runs, the average of the fastest and of the middle one, at a load 
 A path tracer computes the correct light of a scene, so a renderer can be judged without a person looking. Measured in December 2026 with the scenes in `pkg/cabal_render_scenes`; `--json` prints JSON.
 
 ```sh
-blood run --release cabal_bench.main -- pictures  # about 35 seconds with 8 threads; --out FOLDER writes PNG files
-blood run --release cabal_bench.main -- frames    # about 20 seconds
+blood run --release cabal_bench.main -- pictures  # about 75 seconds with 8 threads; --out FOLDER writes PNG files
+blood run --release cabal_bench.main -- frames    # about 25 seconds
+blood run --release cabal_bench.main -- calm      # about 30 seconds: does light in the air flicker?
 ```
+
+All three take `--game FILE --from X,Y,Z --at X,Y,Z` for a place in a saved game, with `--haze D` and `--sky KM` to give it air.
 
 How far the software renderer is from correct light, at 320 × 180 with 256 paths for each pixel of the reference. Brightness is the mean before tone mapping. The error is the mean over tiles of 16 × 16 pixels, as a share of the correct brightness; chance in the reference explains at most 0.4 points of it. FLIP compares the finished pictures: 0 is equal, 1 is black against white.
 
@@ -242,16 +248,19 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 | White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
 | A room, lit only through a hole in its wall | 0.134 | 0.132 | 4.0% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
-| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 28% | 0.48 |
-| A room of voxels with a hole in its wall | 0.38 | 0.37 | 3.0% | 0.13 |
-| A house of voxels after an explosion | 0.35 | 0.35 | 0.4% | 0.02 |
+| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 20% | 0.38 |
+| A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.0% | 0.11 |
+| A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
+
+Seven more scenes have haze, dust or a sky. [The spec](specs/effects-and-weather.md#how-right-it-is) has their numbers.
 
 In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
-- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives square patches on its walls. A sharp mirror can show that as soft blotches.
+- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives uneven walls, though places near each other share what they found. A glowing thing whose entity carries a `light` doesn't have this problem. A sharp mirror can show that as soft blotches.
 - **Distant brickwork of voxels shows faint waves** where a brick is only one or two pixels wide.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
+- **Haze costs 12 to 27 % more time** at 1280 × 720 in the mill, with 1 and with 8 threads. While the mill falls down, with more than 200 clouds of dust in the picture, it was 15 to 46 %. A sky costs 4 to 5 %.
 - **The experimental GPU renderer has none of this light yet.** It draws games with voxels too, but its closed rooms are bright. How fast rays for such light cross the voxels on a GPU [is measured](specs/gpu-renderer.md#rays-through-voxels-a-measurement).
 
 The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.
@@ -298,7 +307,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - Loose rubble is fixed: nothing pushes it aside. It gives way where too little holds it together and falls when its support goes, but a heavy piece that lands on a heap doesn't sink into it.
 - A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And a piece that is crushed doesn't crumble: it cracks in two, which lose a few voxels at the edges of the crack and stand on each other.
 - `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
-- Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
+- Dust flows through walls, and chips stop only at those that stood still when something broke: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.
 - A recording that is replaced while `cabal play` runs is heard after a restart.

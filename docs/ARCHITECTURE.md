@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 174 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 182 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -23,6 +23,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 - **`cabal_voxel` is a library below them,** like Blood's `math`: data and algorithms that physics, rendering and navigation may read. It knows none of them. `cabal_render` can draw volumes. `cabal_physics` reads the voxels that the caller lends it for a step or a question, and never changes them. `cabal_runtime` gives entities volumes and hands them to the renderer and to physics.
 - **`cabal_sound` is a library too:** a mixer that makes samples from recordings and from hits. It knows no other package of the engine. `cabal_runtime` tells it what sounds, and `cabal_speakers` brings its samples to the sound card; only `cabal_cli` uses that one.
 - **`cabal_ui` is the third:** fonts, layout and a list of shapes, letters and pictures, in whole numbers. It knows no game. `cabal_runtime` fills in the values, and both renderers draw the list.
+- **`cabal_anim` is the fourth:** joints, clips, legs, limbs and the pose that a mix of clips gives, in arithmetic that has the same bits on every machine. It knows no entity and no file. `cabal_render` reads the joints from a `.glb`, and `cabal_runtime` decides in each tick what is played.
 - **Only the host touches the outside world.** Nothing below `cabal_host` opens files or sockets while a game runs. Package manifests grant rights one by one, and the runtime has none but the file access that Blood's `audio` library asks for. That keeps the engine testable and replayable.
 
 ## What happens to a request
@@ -51,7 +52,7 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 1. Leases that have run out are given up.
 2. Clips, springs and animators write their properties.
 3. Rules for start, tick, every and input run, then behavior trees, then the crowd.
-4. Rubble moves: what gives way or has lost its support falls, and what has come down is laid. Then physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities.
+4. Rubble moves: what gives way or has lost its support falls, and what has come down is laid. Then physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities. Then figures move on: their machines change state by the speed they really have and by the blows of this step, feet find their ground, figures that begin to fall get their limbs, and what hangs on a joint follows it.
 5. Rules for touches run.
 6. Particles move.
 7. Rubble that bears too much is crushed. While a collapse is on, blows break what they hit, and the loads of buildings are calculated. If too many pieces move after that, the lightest turn to rubble that falls.
@@ -69,7 +70,7 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays three sessions and compares 539 answers with stored ones: one through every subsystem, the course of the demo and one with textures. `scripts/check.sh same` does so with 1 and with 8 threads. Then `scripts/check_saves.py` saves a collapse in the middle, loads it into another engine and compares how both go on. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays four sessions and compares 578 answers with stored ones: one through every subsystem, the course of the demo, one with textures and one with sky and haze. `scripts/check.sh same` does so with 1 and with 8 threads. Then `scripts/check_saves.py` saves a collapse in the middle, loads it into another engine and compares how both go on. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
 The last 27 answers are about textures and materials. The 34 before them are the course of [load_bearing](../examples/load_bearing/README.md), played by two engines at the same time. The 83 before them are about the interface. The 21 before those are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
@@ -165,11 +166,13 @@ The server listens on the loopback address only and wants a token on every reque
 
 Walls hold back the light of the sky, and surfaces light each other. Everything for that is built anew for each picture, so an edit shows at once and no picture depends on the one before:
 
-1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges. In pictures of up to 320 × 240 pixels, half of them do where a quarter or more find the sky.
+1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges. In pictures of up to 320 × 240 pixels, half of them do where a quarter or more find the sky. Where few rays found light, so that chance decides, probes near each other on the same surface share what they found.
 2. **Cells** are pieces of surface about a metre wide where those rays end. They look around too, and a few rounds of adding up give the light after several bounces.
 3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
 
 What broke lately throws chips and hangs in the air as dust. The engine remembers small records of it (`break_records.blood`), and `soft_chips.blood` and `soft_dust.blood` calculate every place from those and the tick: see [the spec](specs/effects-and-weather.md).
+
+A game can have a sky (`soft_sky.blood`), haze with sunbeams (`soft_air.blood`, `sun_map.blood`, `air_grid.blood`) and an eye that gets used to the light (`soft_eye.blood`) and in which light scatters (`soft_glare.blood`); [the same spec](specs/effects-and-weather.md#the-air-of-a-game) describes them. The air is state of the game. What an eye has seen isn't: it belongs to whoever asks for the picture.
 
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 
