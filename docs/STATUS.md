@@ -11,7 +11,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping, capsules on legs that walk over steps and rubble | compound shapes, convex hulls, triangle meshes, height fields, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark and in which light scatters | proof that a person can play in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs draws games on the GPU, but [nobody has played in it yet](#a-game-in-a-window). The bounced light and the mirrors on the GPU, so closed rooms are bright there; chips on the GPU; clouds and weather |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark and in which light scatters | proof that a person can play in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs draws games on the GPU, but [nobody has played in it yet](#a-game-in-a-window). The mirrors on the GPU, and a run of its bounced light and its chips, which only the processor has tried; clouds and weather |
 | Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | textures and glass have run on [one GPU](specs/gpu-renderer.md#checks), an M4 Max. Morph targets, compressed textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; models with joints and clips from `.glb`, drawn in software; state machines with mixes, layers, markers and smooth transitions; entities that hang on a joint; feet that stay where they stand, on stairs, slopes and rubble; figures that fall as bodies on joints and get up | many figures at once on a GPU: one has been drawn there, [as in software](specs/gpu-renderer.md#figures) |
 | Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
@@ -28,12 +28,12 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1920 unit and property tests | every package |
+| 1934 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 578 answers of four sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
-| `check_air_shader.py`, `check_chip_shader.py`, `check_ray_shader.py`, `check_light_shader.py`, `check_cell_shader.py`, `check_probe_shader.py` | the text of the shaders for haze, sky, eye, chips, rays of light, what they find, how light goes on from there and how pixels get it, run on the processor and compared with the software renderer |
+| `check_air_shader.py`, `check_chip_shader.py`, `check_ray_shader.py`, `check_light_shader.py`, `check_cell_shader.py`, `check_probe_shader.py`, `check_light_frame.py` | the text of the shaders for haze, sky, eye, chips, rays of light, what they find, how light goes on from there and how pixels get it, run on the processor and compared with the software renderer. The last one runs the passes of a whole frame, with buffers of the sizes that the GPU gets |
 | `fuzz_files.py` | damaged pictures, models, figures with joints and clips, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -261,7 +261,7 @@ In the two rooms with a hole, chance in the reference alone gives a FLIP value o
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
 - **Haze costs 12 to 27 % more time** at 1280 × 720 in the mill, with 1 and with 8 threads. While the mill falls down, with more than 200 clouds of dust in the picture, it was 15 to 46 %. A sky costs 4 to 5 %.
-- **The experimental GPU renderer has none of this light yet.** It draws games with voxels too, but its closed rooms are bright. How fast rays for such light cross the voxels on a GPU [is measured](specs/gpu-renderer.md#rays-through-voxels-a-measurement).
+- **On the GPU this light has not run yet.** Its passes are [in every frame](specs/gpu-renderer.md#bounced-light-in-a-frame) and give the software's light when the processor runs them. How long a GPU takes for them isn't known. How fast rays for such light cross the voxels on a GPU [is measured](specs/gpu-renderer.md#rays-through-voxels-a-measurement).
 
 The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.
 

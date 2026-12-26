@@ -2,7 +2,8 @@ namespace cabal_metal
 
 // The Metal shaders. The lighting is that of `pkg/cabal_render/src/soft_surface.blood` and
 // `path_material.blood`, voxels look as in `soft_voxel.blood`, and textures are laid and read as in
-// `soft_mapped.blood`, `soft_coat.blood` and `voxel_coat.blood`, function by function: change both or neither.
+// `soft_mapped.blood`, `soft_coat.blood` and `voxel_coat.blood`, function by function: change both or neither. The light
+// from other surfaces comes from `bounced_shaders.blood`.
 // Shadows are different: there they are rays, here they are maps, because tracing rays locked up the GPU
 // (docs/specs/gpu-renderer.md).
 //
@@ -13,7 +14,7 @@ namespace cabal_metal
 
 /// The whole text: the tables of the material model come from the software renderer.
 pub fn scene_shaders() -> str {
-    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}${cabal_render.dust_limits()}${cabal_render.air_limits()}${cabal_render.chip_limits()}$AIR_SHADERS$TEXTURE_SHADERS$SKIN_SHADERS$SCENE_SHADERS${cabal_render.shader_row_checks()}$DUST_SHADERS$CHIP_SHADERS${cabal_render.chip_row_checks()}$AIR_PASSES$INTERFACE_SHADERS$VOXEL_WALK$TRACE_SHADERS$LIGHT_SHADERS$CELL_SHADERS$PROBE_SHADERS${cabal_render.light_row_checks()}"
+    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}${cabal_render.dust_limits()}${cabal_render.air_limits()}${cabal_render.chip_limits()}$AIR_SHADERS$TEXTURE_SHADERS$SKIN_SHADERS$BOUNCED_SHADERS$SCENE_SHADERS${cabal_render.shader_row_checks()}$DUST_SHADERS$CHIP_SHADERS${cabal_render.chip_row_checks()}$AIR_PASSES$INTERFACE_SHADERS$VOXEL_WALK$TRACE_SHADERS$LIGHT_SHADERS$CELL_SHADERS$PROBE_SHADERS${cabal_render.light_row_checks()}"
 }
 
 priv const SCENE_SHADERS: str = """
@@ -475,15 +476,19 @@ static float3 lobes_toward(thread const Lobes& s, float3 dir, float nl) {
     return out + mix(s.steep, s.grazing, f2 * f2 * f) * peak;
 }
 
-static float3 sky_light(thread const Lobes& s, const device uint* air, float3 ambient) {
+// Light from everything but lamps that a surface gives to the viewer.
+static float3 other_light(thread const Lobes& s, const device uint* air, float3 ambient, Arriving a) {
     if (((const device AirHead*)air)->has_sky != 0) {
+        // What arrives can hold less than nothing of a colour that the open part of the sky has little of.
         float3 ahead = s.normal * (2.0 * s.nv) - s.to_viewer;
-        return s.scatter_total * blurred_sky(air, s.normal, 2.0 / 3.0, 0.25) + s.mirror_total * sky_mirrored(air, ahead, s.roughness);
+        float3 scattered = max(blurred_sky(air, s.normal, 2.0 / 3.0, 0.25) * a.visible + a.light, 0.0);
+        float3 mirrored = max(sky_mirrored(air, ahead, s.roughness) * a.visible + a.light, 0.0);
+        return s.scatter_total * scattered + s.mirror_total * mirrored;
     }
     float mirrored_up = 2.0 * s.nv * s.normal.y - s.to_viewer.y;
-    float scattered = surroundings(s.normal.y, 1.0);
-    float mirrored = surroundings(mirrored_up, s.roughness);
-    return ambient * (s.scatter_total * scattered + s.mirror_total * mirrored);
+    float3 scattered = ambient * (surroundings(s.normal.y, 1.0) * a.visible) + a.light;
+    float3 mirrored = ambient * (surroundings(mirrored_up, s.roughness) * a.visible) + a.light;
+    return s.scatter_total * scattered + s.mirror_total * mirrored;
 }
 
 // The share of a light that reaches a point: 1 in the open, 0 in shadow.
@@ -539,8 +544,8 @@ static float reach(depth2d_array<float> maps, constant View* views, uint first, 
 
 // The light that leaves a surface toward the viewer.
 static float3 shade(thread const Lobes& s, float3 world, float3 face, float ao, constant Frame& f, constant Light* lights,
-                    constant View* views, depth2d_array<float> shadow_maps, const device uint* air) {
-    float3 lit = sky_light(s, air, f.ambient.rgb) * ao;
+                    constant View* views, depth2d_array<float> shadow_maps, const device uint* air, Arriving around) {
+    float3 lit = other_light(s, air, f.ambient.rgb, around) * ao;
     float bias = min(f.flags.z, length(world) * 1e-3);
     for (uint k = 0; k < 32; k++) {
         if (k >= f.lights) { break; }
@@ -670,7 +675,7 @@ static float3 mapped_normal(float3 normal, float3 lean, thread const Surface& in
 // What a pixel of a thing gives off, and in alpha how much it covers.
 static float4 look_of(thread const Surface& in, bool front, thread const Steps& steps, constant Frame& f,
                       const device Instance* instances, const device Mesh* meshes, const device Material* materials,
-                      constant Light* lights, constant View* views, TextureData data, const device SurfaceRow* surfaces, const device uint* air,
+                      constant Light* lights, constant View* views, TextureData data, const device SurfaceRow* surfaces, const device uint* air, const device uint* bounced,
                       texture2d_array<float> recipe_color, texture2d_array<float> recipe_surface,
                       texture2d_array<float> shader_texture, depth2d_array<float> shadow_maps) {
     const device Instance& i = instances[min(in.index, f.instances - 1)];
@@ -682,6 +687,7 @@ static float4 look_of(thread const Surface& in, bool front, thread const Steps& 
     float3 normal = length_squared(in.normal) > 1e-30 ? normalize(in.normal) : face;
     // Mirroring turns triangles over.
     bool from_behind = front == ((i.flags & MIRRORED) != 0);
+    float3 smooth_normal = from_behind ? -normal : normal;
 
     const device Material& own = materials[min(in.material, f.materials - 1)];
     if (own.surface != NONE) {
@@ -701,7 +707,8 @@ static float4 look_of(thread const Surface& in, bool front, thread const Steps& 
         if (f.view == 2) { return float4(normal * 0.5 + 0.5, covers); }
         if (f.view == 1) { return float4(skin.color + glow, covers); }
         Lobes l = lobes(normal, to_viewer, skin.color, skin.metallic, skin.roughness);
-        return float4(shade(l, in.world, face, skin.ao, f, lights, views, shadow_maps, air) + glow, covers);
+        Arriving around = light_around(bounced, in.clip.xy, in.world, smooth_normal);
+        return float4(shade(l, in.world, face, skin.ao, f, lights, views, shadow_maps, air, around) + glow, covers);
     }
     if (from_behind) { normal = -normal; }
     const device Material& m = i.recipe == NONE ? own : materials[min(i.recipe, f.materials - 1)];
@@ -734,7 +741,8 @@ static float4 look_of(thread const Surface& in, bool front, thread const Steps& 
     if (f.view == 2) { return float4(normal * 0.5 + 0.5, 1.0); }
     if (f.view == 1) { return float4(base + emissive, 1.0); }
     Lobes s = lobes(normal, to_viewer, base, i.emissive.w >= 0.0 ? i.emissive.w : skin.metallic, i.tint.w >= 0.0 ? i.tint.w : skin.roughness);
-    return float4(shade(s, in.world, face, skin.ao, f, lights, views, shadow_maps, air) + emissive, 1.0);
+    Arriving around = light_around(bounced, in.clip.xy, in.world, smooth_normal);
+    return float4(shade(s, in.world, face, skin.ao, f, lights, views, shadow_maps, air, around) + emissive, 1.0);
 }
 
 // A surface as the camera sees it, through the air, and one divided by its distance.
@@ -755,6 +763,7 @@ fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facin
                                const device uint* texels [[buffer(9)]],
                                const device TextureRow* textures [[buffer(10)]],
                                const device SurfaceRow* surfaces [[buffer(11)]],
+                               const device uint* bounced [[buffer(16)]],
                                const device uint* air [[buffer(27)]],
                                const device AirRay* rays [[buffer(30)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
@@ -763,7 +772,7 @@ fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facin
                                depth2d_array<float> shadow_maps [[texture(3)]]) {
     Steps steps = steps_of(in);
     TextureData data = TextureData { texels, textures, f.texels, f.textures };
-    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air,
+    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air, bounced,
                                  recipe_color, recipe_surface, shader_texture, shadow_maps).rgb, f, in.world, air, rays, in.clip.xy);
 }
 
@@ -787,6 +796,7 @@ fragment float4 holes_fragment(Surface in [[stage_in]], bool front [[front_facin
                                const device uint* texels [[buffer(9)]],
                                const device TextureRow* textures [[buffer(10)]],
                                const device SurfaceRow* surfaces [[buffer(11)]],
+                               const device uint* bounced [[buffer(16)]],
                                const device uint* air [[buffer(27)]],
                                const device AirRay* rays [[buffer(30)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
@@ -796,7 +806,7 @@ fragment float4 holes_fragment(Surface in [[stage_in]], bool front [[front_facin
     Steps steps = steps_of(in);
     TextureData data = TextureData { texels, textures, f.texels, f.textures };
     if (opening_of(in, steps, f, instances, meshes, materials, data, surfaces) != 2) { discard_fragment(); return float4(0.0); }
-    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air,
+    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air, bounced,
                                  recipe_color, recipe_surface, shader_texture, shadow_maps).rgb, f, in.world, air, rays, in.clip.xy);
 }
 
@@ -812,6 +822,7 @@ fragment float4 glass_fragment(Surface in [[stage_in]], bool front [[front_facin
                                const device uint* texels [[buffer(9)]],
                                const device TextureRow* textures [[buffer(10)]],
                                const device SurfaceRow* surfaces [[buffer(11)]],
+                               const device uint* bounced [[buffer(16)]],
                                const device uint* air [[buffer(27)]],
                                const device AirRay* rays [[buffer(30)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
@@ -821,7 +832,7 @@ fragment float4 glass_fragment(Surface in [[stage_in]], bool front [[front_facin
     Steps steps = steps_of(in);
     TextureData data = TextureData { texels, textures, f.texels, f.textures };
     if (opening_of(in, steps, f, instances, meshes, materials, data, surfaces) != 1) { discard_fragment(); return float4(0.0); }
-    float4 look = look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air,
+    float4 look = look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air, bounced,
                           recipe_color, recipe_surface, shader_texture, shadow_maps);
     float covers = saturate(look.w);
     if (f.view == 0) { look.rgb = seen_through_air(look.rgb, air, rays, in.clip.xy, dot(in.world, f.forward.xyz)); }
@@ -1193,6 +1204,7 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
                                const device uint* built [[buffer(21)]],
                                const device uint* worn [[buffer(25)]],
                                const device uint* chunks [[buffer(26)]],
+                               const device uint* bounced [[buffer(16)]],
                                const device uint* air [[buffer(27)]],
                                const device AirRay* rays [[buffer(30)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
@@ -1254,7 +1266,8 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
         if (f.view == 2) { return float4(leaned * 0.5 + 0.5, 1.0); }
         if (f.view == 1) { return float4(skin.color + glow, 1.0); }
         Lobes l = lobes(leaned, -normalize(in.world), skin.color, skin.metallic, skin.roughness);
-        return with_nearness(shade(l, in.world, normal, skin.ao, f, lights, views, shadow_maps, air) + glow, f, in.world, air, rays, in.clip.xy);
+        Arriving around = light_around(bounced, in.clip.xy, in.world, normal);
+        return with_nearness(shade(l, in.world, normal, skin.ao, f, lights, views, shadow_maps, air, around) + glow, f, in.world, air, rays, in.clip.xy);
     }
     float2 metres = float2(a == 0 ? inside.z : inside.x, a == 1 ? inside.z : inside.y);
     Skin s;
@@ -1286,7 +1299,8 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
     if (f.view == 2) { return float4(normal * 0.5 + 0.5, 1.0); }
     if (f.view == 1) { return float4(s.color, 1.0); }
     Lobes l = lobes(normal, -normalize(in.world), s.color, s.metallic, s.roughness);
-    return with_nearness(shade(l, in.world, normal, s.ao, f, lights, views, shadow_maps, air), f, in.world, air, rays, in.clip.xy);
+    Arriving around = light_around(bounced, in.clip.xy, in.world, normal);
+    return with_nearness(shade(l, in.world, normal, s.ao, f, lights, views, shadow_maps, air, around), f, in.world, air, rays, in.clip.xy);
 }
 
 // ----------------------------------------------------------------------------------- the whole picture

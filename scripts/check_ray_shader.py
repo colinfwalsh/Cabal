@@ -13,6 +13,7 @@ It proves the arithmetic in 32 bits and that the shader reads its tables as the 
 about a GPU, such as how fast it is.
 """
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -137,24 +138,28 @@ static int run(int count, char** args) {
 """
 
 
-def compare(bench: pathlib.Path, command: str, program: str) -> int:
+def compare(bench: pathlib.Path, command: str, program, guards: tuple = ()) -> int:
     """Compiles the shaders with `program` behind them, runs that on the cases of a command of `cabal_bench`, and prints
-    what it says. The answer is 0 if all is well."""
+    what it says. The answer is 0 if all is well. `program` may be a function that makes one from the text of the shaders.
+    `guards` are more options for the compiler."""
     text = subprocess.run([bench, "shaders"], check=True, capture_output=True, text=True).stdout
     for line in ["#include <metal_stdlib>", "using namespace metal;"]:
         if line not in text:
             print(f"the shaders have no line '{line}'")
             return 1
         text = text.replace(line, "")
+    if callable(program):
+        program = program(text)
     with tempfile.TemporaryDirectory() as made:
         folder = pathlib.Path(made)
         (folder / "shader.cpp").write_text(BEFORE + text + WORDS + program + AFTER)
         subprocess.run(
             ["clang++", "-std=c++20", "-O2", "-fno-strict-aliasing", "-ffp-contract=off", "-Xclang", "-cl-single-precision-constant", "-w",
-             "-fsanitize=undefined", "-fsanitize-trap=undefined", "-I", LIB, "-o", folder / "shader", folder / "shader.cpp"],
+             "-fsanitize=undefined", "-fsanitize-trap=undefined", *guards, "-I", LIB, "-o", folder / "shader", folder / "shader.cpp"],
             check=True)
         subprocess.run([bench, command, "--out", folder / "cases"], check=True, stdout=subprocess.DEVNULL)
-        r = subprocess.run([folder / "shader", folder / "cases"], capture_output=True, text=True)
+        # To name the lines of a fault, the address sanitizer asks `atos`, which can wait for ever on a Mac.
+        r = subprocess.run([folder / "shader", folder / "cases"], capture_output=True, text=True, env={**os.environ, "ASAN_OPTIONS": "symbolize=0:print_legend=0"})
         print((r.stdout + r.stderr).strip() or "nothing was compared")
         if r.returncode < 0:
             print(f"the shader stopped with signal {-r.returncode}: a number has no place in its type, or an index is beside its table")

@@ -95,6 +95,8 @@ template <class T, class U> static T as_type(U a) {
     return out;
 }
 
+static uint popcount(uint a) { return uint(__builtin_popcount(a)); }
+
 // One thread runs after the other here.
 static uint atomic_fetch_add_explicit(volatile atomic_uint* a, uint more, memory_order) {
     uint before = a->kept;

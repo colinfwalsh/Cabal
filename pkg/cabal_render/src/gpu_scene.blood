@@ -95,9 +95,8 @@ pub struct GpuScene {
     priv lights: GpuTable
     priv interface: GpuInterface
     priv too_many: bool = false
-    /// Whether shaders follow rays of light through this scene, which takes more than the other shaders need. No
-    /// picture has them yet.
-    priv bounces: bool = false
+    /// What rays of light from surface to surface meet.
+    priv bounce: GpuBounce
     /// Between which distances the camera saw something, and which camera it was.
     priv nearest: f64 = 0.0
     priv farthest: f64 = 0.0
@@ -113,6 +112,7 @@ pub fn GpuScene.new() -> GpuScene {
         dust: GpuDust {}
         lights: new_table("lights", LIGHT_WORDS, MAX_GPU_LIGHTS, MAX_GPU_LIGHTS)
         interface: new_gpu_interface()
+        bounce: new_gpu_bounce()
     }
 }
 
@@ -127,6 +127,7 @@ priv fn GpuScene.start_over(mut g: GpuScene) {
     for id in old { give_up_number(mut g.numbers, id) }
     for id in voxel_table_ids(g.voxels) { give_up_number(mut g.numbers, id) }
     for id in texture_table_ids(a.textures) { give_up_number(mut g.numbers, id) }
+    for id in bounce_table_ids(g.bounce) { give_up_number(mut g.numbers, id) }
     send_again(mut g.interface.shapes, mut g.numbers)
     send_again(mut g.interface.letters, mut g.numbers)
     send_again(mut g.interface.pictures, mut g.numbers)
@@ -136,6 +137,7 @@ priv fn GpuScene.start_over(mut g: GpuScene) {
     g.instances = new_gpu_instances()
     g.voxels = new_gpu_voxels()
     g.lights = new_table("lights", LIGHT_WORDS, MAX_GPU_LIGHTS, MAX_GPU_LIGHTS)
+    g.bounce = new_gpu_bounce()
     g.reach_of = .None
 }
 
@@ -165,6 +167,7 @@ pub fn GpuScene.show(mut g: GpuScene, scene: SoftScene, library: MeshLibrary, de
     if g.assets.detailed != detailed || g.assets.replacements != library.replacements { start_over_with(mut g, library, detailed) }
     g.too_many = scene.instances.len() > MAX_GPU_INSTANCES
     let repaint = follow_materials(mut g.assets, mut g.numbers, library)
+    if repaint { g.bounce.is_behind = true }
     if !show_instances(mut g.instances, mut g.numbers, mut g.assets, library, scene.instances, repaint) {
         // Capsules that change their shape leave meshes behind. If those take the room, start over.
         let used: u64 = 0
@@ -473,7 +476,7 @@ priv fn add_hole_pipelines(mut list: FrameList) -> HolePipelines {
         })
         surface: list.pipeline(FramePipeline {
             name: "surface with holes", id: 31, kind: .Draw, main: "scene_vertex", fragment: "holes_fragment"
-            slots: surface_slots(AT_VISIBLE, SURFACE_READS, SURFACE_TEXTURES)
+            slots: lit_slots(AT_VISIBLE)
             colors: [.Rgba16Float], depth: true, samples: SAMPLES
         })
         ids: list.pipeline(FramePipeline {
@@ -488,7 +491,7 @@ priv fn add_hole_pipelines(mut list: FrameList) -> HolePipelines {
 priv fn add_glass_pipeline(mut list: FrameList) -> u64 {
     list.pipeline(FramePipeline {
         name: "glass", id: 33, kind: .Draw, main: "glass_vertex", fragment: "glass_fragment"
-        slots: surface_slots(AT_GLASS, SURFACE_READS, SURFACE_TEXTURES)
+        slots: lit_slots(AT_GLASS)
         colors: [.Rgba16Float], depth: true, lays_over: true, keeps_alpha: true, samples: SAMPLES
     })
 }
@@ -496,6 +499,11 @@ priv fn add_glass_pipeline(mut list: FrameList) -> u64 {
 /// What the light on a surface needs.
 priv const SURFACE_READS: [u32; 8] = [AT_INSTANCES, AT_FRAME, AT_MESHES, AT_MATERIALS, AT_LIGHTS, AT_VIEWS, AT_AIR, AT_AIR_RAYS]
 priv const SURFACE_TEXTURES: [u32; 4] = [AT_RECIPE_COLOR, AT_RECIPE_SURFACE, AT_SHADER_TEXTURE, AT_SHADOW_MAPS]
+
+/// The slots of a pipeline that lights the surfaces of meshes.
+priv fn lit_slots(list: u32) -> Vec<PipelineSlot> {
+    with_bounced(surface_slots(list, SURFACE_READS, SURFACE_TEXTURES))
+}
 
 priv fn kernel(id: u64, main: str, reads: [u32], writes: [u32]) -> FramePipeline {
     FramePipeline {
@@ -529,7 +537,7 @@ priv fn add_pipelines(mut list: FrameList, voxels: bool, holes: bool, glass: boo
         })
         surface: list.pipeline(FramePipeline {
             name: "surface", id: 5, kind: .Draw, main: "scene_vertex", fragment: "scene_fragment"
-            slots: surface_slots(AT_VISIBLE, SURFACE_READS, SURFACE_TEXTURES)
+            slots: lit_slots(AT_VISIBLE)
             colors: [.Rgba16Float], depth: true, samples: SAMPLES
         })
         sky: list.pipeline(move sky)
@@ -585,11 +593,32 @@ priv fn picture_shape(format: TexelFormat, p: Projection) -> TextureShape {
     TextureShape { format, width: p.width.to_u32(), height: p.height.to_u32() }
 }
 
+/// Whether pictures with these options have light that goes from surface to surface.
+priv fn wants_bounces(options: SoftRenderOptions) -> bool {
+    options.view == SoftViewMode.Shaded && options.indirect == IndirectLight.Traced && options.post.shadows_enabled
+}
+
+/// Places what `show`, `move_instance` and `move_volume` have changed for the rays of light that go from surface to
+/// surface, if `options` ask for such light. `scene` and `library` are those of `show`.
+///
+/// Call it before `frame`. It costs next to nothing when nothing changed. A frame without it finds the things where
+/// the last call has placed them, and before the first call it has only the light of the sky and the lamps. The camera
+/// and the lamps may change without it.
+pub fn GpuScene.place_light(mut g: GpuScene, scene: SoftScene, library: MeshLibrary, options: SoftRenderOptions) {
+    if !wants_bounces(options) { return }
+    if g.instances.changed || g.voxels.changed { g.bounce.is_behind = true }
+    g.instances.changed = false
+    g.voxels.changed = false
+    follow_things(mut g.bounce, mut g.numbers, scene, library, options)
+}
+
 /// Makes the list of passes that draws what was shown last, with the camera, lights and effects of
 /// `scene`. Its instances aren't looked at again.
 ///
-/// Fails like `render_soft_scene`. Reference grids, bounced light and per-entity visibility are only in
-/// the software renderer.
+/// Light goes from surface to surface when `options` ask for it and `place_light` has placed the scene.
+///
+/// Fails like `render_soft_scene`. Reference grids, reflections of things and per-entity visibility are only in the
+/// software renderer, and there light also goes from surfaces to the air.
 pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32, options: SoftRenderOptions, wanted: GpuWanted) -> GpuFrame fails { SoftRenderError } {
     if width == 0 || height == 0 || width > MAX_FRAME_TEXTURE_SIDE || height > MAX_FRAME_TEXTURE_SIDE {
         fail SoftRenderError.InvalidSize { width, height, max_side: MAX_FRAME_TEXTURE_SIDE }
@@ -679,7 +708,14 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
         chip_draw = .Some(draw_of_chips(chips, c.surface))
     }
     add_shadow_maps(mut f.list, mut s, pipes, i, g.voxels, there.indices, maps, chip_shadows)
-    add_air(mut f.list, mut s, scene, sky, lights, g.voxels.inside, camera, p, options.view, g.bounces)
+    let bounces = wants_bounces(options) && g.bounce.is_placed
+    if bounces && g.bounce.refused is .Some(why) {
+        f.warnings.push("light doesn't go from surface to surface: $why")
+        bounces = false
+    }
+    add_air(mut f.list, mut s, scene, sky, lights, g.voxels.inside, camera, p, options.view, bounces)
+    if bounces { follow_lights(mut g.bounce, mut g.numbers, lights, sky) }
+    s.buffers[AT_BOUNCED.to_u64()] = if bounces { add_light_passes(mut f.list, mut g.bounce, mut g.numbers, camera, p, s.buffers[AT_AIR.to_u64()]) } else { no_bounced_light(mut f.list) }
 
     let hdr = f.list.texture("light", picture_shape(.Rgba16Float, p))
     s.textures[AT_HDR.to_u64()] = hdr

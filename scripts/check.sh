@@ -78,7 +78,8 @@ smoke() {
     python3 scripts/check_texture_shader.py "$OUT/cabal_bench" && python3 scripts/check_skin_shader.py "$OUT/cabal_bench" &&
     python3 scripts/check_air_shader.py "$OUT/cabal_bench" && python3 scripts/check_chip_shader.py "$OUT/cabal_bench" &&
     python3 scripts/check_ray_shader.py "$OUT/cabal_bench" && python3 scripts/check_light_shader.py "$OUT/cabal_bench" &&
-    python3 scripts/check_cell_shader.py "$OUT/cabal_bench" && python3 scripts/check_probe_shader.py "$OUT/cabal_bench"
+    python3 scripts/check_cell_shader.py "$OUT/cabal_bench" && python3 scripts/check_probe_shader.py "$OUT/cabal_bench" &&
+    python3 scripts/check_light_frame.py "$OUT/cabal_bench"
 }
 
 # The number of threads must not change a bit, nor must saving and loading.

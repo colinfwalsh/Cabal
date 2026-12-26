@@ -4,7 +4,7 @@
 
 ## Decisions
 
-1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. The light that walls hold back, bounced light and mirrored objects are missing on the GPU so far, so tests compare it with the software renderer's `IndirectLight.Open`. The inside of a building is therefore much brighter on the GPU than in `render.screenshot`.
+1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. Mirrored objects are missing on the GPU so far. The light that walls hold back and bounced light [are there](#bounced-light-in-a-frame), but have not run on a GPU yet. The tests of pictures that have run compare with the software renderer's `IndirectLight.Open`, which has none of it.
 2. **A thin driver below, everything else in Blood.** What a frame does is flat data, a [list of passes](#a-frame-is-a-list), which Blood builds and checks. `cabal_metal` holds the driver, one Objective-C file that runs such a list with Metal 4, and the shaders. Blood allows native code only from a program's `main`, so the command line draws with the GPU and the engine and its servers never do.
 3. **The simulation never waits for the GPU and never reads from it.** Drawing can't change a result, so determinism is untouched.
 4. **`render.screenshot` always uses the software renderer.** It works on servers, and its pixels are the same everywhere. GPU pixels differ between devices, so they are compared with a tolerance and never hashed.
@@ -88,7 +88,7 @@ Not measured: a level larger than the mill, the search for the right volume amon
 
 ## Rays through a whole scene
 
-The software renderer's bounced light and mirrors ask two things of a ray: what it meets first, and whether anything stops it. `walk_world` in `trace_shaders.blood` answers both in a shader, for everything that a scene can hold: boxes, balls, capsules, cylinders, cones, planes, squares, meshes and volumes of voxels, turned and stretched. Glass and gratings of which light passes more than half don't stop a ray. No picture uses it yet.
+The software renderer's bounced light and mirrors ask two things of a ray: what it meets first, and whether anything stops it. `walk_world` in `trace_shaders.blood` answers both in a shader, for everything that a scene can hold: boxes, balls, capsules, cylinders, cones, planes, squares, meshes and volumes of voxels, turned and stretched. Glass and gratings of which light passes more than half don't stop a ray.
 
 - **Trees, no hardware.** The scene's tree over all things is the one that the software makes for each picture, and each mesh brings its own. `gpu_ray_world.blood` puts them into tables and sends only rows that changed. The places are relative to an anchor that jumps in steps of 32 m, so that a camera that moves sends nothing, and a scene 100 km from the origin has the same numbers as one near it, to a hundredth of a millimetre.
 - **Missing: figures with joints.** The software's rays meet them in their pose; these go through them. Their trees change with every picture, so they belong on the GPU, where the poses are calculated.
@@ -108,7 +108,7 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 
 - **The same bits every time.** Threads of a GPU come in any order, so a cell isn't founded by the first ray that gets there but by the one with the lowest number, in four rounds, one for each kind of place that a cell may take. The check runs every kernel with its threads forwards, backwards and shuffled and wants the same bits.
 - **Light doesn't leak.** Two ends share a cell only if a ray between them meets nothing, so the two sides of a thin wall never do. An end that gets no cell has the light that falls on it from lamps, but none that bounced before.
-- **The dust in the air** dims light between places too. For that a frame would send a tree of balls, one for each of its at most 256 puffs, as the software does. A tree of 600 balls takes the processor 0.13 ms. Frames without bounced light don't make it.
+- **The dust in the air** dims light between places too. For that a frame sends a tree of balls, one for each of its at most 256 puffs, as the software does. A tree of 600 balls takes the processor 0.13 ms. Frames without bounced light don't make it.
 - **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 29 scenes, about 939,000. They found about 13,500 cells.
   - *Who shares a cell:* at most 33 rays of a scene are in another cell than in software.
   - *The light in the cells* agrees within 0.1 % for each scene as a whole. The scene of patterned coats is 1 % off, because the shader takes mean colours.
@@ -127,7 +127,22 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
   - *The pixels,* 85,052 of them: 25 are more than a tenth off, and the mean of each scene is within 0.1 %.
   - *Everything together,* from the first ray to the pixel: the light of each scene agrees within 0.3 %, and that of a single pixel within 1 % in the mean. In the scene of patterned coats it is 2 % and 4 %.
   - 62 faults were put into the shader on purpose and 55 were found. Of the other seven, two back each other up, so that leaving out one of them does no harm, and five make no difference in any scene.
-- **Missing:** the pictures don't use any of this yet, and none of it has run on a GPU. How long it takes isn't known. Mirrors and the light that the air throws back come after that.
+
+## Bounced light in a frame
+
+`GpuScene.frame` lists these kernels in 52 passes before the picture, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. **None of it has run on a GPU, and how long it takes isn't known.**
+
+- **When a picture has it:** with `SoftRenderOptions.indirect = .Traced`, which is the default, with shadows, and after a call of `GpuScene.place_light`. Without it, surfaces have the light of the sky as if nothing stood in its way.
+- **`place_light` is a call of its own** because it needs the meshes, which belong to the engine. A window draws on while a long call holds the engine. Its light then finds things where they were placed last; the camera and the lamps are up to date.
+- **What it costs the processor:** nothing when only the camera or a lamp moved. When a thing moved, all of them are placed anew: 0.12 ms for the standing building of `load_bearing`, and 0.33 ms for its 721 things in the worst moment of the collapse. That grows with the number of things.
+- **Too much for the tables:** then the picture has the light of the sky and a warning that says which limit was reached.
+- **Only the first 32 lamps** give bounced light, like the direct light of a frame.
+- **Checked without a GPU:** `scripts/check_light_frame.py` takes the frame's own list for the 29 scenes at 960 × 540, as a driver would get it, and runs all its passes on the processor, with buffers of exactly the sizes in the list and garbage in what nobody wrote. The compiler's address sanitizer stops at the first byte beside a buffer.
+  - No pass reads or writes beside a buffer, and three orders of the threads give the same bits.
+  - The light at 85,000 pixels differs from the software's by 0.16 % for an average scene with plain surfaces and by 1 % in the worst. For patterned coats it is 4 %.
+  - The probes are where the software puts them, but for 59 of 5,311 further ones at edges.
+  - 220 faults were put into the list on purpose, such as a pass that is missing or two buffers that change places, and 181 were found. Of the others, 28 start half of the threads, where a frame starts enough for full tables and these scenes don't fill them. The rest leave out late rounds that find nearly nothing, swap passes that don't touch each other, or shorten tables that are far from full.
+- **Missing:** mirrors, the light that the air throws back, and figures in a pose, which neither stop nor reflect bounced light.
 
 ## The player
 

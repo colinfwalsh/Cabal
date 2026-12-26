@@ -35,7 +35,7 @@ static double all_of(float3 a) { return double(a.x) + a.y + a.z; }
 /// The buffers of the probes, and their passes.
 struct Finder : Kernels {
     std::vector<LightLook> seen;
-    std::vector<uint> asked, squares, extras, blocks;
+    std::vector<uint> asked, squares, extras, blocks, packed;
     std::vector<ProbeLit> lit;
     std::vector<float4> loose;
 
@@ -53,9 +53,11 @@ struct Finder : Kernels {
         make(blocks, blocks_of(p.tiles * EXTRAS_OF_TILE));
         make(lit, p.probes);
         make(loose, 3 * p.tiles);
+        make(packed, (sizeof(LightPlan) + p.probes * sizeof(ProbeLit)) / 4 + squares_of() + p.tiles * (EXTRAS_OF_TILE + LOOKS_OF_TILE * sizeof(LightLook) / 4));
     }
+    uint squares_of() const { return (p.columns + 1) * (p.rows + 1); }
     bool all_whole() const {
-        return are_whole() && is_whole(seen) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(blocks) && is_whole(lit) && is_whole(loose);
+        return are_whole() && is_whole(seen) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
     }
 
     void look() {
@@ -94,10 +96,12 @@ struct Finder : Kernels {
         }
         dispatch(p.tiles, [&](uint t) { finish_probes(t, p, lit.data(), loose.data()); });
     }
-    Arriving arriving(const LitPixel& q) const {
-        const ProbeField field = {&p, seen.data(), lit.data(), squares.data(), extras.data()};
-        return arriving_light(uint2(q.x, q.y), q.at, q.normal, l.n.shift.xyz, field);
+    /// Brings all that pixels need into the one table that they read.
+    void pack() {
+        const uint threads = max(max(uint(sizeof(LightPlan) / 4), p.probes), max(squares_of(), p.tiles * LOOKS_OF_TILE));
+        dispatch(threads, [&](uint t) { pack_light(t, p, (const uint*)seen.data(), (const uint*)lit.data(), squares.data(), extras.data(), packed.data()); });
     }
+    Arriving arriving(const LitPixel& q) const { return arriving_light(uint2(q.x, q.y), q.at, q.normal, probe_field(packed.data())); }
 
     template <class T> static void add_bits(std::vector<uint>& out, const std::vector<T>& list) {
         out.insert(out.end(), (const uint*)list.data(), (const uint*)(list.data() + list.size() - FENCE));
@@ -105,7 +109,7 @@ struct Finder : Kernels {
     /// All that a pass after these could read.
     std::vector<uint> all_bits() const {
         std::vector<uint> out;
-        add_bits(out, seen); add_bits(out, squares); add_bits(out, extras); add_bits(out, probes); add_bits(out, found); add_bits(out, lit);
+        add_bits(out, seen); add_bits(out, squares); add_bits(out, extras); add_bits(out, probes); add_bits(out, found); add_bits(out, lit); add_bits(out, packed);
         return out;
     }
 };
@@ -221,6 +225,7 @@ static int run(int count, char** args) {
             c.find_cells();
             c.bounce();
             c.share();
+            c.pack();
             bits[order_of_threads] = c.all_bits();
             is_whole = is_whole && c.all_whole();
             if (order_of_threads > 0) { continue; }
@@ -260,6 +265,7 @@ static int run(int count, char** args) {
                 }
                 g.add(round);
             }
+            g.pack();
             for (uint n = 0; n < of_pixels; n++) {
                 const Arriving a = g.arriving(pixels[n]);
                 const double mine = of_sky * a.visible + brightness(a.light), its = of_sky * pixels[n].visible + brightness(pixels[n].light);
