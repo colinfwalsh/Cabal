@@ -1,0 +1,479 @@
+namespace cabal_runtime
+
+// What stands around a listener and stops sound: voxel volumes and drawn meshes, as the rays of `sound_walls.blood`
+// and `sound_room.blood` meet them. It is listed anew in each tick, and only for somebody who listens.
+
+/// Things that stop sound. In a world with more of them only the largest do.
+pub const MAX_SOUND_THINGS: u64 = 1024
+/// Sound goes around what is smaller than this in two directions: it is no wall.
+priv const LEAST_SIDE_M: f64 = 0.5
+/// Two layers that are this close to each other move as one.
+priv const JOINED_M: f64 = 0.01
+/// The part of the power that gets through a building whatever stands in between: along floors, walls and pipes.
+priv const FLANKING: f64 = 1.0e-7
+/// Boxes are tested in groups of so many, with a little room around them, because the test isn't exact.
+priv const LANES: u64 = 4
+priv const BOX_ROOM_M: f64 = 0.01
+
+@derive(Copy)
+priv enum ThingShape {
+    /// Voxels, and where they lie.
+    Voxels { volume: u32, place: VolumePlace }
+    /// A drawn mesh, by its place in `SoundScenery.meshes`, and what it is made of.
+    Mesh { index: u64, wall: cabal_sound.SoundWall }
+}
+
+@derive(Copy)
+priv struct SoundThing {
+    shape: ThingShape
+    low: cabal_core.Vec3Data
+    high: cabal_core.Vec3Data
+    /// The area of its largest side.
+    area: f64
+    entity: u64
+}
+
+/// A piece of a ray that lies in something.
+@derive(Copy)
+priv struct RayPiece {
+    enters: f64
+    leaves: f64
+    /// Straight through, not along the ray.
+    thick: f64
+    wall: cabal_sound.SoundWall
+}
+
+/// A thing whose box a ray meets: how far away, and for how many metres it is in it.
+@derive(Copy)
+priv struct MetBox {
+    near: f64
+    inside: f64
+    thing: u64
+}
+
+/// Where a ray meets something.
+@derive(Copy)
+struct SceneryHit {
+    distance: f64
+    /// Towards where the ray comes from.
+    normal: cabal_core.Vec3Data
+    absorbs: cabal_sound.SoundBands
+}
+
+struct SoundScenery {
+    things: Vec<SoundThing>
+    meshes: Vec<cabal_render.SolidMesh>
+    /// The boxes of `things`, four after another: first their low x, then their low y, and so on.
+    boxes: Vec<f32>
+    /// The voxel materials as walls, by their number.
+    walls: Vec<cabal_sound.SoundWall>
+    // What one ray needs, kept so that it doesn't allocate.
+    met: Vec<MetBox>
+    layers: Vec<cabal_voxel.RayLayer>
+    spans: Vec<cabal_render.SolidSpan>
+    pieces: Vec<RayPiece>
+    solid: cabal_render.SolidScratch
+    /// What the list and the rays of this tick have cost, in about nanoseconds. It is counted and not measured, so that every computer
+    /// casts the same rays.
+    work: u64
+}
+
+/// The cost of listing a thing, of a ray, of each thing whose box it meets, and of each metre in that box.
+priv const LIST_WORK: u64 = 280
+priv const RAY_WORK: u64 = 40
+priv const MET_WORK: u64 = 150
+priv const METRE_WORK: f64 = 30.0
+
+fn SoundScenery.new() -> SoundScenery {
+    SoundScenery {
+        things: [], meshes: [], boxes: [], walls: [], met: [], layers: [], spans: [], pieces: []
+        solid: cabal_render.SolidScratch.new(), work: 0
+    }
+}
+
+fn SoundScenery.is_empty(s: SoundScenery) -> bool { s.things.is_empty() }
+
+/// Of what a voxel material or a mesh is made if nobody says it.
+priv const COMMON_WALL: u64 = 1
+
+/// A common material as a wall, by the number that the mixer knows it by.
+priv fn wall_of(rows: Vec<cabal_sound.SoundMaterial>, number: u64) -> cabal_sound.SoundWall {
+    rows[if number == 0 || number > rows.len() { COMMON_WALL - 1 } else { number - 1 }].as_wall()
+}
+
+/// Lists what is there now. `materials` has the sound of each voxel material.
+fn SoundScenery.look_around(mut s: SoundScenery, engine: Engine, materials: Vec<u64>) {
+    s.things.clear()
+    s.meshes.clear()
+    let rows = cabal_sound.common_sounds()
+    s.walls.clear()
+    for number in materials { s.walls.push(wall_of(rows, number)) }
+    for id in cabal_core.list_voxel_volumes(engine.world) {
+        let .Some(volume) = volume_of(engine, id) else { continue }
+        let .Some(place) = volume_place(engine, id) else { continue }
+        let b = place.whole_box()
+        s.add_thing(ThingShape.Voxels { volume, place }, cabal_core.Vec3Data.new(b.min_x, b.min_y, b.min_z), cabal_core.Vec3Data.new(b.max_x, b.max_y, b.max_z), id)
+    }
+    let drawn: Vec<cabal_core.EntityId> = []
+    cabal_core.mesh_renderers(engine.world).for_each { id, m =>
+        if m.visible { drawn.push(id) }
+    }
+    for id in drawn { s.add_mesh(engine, id, rows) }
+    // The largest first: a ray that only asks whether the way is free ends there most often.
+    s.things.sort_unstable_by({ a, b =>
+        if a.area != b.area { by_size(b.area, a.area) } else { a.entity.cmp(b.entity) }
+    })
+    s.work += s.things.len() * LIST_WORK
+    s.things.truncate(MAX_SOUND_THINGS)
+    s.fill_boxes()
+}
+
+/// A figure isn't a wall: its mesh is only the pose in which it was made.
+priv fn SoundScenery.add_mesh(mut s: SoundScenery, engine: Engine, id: cabal_core.EntityId, rows: Vec<cabal_sound.SoundMaterial>) {
+    if cabal_core.get_animator(engine.world, id) is .Some(_) { return }
+    let .Some(m) = cabal_core.get_mesh_renderer(engine.world, id) else { return }
+    let t = cabal_core.compute_world_transform(engine.world, id)
+    let turned = cabal_render.Quatr { x: t.rotation.x, y: t.rotation.y, z: t.rotation.z, w: t.rotation.w }
+    let .Some(mesh) = engine.meshes.solid(m.mesh_asset, to_vec3r(m.bounds_half_extents), to_vec3r(t.position), turned, to_vec3r(t.scale)) else { return }
+    let shape = ThingShape.Mesh { index: s.meshes.len(), wall: wall_of(rows, said_sound(engine, id, rows)) }
+    if s.add_thing(shape, from_vec3r(mesh.low), from_vec3r(mesh.high), id) { s.meshes.push(move mesh) }
+}
+
+/// The number of the common material that an entity says it is made of, in its data as `sound_material`. 0 if it
+/// says nothing.
+fn said_sound(engine: Engine, id: cabal_core.EntityId, rows: Vec<cabal_sound.SoundMaterial>) -> u64 {
+    let .Some(said) = cabal_core.data_view(engine.world, id, "sound_material") else { return 0 }
+    let name = said.as_str() ?? ""
+    for i in 0..rows.len() {
+        if rows[i].name == name { return i + 1 }
+    }
+    0
+}
+
+/// The smaller one first.
+fn by_size(a: f64, b: f64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// False if it is too small to stop sound.
+priv fn SoundScenery.add_thing(mut s: SoundScenery, shape: ThingShape, low: cabal_core.Vec3Data, high: cabal_core.Vec3Data, id: cabal_core.EntityId) -> bool {
+    let d = high.sub(low)
+    let most = std.f64.max(d.x, std.f64.max(d.y, d.z))
+    let least = std.f64.min(d.x, std.f64.min(d.y, d.z))
+    let second = d.x + d.y + d.z - most - least
+    if !(second >= LEAST_SIDE_M) { return false }
+    s.things.push(SoundThing { shape, low, high, area: most * second, entity: id.to_u64() })
+    true
+}
+
+priv fn SoundScenery.fill_boxes(mut s: SoundScenery) {
+    s.boxes.clear()
+    let i: u64 = 0
+    while i < s.things.len() {
+        for side in 0u64..6 {
+            for lane in 0u64..LANES {
+                // What fills up the last group is a box that no ray meets.
+                if i + lane >= s.things.len() {
+                    s.boxes.push(if side < 3 { 1.0e30f32 } else { -1.0e30f32 })
+                    continue
+                }
+                let t = s.things[i + lane]
+                let v = match side {
+                    0 => t.low.x - BOX_ROOM_M,
+                    1 => t.low.y - BOX_ROOM_M,
+                    2 => t.low.z - BOX_ROOM_M,
+                    3 => t.high.x + BOX_ROOM_M,
+                    4 => t.high.y + BOX_ROOM_M,
+                    _ => t.high.z + BOX_ROOM_M,
+                }
+                s.boxes.push(v.to_f32())
+            }
+        }
+        i += LANES
+    }
+}
+
+// --- Rays ---
+
+/// 1/v as the box test needs it: never infinite.
+priv fn turned_over(v: f64) -> f32 {
+    (1.0 / (if std.f64.abs(v) < 1.0e-12 { 1.0e-12f64 } else { v })).to_f32()
+}
+
+/// Notes in `met` the things whose boxes the ray meets, and how far away: in the order of `things`, the largest
+/// first. `d` has the length 1.
+priv fn SoundScenery.meet_boxes(mut s: SoundScenery, from: cabal_core.Vec3Data, d: cabal_core.Vec3Data, far: f64) {
+    s.met.clear()
+    let ox = std.simd.f32x4.splat(from.x.to_f32())
+    let oy = std.simd.f32x4.splat(from.y.to_f32())
+    let oz = std.simd.f32x4.splat(from.z.to_f32())
+    let ix = std.simd.f32x4.splat(turned_over(d.x))
+    let iy = std.simd.f32x4.splat(turned_over(d.y))
+    let iz = std.simd.f32x4.splat(turned_over(d.z))
+    let zero = std.simd.f32x4.splat(0.0)
+    let end = std.simd.f32x4.splat(far.to_f32())
+    let group: u64 = 0
+    while group * 6 * LANES < s.boxes.len() {
+        let at = group * 6 * LANES
+        let ax = (std.simd.f32x4.load_slice(s.boxes, at) - ox) * ix
+        let ay = (std.simd.f32x4.load_slice(s.boxes, at + 4) - oy) * iy
+        let az = (std.simd.f32x4.load_slice(s.boxes, at + 8) - oz) * iz
+        let bx = (std.simd.f32x4.load_slice(s.boxes, at + 12) - ox) * ix
+        let by = (std.simd.f32x4.load_slice(s.boxes, at + 16) - oy) * iy
+        let bz = (std.simd.f32x4.load_slice(s.boxes, at + 20) - oz) * iz
+        let near = std.simd.f32x4.max(std.simd.f32x4.max(std.simd.f32x4.min(ax, bx), std.simd.f32x4.min(ay, by)), std.simd.f32x4.max(std.simd.f32x4.min(az, bz), zero))
+        let leaves = std.simd.f32x4.min(std.simd.f32x4.min(std.simd.f32x4.max(ax, bx), std.simd.f32x4.max(ay, by)), std.simd.f32x4.min(std.simd.f32x4.max(az, bz), end))
+        // How long the ray is in each box. Below 0 it isn't.
+        let inside = leaves - near
+        if std.simd.f32x4.reduce_max(inside) >= 0.0 {
+            let lanes = inside.to_array()
+            let nears = near.to_array()
+            for lane in 0u64..LANES {
+                if lanes[lane] >= 0.0 && group * LANES + lane < s.things.len() {
+                    s.met.push(MetBox { near: nears[lane].to_f64(), inside: lanes[lane].to_f64(), thing: group * LANES + lane })
+                }
+            }
+        }
+        group += 1
+    }
+    s.work += RAY_WORK + s.things.len()
+}
+
+/// The thing in the box that was met as number `i`, and counts what the ray costs in there. Boxes that nobody asks for are free.
+priv fn SoundScenery.open_box(mut s: SoundScenery, i: u64) -> SoundThing {
+    let b = s.met[i]
+    s.work += MET_WORK + (b.inside * METRE_WORK).to_u64()
+    s.things[b.thing]
+}
+
+/// A ray from one place to another: its direction and its length. None if the two are the same.
+priv fn way_to(from: cabal_core.Vec3Data, to: cabal_core.Vec3Data) -> Option<(cabal_core.Vec3Data, f64)> {
+    let d = to.sub(from)
+    let far = d.length()
+    if !(far > 1.0e-6) || !std.f64.is_finite(far) { return .None }
+    .Some((d.scale_by(1.0 / far), far))
+}
+
+/// Is there only air between the two places?
+fn SoundScenery.is_free(mut s: SoundScenery, engine: Engine, from: cabal_core.Vec3Data, to: cabal_core.Vec3Data) -> bool {
+    let .Some((d, far)) = way_to(from, to) else { return true }
+    s.meet_boxes(from, d, far)
+    for i in 0..s.met.len() {
+        let thing = s.open_box(i)
+        match thing.shape {
+            .Voxels { volume, place } => {
+                let hit = try cabal_voxel.cast_ray(engine.voxels, volume, place.to_volume(from), place.turned_to_volume(d), far)
+                if hit is .Ok(.Some(_)) { return false }
+            },
+            .Mesh { index, .. } => {
+                if engine.meshes.solid_hit(s.meshes[index], to_vec3r(from), to_vec3r(d), far, mut s.solid) is .Some(_) { return false }
+            },
+        }
+    }
+    true
+}
+
+/// What a ray meets first. `d` has the length 1.
+fn SoundScenery.first_hit(mut s: SoundScenery, engine: Engine, from: cabal_core.Vec3Data, d: cabal_core.Vec3Data, far: f64) -> Option<SceneryHit> {
+    s.meet_boxes(from, d, far)
+    let best: Option<SceneryHit> = .None
+    let reach = far
+    // The nearest box first, because behind what it holds there is no need to look.
+    while true {
+        let next: Option<u64> = .None
+        let nearest = reach
+        for i in 0..s.met.len() {
+            if s.met[i].near <= nearest {
+                nearest = s.met[i].near
+                next = .Some(i)
+            }
+        }
+        let .Some(i) = next else { break }
+        let thing = s.open_box(i)
+        s.met[i].near = std.f64.MAX
+        match thing.shape {
+            .Voxels { volume, place } => {
+                let across = place.turned_to_volume(d)
+                if (try cabal_voxel.cast_ray(engine.voxels, volume, place.to_volume(from), across, reach)) is .Ok(.Some(hit)) {
+                    reach = hit.distance
+                    let normal = match hit.side {
+                        .Some(side) => place.turned_to_world(way_of_side(side)),
+                        .None => d.scale_by(-1.0),
+                    }
+                    best = .Some(SceneryHit { distance: hit.distance, normal, absorbs: s.wall_of_voxel(hit.material).absorbs })
+                }
+            },
+            .Mesh { index, wall } => {
+                if engine.meshes.solid_hit(s.meshes[index], to_vec3r(from), to_vec3r(d), reach, mut s.solid) is .Some((t, normal)) {
+                    reach = t
+                    best = .Some(SceneryHit { distance: t, normal: from_vec3r(normal), absorbs: wall.absorbs })
+                }
+            },
+        }
+    }
+    best
+}
+
+fn SoundScenery.wall_of_voxel(s: SoundScenery, material: u8) -> cabal_sound.SoundWall {
+    s.walls[if material.to_u64() < s.walls.len() { material.to_u64() } else { 0 }]
+}
+
+/// Where a side of a voxel looks.
+priv fn way_of_side(side: cabal_voxel.Side) -> cabal_voxel.Point {
+    match side {
+        .MinusX => cabal_voxel.Point { x: -1.0, y: 0.0, z: 0.0 },
+        .PlusX => cabal_voxel.Point { x: 1.0, y: 0.0, z: 0.0 },
+        .Down => cabal_voxel.Point { x: 0.0, y: -1.0, z: 0.0 },
+        .Up => cabal_voxel.Point { x: 0.0, y: 1.0, z: 0.0 },
+        .MinusZ => cabal_voxel.Point { x: 0.0, y: 0.0, z: -1.0 },
+        .PlusZ => cabal_voxel.Point { x: 0.0, y: 0.0, z: 1.0 },
+    }
+}
+
+/// The pieces of the ray that lie in something, the nearest first, in `pieces`.
+priv fn SoundScenery.find_pieces(mut s: SoundScenery, engine: Engine, from: cabal_core.Vec3Data, d: cabal_core.Vec3Data, far: f64) {
+    s.meet_boxes(from, d, far)
+    s.pieces.clear()
+    for i in 0..s.met.len() {
+        let thing = s.open_box(i)
+        match thing.shape {
+            .Voxels { volume, place } => {
+                let across = place.turned_to_volume(d)
+                s.layers.clear()
+                let _ = try cabal_voxel.layers_on_ray(engine.voxels, volume, place.to_volume(from), across, far, mut s.layers)
+                let slant: f64 = 1.0
+                for k in 0..s.layers.len() {
+                    let l = s.layers[k]
+                    // What follows another layer without a gap lies as that one does.
+                    if l.side is .Some(side) {
+                        let n = way_of_side(side)
+                        slant = std.f64.abs(n.x * across.x + n.y * across.y + n.z * across.z)
+                    }
+                    s.pieces.push(RayPiece { enters: l.enters, leaves: l.leaves, thick: (l.leaves - l.enters) * slant, wall: s.wall_of_voxel(l.material) })
+                }
+            },
+            .Mesh { index, wall } => {
+                s.spans.clear()
+                engine.meshes.solid_on_ray(s.meshes[index], to_vec3r(from), to_vec3r(d), far, mut s.solid, mut s.spans)
+                for k in 0..s.spans.len() {
+                    let one = s.spans[k]
+                    s.pieces.push(RayPiece { enters: one.enters, leaves: one.leaves, thick: one.thick, wall })
+                }
+            },
+        }
+    }
+    s.pieces.sort_unstable_by({ a, b =>
+        if a.enters != b.enters { by_size(a.enters, b.enters) } else { by_size(b.leaves, a.leaves) }
+    })
+}
+
+/// What gets from one place to the other.
+@derive(Copy)
+struct WayThrough {
+    /// The part of the power that comes straight through everything between them.
+    passes: cabal_sound.SoundBands
+    /// Where the first and the last obstacle are, in metres from the start. None if there is only air.
+    blocked: Option<(f64, f64)>
+}
+
+priv const ALL_FREE: WayThrough = WayThrough { passes: cabal_sound.SoundBands { low: 1.0, middle: 1.0, high: 1.0 }, blocked: .None }
+/// A sound comes from so deep in a heap at the most. What lies before that muffles it, but not the one piece that it is in, however
+/// thick that is: in something solid sound travels far.
+priv const DEEPEST_M: f64 = 2.0
+
+/// The part of the power that goes from one place straight to the other. Layers without a gap between them move as one
+/// wall. What begins or ends in the middle of something doesn't have to get through that.
+fn SoundScenery.straight(mut s: SoundScenery, engine: Engine, from: cabal_core.Vec3Data, to: cabal_core.Vec3Data) -> WayThrough {
+    let .Some((d, far)) = way_to(from, to) else { return ALL_FREE }
+    s.find_pieces(engine, from, d, far)
+    s.through_pieces(far)
+}
+
+/// The same for something that sounds from all over: a wall that is struck, on both its sides, and a heap of rubble. What counts is
+/// where it ends on the side of `from`. Returns that place too. What has gaps up to `gap_m` is one thing.
+fn SoundScenery.straight_to_side(mut s: SoundScenery, engine: Engine, from: cabal_core.Vec3Data, to: cabal_core.Vec3Data, gap_m: f64) -> (WayThrough, cabal_core.Vec3Data) {
+    let .Some((d, far)) = way_to(from, to) else { return (ALL_FREE, to) }
+    s.find_pieces(engine, from, d, far)
+    let edge = far
+    for k in 0..s.pieces.len() {
+        let p = s.pieces[s.pieces.len() - 1 - k]
+        if p.leaves < edge - gap_m { break }
+        edge = std.f64.min(edge, p.enters)
+    }
+    if edge == far { return (s.through_pieces(far), to) }
+    edge = std.f64.max(std.f64.max(edge, far - DEEPEST_M) - 0.05, 0.0)
+    (s.through_pieces(edge), from.add(d.scale_by(edge)))
+}
+
+/// A place in front of the side that a thing turns to `from`. None if there is no such thing, or if `from` is in the middle of it.
+fn SoundScenery.side_of(s: SoundScenery, entity: u64, from: cabal_core.Vec3Data) -> Option<cabal_core.Vec3Data> {
+    for t in s.things {
+        if t.entity != entity { continue }
+        let (d, far) = way_to(from, t.low.add(t.high).scale_by(0.5))?
+        // Where the way to its middle comes into its box.
+        let enters: f64 = 0.0
+        for side in [(from.x, d.x, t.low.x, t.high.x), (from.y, d.y, t.low.y, t.high.y), (from.z, d.z, t.low.z, t.high.z)] {
+            let (at, along, low, high) = side
+            if std.f64.abs(along) < 1.0e-9 { continue }
+            enters = std.f64.max(enters, std.f64.min((low - at) / along, (high - at) / along))
+        }
+        if enters <= 0.0 || enters >= far { return .None }
+        return .Some(from.add(d.scale_by(std.f64.max(enters - 0.05, 0.0))))
+    }
+    .None
+}
+
+/// What the pieces let through up to `far`.
+priv fn SoundScenery.through_pieces(s: SoundScenery, far: f64) -> WayThrough {
+    let out = ALL_FREE
+    let i: u64 = 0
+    while i < s.pieces.len() && s.pieces[i].enters < far {
+        let enters = s.pieces[i].enters
+        let leaves = s.pieces[i].leaves
+        let mass: f64 = 0.0
+        let heaviest = s.pieces[i].wall
+        while i < s.pieces.len() && s.pieces[i].enters <= leaves + JOINED_M {
+            let p = s.pieces[i]
+            leaves = std.f64.max(leaves, p.leaves)
+            mass += p.thick * p.wall.density
+            if p.wall.density > heaviest.density { heaviest = p.wall }
+            i += 1
+        }
+        if enters <= 0.0 || leaves >= far { continue }
+        out.passes = out.passes.times(heaviest.lets_through(mass / heaviest.density))
+        out.blocked = .Some(match out.blocked {
+            .Some((first, _)) => (first, leaves),
+            .None => (enters, leaves),
+        })
+    }
+    if out.blocked is .Some(_) { out.passes = out.passes.plus(cabal_sound.SoundBands {}.scaled(FLANKING)) }
+    out
+}
+
+/// Is this place in the middle of something?
+fn SoundScenery.is_solid(mut s: SoundScenery, engine: Engine, at: cabal_core.Vec3Data) -> bool {
+    let up = cabal_core.Vec3Data.new(0.0, 1.0, 0.0)
+    s.meet_boxes(at, up, 0.001)
+    for i in 0..s.met.len() {
+        let thing = s.open_box(i)
+        match thing.shape {
+            .Voxels { volume, place } => {
+                if (try cabal_voxel.material_at(engine.voxels, volume, place.to_volume(at))) is .Ok(m) {
+                    if m != 0 { return true }
+                }
+            },
+            .Mesh { index, .. } => {
+                s.spans.clear()
+                engine.meshes.solid_on_ray(s.meshes[index], to_vec3r(at), to_vec3r(up), 0.001, mut s.solid, mut s.spans)
+                if !s.spans.is_empty() && s.spans[0].enters <= 0.0 { return true }
+            },
+        }
+    }
+    false
+}

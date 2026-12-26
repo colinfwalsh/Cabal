@@ -342,6 +342,17 @@ The simulation decides what sounds, and a mixer plays it. Nothing comes back fro
 - **Explosions** have a bang that follows from their radius and power (`sound_blasts.blood`). `voxel.explode` acts between two ticks, so its bang waits in the state until the next tick is over. The world hash leaves it out, because nothing in the game depends on it.
 - **Nobody listens** most of the time. Then no contact is looked at and no sample is made.
 
+### What stands in the way
+
+Walls and rooms belong to whoever listens, not to the game (`sound_space.blood`). With each tick, the mixer is told a way for every place that sounds, and a room.
+
+- **What stops sound** is listed anew every other tick (`sound_scenery.blood`): the volumes of voxels, and what is drawn as a mesh.
+- **Ways** (`sound_walls.blood`): a ray to the sound gives the layers in between, and their mass, stiffness and losses say what gets through in three parts of the spectrum. Other rays look for corners from which both the listener and the sound can be seen. The better of the two ways counts.
+- **The listener's room** (`sound_room.blood`): rays go from wall to wall and find how far that is, what the walls swallow and how much is open. Sabine's and Eyring's formulas make an echo of it.
+- **The sound's room** (`sound_halls.blood`): for a sound out of sight, rays from it find how much gets out through the openings after many walls.
+
+One tick does a limited amount of this, counted in steps and not in time, so every computer tells the same. `cabal_voxel_bench around FILE INPUT` times it. A rewind lets it begin anew, and it settles within about 0.3 s.
+
 ### Who listens
 
 - `audio.listen` runs ticks with a mixer of its own and lists what was heard, with cause, loudness, direction and distance. `began_tick` is when it began at its place, `loudest_tick` when the listener heard it loudest. With `go_on` the next call goes on where the last one ended. `project.listen` also saves a WAV file, and the check `heard` lets play tests ask. The same session gives the same samples, bit for bit.
@@ -356,6 +367,7 @@ The simulation decides what sounds, and a mixer plays it. Nothing comes back fro
 - **Hits** are computed (`hits.blood`, `bank.blood`): a body rings at up to 32 frequencies that follow from its material and size, plus noise. A row of `common_sounds` says how a material does that, in the order of the materials of `cabal_voxel`. Of the hits in a tick the 256 strongest count, spread over the tick. Bodies of one material and nearly the same pitch share a voice, and `audio.listen` then names the loudest of them. `break_apart` adds a crack and the pieces that fall after it, and `slide` a scraping noise.
 - **Rubble** has up to 8 beds (`rubble.blood`), one for each material and place: noise in the colours of the material, and small random hits whose number follows from the energy. A hit that finds no voice goes into a bed as well.
 - **Sound takes time** (`travel.blood`): 343 m in a second. Hits, breaks, rubble and bangs wait in the air until they have come to the listener. A recording is read later by its way, so one that moves changes its pitch. If the camera or a source jumps, the old place fades out and the new one in, without a squeal. Ringing bodies, slides and beds keep their pitch.
+- **Walls and rooms:** `walls.blood` says what a wall takes away, `desk.blood` applies it to each voice with two filters, and `room.blood` is the echo, 16 delay lines that feed each other. What it is told glides, so nothing clicks. While something bangs, its echo is held down, or the next bang would drown in it.
 - **Explosions** are computed too (`blasts.blood`), from their charge. While one bangs, everything else is quieter: see [the spec](specs/sound.md#the-bang).
 - A caller takes off the speed that gravity adds in a tick before it reports a hit. Otherwise everything that lies still drums.
 - **A limiter** keeps the peak below −1 dB, also between the samples, and delays everything by 128 samples.
