@@ -8,11 +8,13 @@ namespace cabal_runtime
 const DEEPEST_HIPS: f64 = 0.43
 /// A foot lets go this much earlier, because a clip may hold the hips higher than they are at rest.
 priv const HIPS_SPARE: f64 = 0.02
-/// How fast they come down and go up again, in lengths of a leg per second. What a foot needs can change at once: in
-/// one tick it is out of reach, in the next the body has turned and it isn't. Only a foot that stands gets what it
-/// needs without delay.
-const HIPS_SINK: f64 = 4.0
-const HIPS_RISE: f64 = 2.0
+/// How fast they go down and up over the ground, in lengths of a leg per second. What a foot needs can change at once:
+/// in one tick it is out of reach, in the next the body has turned and it isn't. A foot that needs the hips lower than
+/// they can be by then doesn't get them: it doesn't come down yet, or takes its next step early.
+priv const HIPS_SPEED: f64 = 1.5
+/// While a step lifts the body faster than that, the hips stay behind until they are this far down, in lengths of a
+/// leg. From there on they go up as fast as the body.
+priv const HIPS_LATE: f64 = 0.2
 /// How far above and below the height of the figure a foot finds ground, in lengths of its leg.
 priv const FOOT_REACH: f64 = 0.5
 /// How long a step takes that no clip asks for: beside somebody who stands, or to catch up.
@@ -20,6 +22,12 @@ priv const OWN_STEP_SECONDS: f64 = 0.3
 priv const CATCH_UP_SECONDS: f64 = 0.2
 /// No foot goes from place to place faster than this.
 priv const SHORTEST_STEP_SECONDS: f64 = 0.1
+/// Ground that is this much lower than the sole doesn't carry it, and an edge that is this much higher is in its way.
+priv const CARRIES_WITHIN: f64 = 0.02
+/// So many edges below one sole are looked for.
+priv const EDGES_FELT: u64 = 3
+/// A foot that can't come down yet has done this much of its step.
+priv const NEARLY_DOWN: f64 = 0.99
 /// How long a foot takes from where the clip has it to where it stands, when it finds ground, and back.
 priv const GRIP_SECONDS: f64 = 0.1
 /// Slower than this, in rounds a second, a clip doesn't move.
@@ -276,6 +284,8 @@ struct FoundGround {
     /// How much of the sole the ground carries: 4 for the ball, which carries a foot longest, 2 for the heel and 1 each
     /// for the middle and the toes.
     holds: u64
+    /// The ball is carried and the heel isn't.
+    heel_free: bool
     /// How far from the wanted place it is.
     shift: cabal_core.Vec3Data = cabal_core.Vec3Data.zero()
 }
@@ -326,21 +336,52 @@ priv fn ground_below_foot(engine: Engine, sense: FootSense, at: cabal_core.Vec3D
     let slope = (up.x * ahead.x + up.z * ahead.z) / up.y
     let height = std.f64.NEG_INFINITY
     for (far, hit) in hits { height = std.f64.max(height, hit.point.y + slope * far) }
-    let holds = 0u64
+    height = over_edges(engine, sense, at, ahead, slope, height)
+    let (holds, heel, ball) = (0u64, false, false)
     for (far, hit) in hits {
-        if height - slope * far - hit.point.y < 0.02 { holds += if far == sense.half { 4 } else if far < 0.0 { 2 } else { 1 } }
+        if height - slope * far - hit.point.y >= CARRIES_WITHIN { continue }
+        if far == sense.half {
+            ball = true
+            holds += 4
+        } else if far < 0.0 {
+            heel = true
+            holds += 2
+        } else { holds += 1 }
     }
     if hits[top].1.normal.y < STEEPEST_GROUND { holds = 0 }
     .Some(FoundGround {
         place: cabal_core.FootPlace { at: cabal_core.Vec3Data.new(at.x, height, at.z), ahead, up: from_vec3f(up) }
         entity_id: hits[top].1.entity_id
         holds
+        heel_free: ball && !heel
     })
+}
+
+/// How high a sole must lie so that no edge between the felt points goes into it. The edge of a stone can be there: a
+/// ray along the sole finds it.
+priv fn over_edges(engine: Engine, sense: FootSense, at: cabal_core.Vec3Data, ahead: cabal_core.Vec3Data, slope: f64, height: f64) -> f64 {
+    let down = cabal_physics.Vec3f { x: 0.0, y: -1.0, z: 0.0 }
+    let l = std.f64.sqrt(1.0 + slope * slope)
+    let along = cabal_physics.Vec3f { x: ahead.x / l, y: 0.0 - slope / l, z: ahead.z / l }
+    let (over, start) = (height, 0.0 - sense.half)
+    for _ in 0u64..EDGES_FELT {
+        let from = cabal_physics.Vec3f { x: at.x + ahead.x * start, y: over - slope * start + CARRIES_WITHIN, z: at.z + ahead.z * start }
+        let .Some(edge) = engine.physics.raycast_with(engine.voxels, from, along, (sense.front - start) * l, sense.filter) else { break }
+        // On top of it, a bit behind its edge.
+        let far = std.f64.min(start + edge.distance / l + 0.005, sense.front)
+        let above = cabal_physics.Vec3f { x: at.x + ahead.x * far, y: sense.high, z: at.z + ahead.z * far }
+        let .Some(hit) = engine.physics.raycast_with(engine.voxels, above, down, sense.high - sense.low, sense.filter) else { break }
+        over = std.f64.max(over, hit.point.y + slope * far)
+        start = far
+        if start >= sense.front { break }
+    }
+    over
 }
 
 /// Lets a foot belong to the ground that it has found.
 priv fn stand_on(engine: Engine, mut foot: cabal_core.AnimatorFoot, found: FoundGround) {
     foot.to = found.place.clone()
+    foot.heel_free = found.heel_free
     let ground = cabal_core.EntityId.from_u64(found.entity_id)
     if !cabal_core.is_alive(engine.world, ground) {
         foot.ground = .None
@@ -394,6 +435,7 @@ struct FeetNow {
     frame: FigureFrame
     plan: FootPlan
     velocity: cabal_core.Vec3Data
+    hips: HipsRoom
     dt: f64
 }
 
@@ -487,14 +529,14 @@ priv fn lift_foot(engine: Engine, sense: FootSense, now: FeetNow, leg: cabal_ani
 }
 
 /// Moves the feet of a figure on by a tick. Without any when no foot has to do with the ground.
-fn run_feet(engine: Engine, id: cabal_core.EntityId, m: AnimatorMachine, model: cabal_anim.Model, s: MachineState, play: cabal_core.AnimatorPlay, kept: [cabal_core.AnimatorFoot], aloft: bool, velocity: cabal_core.Vec3Data) -> Vec<cabal_core.AnimatorFoot> {
+fn run_feet(engine: Engine, id: cabal_core.EntityId, m: AnimatorMachine, model: cabal_anim.Model, s: MachineState, play: cabal_core.AnimatorPlay, kept: [cabal_core.AnimatorFoot], aloft: bool, velocity: cabal_core.Vec3Data, hips: HipsRoom) -> Vec<cabal_core.AnimatorFoot> {
     let feet: Vec<cabal_core.AnimatorFoot> = []
     if model.legs.is_empty() || !(m.feet ?? true) { return feet }
     let .Some(frame) = figure_frame(engine, id) else { return feet }
     let .Some(plan) = foot_plan(s, model, play) else { return feet }
     let body = carrying_body(engine.world, id) ?? id
-    let filter = cabal_physics.QueryFilter { include_triggers: false, ignore: .Some(body.to_u64()), family: .Some(body.to_u64()) }
-    let now = FeetNow { frame, plan, velocity, dt: engine.fixed_dt }
+    let filter = what_it_meets(engine, body.to_u64())
+    let now = FeetNow { frame, plan, velocity, hips: hips.clone(), dt: engine.fixed_dt }
     for k in 0..model.legs.len() {
         let foot = if k < kept.len() { kept[k].clone() } else { cabal_core.AnimatorFoot {} }
         feet.push(if foot.to.at.is_finite() && foot.from.at.is_finite() { foot } else { cabal_core.AnimatorFoot {} })
@@ -534,7 +576,10 @@ priv fn run_foot(engine: Engine, sense: FootSense, now: FeetNow, model: cabal_an
             if foot_wish(now, leg, k, moves, 0.0) is .Some(w) {
                 if foot.grip > 0.0 {
                     // It left its place only a moment ago.
-                    if there && foot.done == 0.0 && level_between(w.at, foot.to.at) < 0.3 * length { foot.does = .Stands }
+                    if there && foot.done == 0.0 && level_between(w.at, foot.to.at) < 0.3 * length {
+                        foot.does = .Stands
+                        if out_of_reach(now, model, k, foot) { foot.does = .Free }
+                    }
                 } else if find_place(engine, sense, w, length) is .Some(found) {
                     // What it has been doing until now fades out of sight.
                     foot = cabal_core.AnimatorFoot { grip: 0.0 }
@@ -546,10 +591,17 @@ priv fn run_foot(engine: Engine, sense: FootSense, now: FeetNow, model: cabal_an
         if foot.does is .Free { foot.grip = std.f64.max(foot.grip - now.dt / GRIP_SECONDS, 0.0) }
         return
     }
-    foot.grip = std.f64.min(foot.grip + now.dt / GRIP_SECONDS, 1.0)
+    if foot.grip < 1.0 {
+        let had = foot.grip
+        foot.grip = std.f64.min(had + now.dt / GRIP_SECONDS, 1.0)
+        if foot.does is .Stands && out_of_reach(now, model, k, foot) { foot.grip = had }
+    }
+    let heel_up = if foot.heel_free { 1.0 } else { 0.0 }
 
     let until = if down { 0.0 } else { (next_down(downs, now.plan.share) ?? (0u64, 0.0)).1 }
     if foot.does is .Stands {
+        let most = now.dt / GRIP_SECONDS
+        foot.heel_up = std.f64.clamp(heel_up, foot.heel_up - most, foot.heel_up + most)
         if down { foot.early = false }
         // A clip that stands still in the middle of a step doesn't lift a foot.
         if !down && !foot.early && now.plan.rate > STILL {
@@ -561,7 +613,7 @@ priv fn run_foot(engine: Engine, sense: FootSense, now: FeetNow, model: cabal_an
         let turned = wish.ahead.dot(level_way(foot.to.ahead, wish.ahead))
         let (much, wide): (f64, f64) = if now.plan.stands { (0.13, 0.9) } else { (0.4, 0.64) }
         let away = level_between(now.frame.at, foot.to.at) / length
-        let far = off > 0.6 || turned < 0.17 || away > 0.9 || out_of_reach(now.frame, model, k, foot)
+        let far = off > 0.6 || turned < 0.17 || away > 0.9 || foot.grip >= 1.0 && out_of_reach(now, model, k, foot)
         let wrong = off > much || turned < wide
         let ground = ground_below_foot(engine, sense, foot.to.at, level_way(foot.to.ahead, wish.ahead))
         // Who walks soon stands on the ball alone.
@@ -585,25 +637,32 @@ priv fn run_foot(engine: Engine, sense: FootSense, now: FeetNow, model: cabal_an
     let by = std.f64.min(now.dt * (1.0 - foot.done) / std.f64.max(left, now.dt), now.dt / SHORTEST_STEP_SECONDS)
     let done = std.f64.min(foot.done + by, 1.0)
     if done > 1.0 - 1.0e-9 {
-        foot.does = .Stands
-        foot.early = !down
-        foot.from = foot.to.clone()
-        foot.done = 0.0
-        foot.seconds = 0.0
-        foot.over = 0.0
-        foot.shift = cabal_core.Vec3Data.zero()
-        foot.left_by = cabal_core.Vec3Data.zero()
-        foot.lands_by = cabal_core.Vec3Data.zero()
-        foot.reaches = cabal_core.Vec3Data.zero()
-        foot.slip = cabal_core.Vec3Data.zero()
-        return
+        let landed = cabal_core.AnimatorFoot {
+            does: .Stands, heel_up, early: !down, from: foot.to.clone(), to: foot.to.clone(), grip: foot.grip
+            ground: foot.ground, ground_at: foot.ground_at, ground_turn: foot.ground_turn, heel_free: foot.heel_free
+        }
+        if !out_of_reach(now, model, k, landed) {
+            foot = landed
+            return
+        }
+        // It waits just above the ground until the hips are low enough.
+        done = std.f64.max(foot.done, NEARLY_DOWN)
     }
     let kept = (1.0 - done) / (1.0 - foot.done)
     foot.slip = foot.slip.scale_by(kept * kept)
+    foot.heel_up = heel_up + (foot.heel_up - heel_up) * kept
     foot.done = done
     let after = std.f64.max(left - now.dt, 0.0)
     let .Some(wish) = foot_wish(now, leg, k, moves, after) else { return }
     let aimed = foot.to.at.sub(foot.shift)
+    if foot.done >= NEARLY_DOWN && level_between(aimed, wish.at) > 0.3 * length {
+        // The body has gone on meanwhile.
+        let shown = shown_foot(foot)
+        foot.to = cabal_core.FootPlace { at: shown.at, ahead: shown.ahead, up: shown.up }
+        let seconds = step_until_down(now.plan, downs, CATCH_UP_SECONDS)
+        lift_foot(engine, sense, now, leg, k, moves, mut foot, seconds, seconds)
+        return
+    }
     if done < 0.85 && (level_between(aimed, wish.at) > 0.05 * length || wish.ahead.dot(foot.to.ahead) < 0.966) || !there {
         if find_place(engine, sense, wish, length) is .Some(found) {
             let before = shown_foot(foot)
@@ -629,16 +688,9 @@ fn longest_leg(model: cabal_anim.Model) -> f64 {
 }
 
 /// Whether the hips can't come down as far as a standing foot needs. The pose would pull it along.
-priv fn out_of_reach(frame: FigureFrame, model: cabal_anim.Model, k: u64, foot: cabal_core.AnimatorFoot) -> bool {
-    let .Some(goal) = foot_goal(frame, model, k, foot) else { return true }
-    model.hips_down([goal], model.stands, true) > (DEEPEST_HIPS - HIPS_SPARE) * longest_leg(model)
-}
-
-/// How far the hips would have to come down for the feet if the figure stood as at rest. Next to what the pose
-/// needs that is some centimetres off, but it changes when that changes, and it costs no pose.
-fn hips_needed(model: cabal_anim.Model, goals: [cabal_anim.FootGoal], only_standing: bool) -> f64 {
-    if goals.len() == 0 { return 0.0 }
-    std.f64.clamp(model.hips_down(goals, model.stands, only_standing), 0.0, DEEPEST_HIPS * longest_leg(model))
+priv fn out_of_reach(now: FeetNow, model: cabal_anim.Model, k: u64, foot: cabal_core.AnimatorFoot) -> bool {
+    let .Some(goal) = foot_goal(now.frame, model, k, foot) else { return true }
+    cabal_anim.hips_down([goal], now.hips.legs, true) > std.f64.min(now.hips.most, (DEEPEST_HIPS - HIPS_SPARE) * longest_leg(model))
 }
 
 /// The number may come from somebody else's file.
@@ -646,11 +698,38 @@ fn hips_or_none(hips: f64, length: f64) -> f64 {
     if hips >= 0.0 && hips <= DEEPEST_HIPS * length { hips } else { 0.0 }
 }
 
-fn hips_after(hips: f64, model: cabal_anim.Model, goals: [cabal_anim.FootGoal], dt: f64) -> f64 {
+/// How far down the hips can be at the end of a tick, and the legs as the clips have them.
+struct HipsRoom {
+    least: f64
+    most: f64
+    legs: Vec<cabal_anim.LegLook> = []
+}
+
+fn hips_room(engine: Engine, id: cabal_core.EntityId, model: cabal_anim.Model, hips: f64, feet: [cabal_core.AnimatorFoot], aloft: bool, velocity: cabal_core.Vec3Data) -> HipsRoom {
     let length = longest_leg(model)
     let was = hips_or_none(hips, length)
-    let next = std.f64.clamp(hips_needed(model, goals, false), was - HIPS_RISE * length * dt, was + HIPS_SINK * length * dt)
-    std.f64.max(next, hips_needed(model, goals, true))
+    let by = HIPS_SPEED * length * engine.fixed_dt
+    // The body goes up a step at once. Hips that keep their height in the world are lower in the model by that much.
+    let rises = 0.0f64
+    if !aloft && figure_frame(engine, id) is .Some(frame) {
+        rises = velocity.y
+        for f in feet {
+            if f.does is .Stands && f.ground is .Some(g) {
+                rises -= ground_motion(engine, g.to_u64(), to_vec3f(f.to.at)).y
+                break
+            }
+        }
+        rises = std.f64.clamp(rises * engine.fixed_dt / frame.size.y, -length, length)
+    }
+    HipsRoom {
+        least: std.f64.clamp(was + rises - by, 0.0, std.f64.max(HIPS_LATE * length, was))
+        most: std.f64.clamp(was + rises + by, 0.0, DEEPEST_HIPS * length)
+    }
+}
+
+fn hips_after(room: HipsRoom, model: cabal_anim.Model, goals: [cabal_anim.FootGoal]) -> f64 {
+    let needed = std.f64.clamp(cabal_anim.hips_down(goals, room.legs, false), std.f64.min(room.least, room.most), room.most)
+    std.f64.clamp(std.f64.max(needed, cabal_anim.hips_down(goals, room.legs, true)), 0.0, DEEPEST_HIPS * longest_leg(model))
 }
 
 /// Where the feet of a figure belong, seen from its model. The figure is `behind` where its entity is.
@@ -678,9 +757,11 @@ priv fn foot_goal(frame: FigureFrame, model: cabal_anim.Model, k: u64, f: cabal_
     let up = frame.turn.conjugate().rotate(shown.up)
     .Some(cabal_anim.FootGoal {
         leg: k
+        stands: f.does is .Stands
         at
         ahead: (cabal_anim.Vec3p { y: 0.0, ..ahead }).unit_or(cabal_anim.Vec3p { z: 1.0 })
         up: (cabal_anim.Vec3p { x: up.x * frame.size.x, y: up.y * frame.size.y, z: up.z * frame.size.z }).unit_or(cabal_anim.Vec3p { y: 1.0 })
+        heel_up: std.f64.clamp(f.heel_up, 0.0, 1.0)
         free: shown.free
         moved
         grip: soft(f.grip)

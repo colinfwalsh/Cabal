@@ -1,0 +1,152 @@
+namespace cabal_ai
+
+// People on the ground who make room for each other. Each picks the velocity nearest to the one they want that touches
+// nobody within the next second, as the crowd in `crowd.blood` does. What is new is who gives way: of two with the same
+// goal the one behind does all of it, so that a door is passed one after the other and nobody gets stuck side by side
+// in it. Whoever stands is walked around.
+
+/// Somebody on the ground, seen from above.
+@derive(Copy)
+pub struct Passer {
+    pub at: Vec3a
+    /// Metres a second.
+    pub vx: f64
+    pub vz: f64
+    /// How they would go if they were alone.
+    pub wanted_x: f64 = 0.0
+    pub wanted_z: f64 = 0.0
+    pub radius: f64
+    pub speed: f64 = 0.0
+    /// Those with the same goal let the one with the lower rank go first.
+    pub goal: u64 = 0
+    pub rank: u32 = 0
+    /// Doesn't move out of anybody's way.
+    pub stands: bool = false
+    /// Leaves the ground on purpose, so its rim doesn't hold them.
+    pub climbs: bool = false
+}
+
+/// How far ahead they look, in seconds.
+const PASS_HORIZON: f64 = 1.0
+/// Everybody keeps this much more room than they are wide, in metres.
+pub const PASS_ROOM: f64 = 0.05
+/// Those who overlap get apart in this time.
+const PASS_APART: f64 = 0.25
+/// Nobody farther away than this is looked at.
+const PASS_RANGE: f64 = 2.5
+/// Whoever is higher or lower than this is on another floor.
+const PASS_LEVEL: f64 = 1.5
+/// The distance to a wall or an edge is used up in this time, not faster.
+const EDGE_TIME: f64 = 0.25
+/// Somebody slows down by this much before an edge, in metres a second, in a second.
+const EDGE_BRAKE: f64 = 2.5
+/// Whoever is past an edge comes back this fast at most, in metres a second, if it is this many cells or fewer.
+const EDGE_RETURN: f64 = 0.8
+const EDGE_BACK: u64 = 2
+
+/// How everybody goes on, in the order of `people`: (0, 0) for those who stand.
+pub fn Ground.pass_by(g: Ground, people: [Passer]) -> Vec<(f64, f64)> {
+    let bodies: Vec<Body> = Vec.with_capacity(people.len())
+    for i in 0u64..people.len() {
+        let p = people[i]
+        bodies.push(Body { pos: v2(p.at.x, p.at.z), vel: v2(p.vx, p.vz), radius: p.radius + PASS_ROOM, speed: p.speed, id: i, sound: true })
+    }
+    let bins = build_bins(bodies, PASS_RANGE)
+    let out: Vec<(f64, f64)> = Vec.with_capacity(people.len())
+    for i in 0u64..people.len() {
+        let me = people[i]
+        if me.stands {
+            out.push((0.0, 0.0))
+            continue
+        }
+        let planes: Vec<HalfPlane> = []
+        if !me.climbs { g.push_edge_planes(me.at, mut planes) }
+        let fixed = planes.len()
+        for n in nearest_bodies(bins, bodies, i, PASS_RANGE) {
+            let other = people[n.index]
+            let reach = me.radius + other.radius
+            if (other.at.y - me.at.y).abs() > PASS_LEVEL { continue }
+            let share = if other.stands {
+                1.0
+            } else if other.goal != me.goal {
+                0.5
+            } else if other.rank < me.rank || (other.rank == me.rank && n.index < i) {
+                1.0
+            } else if n.dist_sq < reach * reach {
+                // Those in front only help when it has become too close.
+                0.5
+            } else {
+                continue
+            }
+            planes.push(plane_for_pair(bodies[i], bodies[n.index], share, PASS_HORIZON, PASS_APART, n.index < i))
+        }
+        let (v, met) = solve_planes(planes, me.speed, v2(me.wanted_x, me.wanted_z), false)
+        if met < planes.len() { v = relax_planes(planes, fixed, met, me.speed, v) }
+        out.push((v.x, v.z))
+    }
+    out
+}
+
+/// Where the ground ends beside somebody, they come up to it slowly and not past it. Whoever is past it comes back.
+priv fn Ground.push_edge_planes(g: Ground, at: Vec3a, mut planes: Vec<HalfPlane>) {
+    let half = 0.5 * g.config.cell
+    let .Some(spot) = g.spot_near(at, 0) else {
+        let .Some(near) = g.spot_near(at, EDGE_BACK) else { return }
+        let middle = g.place(near)
+        let back = v2(
+            std.f64.clamp(at.x, middle.x - half, middle.x + half) - at.x,
+            std.f64.clamp(at.z, middle.z - half, middle.z + half) - at.z,
+        )
+        let far = std.f64.sqrt(dot2(back, back))
+        planes.push(plane_before(v2(-back.x / far, -back.z / far), std.f64.max(-far / EDGE_TIME, -EDGE_RETURN)))
+        return
+    }
+    let middle = g.place(spot)
+    let (x, z) = (at.x - middle.x, at.z - middle.z)
+    let open: Vec<bool> = []
+    for d in 0u64..4 {
+        let next = g.step_from(spot, d)
+        open.push(next != NO_SPOT)
+        // One cell ahead is early enough to slow down.
+        if open[d] && g.step_from(next, d) != NO_SPOT { continue }
+        let (dx, dz) = (STEP_X[d].to_f64(), STEP_Z[d].to_f64())
+        let far = (if open[d] { 3.0 } else { 1.0 }) * half - x * dx - z * dz
+        planes.push(plane_before(v2(dx, dz), speed_before(far)))
+    }
+    if !g.is_tight(spot) { return }
+    for d in 4u64..8 {
+        if !open[d - 4] || !open[(d - 3) % 4] || g.step_from(spot, d) != NO_SPOT { continue }
+        // Only the corner of the next cell is in the way.
+        let corner = v2(STEP_X[d].to_f64() * half - x, STEP_Z[d].to_f64() * half - z)
+        let far = std.f64.sqrt(dot2(corner, corner))
+        if far > 1.0e-9 { planes.push(plane_before(v2(corner.x / far, corner.z / far), speed_before(far))) }
+    }
+}
+
+/// How fast one may come up to an edge that is `far` metres away.
+@inline
+priv fn speed_before(far: f64) -> f64 {
+    let left = std.f64.max(far, 0.0)
+    std.f64.min(left / EDGE_TIME, std.f64.sqrt(2.0 * EDGE_BRAKE * left))
+}
+
+/// A velocity with the parts left out that would lead off the ground within `dt` seconds. It counts what is in the
+/// way of the middle of somebody at `at`, however they got to be so fast.
+pub fn Ground.stay_on(g: Ground, at: Vec3a, vx: f64, vz: f64, dt: f64) -> (f64, f64) {
+    let .Some(spot) = g.spot_near(at, 0) else { return (vx, vz) }
+    if g.walk_straight(spot, at.x, at.z, at.x + vx * dt, at.z + vz * dt) is .Some(_) { return (vx, vz) }
+    if vx.abs() >= vz.abs() {
+        if g.walk_straight(spot, at.x, at.z, at.x + vx * dt, at.z) is .Some(_) { return (vx, 0.0) }
+        if g.walk_straight(spot, at.x, at.z, at.x, at.z + vz * dt) is .Some(_) { return (0.0, vz) }
+    } else {
+        if g.walk_straight(spot, at.x, at.z, at.x, at.z + vz * dt) is .Some(_) { return (0.0, vz) }
+        if g.walk_straight(spot, at.x, at.z, at.x + vx * dt, at.z) is .Some(_) { return (vx, 0.0) }
+    }
+    (0.0, 0.0)
+}
+
+/// Allowed is whatever goes along `out` no faster than `most`.
+@inline
+priv fn plane_before(out: Vec2, most: f64) -> HalfPlane {
+    HalfPlane { point: v2(out.x * most, out.z * most), dir: v2(-out.z, out.x) }
+}
