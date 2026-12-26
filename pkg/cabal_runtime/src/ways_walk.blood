@@ -40,6 +40,11 @@ const MIDDLE_NEAR: f64 = 0.3
 const QUEUE_NEAR: f64 = 2.0
 /// Metres a second below which somebody counts as standing.
 const STANDS: f64 = 0.1
+/// Cells around somebody who has to climb in which they look for ground that leads on, and how many places they try.
+const CLIMB_CELLS: i64 = 10
+const CLIMB_TRIES: u64 = 32
+/// `Errand.version` of a way that leads over things and not over the ground.
+const CLIMBS: u64 = 0
 
 /// Where somebody shall go, and how. Both the rule action and the method make one.
 struct Order {
@@ -260,6 +265,8 @@ priv struct Person {
     front_x: f64
     front_z: f64
     radius: f64
+    /// How high a step may be for them.
+    legs: f64
     spot: u32
     /// The place of the errand in the list, or `NOBODY`.
     errand: u64
@@ -304,6 +311,7 @@ priv fn people_on(engine: Engine, g: cabal_ai.Ground, w: Ways, walkers: Vec<u64>
         out.push(Person {
             id: raw, feet, vx: b.velocity.x, vz: b.velocity.z, front_x: front.x, front_z: front.z
             radius: std.f64.max(b.bounds.max.x - b.bounds.min.x, b.bounds.max.z - b.bounds.min.z) * 0.5
+            legs: b.bounds.min.y - feet.y
             spot: if mine { g.spot_near(feet, 2) ?? cabal_ai.NO_SPOT } else { cabal_ai.NO_SPOT }
             errand: if mine { k } else { NOBODY }
             paused: mine && is_otherwise_busy(engine, id, w.errands[k].state)
@@ -390,6 +398,34 @@ priv fn find_way(c: WayCache, k: u64, goal: WayGoal, p: Person, mut e: Errand) -
     looks
 }
 
+/// The nearest place around somebody from which the ground leads to the goal, if nothing is in between that is higher
+/// than they can step. That is for whoever has fallen among things or stands on one: no way leads from there.
+priv fn way_off(engine: Engine, c: WayCache, k: u64, p: Person) -> Vec<cabal_ai.Vec3a> {
+    if c.fields[k].field.is_empty() { return [] }
+    let g: view cabal_ai.Ground = c.ground[0]
+    let near: Vec<(f64, u32)> = []
+    for dz in -CLIMB_CELLS..=CLIMB_CELLS {
+        for dx in -CLIMB_CELLS..=CLIMB_CELLS {
+            let there = cabal_ai.Vec3a { x: p.feet.x + dx.to_f64() * g.config.cell, y: p.feet.y, z: p.feet.z + dz.to_f64() * g.config.cell }
+            let .Some(spot) = g.spot_near(there, 0) else { continue }
+            if c.fields[k].field[0].cost(spot) is .Some(_) { near.push((g.place(spot).sub(p.feet).length(), spot)) }
+        }
+    }
+    near.sort()
+    let filter = what_it_meets(engine, p.id)
+    let radius = p.radius * 0.8
+    let from = cabal_physics.Vec3f { x: p.feet.x, y: p.feet.y + p.legs + radius, z: p.feet.z }
+    for n in 0u64..std.num.min(near.len(), CLIMB_TRIES) {
+        let to = g.place(near[n].1)
+        let (x, z) = (to.x - p.feet.x, to.z - p.feet.z)
+        let far = std.f64.hypot(x, z)
+        if far < 1.0e-3 { return [to] }
+        let along = cabal_physics.Vec3f { x: x / far, y: 0.0, z: z / far }
+        if engine.physics.spherecast_with(engine.voxels, from, along, radius, far, filter) is .None { return [to] }
+    }
+    []
+}
+
 /// What is left of a way to the middle of the goal, in the measure of a search. A search ends at the rim.
 priv fn rank_of(c: WayCache, k: u64, goal: WayGoal, far: f64, p: Person, e: Errand) -> u32 {
     let cell = c.ground[0].config.cell
@@ -412,6 +448,7 @@ priv fn as_cost(far: f64, cell: f64) -> u32 {
 /// Everybody on the way goes on by one tick.
 fn run_ways(mut engine: Engine, now: u64) {
     engine.way_cache.striding.clear()
+    engine.way_cache.climbing.clear()
     if engine.game.ways.errands.is_empty() || engine.way_cache.ground.is_empty() { return }
     let c = std.mem.replace(mut engine.way_cache, WayCache {})
     let w = std.mem.replace(mut engine.game.ways, Ways {})
@@ -486,7 +523,21 @@ fn run_ways(mut engine: Engine, now: u64) {
             passers.push(cabal_ai.Passer { speed: 0.3, stands: false, goal: goal.number, ..still })
             continue
         }
-        if p.spot == cabal_ai.NO_SPOT {
+        let lost_ground = p.spot == cabal_ai.NO_SPOT || !c.fields[k].islands.contains(c.ground[0].island(p.spot))
+        if lost_ground && !wait && p.legs > c.ground[0].config.step + 0.01 && !c.fields[k].spots.is_empty() {
+            wanted[place] = true
+            if e.version != CLIMBS || e.way.is_empty() || (now + p.id) % LEG_LOOK_TICKS == 3 {
+                if e.version != CLIMBS { e.best = 4294967295 }
+                e.way = way_off(engine, c, k, p)
+                e.ends = false
+                e.round = false
+                e.version = CLIMBS
+            }
+            if e.way.is_empty() {
+                e.still += 1
+                if e.still >= STILL_LOOK { endings.push((i, .NoWay("nothing leads there from where entity ${p.id} stands, and they can't climb to where something does"))) }
+            }
+        } else if p.spot == cabal_ai.NO_SPOT {
             if !wait { e.still += 1 }
             if e.still >= STILL_LOOK && !wait { endings.push((i, .NoWay("entity ${p.id} stands where there is no ground"))) }
         } else {
@@ -515,7 +566,7 @@ fn run_ways(mut engine: Engine, now: u64) {
             }
         }
         let rank = rank_of(c, k, goal, far, p, e)
-        let passer = cabal_ai.Passer { stands: false, speed: e.speed, goal: goal.number, rank, ..still }
+        let passer = cabal_ai.Passer { stands: false, climbs: e.version == CLIMBS && !e.way.is_empty(), speed: e.speed, goal: goal.number, rank, ..still }
         if !e.way.is_empty() {
             let (dx, dz) = (e.way[0].x - p.feet.x, e.way[0].z - p.feet.z)
             let length = std.f64.hypot(dx, dz)
@@ -560,6 +611,7 @@ fn run_ways(mut engine: Engine, now: u64) {
             vz = 0.0
         } else {
             c.striding.push(p.id)
+            if p.legs > c.ground[0].config.step + 0.01 { c.climbing.push(p.id) }
         }
         let (ax, az) = (vx - p.vx, vz - p.vz)
         let (change, most) = (std.f64.hypot(ax, az), e.acceleration * dt)
@@ -567,7 +619,7 @@ fn run_ways(mut engine: Engine, now: u64) {
             vx = p.vx + ax / change * most
             vz = p.vz + az / change * most
         }
-        let (gx, gz) = c.ground[0].stay_on(p.feet, vx, vz, dt)
+        let (gx, gz) = if passers[n].climbs { (vx, vz) } else { c.ground[0].stay_on(p.feet, vx, vz, dt) }
         let id = cabal_core.EntityId.from_u64(p.id)
         steer(mut engine, id, AxisVelocity { x: .Some(gx), z: .Some(gz) })
         if !e.stopping {

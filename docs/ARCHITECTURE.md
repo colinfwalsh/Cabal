@@ -171,6 +171,7 @@ A game names a box of the world as its ground (`ai.set_ground`), and says how la
 - **Ground and searches are no state.** They follow from the world and from `Ways` (`ways.blood`): who is on the way where, what lies still, which tiles wait, and how far each search has come. That is in undo, files and the hash, and the rest is made again.
 - **Walking is a speed over the ground,** as from the action `drive` (`ways_walk.blood`). Stairs, slopes and falling are up to the legs. Others are avoided by half planes of speeds (`passing.blood`). Somebody who doesn't get past people who stand there looks for a way around them (`way_round.blood`).
 - **What lies on something is reached from beside it.** A goal such as a crate on a table takes the ground around the table, not the table top.
+- **Longer legs climb out.** Somebody who stands where no way begins, such as between fallen racks, looks for the nearest spot with a way, if their `step_height` is higher than the ground's `step`. If they could step over what lies between, they go there straight, hold on to what is steep, and then go on as usual.
 - **It always ends.** A walk ends with the event `arrived` or `no_way`, and `no_way` gives the reason. If somebody is in the way, it names them.
 
 Two things that look alike stay beside it: the mesh of one level (`navmesh.blood`), which an agent bakes by hand, and the crowd of points (`crowd.blood`), which has no bodies.
