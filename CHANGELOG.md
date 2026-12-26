@@ -69,7 +69,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Games sound.** `audio_source` plays, with `started_tick`, `group`, `priority` and `fade`. The rule actions `play_sound` and `stop_sound` and the methods `audio.play`, `stop`, `list`, `set_volumes`, `set_clip` and `remove_clip` do the rest. What plays is part of undo, rewinding, saved games, recordings and the world hash.
 - **Hits, slides and breaks sound without a recording.** They are computed from speed, impulse, size and material. What breaks as it lands is heard as a break, and only the part that stays whole as a hit. Voxels know their material, and other entities say it in their data as `sound_material`.
 - **Explosions bang,** by themselves and without a recording: a sharp front and a low thump that follow from radius and power, lower and duller with distance, while everything else is quieter for a moment. `audio.listen` and the check `heard` know them as `explosion`, also those that `voxel.explode` makes between two ticks. A game that adds a bang with `play_sound` now has two; the powder house lost its own. Of the stored answers, those changed that listen to an explosion.
-- **Agents hear:** `audio.listen` runs the game and lists each sound with its cause, first tick, loudness and direction. `project.listen` also saves a WAV file, and the check `heard` says in a play test that something was heard, and how loud.
+- **Agents hear:** `audio.listen` runs the game and lists each sound with its cause, first tick, loudness and direction. `project.listen` also saves a WAV file, and the check `heard` says in a play test that something was heard, and how loud. With `go_on: true` a recording goes on in the next call, with everything that still rings, so a long one can be made in parts.
 - **Games sound:** `cabal play` lets a game out of the speakers of a Mac, in a window or without one, with `--volume`. The new package `cabal_speakers` does that. A game that stands still is silent, and what agents step is heard.
 - **Games show text, bars, buttons and menus.** An element is an entity with the component `ui`, so leases, undo, rules, clips, saving and rewinding work for it. A text shows values of the game, `{Player.score}` or `{time:m:ss}`; an unknown name is refused. The layout is the same at every size of picture. `cabal_ui` has its own font (Noto Sans); a game can bring another and its own pictures with `project.import_font` and `project.import_image`.
   - `ui.tree` tells what is on the screen without a picture: texts as shown, rectangles, and what is covered, cut off or disabled. `ui.press` presses a button like a person, and recordings contain it.
@@ -161,6 +161,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- `audio.listen` and `project.listen` no longer end the program when a rule takes the game back (`go_back`) while something rings.
 - A prefab could hold an `ui` that `world.spawn` refuses, or its copies more elements than a game may have. The game could then be saved, but not loaded.
 - A figure that had fallen never got up while anything beside it kept moving.
 - `check_determinism.py`, `smoke_test.py` and `fuzz_engine.py` could hang for ever on a busy Mac: script and engine each waited for the other to read. The input comes from a file now.
