@@ -134,22 +134,22 @@ A child with the component `follow`, such as `{"joint": "hand_l", "offset": {"x"
 - Five of Khronos's sample models (RiggedSimple, RiggedFigure, CesiumMan, BrainStem and SimpleSkin) were compared by eye with the moving pictures that come with them, at several moments of their clips.
 - Undo, `sim.rewind` and saved games in the middle of a change, a step and a fall go on with the same hash. Threads change nothing.
 - **A foot that stands** moves less than 3 cm per second, is at most 3 cm in the ground or above it, and no knee bends backwards: on level ground, stairs, a slope, loose stones, rubble, a raft that turns, after a jump, and in a minute of random keys. At the edge of a stone the distance counts by which the foot would have to be moved.
-  Over 43 minutes of random keys, 64 walks with 115,268 ticks of a standing foot, the fastest moved 0.2 cm per second, and 2 ticks had a foot 3.5 cm above the ground. Straight up and down, 34 of these ticks were more than 3 cm off, the worst 15 cm in the ground at an edge. The hips can move fast on such ground: in 97 of 155,177 ticks above 4.5 m/s, once 11 m/s.
+  Over 43 minutes of random keys, 64 walks with 114,262 ticks of a standing foot, the fastest moved 0.2 cm per second and none was more than 3 cm off. Straight up and down, a corner of a loose stone or slab reached more than 3 cm into a foot in 27 of these ticks, at most 13 in a row. The hips never moved faster than 1.9 m/s up or down. `cabal_bench walks` measures this again in half a minute, and `--only 18` tells where one walk was worst.
 - `scripts/check_skin_shader.py` runs the shaders on the processor and compares them with the software renderer.
 - `scripts/fuzz_files.py` damages models with joints and clips. What is accepted walks, falls, is drawn, saved and loaded.
 
 ## Cost
 
-Release build, best of 8 or more runs on a busy 14-core Mac. The figure has 2,808 triangles and 64 joints, 63 of them moved by its clips.
+Release build, best of 5 runs on a 14-core Mac at a load of 14 to 20; the rows about something in the hand and 20 joints best of 8, at 10 to 13, from an earlier build. The figure has 2,808 triangles and 64 joints, 63 of them moved by its clips. `cabal_bench figures` measures ticks and pictures again.
 
 | | |
 | --- | --- |
-| A tick of 100 figures that walk, one thread | 0.72 ms. 0.19 ms of it are bodies on legs, 0.05 ms states and clips, 0.48 ms feet |
-| The same with 20 joints | 0.71 ms: a tick needs no poses |
+| A tick of 100 figures that walk, one thread | 0.86 ms. 0.16 ms of it are bodies on legs, 0.7 ms states, clips and feet |
+| The same with 20 joints | as much: a tick needs no poses |
 | Something in the hand of each | 0.6 ms more with 64 joints, 0.3 ms with 20: this takes a pose |
-| 100 of them in a picture of 960 × 540, one thread | 36 ms more than without them |
-| The same with 8 threads | 11 ms more |
-| 100 of them behind the camera | 5 ms with one thread and with 8: a picture poses every figure, also those that it doesn't show, and more threads don't make that faster |
+| 100 of them in a picture of 960 × 540, one thread | 35 ms more than without them |
+| The same with 8 threads | 6.5 ms more |
+| 100 of them behind the camera | 4.7 ms more with one thread, 1.1 ms with 8. They are posed although the camera doesn't see them, because mirrors and the light that bounces off them show them |
 | One figure in a state kept for `sim.rewind` | 3.8 KB, 0.7 KB of it the animator |
 | One figure in a saved game | 2.3 KB |
 

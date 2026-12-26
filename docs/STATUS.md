@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1852 unit and property tests | every package |
+| 1861 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 578 answers of four sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse: saved there and loaded into another engine, the game goes on with the same hashes |
@@ -52,7 +52,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.1 ms at worst |
-| Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.7 ms; [more numbers](specs/models-and-animation.md#cost) |
+| Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.9 ms; [more numbers](specs/models-and-animation.md#cost) |
 | Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
 | Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
 | Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
@@ -231,6 +231,8 @@ A path tracer computes the correct light of a scene, so a renderer can be judged
 ```sh
 blood run --release cabal_bench.main -- pictures  # about 75 seconds with 8 threads; --out FOLDER writes PNG files
 blood run --release cabal_bench.main -- frames    # about 25 seconds
+blood run --release cabal_bench.main -- figures   # about 5 seconds: people in a tick and in a picture
+blood run --release cabal_bench.main -- walks     # about 30 seconds: how well feet stand on rough ground
 blood run --release cabal_bench.main -- calm      # about 30 seconds: does light in the air flicker?
 ```
 
