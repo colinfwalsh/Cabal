@@ -199,6 +199,9 @@ AIR = {"sky": {"visibility_km": 60},
 PICTURE = {"bloom_threshold": 0.85, "bloom_intensity": 0.35, "eye": {"makes_up": 0.8, "least": 0.1, "most": 12, "to_dark_sec": 1.5, "to_bright_sec": 0.4}}
 
 # Lamps on cords from the planks, each where somebody works. They swing when the building is struck.
+# The charges of the mill are a metre wide, so that they are seen from the yard. Here people work between them.
+CHARGES = [{**charge, "position": at(round(charge["position"]["x"] + (0.13 if charge["data"]["side"] == "west" else -0.13), 3), 1.5, charge["position"]["z"]),
+            "components": {**charge["components"], "transform": {"scale": at(0.24, 0.5, 0.24)}}} for charge in mill.CHARGES]
 LAMPS = [(-4.2, -5.9), (4.2, -3.7), (0.3, -0.2), (-7.6, 0.6), (-4.4, 5.6), (4.4, 5.6)]
 PLANKS, CORD = 3.8, 0.85
 
@@ -387,6 +390,7 @@ STEP, CLIMB = 0.35, 1.2
 # Racks and crates are in a group of their own. Whoever has tried so many times to get out from among them isn't held by them any more.
 EVERYTHING, LOOSE, TRIES = 0xFFFFFFFF, 2, 3
 BESIDE = 0.85  # How near they come to what they take: half a rack, half a person, and one cell of the ground.
+IN_REACH = 1.5  # From the feet to a place that they stand before. The upper shelf is 1.1 m high: 1.37 m at the most.
 PACES = (1.5, 1.9, 2.4)  # Metres in a second, for the slow, the usual and the quick.
 LATE = (75, 40, 14)  # Ticks until they have understood what the horn means.
 FRIGHT = (22, 13, 6)
@@ -644,7 +648,7 @@ def carrying():
         out.append(rule(f"carry {k}: there", topic("there"), keep(pose="stoop" if spot == "rack_a" else "lean", doing=spot), when=[AT_WORK, mine, leg]))
         reach = {"to": f"my:t{k}", "within": 1.6, "seconds": 0.35}
         out.append(rule(f"carry {k}: hands", topic("hands"), [{"action": "take" if fetches else "let_go", **reach}],
-                        when=[AT_WORK, mine, leg, holds(not fetches), {"check": "near", "of": "self", "to": f"my:t{k}", "within": 1.5}]))
+                        when=[AT_WORK, mine, leg, holds(not fetches), {"check": "near", "of": "self", "to": f"my:t{k}", "within": IN_REACH}]))
         done = [holds()] if fetches else []
         out.append(rule(f"carry {k}: done", topic("lifted"), [*([] if fetches else [{"action": "let_go"}]), *keep(leg=(k + 1) % 8, pose="-", doing="-"), *later(1, "go")],
                         when=[AT_WORK, mine, leg, own("doing", "-", "!="), *done]))
@@ -729,12 +733,12 @@ def leaving():
                                            {"action": "raise", "topic": "horn"}, *keep("name:Story", state="horn")], when=[story("state", "work")]),
         *(rule(f"heard, pace {pace}", topic("horn"), [*keep(mode="leave"), *later(LATE[pace], "leave")], each=ALL, when=[own("pace", pace), own("job", "watch", "!=")]) for pace in range(3)),
         rule("this way", topic("horn"), [*keep(mode="leave", pose="-", upper="beckon"), *later(400, "leave")], each=ALL, when=[own("job", "watch")]),
-        # Whoever stands with a crate where it belongs puts it there, everybody else down in front of them. In front of a
-        # rack that would be under its lowest shelf, and the crate would lift the rack. A broom just falls.
-        # On an even leg the crate has only just been taken and goes back: what `t0` fetched stood at `t5`, `t2` at `t7`…
-        *(rule(f"put it there {k}", topic("now"), [{"action": "let_go", "to": f"my:t{place}", "within": 1.6, "seconds": 0.35}, *keep(doing="put")],
-               when=now("leave", "leave", own("job", "carry"), own("leg", k), holds(), {"check": "near", "of": "self", "to": f"my:t{place}", "within": 1.1}))
-          for k, place in ((k, k if k % 2 else (k + 5) % 8) for k in range(8))),
+        # Whoever stands with a crate where it belongs or where it has just been puts it there, everybody else down in front of
+        # them. In front of a rack that would be under its lowest shelf, and the crate would lift the rack. A broom just falls.
+        # On an even leg it is in their hands because they have just taken it: what `t0` fetched stood at `t5`, `t2` at `t7`…
+        *(rule(f"put it there {k}: {place}", topic("now"), [{"action": "let_go", "to": f"my:t{place}", "within": 1.6, "seconds": 0.35}, *keep(doing="put")],
+               when=now("leave", "leave", own("job", "carry"), own("leg", k), own("doing", "put", "!="), holds(), {"check": "near", "of": "self", "to": f"my:t{place}", "within": IN_REACH}))
+          for k in range(8) for place in ((k, (k + 4) % 8) if k % 2 else ((k + 5) % 8,))),
         rule("put it down", topic("now"), [{"action": "let_go", "to": "self", "at": at(0, CRATE / 2 + 0.01, -0.62)}],
              when=now("leave", "leave", own("job", "carry"), own("doing", "put", "!="), holds())),
         rule("drop it", topic("now"), [{"action": "let_go"}], when=now("leave", "leave", own("job", "sweep"))),
@@ -818,8 +822,8 @@ CAST = [
 ]
 INTERFACE = [
     element("Board", kind="panel", x=24, y=24, arrange="column", gap=4, background="panel", padding=16, radius=12),
-    element("Inside", "Board", kind="text", size=34, bold=True, text="{Story.inside} people in the mill"),
-    element("Lock", "Board", kind="text", size=26, color="muted", text="Charges {Story.lock}. {Story.said}"),
+    element("Inside", "Board", kind="text", size=34, bold=True, text="People in the mill: {Story.inside}"),
+    element("Lock", "Board", kind="text", size=26, color="muted", text="Charges {Story.lock}. People near: {Story.near}. {Story.said}"),
     element("Keys", kind="text", size=26, anchor="bottom", y=-24, background="panel", padding=12, radius=12,
             text="W A S D walk · mouse looks and strikes · H horn · R the porch falls · F fire · C all clear"),
 ]
@@ -879,7 +883,7 @@ def main(binary):
         call("world.set_component", entity_id=engine.ids[f"Rack {n}"], component="collider", value={"group": LOOSE})
     markers, crowd, crates, brooms = people(rng)
     fields = [{**field, "data": {**field.get("data", {}), "sound_material": "soil"}} for field in mill.FIELDS]
-    things = [SUN, *fields, *DOOR, *(part for n, (x, z) in enumerate(LAMPS, 1) for part in lamp(n, x, z)), *mill.CHARGES, *(part for n, (x, z) in enumerate(CARTS, 1) for part in cart(n, x, z)), *crates, *loose_crates(rng),
+    things = [SUN, *fields, *DOOR, *(part for n, (x, z) in enumerate(LAMPS, 1) for part in lamp(n, x, z)), *CHARGES, *(part for n, (x, z) in enumerate(CARTS, 1) for part in cart(n, x, z)), *crates, *loose_crates(rng),
               *(part for n, x in enumerate(LEVERS, 1) for part in press(n, x)), *shaft(),
               *(part for n, (x, z) in enumerate(HATCHES, 1) for part in winch(n, x, z)), *brooms, *markers, *crowd, *CAST, *INTERFACE]
     for one in things:
