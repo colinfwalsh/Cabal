@@ -43,7 +43,7 @@ def wind(rng, seconds=8.0, over=1.0):
     out = []
     for n, t in times(seconds):
         turn = 2 * math.pi * t / seconds
-        gust = 0.55 + 0.25 * math.sin(turn) + 0.2 * math.sin(2 * turn + 1.3) + 0.12 * math.sin(5 * turn + 0.4)
+        gust = 0.65 + 0.2 * math.sin(turn) + 0.15 * math.sin(2 * turn + 1.3) + 0.08 * math.sin(5 * turn + 0.4)  # Never still.
         k = min(1.0, t / over)
         into, off = math.sin(math.pi / 2 * k), math.cos(math.pi / 2 * k)
 
