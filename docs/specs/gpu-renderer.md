@@ -86,6 +86,15 @@ Rays through the main volume of the [mill](../../examples/mill/README.md), a mil
 
 Not measured: a level larger than the mill, the search for the right volume among many, reading materials and light where a ray ends, and removing the noise.
 
+## Rays through a whole scene
+
+The software renderer's bounced light and mirrors ask two things of a ray: what it meets first, and whether anything stops it. `walk_world` in `trace_shaders.blood` answers both in a shader, for everything that a scene can hold: boxes, balls, capsules, cylinders, cones, planes, squares, meshes and volumes of voxels, turned and stretched. Glass and gratings of which light passes more than half don't stop a ray. No picture uses it yet.
+
+- **Trees, no hardware.** The scene's tree over all things is the one that the software makes for each picture, and each mesh brings its own. `gpu_ray_world.blood` puts them into tables and sends only rows that changed. The places are relative to an anchor that jumps in steps of 32 m, so that a camera that moves sends nothing, and a scene 100 km from the origin has the same numbers as one near it, to a hundredth of a millimetre.
+- **Missing: figures with joints.** The software's rays meet them in their pose; these go through them. Their trees change with every picture, so they belong on the GPU, where the poses are calculated.
+- **Checked without a GPU.** `scripts/check_ray_shader.py` runs the shader's text on the processor, along about 110,000 rays through 16 scenes: from the camera, from the surfaces that it sees, and from anywhere, inside of things too. All but one meet the same thing at the same distance as the software's rays. That one passes an edge. Of 13 others that meet two things at the same distance, the shader names the other one. Shadows agree for every ray. 25 faults put into the shader on purpose were all found.
+- Not known yet: how fast it is on a GPU, and how long the tree takes for each picture of a large scene.
+
 ## The player
 
 `cabal play GAME.json [--project DIR]` opens a window. [The architecture](../ARCHITECTURE.md#playing-in-a-window) says how its parts fit.

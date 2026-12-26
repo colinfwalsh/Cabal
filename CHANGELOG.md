@@ -82,6 +82,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Shaders for all of this,** for `cabal play`. `scripts/check_air_shader.py` runs their text on the processor and compares it with the software renderer. On an M4 Max their pictures are less than 0.6 % away from the software's. A closed room isn't dark there yet.
 - **Shaders for chips.** The GPU places all chips of a picture itself, so they cost the processor one row for each break. `scripts/check_chip_shader.py` compares them with the software renderer on the processor. They have not run on a GPU yet.
 - **Checks:** fuzzers for calls and for damaged files, smoke test, bit-exact comparison between platforms, saves in the middle of a collapse, CI workflow.
+- **A shader that follows rays through a whole scene,** the base for bounced light and mirrors on the GPU: what a ray meets first and what stops it, among shapes, meshes and voxels. No picture uses it yet. `scripts/check_ray_shader.py` compares it with the software renderer on the processor.
+- **`cabal_bench pictures --open`** compares the simple light that the GPU draws today, without bounced light, with the correct one.
 - **CI compiles the Metal shaders** with Apple's compiler, which needs no graphics processor: `scripts/check_shaders.sh`, or `scripts/check.sh shaders`. `cabal_bench shaders` prints their text.
 
 ### Changed
