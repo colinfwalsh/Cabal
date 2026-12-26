@@ -28,7 +28,7 @@ build/cabal_cli play millhands.game.json --project examples/millhands           
 | `film.py` | plays the story once with the inputs of a player and writes 52 seconds of it as numbered pictures and a sound: `python3 examples/millhands/film.py build/cabal_cli build/millhands-film`. `--span 17 24` draws only these seconds. For the film the mill wears the bricks, floors, trees and light of [Load-bearing](../load_bearing/README.md) |
 | `people.py` | the people, what they work with, the horns, the ways out and the lock, for the `build.py` of any game |
 | `build.py` | builds this game with them through the API and saves it: the mill, the porch, the player, the charges, the board. Who stands where, what they wear and how quick they are comes from the `seed` of `SHIFT` |
-| `small_game.py` | the smallest game with them, to copy from: a plain mill and fourteen people who wait in the yard until they are called in |
+| `small_game.py` | the smallest game with them, to copy from: a plain mill and fourteen people who wait in the yard until they are called in. Then a second one with racks that tip over |
 | `make_figures.py` | draws the figures and their clips, from the parts of [the walker's](../walker/README.md) |
 | `make_sounds.py` | calculates the sounds |
 
@@ -77,9 +77,13 @@ call("ai.set_ground", min=…, max=…)
 - **What starts the horn and the way back in** is any trigger: `horn_on=people.topic("out")` instead of a key.
 - **The game raises `struck`** when the player hits something, and `crash` when the door that everybody knows is blocked. Those nearby duck, and those on their way turn round.
 - **The entity `Shift`** says how it stands: `state` is `work`, `horn` or `empty`, `inside` and `near` are numbers. `people.NOBODY_NEAR` is the check for the lock of a charge.
+- **If a building comes down among them,** give a collision group that the game doesn't use otherwise, as `zone_group=4`. The zone that says who is near then looks at the people and the player only. Without it, it also looks at every falling piece, which takes 6 ms of each tick in a big collapse.
+- **Racks of your own:** `racks_stand=True` puts the crates on racks that the game has already. If they can tip over, say when in `racks_tip`: whoever stands among them goes down and gets up again. Stand the racks up before you call everybody back in, because they are in the way of the work.
+- **A lever for the horn:** `lever` says where it stands. The game raises `pull the horn lever` when the player pulls it, and after `late` the foreman does it. `horn_on` is then `people.topic("the horn lever is down")`.
+- **To hide their things at first,** `cellar=30` builds all of them 30 m lower. The game has a floor down there and lifts everything that has a tag of `people.THEIRS`.
 - **Keep the ways free.** The people and what they carry stop a hammer and a player like everything else. Put carts and brooms where the player doesn't have to pass.
 
-The names of all the parameters stand at the top of `Shift` in `people.py`. `examples/millhands/small_game.py build/cabal_cli` builds a second game this way and plays it, in three seconds.
+The names of all the parameters stand at the top of `Shift` in `people.py`. `examples/millhands/small_game.py build/cabal_cli` builds two more games this way, one plain and one with racks that tip over, a lever and a cellar, and plays them in about four seconds.
 
 ## The light of the horns
 

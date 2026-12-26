@@ -74,7 +74,7 @@ def choices_in(body):
 def read_types():
     types = {}
     for path in sorted(ROOT.glob("pkg/*/src/*.blood")):
-        if path == MADE:
+        if path == MADE or path.is_dir():  # `blood` leaves a folder `.blood` wherever it is started.
             continue
         text = re.sub(r"^\s*//.*\n", "", path.read_text(), flags=re.M)
         for found in re.finditer(r"((?:@[^\n]*\n)+)(?:pub |priv )?(struct|enum) (\w+) \{\n(.*?)\n\}", text, re.S):

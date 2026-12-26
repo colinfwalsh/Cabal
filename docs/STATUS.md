@@ -19,7 +19,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | [Interface in the game](specs/interface.md) | text with values of the game, bars, pictures, buttons and menus, laid out alike at every size; mouse, keys and gamepad in `cabal play`; `ui.tree` and `ui.press` for agents, checks for play tests | a look at it on a display, fields to type in, lists that scroll, scripts such as Arabic and Hindi |
 | Navigation | ways for people over floors, stairs, rubble and buildings of voxels, on several levels, which follow what breaks; people who make room for each other; a one-level mesh and crowds of points | walkers of several sizes in one game, ladders, jumps, ground on things that move |
 | Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest; characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them, with chips and dust where something broke | the GPU draws no chips, and the darkest dust is too light there |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest in [a heap of rubble that has all their mass](specs/rubble.md); characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them, with chips and dust where something broke | the GPU draws no chips, and the darkest dust is too light there |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1984 unit and property tests | every package |
+| 2033 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
@@ -47,12 +47,13 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | --- | --- |
 | Physics tick, 1,000 boxes in stacks | nothing asleep, 0.5 ms at rest but awake, 0.7 ms at worst while landing |
 | Physics tick, 2,000 boxes in one heap | 4.8 ms falling, 2.4 ms after 5 s, nothing once asleep |
-| Physics tick, a wall of 10,000 bricks breaking | 13 ms, 16 ms at worst; 5.5 and 7.3 ms with 8 threads |
+| Physics tick, a wall of 10,000 bricks breaking | 13 ms, 16 ms at worst; 5.3 and 7.2 ms with 8 threads |
 | `sim.step` of one tick, 5,000 entities without physics | 0.5 ms |
 | `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | 1.5 ms |
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
+| One ray or ball sent into a world of 100, 1,000 and 10,000 bodies | 0.2 to 0.3, 0.25 to 0.6 and 0.35 to 1.3 µs; 160 rays down in one tick 0.03, 0.05 and 0.1 ms ****** |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
-| Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.1 ms at worst |
+| Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.7 ms, 4.7 ms at worst |
 | Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.9 ms; [more numbers](specs/models-and-animation.md#cost) |
 | Tick with 100 figures that leave a mill of voxels, each on their own legs | 1.2 ms, 1.9 ms when all set out at once, 1.7 ms at worst after a wall has gone ***** |
 | Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
@@ -71,16 +72,16 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Largest explosion allowed, 12.8 m radius, 6,300 bricks changed | 9 to 10 ms * |
 | Explosion of 3 to 4 m radius in a voxel mill, with lumps, loose parts and up to 64 new volumes | 0.4 to 0.8 ms * |
 | Loads in the mill, 1.7 million voxels and 11,400 joints, per tick | nothing while it stands, 0.4 to 0.5 ms while it collapses, below 2 ms at worst, 3 ms in the first tick after it was built * |
-| 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.8 ms, nothing below 1 m/s * |
-| The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.8 ms at worst * |
-| The mill collapsing in the running engine, per tick, one and ten at once | 2.4 and 3.6 ms, 6 and 13 ms at worst; it takes 6 and 50 s of play until the last joint holds * |
+| 256 blows on that mill, or on a floor of it that lands, in one tick | up to 0.9 ms, nothing below 1 m/s * |
+| The mill collapsing and landing, with every blow, in the library alone, per tick | 0.3 ms, 1.9 ms at worst * |
+| The mill collapsing in the running engine, per tick, one and ten at once | 3.8 and 6.3 ms, 12 and 51 ms at worst; it takes 8 and 50 s of play until the last joint holds. Three quarters of the time in the slow ticks of ten mills goes into physics * |
 | Undo state and world hash of 1,000 entities, without voxels and with 100 MB of them | 0.2 ms both times * |
 | `voxel.explode` in that game, as a plain hole and with lumps that become entities | 0.2 and 0.8 ms * |
-| Writing and reading a saved game with that house, stored as its recipe | 0.4 ms and 29 ms * |
-| The same with 100 MB of voxels, 18 MB as a file | 95 ms and 116 ms * |
-| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 3.9 ms, 7.8 ms at worst, for 14 s; in the east 3.7 ms, 8.6 ms at worst, for 18 s. With 8 threads 2.5 and 2.6 ms, 5.4 ms at worst ** |
-| The same with a state stored for `sim.rewind` at every tick | 0.2 ms more, and 1.7 to 2.0 MB each ** |
-| `sim.rewind` into the middle of it | 0.5 ms ** |
+| Writing and reading a saved game with that house, stored as its recipe | 0.5 ms and 28 ms * |
+| The same with 100 MB of voxels, 18 MB as a file | 73 ms and 83 ms * |
+| [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 4.5 ms, 9.6 ms at worst, for 16 s; in the east 4.2 ms, 9.1 ms at worst, for 14 s. With 8 threads 3.3 and 3.0 ms, 6.2 ms at worst ** |
+| The same with a state stored for `sim.rewind` at every tick | 0.2 ms more, and 2.6 to 2.8 MB each ** |
+| `sim.rewind` into the middle of it | 0.4 ms ** |
 | The mill standing, per tick | 0.03 ms, 0.9 ms once, when its loads are calculated for the first time ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
@@ -94,6 +95,8 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 \*\*\*\* The first row `cabal_ui_bench`, best of 5 runs, at a load of 9. The second is measured from outside, against the same game with 200 entities that show nothing.
 
 \*\*\*\*\* `cabal_bench ways`, best of 7 runs, at a load of 10 to 16.
+
+\*\*\*\*\*\* `cabal_bench rays`, the best of 8 runs with 30 rounds each, at a load of 7 to 15.
 
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a third of that, and a breaking wall of 10,000 bricks nearly all of it, or a third with 8 threads. The software renderer doesn't fit play at all, and isn't meant to.
 
@@ -119,12 +122,13 @@ Sound costs a tick nothing that can be measured. The mill coming down at 60 tick
 
 ## Physics in detail
 
-Measured in December 2026 with the scenes of [the solver's plan](research/physics.md). Three commands print the tables, `rewind` the effect of a late input; `--json` prints JSON.
+Measured in December 2026 with the scenes of [the solver's plan](research/physics.md). Three commands print the tables, `rewind` the effect of a late input, `rays` what a question to the world costs; `--json` prints JSON.
 
 ```sh
 blood run --release cabal_bench.main -- speed     # about 10 seconds; --only P for the heap of 2,000 boxes
 blood run --release cabal_bench.main -- checks    # about 15 seconds
 blood run --release cabal_bench.main -- rewind    # about 5 seconds
+blood run --release cabal_bench.main -- rays      # a few seconds; rays, balls and overlaps in worlds of 1 to 10,000 bodies
 blood run --release cabal_bench.main -- voxels    # about 20 seconds; bodies made of voxels
 ```
 
@@ -141,7 +145,7 @@ One thread, best of 5 runs, on a Mac that other programs were using (load 7). Ph
 | The same after 5 s, kept awake | 60 | 0.5 ms | 0.5 ms | average 0.7 ms |
 | The same after 5 s, all asleep | 60 | under 0.01 ms | under 0.01 ms | |
 | 50,000 boxes, all asleep | 3 | under 0.01 ms | 0.01 ms | 0.2 ms |
-| Wall of 10,000 bricks, hit by a 2 t ball | 12 | 13.0 ms | 15.8 ms | average 4 ms, worst 8 ms, on 8 threads |
+| Wall of 10,000 bricks, hit by a 2 t ball | 12 | 12.9 ms | 15.4 ms | average 4 ms, worst 8 ms, on 8 threads |
 | Creating 5,000 pieces in one tick | | 0.3 ms | | 2 ms |
 | The first tick with these pieces | 1 | 42 ms | | |
 | Copy of the world and 8 ticks, 1,500 boxes landing | 8 | 5.8 ms in all | | 8 ms on 8 threads |
@@ -152,7 +156,7 @@ One thread, best of 5 runs, on a Mac that other programs were using (load 7). Ph
 
 - **Only what is awake takes time.** The heap of 2,000 is completely asleep after 10 s.
 - **Many new bodies at once are slow.** The first tick with 5,000 pieces finds 27,000 pairs that touch. With one thread it takes longer than two frames, with 8 threads most of one.
-- **The wall misses its average limit** with 8 threads, by 1.5 ms. Its worst tick is within its limit.
+- **The wall misses its average limit** with 8 threads, by 1.3 ms. Its worst tick is within its limit.
 - With one thread a step makes 1 memory allocation with 1,000 boxes awake, 4 to 7 with 5,000 to 10,000, and none when all sleep. With 8 threads it makes about 20, and 90 to 150.
 - The four largest scenes run for fewer ticks than the plan says. With all of its ticks (`--full`, 100 to 200) the averages were 6.3, 12.3, 5.3 and 12.7 ms.
 - Convex hulls and triangle meshes are left out, because the solver doesn't have them.
@@ -165,10 +169,10 @@ One thread, best of 5 runs, on a Mac that other programs were using (load 7). Ph
 | 196 pyramids | 13.3, 22.8 ms | 8.4, 15.4 ms | 5.2, 10.2 ms | 3.9, 8.5 ms |
 | Net of 10,000 balls | 5.5, 9.2 ms | 3.8, 7.1 ms | 2.7, 5.7 ms | 2.4, 5.6 ms |
 | 1,000 boxes, kept awake | 0.46, 0.48 ms | 0.37, 0.48 ms | 0.32, 0.45 ms | 0.36, 0.47 ms |
-| Wall of 10,000 bricks | 12.9, 15.3 ms | 8.6, 10.4 ms | 6.0, 7.4 ms | 5.5, 7.3 ms |
+| Wall of 10,000 bricks | 12.9, 15.4 ms | 8.6, 10.4 ms | 6.0, 7.4 ms | 5.3, 7.2 ms |
 | The first tick with 5,000 pieces | 41 ms | 29 ms | 18 ms | 14 ms, or 11 ms if the program has done it before |
-| The mill falls to the west, whole ticks | 2.8, 13.8 ms | | | 1.7, 5.0 ms |
-| The mill falls to the east, whole ticks | 3.9, 9.9 ms | | | 2.0, 4.2 ms |
+| The mill falls to the west, whole ticks | 4.5, 9.6 ms | | | 3.3, 6.2 ms |
+| The mill falls to the east, whole ticks | 4.2, 9.1 ms | | | 3.0, 6.1 ms |
 
 ### Correctness
 
@@ -202,16 +206,16 @@ What the limits don't show:
 
 ### Bodies made of voxels
 
-One thread, 5 runs, the average of the fastest and of the middle one, at a load of 7 to 13. Without the edits and the calculation of the loads. The limits are those of [the plan](research/voxels-and-destruction.md).
+One thread, 5 runs, the average of the fastest and of the middle one, at a load of 4. Without the edits and the calculation of the loads. The limits are those of [the plan](research/voxels-and-destruction.md).
 
 | Scene | Fastest | Middle | Worst tick | Limit |
 | --- | --- | --- | --- | --- |
-| 1,000 boxes land on a floor that is one box | 0.45 ms | 0.45 ms | 0.6 ms | |
-| The same on a floor of voxels | 0.54 ms | 0.54 ms | 1.2 ms | 1.5 times the row above |
-| The mill comes down in 87 pieces, 295 ticks | 0.36 ms | 0.36 ms | 1.7 ms | average 4 ms, worst 8 ms |
-| The mill under 20 explosions, 256 of 1,461 pieces as bodies, 1,986 ticks | 1.2 ms | 1.2 ms | 4.1 ms | average 4 ms, worst 8 ms |
-| 64 pieces out of a wall: making the bodies and the first tick | 1.1 ms | 1.2 ms | | 2 ms |
-| A small edit far away from 2,500 boxes asleep on the same floor | 0.38 ms | 0.39 ms | | 2 ms |
+| 1,000 boxes land on a floor that is one box | 0.44 ms | 0.44 ms | 0.6 ms | |
+| The same on a floor of voxels | 0.54 ms | 0.55 ms | 1.1 ms | 1.5 times the row above |
+| The mill comes down in 70 pieces, 418 ticks | 0.32 ms | 0.32 ms | 1.4 ms | average 4 ms, worst 8 ms |
+| The mill under 20 explosions, 256 of its pieces as bodies, 297 ticks | 1.7 ms | 1.7 ms | 4.7 ms | average 4 ms, worst 8 ms |
+| 64 pieces out of a wall: making the bodies and the first tick | 1.1 ms | 1.1 ms | | 2 ms |
+| A small edit far away from 2,500 boxes asleep on the same floor | 0.31 ms | 0.32 ms | | 2 ms |
 
 - **A box of voxels behaves like a `Box`:** it rests, slides, topples and stacks within 3 mm of one.
 - **Nothing catches on inner edges.** Balls, boxes and capsules slide 10 m over voxels, along the grid and turned by 30° to it, and leave their line by less than 1 mm.
@@ -309,10 +313,10 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - How fast a collapse runs through a building is a value taken from a study of blasting, not from a measurement: 7.5 m/s. And while several buildings give way at once, they share the calculations, so each of them collapses more slowly.
 - Buildings that stand on one another don't feel each other's weight when their loads are calculated, and none feels what pushes it sideways. Boxes and loose pieces that lie on it do count.
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction, as long as each bears what it carries.
-- The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is dust.
+- The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is rubble.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
-- Rubble can take long to come to rest: small stacks and leaning walls topple late, and what they hit cracks. When a collapse rests depends on the tick in which it began: in 127 of 128 runs of [the mill](../examples/mill/README.md) after 13 to 23 s, half of them within 15.3 s, nine of ten within 18.1 s. In the last run a piece of 292 kg balances on a single voxel and turns on it for more than a minute, because a contact at one point has no friction against turning.
-- Much of a building is gone when its rubble lies still, 36 % of the mill's mass and 53 % of its voxels, because only so many bodies may move at once. The lightest turn to dust.
+- Rubble can take long to come to rest: small stacks and leaning walls topple late, and what they hit cracks. When a collapse rests depends on the tick in which it began: in 254 of 256 runs of [the mill](../examples/mill/README.md) after 12.5 to 23 s, half of them within 13.9 s, three of four within 14.9 s, nine of ten within 16.4 s. What comes late are real falls: a wall that leans almost in balance needs seconds to topple. In the other two runs a pier rocked on its foot for 32 s.
+- Loose rubble is fixed: nothing pushes it aside. It gives way where too little holds it together and falls when its support goes, but a heavy piece that lands on a heap doesn't sink into it.
 - A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And a piece that is crushed doesn't crumble: it cracks in two, which lose a few voxels at the edges of the crack and stand on each other.
 - `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
 - All people who find their way in a game are of one size, and what moves, such as a lift, is no ground for them. Somebody who stands still in a narrow door blocks it.
