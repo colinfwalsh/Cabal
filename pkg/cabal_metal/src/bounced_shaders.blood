@@ -1,0 +1,317 @@
+namespace cabal_metal
+
+// What a pixel does to find the light that reaches it from other surfaces, and how much of the sky it sees. The kernels in
+// `probe_shaders.blood` have found the probes and what they know. The software does the same in `soft_light.blood` of
+// `pkg/cabal_render`: change both or neither.
+//
+// `scripts/check_probe_shader.py` compares the two.
+
+priv const BOUNCED_SHADERS: str = """
+
+// Light from surfaces, as pixels take it.
+
+/// `tiles` probes of the grid with 32 rays each come first, then the others with 16. `rays` are those of the probes, and
+/// after them three rows for each ray of a mirror, see `rays_of_mirrors`, and then those of places in the air, see `GlowPlan`. `slots` is a power of two. The anchor of the tables lies at these whole steps of 32 m. The picture has `width` times `height` pixels and one tile for
+/// each `spacing` of them, `columns` times `rows`. A ray through it goes one metre `ahead`, and at the edges as far
+/// sideways as `right` and `up` are long. `right.w` is the size of a pixel one metre away, `ahead.w` how far away the
+/// picture begins. `shift` is the camera's place in the tables. Without tiles there is no light from surfaces.
+struct LightPlan {
+    uint tiles, probes, rays, slots;
+    uint cells;
+    int anchor_x, anchor_y, anchor_z;
+    uint width, height, spacing, columns;
+    uint rows;
+    packed_float3 shift;
+    float4 right, up, ahead;
+};
+
+constant uint LOOKS_ALONG = 8;
+constant uint LOOKS_OF_TILE = 64;
+constant uint EXTRAS_OF_TILE = 8;
+constant uint NO_PROBE = 0xFFFFFFFF;
+/// Less weight than this of the probes around a place means that none fits.
+constant float LEAST_WEIGHT = 0.05f;
+
+/// What a pixel of a tile shows. `hidden` has a bit for each probe that would fit but is behind a wall: four for those
+/// around it, then one for each further one of the tile. Until `cover_looks` it is the `piece_of` what the pixel shows.
+struct LightLook {
+    packed_float3 origin;
+    uint skip;
+    packed_float3 face;
+    uint hidden;
+    packed_float3 normal;
+    float weight;
+};
+
+/// In a square of the grid that a wall splits. In `LightLook.hidden`, and beside the groups of a square.
+constant uint IS_SPLIT = 0x80000000;
+
+/// What a pixel needs to know of a probe: the light from surfaces, as the mean over all directions, and the share of the
+/// sky that is visible. `ties` has a bit for each of the eight neighbours that lie on the same surface.
+struct ProbeLit {
+    packed_float3 at;
+    float visible;
+    packed_float3 normal;
+    uint is_used;
+    packed_float3 light;
+    uint ties;
+};
+
+/// Distance from the plane of a surface at which a probe no longer counts.
+static float plane_slack(float3 at, float3 shift) { return 0.01f * length(at - shift) + 1.0e-9f; }
+
+/// Weight of light found at `position` for a surface point, by how well the surfaces match. `turn` is the cosine of the
+/// angle between them, `share` the part in the grid.
+static float turned_weight(float3 position, float3 normal, float3 at, float3 n, float turn, float slack, float share) {
+    if (!(turn > 0.7f)) { return 0.0f; }
+    const float3 apart = position - at;
+    const float off = max(abs(dot(apart, n)), abs(dot(apart, normal)));
+    if (!(off < slack)) { return 0.0f; }
+    return (share + 1.0e-3f) * (1.0f - off / slack) * ((turn - 0.7f) / 0.3f);
+}
+
+/// The same for a probe, whose surface has one normal.
+static float probe_weight(float3 position, float3 normal, float3 at, float3 n, float slack, float share) {
+    return turned_weight(position, normal, at, n, dot(normal, n), slack, share);
+}
+
+/// Where a pixel lies in the grid: the square between four probes, how far it is from the left and the upper ones, and
+/// its tile.
+struct GridPlace { uint2 square; float2 way; uint tile; };
+
+static GridPlace grid_place(uint2 pixel, const device LightPlan& p) {
+    const uint2 square = (pixel + p.spacing / 2) / p.spacing;
+    const uint2 within = pixel + p.spacing / 2 - square * p.spacing;
+    const uint2 tile = pixel / p.spacing;
+    return {square, (float2(float(within.x), float(within.y)) + 0.5f) / float(p.spacing), tile.y * p.columns + tile.x};
+}
+
+/// The four probes around a square, or `NO_PROBE` beyond the edge of the picture.
+static uint4 probes_around(uint2 square, const device LightPlan& p) {
+    const bool left = square.x > 0, right = square.x < p.columns, above = square.y > 0, below = square.y < p.rows;
+    const uint base = square.y * p.columns + square.x;
+    return uint4(left && above ? base - p.columns - 1 : NO_PROBE, right && above ? base - p.columns : NO_PROBE,
+                 left && below ? base - 1 : NO_PROBE, right && below ? base : NO_PROBE);
+}
+
+static float4 shares_at(float2 way) {
+    return float4((1.0f - way.x) * (1.0f - way.y), way.x * (1.0f - way.y), (1.0f - way.x) * way.y, way.x * way.y);
+}
+
+/// Surfaces that a mirror ray can show, one behind the other.
+constant uint MIRROR_STEPS = 3;
+/// More blocks than this are only made where each look needs one.
+constant uint MIRROR_BLOCKS = 65536;
+constant uint NO_BLOCK = 0xFFFFFFFF;
+
+/// Mirrored light is found for blocks of `side` times `side` pixels, `of_look` times `of_look` of them for each look that
+/// shows something shiny or lies beside one that does. A block that has too few others like it around it is `alone` and
+/// sends `most` rays, the others one. In the `edges` of sharp mirrors each pixel sends one.
+struct MirrorPlan { uint side, of_look, blocks, most, alone, edges, spare_a, spare_b; };
+
+/// What a pixel needs to know of a block. `weight` is 0 if no light was found. `fine` is the ray of the first pixel, if
+/// each has its own.
+struct ShownMirror {
+    packed_float3 at;
+    float weight;
+    packed_float3 smooth;
+    uint fine;
+    packed_float3 normal;
+    packed_float3 light;
+};
+
+/// The light that comes back along a mirror ray.
+struct MirrorRay { packed_float3 light; float weight; };
+
+static uint rays_of_probes(const device LightPlan& p) { return min(p.tiles * 32 + (p.probes - p.tiles) * 16, p.rays); }
+static uint rays_of_mirrors(const device LightPlan& p) { return min((p.rays - rays_of_probes(p)) / MIRROR_STEPS, MAX_MIRROR_RAYS); }
+static uint rows_of_blocks(const device LightPlan& p) { return max(MIRROR_BLOCKS, p.tiles * LOOKS_OF_TILE); }
+
+/// All that a pixel asks for its light. It lies in one buffer, because a pass for drawing has no slots for nine: the
+/// plan, the probes, the squares of the grid, the further probes of the tiles, their looks, and what mirrors show: their
+/// plan, the first block of each look, the blocks and the rays. `pack_light` and `share_mirrors` write it.
+struct ProbeField {
+    const device LightPlan* plan;
+    const device LightLook* seen;
+    const device ProbeLit* lit;
+    const device uint* squares;
+    const device uint* extras;
+};
+
+/// Where the parts begin, in words.
+struct PackedLight { uint lit, squares, extras, seen, mirrors, first, blocks, found; };
+
+static PackedLight packed_light(const device LightPlan& p) {
+    PackedLight at;
+    at.lit = sizeof(LightPlan) / 4;
+    at.squares = at.lit + p.probes * (sizeof(ProbeLit) / 4);
+    at.extras = at.squares + (p.columns + 1) * (p.rows + 1);
+    at.seen = at.extras + p.tiles * EXTRAS_OF_TILE;
+    at.mirrors = at.seen + p.tiles * LOOKS_OF_TILE * (sizeof(LightLook) / 4);
+    at.first = at.mirrors + sizeof(MirrorPlan) / 4;
+    at.blocks = at.first + p.tiles * LOOKS_OF_TILE;
+    at.found = at.blocks + rows_of_blocks(p) * (sizeof(ShownMirror) / 4);
+    return at;
+}
+
+static ProbeField probe_field(const device uint* table) {
+    const device LightPlan* plan = (const device LightPlan*)table;
+    const PackedLight at = packed_light(*plan);
+    return {plan, (const device LightLook*)(table + at.seen), (const device ProbeLit*)(table + at.lit), table + at.squares, table + at.extras};
+}
+
+/// Light that arrives at a surface other than straight from lamps: the share of the sky's, and that from surfaces, as the
+/// mean over all directions. `mirrored` is the light from where the surface mirrors the viewer, and the part of all
+/// mirrored light that this stands for.
+struct Arriving { float3 light; float visible; float4 mirrored; };
+
+/// What the looks beside a pixel say about walls before probes, in a square that a wall splits.
+struct WallsNear {
+    uint hidden[4];
+    float4 ways;
+    bool is_split;
+    /// How much of a surface around the pixel sees the probe with this bit.
+    float seen(uint bit) const {
+        if (!is_split) { return 1.0f; }
+        float sum = 0.0f;
+        for (uint i = 0; i < 4; i++) { sum += (hidden[i] & bit) == 0 ? ways[i] : 0.0f; }
+        return sum;
+    }
+};
+
+static WallsNear walls_near(uint2 pixel, uint tile, float3 at, float3 n, float slack, bool is_split, const thread ProbeField& f) {
+    WallsNear out = {{0, 0, 0, 0}, float4(0.0f), is_split};
+    if (!is_split) { return out; }
+    const device LightPlan& p = *f.plan;
+    // A quarter of a tile belongs to one square and one tile. Only there the bits of looks mean the same probes.
+    const uint step = p.spacing / LOOKS_ALONG;
+    const uint2 within = pixel % p.spacing, quarter = within / (p.spacing / 2) * 4;
+    const float2 low = float2(float(quarter.x), float(quarter.y));
+    const float2 place = clamp((float2(float(within.x), float(within.y)) - float(step / 2)) / float(step), low, low + 3.0f);
+    const uint2 before = min(uint2(uint(place.x), uint(place.y)), quarter + 2);
+    const float4 ways = shares_at(place - float2(float(before.x), float(before.y)));
+    float sum = 0.0f;
+    for (uint i = 0; i < 4; i++) {
+        const device LightLook& look = f.seen[tile * LOOKS_OF_TILE + (before.y + i / 2) * LOOKS_ALONG + before.x + i % 2];
+        if (look.weight < 0.0f || !(probe_weight(look.origin, look.normal, at, n, slack, 1.0f) > 0.0f)) { continue; }
+        out.hidden[i] = look.hidden;
+        out.ways[i] = ways[i] + 1.0e-3f;
+        sum += out.ways[i];
+    }
+    if (sum > 0.0f) {
+        out.ways = out.ways / sum;
+        return out;
+    }
+    // None of them shows this surface, so the nearest one of the quarter that does has to say it.
+    float nearest = 1.0e30f;
+    for (uint i = 0; i < 16; i++) {
+        const device LightLook& look = f.seen[tile * LOOKS_OF_TILE + (quarter.y + i / 4) * LOOKS_ALONG + quarter.x + i % 4];
+        if (look.weight < 0.0f || !(probe_weight(look.origin, look.normal, at, n, slack, 1.0f) > 0.0f)) { continue; }
+        const float distance = length(float3(look.origin) - at);
+        if (distance < nearest) {
+            nearest = distance;
+            out.hidden[0] = look.hidden;
+        }
+    }
+    out.ways.x = 1.0f;
+    return out;
+}
+
+/// Light arriving at the surface that a pixel shows. Places are those of the tables.
+static Arriving arriving_light(uint2 pixel, float3 at, float3 n, const thread ProbeField& f) {
+    const device LightPlan& p = *f.plan;
+    const float slack = plane_slack(at, float3(p.shift));
+    const GridPlace place = grid_place(pixel, p);
+    const uint4 numbers = probes_around(place.square, p);
+    const float4 shares = shares_at(place.way);
+    const bool is_split = f.squares[place.square.y * (p.columns + 1) + place.square.x] >= IS_SPLIT;
+    const WallsNear walls = walls_near(pixel, place.tile, at, n, slack, is_split, f);
+    float weight = 0.0f;
+    float4 sum = float4(0.0f);
+    for (uint k = 0; k < 4 + EXTRAS_OF_TILE; k++) {
+        // Those of the tile count where the grid has none.
+        if (k == 4 && weight > LEAST_WEIGHT) { break; }
+        const uint number = k < 4 ? numbers[k] : f.extras[(k - 4) * p.tiles + place.tile];
+        if (number >= p.probes) { if (k < 4) { continue; } break; }
+        const device ProbeLit& q = f.lit[number];
+        if (q.is_used == 0) { continue; }
+        float own = probe_weight(q.at, q.normal, at, n, slack, k < 4 ? shares[k] : 1.0f);
+        if (!(own > 0.0f)) { continue; }
+        own *= walls.seen(1u << k);
+        weight += own;
+        sum += float4(float3(q.light), q.visible) * own;
+    }
+    if (weight > 1.0e-4f) { return {sum.xyz / weight, sum.w / weight, float4(0.0f)}; }
+    // Nothing fits, because the tile shows too many things or this one is too small to be found. The most similar probe
+    // near the pixel has to do.
+    Arriving best = {float3(0.0f), 0.0f, float4(0.0f)};
+    float best_score = 0.0f;
+    for (uint k = 0; k < 4 + EXTRAS_OF_TILE; k++) {
+        const uint number = k < 4 ? numbers[k] : f.extras[(k - 4) * p.tiles + place.tile];
+        if (number >= p.probes || f.lit[number].is_used == 0 || walls.seen(1u << k) < 0.5f) { continue; }
+        const device ProbeLit& q = f.lit[number];
+        const float score = (dot(float3(q.normal), n) + 1.1f) / (slack + length(float3(q.at) - at));
+        if (score > best_score) {
+            best_score = score;
+            best = {q.light, q.visible, float4(0.0f)};
+        }
+    }
+    return best;
+}
+
+/// All the light around, where nobody knows what stands in its way.
+static Arriving only_sky() { return {float3(0.0f), 1.0f, float4(0.0f)}; }
+
+/// The number of a block, or `NO_BLOCK`. `first` has the number of the first block of each look.
+static uint block_at(uint2 place, const thread MirrorPlan& m, const device uint* first, const device LightPlan& p) {
+    const uint2 look = place / m.of_look, within = place - look * m.of_look;
+    if (look.x >= p.columns * LOOKS_ALONG || look.y >= p.rows * LOOKS_ALONG) { return NO_BLOCK; }
+    const uint number = first[look.y * p.columns * LOOKS_ALONG + look.x];
+    return number < m.blocks ? min(number + within.y * m.of_look + within.x, m.blocks - 1) : NO_BLOCK;
+}
+
+/// Light that mirror rays found for the surface point that a pixel shows, and 1, or only zeros if no block nearby shows
+/// its surface. `smooth` is the normal without a normal map.
+static float4 mirror_light(uint2 pixel, float3 at, float3 smooth, float3 n, const device uint* table) {
+    const device LightPlan& p = *(const device LightPlan*)table;
+    const PackedLight parts = packed_light(p);
+    const MirrorPlan m = *(const device MirrorPlan*)(table + parts.mirrors);
+    if (m.blocks == 0) { return float4(0.0f); }
+    const device uint* first = table + parts.first;
+    const device ShownMirror* blocks = (const device ShownMirror*)(table + parts.blocks);
+    const uint own = block_at(pixel / m.side, m, first, p);
+    if (own != NO_BLOCK) {
+        const device ShownMirror& q = blocks[own];
+        if (m.side == 1 && q.weight > 0.0f) { return float4(float3(q.light), 1.0f); }
+        if (q.fine != NO_BLOCK) {
+            const uint2 within = pixel % m.side;
+            const device MirrorRay& ray = ((const device MirrorRay*)(table + parts.found))[min(q.fine + within.y * m.side + within.x, rays_of_mirrors(p) - 1)];
+            if (ray.weight > 0.0f) { return float4(float3(ray.light), 1.0f); }
+        }
+    }
+    if (m.side == 1) { return float4(0.0f); }
+    // The four blocks around the pixel. The middle of a block is its pixel `side / 2`.
+    const uint2 moved = pixel + m.side - m.side / 2, below = moved / m.side, rest = moved - below * m.side;
+    const float4 shares = shares_at(float2(float(rest.x), float(rest.y)) / float(m.side));
+    const float slack = plane_slack(at, float3(p.shift));
+    float4 sum = float4(0.0f);
+    for (uint k = 0; k < 4; k++) {
+        // Before the first block there is none, and one less than 0 is a very large number.
+        const uint number = block_at(uint2(below.x + k % 2 - 1, below.y + k / 2 - 1), m, first, p);
+        if (number == NO_BLOCK) { continue; }
+        const device ShownMirror& q = blocks[number];
+        if (!(q.weight > 0.0f)) { continue; }
+        const float weight = q.weight * turned_weight(float3(q.at), float3(q.smooth), at, smooth, dot(float3(q.normal), n), slack, shares[k]);
+        sum += float4(float3(q.light), 1.0f) * weight;
+    }
+    return sum.w > 0.0f ? float4(sum.xyz / sum.w, 1.0f) : float4(0.0f);
+}
+
+/// The same for a place relative to the camera, at a point of the picture. `n` is the normal without a normal map.
+static Arriving light_around(const device uint* table, float2 point, float3 world, float3 n) {
+    const device LightPlan& p = *(const device LightPlan*)table;
+    if (p.tiles == 0) { return only_sky(); }
+    const ProbeField f = probe_field(table);
+    return arriving_light(min(uint2(point), uint2(p.width - 1, p.height - 1)), world + float3(p.shift), n, f);
+}
+"""

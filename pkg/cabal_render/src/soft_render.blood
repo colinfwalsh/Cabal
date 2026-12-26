@@ -82,6 +82,12 @@ priv struct DrawItem {
     laid_from: Vec3r = Vec3r {}
     /// The mesh in the pose of its joints, if it has a pose of its own.
     posed: Vec<SoftMesh> = []
+    /// Its place in `SoftScene.instances`, or `NO_INSTANCE`.
+    instance: u64 = NO_INSTANCE
+    /// Its place among the figures that the GPU bends for rays, see `gpu_figures.blood`: `NO_FIGURE` or `LEFT_OUT` if it
+    /// isn't one of them. `reach` is the box of its mesh then.
+    figure: u64 = NO_FIGURE
+    reach: Option<Aabb> = .None
 }
 
 /// The triangles of an item: those of the library, or its own if its joints have moved.
@@ -409,42 +415,32 @@ pub fn render_soft_scene(
     SoftDrawing.finish(move drawing, scene)
 }
 
-/// Starts a picture: checks the input, moves the skins of the figures in it, finds the meshes and places instances
-/// and lights before the camera. Fails as `render_soft_scene` does.
-pub fn SoftDrawing.place(
-    scene: SoftScene,
-    library: MeshLibrary,
-    width: u32,
-    height: u32,
-    options: SoftRenderOptions,
-) -> SoftDrawing fails { SoftRenderError } {
-    let plan = plan_picture(scene, library, width, height, options)?
-    let figures: Vec<PosedFigure> = Vec.with_capacity(plan.figures())
-    for k in 0..plan.figures() { figures.push(plan.pose_figure(scene, library, k)) }
-    SoftDrawing.place_planned(move plan, scene, library, move figures)
+/// The instances and volumes of a scene, placed before a camera.
+priv struct PlacedThings {
+    items: Vec<DrawItem>
+    casters: Vec<ShadowCaster>
+    surfaces: SurfaceCache
+    looks: Vec<VoxelSurface>
+    tallies: Vec<EntityTally>
+    unresolved: Vec<UnresolvedMesh>
+    missing_volumes: Vec<UnresolvedVolume>
 }
 
-/// The rest of `SoftDrawing.place`, for callers that let several threads move the skins: `figures` are those of
-/// `PicturePlan.pose_figure`, in their order, for the scene and the library of the plan.
-pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, library: MeshLibrary, move figures: Vec<PosedFigure>) -> SoftDrawing {
-    let PicturePlan { options, camera, projection, order, instances: posed_instances, unposed } = plan
-    let lights: Vec<PreparedLight> = []
-    let skipped_lights: Vec<SkippedLight> = []
-    let (sky, sun) = sky_over(scene)
-    for i in 0..scene.lights.len() {
-        let light = scene.lights[i].clone()
-        if sun is .Some((which, color)) && which == i {
-            // The sun has set.
-            if !(peak(color) > 0.0) { continue }
-            light.color = color
-            light.intensity = 1.0
-        }
-        match prepare_light(light, camera) {
-            .Ok(light) => lights.push(light)
-            .Err(reason) => skipped_lights.push(SkippedLight { light_index: i, reason })
-        }
-    }
-
+/// Finds the meshes and surfaces of the things in a scene and places them. What can't be shown is left out and noted.
+/// `order` is that of `drawing_order`, `posed` are the instances with a pose of their own, in that order, and `figures`
+/// are their meshes. Without them these instances are left out: moving their corners is most of the work.
+priv fn place_things(
+    scene: SoftScene,
+    library: MeshLibrary,
+    camera: CameraFrame,
+    projection: Projection,
+    options: SoftRenderOptions,
+    order: [u64],
+    posed: [u64],
+    move figures: Option<Vec<PosedFigure>>,
+) -> PlacedThings {
+    let has_figures = figures.is_some()
+    let meshes = figures ?? []
     let instances = scene.instances.len()
     let surfaces = new_surface_cache(options.procedural_materials)
     let looks: Vec<VoxelSurface> = if scene.volumes.len() + scene.puffs.len() > 0 { voxel_surfaces(mut surfaces, library, scene.voxel_looks) } else { [] }
@@ -498,12 +494,13 @@ pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, libra
         if source == MeshSource.Unresolved { note_unresolved(mut unresolved, inst.mesh_asset, inst.entity_id) }
         if !inst.visible { continue }
         tallies[entity].any_shown = true
-        let posed: Vec<SoftMesh> = []
-        if next < posed_instances.len() && posed_instances[next] == index {
-            if next < figures.len() { std.mem.swap(mut posed, mut figures[next].mesh) }
+        let moved: Vec<SoftMesh> = []
+        if next < posed.len() && posed[next] == index {
+            if next < meshes.len() { std.mem.swap(mut moved, mut meshes[next].mesh) }
             next += 1
+            if !has_figures { continue }
         }
-        let mesh: view SoftMesh = if posed.len() > 0 { posed[0] } else { library.meshes[mesh_index] }
+        let mesh: view SoftMesh = if moved.len() > 0 { moved[0] } else { library.meshes[mesh_index] }
         let texture = texture_slot(mut surfaces, inst.shader_id, scene.time_sec)
         // A material of the game goes before a built-in one of the same name.
         let coat = coat_of(library, inst.material_slug, mesh)
@@ -515,7 +512,8 @@ pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, libra
             continue
         }
         if coat is .Some(c) { item.see_through = library.store.materials[c.material.to_u64()].alpha_mode != .Opaque }
-        item.posed = posed
+        item.posed = moved
+        item.instance = index
         if inst.cast_shadows && affine_inverse(item.to_world) is .Some(to_local) {
             casters.push(ShadowCaster {
                 item: items.len()
@@ -532,7 +530,47 @@ pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, libra
         }
         items.push(item)
     }
+    PlacedThings { items, casters, surfaces, looks, tallies, unresolved, missing_volumes }
+}
 
+/// Starts a picture: checks the input, moves the skins of the figures in it, finds the meshes and places instances
+/// and lights before the camera. Fails as `render_soft_scene` does.
+pub fn SoftDrawing.place(
+    scene: SoftScene,
+    library: MeshLibrary,
+    width: u32,
+    height: u32,
+    options: SoftRenderOptions,
+) -> SoftDrawing fails { SoftRenderError } {
+    let plan = plan_picture(scene, library, width, height, options)?
+    let figures: Vec<PosedFigure> = Vec.with_capacity(plan.figures())
+    for k in 0..plan.figures() { figures.push(plan.pose_figure(scene, library, k)) }
+    SoftDrawing.place_planned(move plan, scene, library, move figures)
+}
+
+/// The rest of `SoftDrawing.place`, for callers that let several threads move the skins: `figures` are those of
+/// `PicturePlan.pose_figure`, in their order, for the scene and the library of the plan.
+pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, library: MeshLibrary, move figures: Vec<PosedFigure>) -> SoftDrawing {
+    let PicturePlan { options, camera, projection, order, instances: posed_instances, unposed } = plan
+    let lights: Vec<PreparedLight> = []
+    let skipped_lights: Vec<SkippedLight> = []
+    let (sky, sun) = sky_over(scene)
+    for i in 0..scene.lights.len() {
+        let light = scene.lights[i].clone()
+        if sun is .Some((which, color)) && which == i {
+            // The sun has set.
+            if !(peak(color) > 0.0) { continue }
+            light.color = color
+            light.intensity = 1.0
+        }
+        match prepare_light(light, camera) {
+            .Ok(light) => lights.push(light)
+            .Err(reason) => skipped_lights.push(SkippedLight { light_index: i, reason })
+        }
+    }
+
+    let PlacedThings { items, casters, surfaces, looks, tallies, unresolved, missing_volumes } =
+        place_things(scene, library, camera, projection, options, order, posed_instances, .Some(figures))
     let caster_tree = build_caster_tree(casters)
     let cuts = cut_items(items, library)
     let rays = new_ray_scene(items, surfaces, looks, sky, place_air(scene.air, scene.camera.position))

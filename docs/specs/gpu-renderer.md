@@ -4,7 +4,7 @@
 
 ## Decisions
 
-1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. The light that walls hold back, bounced light and mirrored objects are missing on the GPU so far, so tests compare it with the software renderer's `IndirectLight.Open`. The inside of a building is therefore much brighter on the GPU than in `render.screenshot`.
+1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. The light that walls hold back, bounced light and mirrors [are there](#bounced-light-in-a-frame), but have not run on a GPU yet. The tests of pictures that have run compare with the software renderer's `IndirectLight.Open`, which has none of it.
 2. **A thin driver below, everything else in Blood.** What a frame does is flat data, a [list of passes](#a-frame-is-a-list), which Blood builds and checks. `cabal_metal` holds the driver, one Objective-C file that runs such a list with Metal 4, and the shaders. Blood allows native code only from a program's `main`, so the command line draws with the GPU and the engine and its servers never do.
 3. **The simulation never waits for the GPU and never reads from it.** Drawing can't change a result, so determinism is untouched.
 4. **`render.screenshot` always uses the software renderer.** It works on servers, and its pixels are the same everywhere. GPU pixels differ between devices, so they are compared with a tolerance and never hashed.
@@ -54,7 +54,7 @@ What is beyond a limit is left out, and a warning in the picture's result says w
 
 A mesh with [joints](models-and-animation.md) is kept once, as in its file, with four joints and weights for each vertex. Each figure has a row of 48 bytes for each joint that moves its mesh. The vertex shader mixes them and bends the vertex, for the camera, for the shadows and for the picture of ids. A figure that moves sends these rows and its own row, one that stands still sends nothing, and many figures of one mesh are one draw. Culling uses a sphere around the bent figure. Patterns and pictures that are measured in metres stay on the skin where they are in the file.
 
-There is no compute pass that writes the bent vertices to a buffer. One would pay off when several passes read them again, for motion vectors or for rays through triangles; the renderer has neither.
+The passes that draw don't share bent vertices: each bends them again. Rays need them in a buffer, and passes of their own [write them there](#rays-through-a-whole-scene) once for each new pose.
 
 `scripts/check_skin_shader.py` runs the vertex shaders and the lookup of patterns on the processor, with the tables that the driver would send, and compares them with the software renderer: 16 figures with 5 or 20 joints, some mirrored, some at rest. Places agree within 0.02 mm. On a GPU one figure in two moments of a step was drawn, [as in software](#checks). How long many figures take there isn't measured.
 
@@ -85,6 +85,99 @@ Rays through the main volume of the [mill](../../examples/mill/README.md), a mil
 - So the plan holds with probes, and one ray per pixel for bounced light doesn't.
 
 Not measured: a level larger than the mill, the search for the right volume among many, reading materials and light where a ray ends, and removing the noise.
+
+## Rays through a whole scene
+
+The software renderer's bounced light and mirrors ask two things of a ray: what it meets first, and whether anything stops it. `walk_world` in `trace_shaders.blood` answers both in a shader, for everything that a scene can hold: boxes, balls, capsules, cylinders, cones, planes, squares, meshes and volumes of voxels, turned and stretched. Glass and gratings of which light passes more than half don't stop a ray.
+
+- **Trees, no hardware.** The scene's tree over all things is the one that the software makes for each picture, and each mesh brings its own. `gpu_ray_world.blood` puts them into tables and sends only rows that changed. The places are relative to an anchor that jumps in steps of 32 m, so that a camera that moves sends nothing, and a scene 100 km from the origin has the same numbers as one near it, to a hundredth of a millimetre.
+- **Figures with joints are met in their pose,** as in software. Their triangles and trees change with every picture, so kernels in `bend_shaders.blood` make them, before the first ray of a frame, and only when a pose, a place or a mesh changed.
+  - They bend each triangle with the matrices that the vertex shader uses too. The tree is the mesh's own, and only its boxes are fitted anew.
+  - The software fits a tree from its leaves to its root. Threads on a GPU can't wait for each other like that. But the triangles under a node are neighbours in the table, so every eight neighbours get a box, then every eight of these, and so on. A node takes the few boxes that cover its triangles exactly.
+  - The results lie behind the meshes in the tables that rays read, so nothing else in the shaders knows of figures.
+  - All figures together may have 1,048,576 triangles. Light passes by those beyond that, and the frame has a warning that says how many.
+- **Checked without a GPU.** `scripts/check_ray_shader.py` runs the shader's text on the processor, along about 118,000 rays through 17 scenes: from the camera, from the surfaces that it sees, and from anywhere, inside of things too. All but one meet the same thing at the same distance as the software's rays. That one passes an edge. Of 13 others that meet two things at the same distance, the shader names the other one. Shadows agree for every ray. 25 faults put into the shader on purpose were all found.
+  - One scene has eleven people of two kinds in poses, among them a mirrored one, a giant and a dwarf. The check also looks at each triangle and box that the kernels made for them: every triangle is there once, and every box holds what is in it and is hardly wider.
+  - Of 42 faults put into these kernels, 40 were found. Of the other two, one only changes the order of triangles, and one leaves out the slack for rounding.
+- Not known yet: how fast it is on a GPU, and how long the tree takes for each picture of a large scene.
+
+**What a ray of light finds at its end** is the next part, `follow_light` in `light_shaders.blood`: the light that leaves the place that it meets, how much of other light that place throws back, or the sky. It has the lamps with their shadows, glowing things, models with their normals, materials, voxels inside and outside of what they were built as, and the haze on the way. As in software, light goes by things with holes that cast no shadow, such as flat clouds, and a lamp's own glow doesn't count a second time. `gpu_ray_looks.blood` keeps what things look like in tables beside those of the trees, and sends what changed.
+
+- **Colours are means.** The shader takes the mean colour, roughness and glow of a material, where the software looks at the place in its picture or pattern, and at each voxel, no two of which are quite the same. A single ray can differ there; the sum of many should not.
+- **Checked without a GPU,** like the rays: `scripts/check_light_shader.py` follows about 222,000 rays through 29 scenes and compares them with the software's.
+  - *Where they end:* one ray ends elsewhere. 40 end at the right distance, but light would go on from a point more than a millimetre away, or pass over another thing.
+  - *Ray by ray,* in the 25 scenes without pictures and patterns: the light has to agree within 1 %, among voxels within 18 % because of their colours. 3 rays don't. What is thrown back differs for 27.
+  - *Together,* the light of each scene's rays agrees within 0.4 %, and within 2 % in a scene made of nothing but patterned coats. The check allows 3 %.
+  - 69 faults were put into the shader on purpose and 67 were found. The other two leave out a test that others seem to make unnecessary; no scene shows a difference.
+
+**How light goes on from there** is the third part, the kernels in `cell_shaders.blood`. Following every ray further would take too many rays, so ends that lie near each other on the same surface share a patch, a *cell*, of at most 4,096. Each cell sends 16 or 32 rays of its own, whose ends belong to cells again, and seven passes over these links let light bounce as often. What would come after that is estimated.
+
+- **The same bits every time.** Threads of a GPU come in any order, so a cell isn't founded by the first ray that gets there but by the one with the lowest number, in four rounds, one for each kind of place that a cell may take. The check runs every kernel with its threads forwards, backwards and shuffled and wants the same bits.
+- **Light doesn't leak.** Two ends share a cell only if a ray between them meets nothing, so the two sides of a thin wall never do. An end that gets no cell has the light that falls on it from lamps, but none that bounced before.
+- **The dust in the air** dims light between places too. For that a frame sends a tree of balls, one for each of its at most 256 puffs, as the software does. A tree of 600 balls takes the processor 0.13 ms. Frames without bounced light don't make it.
+- **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 30 scenes, about 977,000. They found about 14,200 cells.
+  - *Who shares a cell:* at most 33 rays of a scene are in another cell than in software.
+  - *The light in the cells* agrees within 0.1 % for each scene as a whole. The scene of patterned coats is 1 % off, because the shader takes mean colours.
+  - *Everything together,* from the first ray to the last bounce, agrees within 0.5 %. The scene of patterned coats is 4.5 % off.
+  - Too few places for cells do no harm: nothing is written outside of the tables.
+  - 90 faults were put into the shader on purpose and 83 were found. Of the other seven, four change nothing that a picture could show, two matter only if two different places get the same 32-bit number, and one only in thicker dust than any scene has.
+
+**Where the rays start and how pixels get the light** is the fourth part, the kernels in `probe_shaders.blood`. It works like the software's: *probes* lie on what the picture shows, one in each tile, and up to eight further ones where a tile shows more than one surface, at most 1,024 in all. Where few rays of a probe find light, neighbours on the same surface share what they found. A pixel mixes the light of the probes around it that lie on its surface.
+
+- **The shaders look ahead with rays,** 69 for each tile, because they need the places before the picture is drawn. They see through glass and holes to what is behind.
+- **No ray for each pixel.** The software asks with a ray whether a pixel sees a probe, where a tile shows more than one surface. For two million pixels that is too much. Here 64 places of a tile ask, and a pixel goes by the four around it.
+- **So light can get through a thin wall where a gap is narrow,** less wide than about two of those places, which are 6 pixels apart in a picture of 1920 × 1080. In a picture of 960 × 540, where they are 3 pixels apart, 9 of 4,263 pixels are more than a tenth off around a row of boards with gaps of eleven pixels.
+- **Checked without a GPU:** `scripts/check_probe_shader.py` runs every kernel in the 29 scenes, with 26,680 tiles.
+  - *The places:* 31 of the tiles' probes and 191 of about 5,300 further ones lie elsewhere than in software. Most of these differences come from edges that a ray meets or passes by a hair.
+  - *The light that probes share* is the same for the same rays.
+  - *The pixels,* 85,052 of them: 25 are more than a tenth off, and the mean of each scene is within 0.1 %.
+  - *Everything together,* from the first ray to the pixel: the light of each scene agrees within 0.3 %, and that of a single pixel within 1 % in the mean. In the scene of patterned coats it is 2 % and 4 %.
+  - 62 faults were put into the shader on purpose and 55 were found. Of the other seven, two back each other up, so that leaving out one of them does no harm, and five make no difference in any scene.
+
+**What shiny surfaces mirror** is the fifth part, the kernels in `mirror_shaders.blood`. It works like the software's: the picture is divided into blocks of one to a few pixels, and each block on a shiny surface sends a ray, up to three surfaces far, whose light comes from the cells. Up to 16 rays go from a block without neighbours like it, so that small rough things aren't speckled. Neighbours on the same surface share what they found, the more the rougher it is. Where a sharp mirror shows an edge, each pixel sends a ray of its own.
+
+- **Few enough rays.** At most 65,536 blocks and 98,304 rays. The blocks are as small as that allows, 1 pixel where little is shiny and 3 where most of a small picture is.
+- **A cell isn't seen as a square patch.** A mirror ray takes the light between the cells around the place it met.
+- **Checked without a GPU:** `scripts/check_mirror_shader.py` follows about 14,200 mirror rays through 33 scenes and compares them with the software's one by one. It also compares, for 500 pairs of blocks and of rays, whether they count as alike.
+- **Known differences from the software:**
+  - A picture or pattern on a thing has its mean look in a mirror, and such a thing is shiny or not as a whole.
+  - Mirror rays start without the bumps of a normal picture.
+  - The picture draws a ball as a mesh, while a ray meets a true ball. So reflections of round things lie a little elsewhere at their rims.
+- **Not in mirrors:** chips, dust and haze, as in software.
+
+## Bounced light in a frame
+
+`GpuScene.frame` lists these kernels in 65 passes before the picture, 96 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. **None of it has run on a GPU, and how long it takes isn't known.**
+
+- **When a picture has it:** with `SoftRenderOptions.indirect = .Traced`, which is the default, with shadows, and after a call of `GpuScene.place_light`. Without it, surfaces have the light of the sky as if nothing stood in its way.
+- **`place_light` is a call of its own** because it needs the meshes, which belong to the engine. A window draws on while a long call holds the engine. Its light then finds things where they were placed last; the camera and the lamps are up to date.
+- **What it costs the processor:** nothing when only the camera or a lamp moved. When a thing moved, all of them are placed anew: 0.12 ms for the standing building of `load_bearing`, and 0.33 ms for its 721 things in the worst moment of the collapse. That grows with the number of things.
+- **Too much for the tables:** then the picture has the light of the sky and a warning that says which limit was reached.
+- **Only the first 32 lamps** give bounced light, like the direct light of a frame.
+- **Checked without a GPU:** `scripts/check_light_frame.py` takes the frame's own list for 38 scenes at 960 × 540, as a driver would get it, and runs all its passes on the processor, with buffers of exactly the sizes in the list and garbage in what nobody wrote. The compiler's address sanitizer stops at the first byte beside a buffer.
+  - No pass reads or writes beside a buffer, and three orders of the threads give the same bits.
+  - The light at 113,000 pixels differs from the software's by 0.17 % for an average scene with plain surfaces and by 1 % in the worst. For patterned coats it is 4 %.
+  - What 43,000 pixels mirror differs by less than 2 % in the mean of each scene with plain surfaces, and by 3 to 4 % where the mirror or what it shows has a pattern. The same 1,646 of 1,651 blocks send a ray for each pixel. Of these pixels, 14,500 in all, 394 are more than a tenth off, all of them in the scene of balls and tubes.
+  - The probes are where the software puts them, but for 94 of 7,256 further ones at edges.
+  - 220 faults were put into the list on purpose, such as a pass that is missing or two buffers that change places, and 181 were found. Of the others, 28 start half of the threads, where a frame starts enough for full tables and these scenes don't fill them. The rest leave out late rounds that find nearly nothing, swap passes that don't touch each other, or shorten tables that are far from full.
+  - 73 faults were put into the passes for mirrors, and this check and `check_mirror_shader.py` found 69. Of the other four, two only send rays that nobody needs, one changes nothing in these scenes, and one leaves out a single tile.
+
+### Light that the air throws back
+
+In haze, air gets light from the sky, from walls and from other air, and sends it on to the eye and to surfaces. Without haze a frame has none of these passes. The kernels are in `glow_shaders.blood` and do what `air_light.blood` does in software:
+
+1. Find how far the picture's columns of air reach, and where they leave a building through an opening.
+2. Place up to 642 points in that air, and send 160 rays from each.
+3. Let light go from point to point, and from there to the surfaces and back, twice.
+4. Write a table with nine depths for each of 9 × 5 columns, or fewer in a narrower picture. The haze in the picture and the probes read it.
+
+`check_light_frame.py` compares this for the nine scenes with haze, five of them made for it: a room with a view into haze, the same with a wall outside, dust between two suns, banks of fog, and lamps in thick fog.
+
+- What haze adds to the picture differs by at most 0.2 % in the mean of a scene, and what it sends to surfaces by 0.3 %. Single columns of the table are up to 1.6 % off. The largest differences are where an opening is seen, because the shader looks at every second pixel for the farthest thing and the software at all of them.
+- `check_air_shader.py` compares how the picture's haze reads the table with a sum in small steps: 0.2 % off in the mean, 1 % at worst.
+- 96 faults were put into these kernels on purpose. The two checks found 87. Five of the others change no result. Four are too small to see in these scenes: which of two equally far things counts, a test that saves work, and two about which ball of dust a ray asks when several are in its way.
+- For each sun a ray asks one ball of dust, chosen by chance, where the software asks all. The mean is the same.
+- **Dust doesn't get the light that other dust turned aside,** as in the rest of the GPU's picture. The software has it.
 
 ## The player
 

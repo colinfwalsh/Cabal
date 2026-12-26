@@ -1,0 +1,354 @@
+namespace cabal_metal
+
+// Light that comes from what a ray meets, in plain compute: the kernel's side of the tables in `gpu_ray_looks.blood` of
+// `pkg/cabal_render`, on top of the walk in `trace_shaders.blood`. The software does the same in `light_rays.blood` and
+// `ray_scene.blood`. The kernels in `cell_shaders.blood` call it.
+//
+// `scripts/check_light_shader.py` runs this text on the processor and compares it with the software.
+
+priv const LIGHT_SHADERS: str = """
+
+// Rays of light.
+
+constant uint NO_LOOK = 0xFFFFFFFF;
+constant uint NO_NORMAL = 0x80008000;
+
+/// Flags of `ItemLook` and of `MeanLook`.
+constant uint LOOK_COATED = 1;
+constant uint LOOK_TWO_SIDED = 2;
+constant uint LOOK_SHELL = 4;
+constant uint LOOK_PLAIN = 8;
+constant uint LOOK_LAMP = 16;
+constant uint MEAN_UNLIT = 1;
+constant uint MEAN_TWO_SIDED = 2;
+constant uint MEAN_GLASS = 4;
+
+constant uint LAMP_FAR = 0;
+constant uint LAMP_SPOT = 2;
+
+/// Rows of the tables below. `shift` leads from places relative to the camera to those of the tables.
+struct LightSizes {
+    uint items, looks, triangles, voxels;
+    uint worn, built, lamps, endless;
+    uint lamp_nodes, spare0, spare1, spare2;
+    float4 ambient;
+    float4 shift;
+};
+
+/// What an item adds to the look of its mesh. `roughness` and `metallic` are below 0 where it adds none. `first` is the
+/// first triangle's look of a mesh, or the look of a plain shape; `cover` a look that takes the place of the mesh's own;
+/// `over` one whose colour is mixed in by half. For a volume the first four words are where its voxels were in the shape
+/// it was built as, and the first word of that shape.
+struct ItemLook {
+    packed_float3 tint;
+    float roughness;
+    packed_float3 emissive;
+    float metallic;
+    uint first, cover, over, flags;
+};
+
+struct MeanLook {
+    packed_float3 base;
+    float roughness;
+    packed_float3 emissive;
+    float metallic;
+    float ao;
+    uint flags, material, spare;
+};
+
+struct TriangleLook { uint normals[3]; uint look; };
+
+/// `row` is the lamp's row in the table of lights, by which the air knows its sun.
+struct RayLamp {
+    packed_float3 place;
+    float range;
+    packed_float3 axis;
+    uint kind;
+    packed_float3 color;
+    float cos_inner;
+    float cos_outer;
+    uint casts, row, spare;
+};
+
+/// `lamps` begins with those that shine everywhere; the leaves of the tree count from behind them. `voxels` has 128
+/// words for each brick, `worn` 16.
+struct LightWorld {
+    LightSizes n;
+    const device ItemLook* items;
+    const device MeanLook* looks;
+    const device TriangleLook* triangles;
+    const device uint* voxels;
+    const device uint* worn;
+    const device uint* built;
+    const device RayLamp* lamps;
+    const device RayNode* lamp_nodes;
+    const device uint* air;
+};
+
+/// The surface that a ray met. `origin` is just above it, where rays begin that leave it and pass `skip`.
+struct SurfaceMet {
+    float3 origin;
+    uint skip;
+    float3 normal;
+    float roughness;
+    float3 face;
+    float metallic;
+    float3 base;
+    float ao;
+    float3 emissive;
+    bool two_sided;
+    bool is_lamp; // its glow is the light of a lamp, which is counted already
+    bool is_glass; // pictures show what is behind it too
+    float3 smooth; // the normal as a picture has it, which may turn away from the eye
+};
+
+/// What a ray of light finds: the light that comes back along it, and the part of the light around its end that would
+/// come too. `at` is that end; there is none when `has_end` is false.
+struct LightEnd {
+    float3 light;
+    float t;
+    float3 albedo;
+    uint skip;
+    float3 origin;
+    bool open;
+    float3 face;
+    bool has_end;
+};
+
+/// How far above a surface a ray starts that leaves it: some steps of a float at this place.
+static float ray_lift(float3 at) { return 1.0e-5f + 1.0e-6f * (abs(at.x) + abs(at.y) + abs(at.z)); }
+
+static float3 unpacked_normal(uint code) {
+    if (code == NO_NORMAL) { return float3(0.0f); }
+    const float2 at = float2(float(int(code << 16) >> 16), float(int(code) >> 16)) / 32767.0f;
+    float3 n = float3(at, 1.0f - abs(at.x) - abs(at.y));
+    if (n.z < 0.0f) {
+        n.x = (1.0f - abs(at.y)) * (at.x < 0.0f ? -1.0f : 1.0f);
+        n.y = (1.0f - abs(at.x)) * (at.y < 0.0f ? -1.0f : 1.0f);
+    }
+    return normalize(n);
+}
+
+/// A direction across a surface, from an item's own space into the world. Its length means nothing.
+static float3 normal_outside(const device RayItem& m, float3 n) { return m.x.xyz * n.x + m.y.xyz * n.y + m.z.xyz * n.z; }
+
+/// The direction across a built-in shape at `p`, a point of its surface.
+static float3 shape_normal(uint kind, float shaft, float3 p) {
+    const float3 a = abs(p);
+    if (kind == KIND_SPHERE) { return p; }
+    if (kind == KIND_CAPSULE) { return float3(p.x, p.y - clamp(p.y, -shaft, shaft), p.z); }
+    if (kind == KIND_CYLINDER) {
+        const float side = 1.0f - length(p.xz);
+        return 1.0f - a.y < side ? float3(0, p.y, 0) : float3(p.x, 0, p.z);
+    }
+    if (kind == KIND_CONE) {
+        const float half_width = 0.5f * (1.0f - p.y);
+        const float side = abs(half_width - length(p.xz));
+        return p.y + 1.0f < side ? float3(0, -1, 0) : float3(p.x, 0.5f * half_width, p.z);
+    }
+    if (kind == KIND_PLANE) { return float3(0, 1, 0); }
+    if (kind == KIND_QUAD) { return float3(0, 0, 1); }
+    if (a.x >= a.y && a.x >= a.z) { return float3(p.x, 0, 0); }
+    return a.y >= a.z ? float3(0, p.y, 0) : float3(0, 0, p.z);
+}
+
+/// What a voxel is made of, and whether it is damaged.
+static uint voxel_inside(uint volume, uint3 at, const thread RayWorld& w, const thread LightWorld& l, thread bool& damaged) {
+    const device GridVolume& v = w.volumes[min(volume, w.n.grid.volumes - 1)];
+    const uint3 c = at >> 5;
+    const uint3 b = (at >> 3) & 3;
+    damaged = false;
+    const uint chunk = w.places[min(v.first + c.x + v.chunks_x * (c.y + v.chunks_y * c.z), w.n.grid.places - 1)];
+    if (chunk < FIRST_STORED) { return chunk; }
+    const uint brick = w.chunks[min(chunk - FIRST_STORED, w.n.grid.chunks - 1) * 64 + (b.x | b.y << 2 | b.z << 4)];
+    if (brick < FIRST_STORED) { return brick; }
+    const uint row = brick - FIRST_STORED;
+    const uint3 p = at & 7;
+    damaged = (l.worn[min(row, l.n.worn - 1) * 16 + 2 * p.z + (p.y >> 2)] >> ((p.x + 8 * p.y) & 31) & 1) != 0;
+    return l.voxels[min(row, l.n.voxels - 1) * 128 + 2 * (p.y | p.z << 3) + (p.x >> 2)] >> (8 * (p.x & 3)) & 255;
+}
+
+/// Where a ray met a surface, which way it faces, and its mean look.
+static SurfaceMet surface_met(float3 from, float3 dir, const thread RayMet& hit, const thread RayWorld& w, const thread LightWorld& l) {
+    const uint index = min(hit.item, w.n.items - 1);
+    const device RayItem& m = w.items[index];
+    const device ItemLook& item = l.items[min(index, l.n.items - 1)];
+    const uint kind = m.kind & KINDS;
+    const float3 position = from + dir * hit.t;
+    SurfaceMet s;
+    s.skip = NO_ITEM;
+    s.two_sided = false;
+    s.is_lamp = (item.flags & LOOK_LAMP) != 0;
+    s.is_glass = false;
+    if (kind == KIND_VOLUME) {
+        const int3 at = int3(int(hit.a & 0xFFFF), int(hit.a >> 16), int(hit.b & 0xFFFF));
+        const uint side = min(hit.b >> 16, 5u);
+        const float way = (side & 1) != 0 ? 1.0f : -1.0f;
+        const float3 axis = side < 2 ? m.x.xyz : side < 4 ? m.y.xyz : m.z.xyz;
+        s.face = normalize(axis) * way;
+        s.normal = s.face;
+        s.smooth = s.face;
+        bool inside;
+        const uint material = voxel_inside(m.first, uint3(at), w, l, inside);
+        const device uint* words = (const device uint*)&item;
+        if (words[3] != NO_LOOK) {
+            // A break uncovered this side if there was a voxel in front of it.
+            int3 front = at + int3(int(words[0]), int(words[1]), int(words[2]));
+            if (side < 2) { front.x += int(way); } else if (side < 4) { front.y += int(way); } else { front.z += int(way); }
+            inside = was_solid(l.built, l.n.built, words[3], front.x, front.y, front.z);
+        }
+        const device MeanLook& look = l.looks[min(material + (inside ? 256u : 0u), l.n.looks - 1)];
+        s.base = look.base;
+        s.roughness = look.roughness;
+        s.metallic = look.metallic;
+        s.emissive = look.emissive;
+        s.ao = look.ao;
+        s.origin = position + s.face * ray_lift(position);
+        return s;
+    }
+
+    float3 local;
+    uint number = item.first;
+    if (kind == KIND_MESH) {
+        const device TriangleLook& t = l.triangles[min(item.first + hit.a, l.n.triangles - 1)];
+        const device RayTriangle& c = w.triangles[min(hit.row, w.n.triangles - 1)];
+        local = unpacked_normal(t.normals[0]) * (1.0f - hit.weight_u - hit.weight_v)
+            + unpacked_normal(t.normals[1]) * hit.weight_u + unpacked_normal(t.normals[2]) * hit.weight_v;
+        s.face = normalize(normal_outside(m, cross(float3(c.u), float3(c.v))));
+        number = t.look;
+    } else {
+        const float3 p = float3(dot(m.x.xyz, position) + m.x.w, dot(m.y.xyz, position) + m.y.w, dot(m.z.xyz, position) + m.z.w);
+        local = shape_normal(kind, m.shaft, p);
+        s.face = normalize(normal_outside(m, local));
+        const bool is_flat = kind == KIND_PLANE || kind == KIND_QUAD;
+        if ((item.flags & LOOK_SHELL) == 0 || !hit.from_behind || is_flat) { s.skip = hit.item; }
+    }
+    const float3 outside = normal_outside(m, local);
+    s.normal = dot(outside, outside) > 1.0e-30f ? normalize(outside) : s.face;
+    if (dot(s.face, dir) > 0.0f) {
+        s.face = -s.face;
+        s.normal = -s.normal;
+    }
+    s.smooth = s.normal;
+    // Where a smoothed normal turns away from the ray, the true one takes its place.
+    if (dot(s.normal, dir) > -1.0e-4f * length(dir)) { s.normal = s.face; }
+    s.origin = position + s.face * ray_lift(position);
+
+    const device MeanLook& part = l.looks[min(number, l.n.looks - 1)];
+    s.two_sided = (part.flags & MEAN_TWO_SIDED) != 0;
+    if ((item.flags & LOOK_COATED) != 0) {
+        s.two_sided = (item.flags & LOOK_TWO_SIDED) != 0;
+        number = item.cover;
+    } else if ((item.flags & LOOK_PLAIN) == 0 && part.material != NO_LOOK) {
+        number = part.material;
+    }
+    const device MeanLook& own = l.looks[min(number, l.n.looks - 1)];
+    s.is_glass = (own.flags & MEAN_GLASS) != 0;
+    const bool has_recipe = (item.flags & LOOK_PLAIN) != 0 && item.cover != NO_LOOK;
+    const device MeanLook& look = l.looks[min(has_recipe ? item.cover : number, l.n.looks - 1)];
+    float3 base = look.base;
+    if (item.over != NO_LOOK) { base = mix(base, float3(l.looks[min(item.over, l.n.looks - 1)].base), 0.5f); }
+    base *= float3(item.tint);
+    s.emissive = float3(own.emissive) + float3(item.emissive);
+    if ((own.flags & MEAN_UNLIT) != 0) {
+        s.base = float3(0.0f);
+        s.roughness = 1.0f;
+        s.metallic = 1.0f;
+        s.emissive = base + float3(item.emissive);
+        s.ao = 1.0f;
+        return s;
+    }
+    s.base = base;
+    s.roughness = item.roughness < 0.0f ? look.roughness : item.roughness;
+    s.metallic = item.metallic < 0.0f ? look.metallic : item.metallic;
+    s.ao = look.ao;
+    return s;
+}
+
+/// The light of one lamp on the surface `s`, with the shadow of what stands between: on white chalk, or what comes back
+/// from `there`.
+template <bool COMES_BACK>
+static float3 light_of_lamp(const device RayLamp& lamp, const thread SurfaceMet& s, const thread Lobes& there, const thread RayWorld& w, const thread LightWorld& l) {
+    float3 dir = lamp.axis;
+    float metres = NOWHERE;
+    float power = 1.0f;
+    if (lamp.kind != LAMP_FAR) {
+        const float3 d = float3(lamp.place) - s.origin;
+        metres = length(d);
+        if (metres >= lamp.range || !(metres > 1.0e-9f)) { return float3(0.0f); }
+        dir = d / metres;
+        power = (1.0f - metres / lamp.range) / (1.0f + 0.15f * metres * metres);
+        if (lamp.kind == LAMP_SPOT) {
+            const float c = -dot(dir, float3(lamp.axis));
+            if (c <= lamp.cos_outer) { return float3(0.0f); }
+            if (c < lamp.cos_inner) { power *= (c - lamp.cos_outer) / (lamp.cos_inner - lamp.cos_outer); }
+        }
+    }
+    const float nl = dot(s.normal, dir);
+    if (!(nl > 0.0f) || !(dot(s.face, dir) > 0.0f)) { return float3(0.0f); }
+    power *= left_of_light(l.air, lamp.row, lamp.kind == LAMP_FAR, s.origin - l.n.shift.xyz, dir, metres);
+    const float3 color = float3(lamp.color) * (nl * power);
+    if (!(max(color.x, max(color.y, color.z)) > 0.0f)) { return float3(0.0f); }
+    if (lamp.casts != 0 && walk_world<true>(s.origin, dir, metres, s.skip, CASTS, w).item != NO_ITEM) { return float3(0.0f); }
+    return COMES_BACK ? lobes_toward(there, dir, nl) * color : color;
+}
+
+/// The light of all lamps on the surface `s`.
+template <bool COMES_BACK>
+static float3 light_of_lamps(const thread SurfaceMet& s, const thread Lobes& there, const thread RayWorld& w, const thread LightWorld& l) {
+    float3 sum = float3(0.0f);
+    for (uint i = 0; i < min(l.n.endless, l.n.lamps); i++) { sum += light_of_lamp<COMES_BACK>(l.lamps[i], s, there, w, l); }
+    if (l.n.lamp_nodes == 0) { return sum; }
+    uint ahead[MOST_AHEAD];
+    uint waiting = 0;
+    uint at = 0;
+    // No node is met twice, so this ends even if the tree is broken.
+    for (uint step = 0; step < l.n.lamp_nodes; step++) {
+        const device RayNode& node = l.lamp_nodes[min(at, l.n.lamp_nodes - 1)];
+        if (all(s.origin >= float3(node.low)) && all(s.origin <= float3(node.high))) {
+            if (node.count == 0) {
+                if (waiting < MOST_AHEAD) { ahead[waiting++] = node.first + 1; }
+                at = node.first;
+                continue;
+            }
+            for (uint k = 0; k < node.count; k++) {
+                const uint lamp = l.n.endless + node.first + k;
+                if (lamp < l.n.lamps) { sum += light_of_lamp<COMES_BACK>(l.lamps[lamp], s, there, w, l); }
+            }
+        }
+        if (waiting == 0) { break; }
+        at = ahead[--waiting];
+    }
+    return sum;
+}
+
+/// Light from the open sky.
+static float3 light_ahead(float3 dir, const thread LightWorld& l) {
+    const device AirHead& h = *(const device AirHead*)l.air;
+    return h.has_sky != 0 ? light_of_sky(l.air, dir) : l.n.ambient.xyz * surroundings(dir.y, 0.0f);
+}
+
+/// Follows one ray of light from `from`, a place just above a surface that faces along `face`.
+static LightEnd follow_light(float3 from, float3 face, uint skip, float3 dir, const thread RayWorld& w, const thread LightWorld& l) {
+    LightEnd end = {float3(0.0f), 0.0f, float3(0.0f), NO_ITEM, float3(0.0f), false, float3(0.0f), false};
+    if (!(dot(face, dir) > 0.0f)) { return end; }
+    const RayMet hit = walk_world<false>(from, dir, NOWHERE, skip, HOLDS, w);
+    end.t = hit.t;
+    if (hit.item == NO_ITEM) {
+        end.open = true;
+        return end;
+    }
+    const SurfaceMet s = surface_met(from, dir, hit, w, l);
+    if (hit.from_behind && !s.two_sided) { return end; }
+    const Lobes there = lobes(s.normal, -dir, s.base, s.metallic, s.roughness);
+    const float3 color = there.scatter_total + there.mirror_total;
+    end.albedo = color * s.ao;
+    end.light = color * light_of_lamps<false>(s, there, w, l);
+    if (!s.is_lamp) { end.light += s.emissive; }
+    end.origin = s.origin;
+    end.face = s.face;
+    end.skip = s.skip;
+    end.has_end = true;
+    return end;
+}
+"""

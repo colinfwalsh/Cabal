@@ -194,7 +194,7 @@ What broke lately throws chips and hangs in the air as dust. The engine remember
 
 A game can have a sky (`soft_sky.blood`), haze with sunbeams (`soft_air.blood`, `sun_map.blood`, `air_grid.blood`) and an eye that gets used to the light (`soft_eye.blood`) and in which light scatters (`soft_glare.blood`); [the same spec](specs/effects-and-weather.md#the-air-of-a-game) describes them. The air is state of the game. What an eye has seen isn't: it belongs to whoever asks for the picture.
 
-Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
+Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts. The GPU renderer [does the same in shaders](specs/gpu-renderer.md#bounced-light-in-a-frame).
 
 A frame for a GPU is a list of passes that Blood builds and checks, so tests need no GPU (`frame_list.blood`, `frame_plan.blood`). `gpu_scene.blood` makes one from a scene, with buildings of voxels from `gpu_voxels.blood`, and sends only what changed. `cabal_metal` runs it on the GPU of a Mac. `cabal play` and `cabal screenshot --gpu-experimental` use it; see [the spec](specs/gpu-renderer.md). The demo games bring their own drawing.
 

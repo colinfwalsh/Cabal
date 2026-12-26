@@ -1,0 +1,406 @@
+namespace cabal_render
+
+// Light from surface to surface in a GPU frame: what its rays meet, and the passes that follow them.
+//
+// The things of the scene are placed around an anchor near the camera, so nothing has to be sent when only the camera
+// moves. When something came, went or moved, all of them are placed anew: for the 700 things of a fallen house that
+// takes the processor a third of a millisecond.
+//
+// The passes do what `light_job.blood` does in steps, in the order of `add_light_passes`. The last one packs what pixels
+// need into one buffer, because the shaders of surfaces have only one slot left.
+// Figures in a pose are bent by passes of their own, which come first; see `gpu_figures.blood`.
+//
+// Not like the software: a surface with a shader of its own shines on others in the colour that it had when something
+// last moved.
+
+/// How many probes and rays a picture has, for `LightPlan` in the shaders. `slots` is a power of two.
+priv struct LightPlan {
+    spacing: u64
+    columns: u64
+    rows: u64
+    probes: u64
+    /// Those of the probes, three rows for each ray of a mirror after them, then those of places in the air.
+    rays: u64
+    slots: u64
+}
+
+/// `LightPlan` in the shaders. `anchor` is where the tables begin, `shift` the camera's place in them.
+priv fn light_plan_words(plan: LightPlan, camera: CameraFrame, p: Projection, anchor: Vec3r, shift: Vec3r) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(LIGHT_PLAN_WORDS)
+    for n in [plan.columns * plan.rows, plan.probes, plan.rays, plan.slots, MAX_LIGHT_CELLS] { out.push(n.to_u32()) }
+    for x in [anchor.x, anchor.y, anchor.z] { out.push((x / ANCHOR_STEP).round().to_i32().cast_unsigned()) }
+    for n in [p.width, p.height, plan.spacing, plan.columns, plan.rows] { out.push(n.to_u32()) }
+    push_vector(mut out, shift)
+    push_vector(mut out, camera.right.scale(p.tan_x))
+    out.push(bits(p.tan_y / p.half_h))
+    push_vector(mut out, camera.up.scale(p.tan_y))
+    out.push(0)
+    push_vector(mut out, camera.forward)
+    out.push(bits(p.near))
+    out
+}
+
+/// Where the shaders of surfaces find `PackedLight`. The passes that cull use this slot for something else.
+priv const AT_BOUNCED: u32 = 16
+/// Where a kernel that runs in rounds finds the number of its round.
+priv const AT_ROUND: u32 = 21
+/// The number of the first pipeline of light. The others follow.
+priv const FIRST_LIGHT_PIPELINE: u64 = 50
+/// The places of the table in which rays find the cell that they end in. A power of two.
+priv const CELL_SLOTS: u64 = 131_072
+/// `CELL_RAYS`, `CELL_VARIANTS`, `BOUNCES` and `COUNTED_AT_ONCE` of the shaders.
+priv const RAYS_OF_CELL: u64 = 32
+priv const CELL_SHARES: u64 = 4
+priv const LIGHT_BOUNCES: u64 = 7
+priv const COUNTED_AT_ONCE: u64 = 256
+/// `MIRROR_STEPS` and `BESIDE` of the shaders.
+priv const MIRROR_ROWS: u64 = 3
+priv const CELLS_BESIDE: u64 = 9
+
+/// What rays of light meet in the scene shown last.
+priv struct GpuBounce {
+    world: GpuRayWorld
+    looks: GpuRayLooks
+    figures: GpuFigures
+    /// The things of the scene around the anchor of `world`.
+    scene: RayScene
+    is_placed: bool = false
+    /// Whether something came, went, moved or looks different since they were placed.
+    is_behind: bool = true
+    /// Why the scene has no such light, until something changes.
+    refused: Option<str> = .None
+}
+
+priv fn new_gpu_bounce() -> GpuBounce {
+    GpuBounce {
+        world: new_ray_world()
+        looks: new_ray_looks()
+        figures: new_gpu_figures()
+        scene: new_ray_scene([], new_surface_cache(false), [], plain_sky(RgbColor {}), no_air())
+    }
+}
+
+priv fn bounce_table_ids(b: GpuBounce) -> Vec<u64> {
+    let (w, l, f): (view GpuRayWorld, view GpuRayLooks, view GpuFigures) = (b.world, b.looks, b.figures)
+    [
+        w.grid.volumes.id, w.grid.places.id, w.grid.chunks.id, w.grid.bricks.id
+        w.nodes.id, w.order.id, w.items.id, w.mesh_nodes.id, w.triangles.id
+        l.items.id, l.looks.id, l.triangles.id, l.voxels.id, l.worn.id, l.built.id, l.lamps.id, l.lamp_nodes.id
+        f.rows.id, f.triangle_batches.id, f.node_batches.id, f.ranges.id
+    ].to_vec()
+}
+
+/// Places the things of the scene anew if they changed or the camera went far from the anchor. `instances` and `assets` are
+/// what the GPU draws them with.
+priv fn follow_things(
+    mut b: GpuBounce,
+    mut numbers: GpuNumbers,
+    scene: SoftScene,
+    library: MeshLibrary,
+    options: SoftRenderOptions,
+    instances: GpuInstances,
+    assets: GpuAssets,
+) {
+    let c: view SoftCamera = scene.camera
+    // `frame` says what is wrong with a camera.
+    let .Ok(camera) = (try camera_frame(c)) else { return }
+    let anchor = anchor_near(camera.origin)
+    if !b.is_behind && anchor == b.world.anchor { return }
+    b.is_placed = true
+    b.is_behind = false
+    b.refused = .None
+    let around = CameraFrame { origin: anchor, ..world_frame() }
+    let order = drawing_order(scene)
+    let projection = new_projection(1, 1, c.fov_y_deg, c.near, c.far)
+    let PlacedThings { items, casters, surfaces, looks, .. } = place_things(scene, library, around, projection, options, order, [], .None)
+    follow_figures(mut b.figures, mut numbers, mut items, instances, assets, library)
+    b.scene = new_ray_scene(move items, move surfaces, move looks, plain_sky(RgbColor {}), no_air())
+    make_ready(mut b.scene, library, casters, [])
+    try {
+        let shift = follow_scene(mut b.world, mut numbers, b.scene, b.figures, library, anchor)?
+        follow_looks(mut b.looks, mut numbers, b.scene, b.figures, library, [], shift)?
+        write_figures(mut b.figures, mut numbers, b.world, b.looks, library)
+    } catch { e => { b.refused = .Some(e.message.clone()) } }
+}
+
+/// The lamps change without the things. `lights` are those of the scene in the order of the table that shaders read.
+priv fn follow_lights(mut b: GpuBounce, mut numbers: GpuNumbers, lights: [SoftLight], sky: PlacedSky) {
+    let rows = usable_lights(lights, CameraFrame { origin: b.world.anchor, ..world_frame() })
+    take_lamps(mut b.scene, rows)
+    follow_lamps(mut b.looks, mut numbers, b.scene, rows, Vec3r {})
+    b.looks.ambient = sky.ambient
+}
+
+/// `of_air` is how many rays places in the air send.
+priv fn light_plan_of(p: Projection, of_air: u64) -> LightPlan {
+    let spacing = probe_spacing(p.width, p.height)
+    let (columns, rows) = (tiles_along(p.width, spacing), tiles_along(p.height, spacing))
+    LightPlan {
+        spacing, columns, rows
+        probes: columns * rows + MAX_EXTRA_LIGHT_PROBES
+        rays: rays_of_surfaces(columns * rows) + of_air
+        slots: CELL_SLOTS
+    }
+}
+
+priv fn rays_of_probes(tiles: u64) -> u64 { tiles * PROBE_RAYS + MAX_EXTRA_LIGHT_PROBES * FEW_RAYS }
+
+/// Rows for the rays of probes and mirrors.
+priv fn rays_of_surfaces(tiles: u64) -> u64 { rays_of_probes(tiles) + MIRROR_ROWS * MAX_MIRROR_RAYS }
+
+/// How many passes `rows` make for kernels that count `COUNTED_AT_ONCE` of them.
+priv fn batches_of(rows: u64) -> u64 { (rows + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE }
+
+/// The slot in which the shaders of surfaces find light from other surfaces.
+priv fn bounced_slot() -> PipelineSlot { PipelineSlot { slot: AT_BOUNCED, stages: STAGE_FRAGMENT, min_bytes: LIGHT_PLAN_WORDS * 4 } }
+
+priv fn with_bounced(move slots: Vec<PipelineSlot>) -> Vec<PipelineSlot> {
+    slots.push(bounced_slot())
+    slots
+}
+
+/// What `AT_BOUNCED` holds when a picture has only the light of the sky.
+priv fn no_bounced_light(mut list: FrameList) -> u64 { list.constants("no light from surfaces", Vec.filled(LIGHT_PLAN_WORDS, 0u32)) }
+
+/// A buffer of a kernel, and the least that it holds.
+@derive(Copy)
+priv struct LightUse {
+    slot: u32
+    resource: u64
+    min_bytes: u64
+    access: Access = .Read
+}
+
+/// A buffer that kernels work in: rows of so many bytes.
+@derive(Copy)
+priv struct LightNumbers {
+    resource: u64
+    row_bytes: u64
+}
+
+priv fn light_rows(mut list: FrameList, name: str, rows: u64, words: u64) -> LightNumbers {
+    LightNumbers { resource: list.buffer(name, rows * words * 4), row_bytes: words * 4 }
+}
+
+priv fn read_rows(b: LightNumbers, slot: u32) -> LightUse { LightUse { slot, resource: b.resource, min_bytes: b.row_bytes } }
+
+priv fn write_rows(b: LightNumbers, slot: u32) -> LightUse { LightUse { slot, resource: b.resource, min_bytes: b.row_bytes, access: .Write } }
+
+/// The kernels of light from surface to surface, and what all of them read.
+priv struct LightKernels {
+    /// Tables 0 to 9 say where rays end, 10 to 19 what is there.
+    world: Vec<LightUse>
+    looks: Vec<LightUse>
+    plan: LightUse
+    /// The numbers of rounds, one every `FRAME_USE_ALIGN` bytes.
+    rounds: u64
+    next_id: u64 = FIRST_LIGHT_PIPELINE
+    /// The kernels that the frame has already, and their places in its list.
+    made: Vec<(str, u64)> = []
+}
+
+priv fn add_light_tables(mut list: FrameList, mut b: GpuBounce, mut numbers: GpuNumbers, plan: Vec<u32>, shift: Vec3r, air: u64) -> LightKernels {
+    let world: Vec<LightUse> = [LightUse { slot: 0, resource: list.constants("ray world", ray_world_sizes(b.world).to_vec()), min_bytes: 48 }]
+    let looks: Vec<LightUse> = [LightUse { slot: 10, resource: list.constants("ray looks", ray_look_sizes(b.looks, shift).to_vec()), min_bytes: 80 }]
+    world.push(LightUse { slot: 1, resource: add_table(mut b.world.nodes, mut numbers, mut list), min_bytes: RAY_NODE_WORDS * 4 })
+    world.push(LightUse { slot: 2, resource: add_table(mut b.world.order, mut numbers, mut list), min_bytes: 4 })
+    world.push(LightUse { slot: 3, resource: add_table(mut b.world.items, mut numbers, mut list), min_bytes: RAY_ITEM_WORDS * 4 })
+    world.push(LightUse { slot: 4, resource: add_table(mut b.world.mesh_nodes, mut numbers, mut list), min_bytes: RAY_NODE_WORDS * 4 })
+    world.push(LightUse { slot: 5, resource: add_table(mut b.world.triangles, mut numbers, mut list), min_bytes: RAY_TRIANGLE_WORDS * 4 })
+    world.push(LightUse { slot: 6, resource: add_table(mut b.world.grid.volumes, mut numbers, mut list), min_bytes: 48 })
+    world.push(LightUse { slot: 7, resource: add_table(mut b.world.grid.places, mut numbers, mut list), min_bytes: 4 })
+    world.push(LightUse { slot: 8, resource: add_table(mut b.world.grid.chunks, mut numbers, mut list), min_bytes: 4 })
+    world.push(LightUse { slot: 9, resource: add_table(mut b.world.grid.bricks, mut numbers, mut list), min_bytes: 8 })
+    looks.push(LightUse { slot: 11, resource: add_table(mut b.looks.items, mut numbers, mut list), min_bytes: ITEM_LOOK_WORDS * 4 })
+    looks.push(LightUse { slot: 12, resource: add_table(mut b.looks.looks, mut numbers, mut list), min_bytes: MEAN_LOOK_WORDS * 4 })
+    looks.push(LightUse { slot: 13, resource: add_table(mut b.looks.triangles, mut numbers, mut list), min_bytes: TRIANGLE_LOOK_WORDS * 4 })
+    looks.push(LightUse { slot: 14, resource: add_table(mut b.looks.voxels, mut numbers, mut list), min_bytes: 4 })
+    looks.push(LightUse { slot: 15, resource: add_table(mut b.looks.worn, mut numbers, mut list), min_bytes: 4 })
+    looks.push(LightUse { slot: 16, resource: add_table(mut b.looks.built, mut numbers, mut list), min_bytes: 4 })
+    looks.push(LightUse { slot: 17, resource: add_table(mut b.looks.lamps, mut numbers, mut list), min_bytes: RAY_LAMP_WORDS * 4 })
+    looks.push(LightUse { slot: 18, resource: add_table(mut b.looks.lamp_nodes, mut numbers, mut list), min_bytes: RAY_NODE_WORDS * 4 })
+    looks.push(LightUse { slot: 19, resource: air, min_bytes: AIR_HEAD_WORDS * 4 })
+    let step = FRAME_USE_ALIGN / 4
+    let rounds: Vec<u32> = Vec.filled(SPREAD_ROUNDS * step, 0u32)
+    for k in 0..SPREAD_ROUNDS { rounds[k * step] = k.to_u32() }
+    LightKernels {
+        world, looks
+        plan: LightUse { slot: 20, resource: list.constants("light plan", plan), min_bytes: LIGHT_PLAN_WORDS * 4 }
+        rounds: list.constants("rounds of light", rounds)
+    }
+}
+
+/// Adds the passes of one kernel with a thread for each of `rows`: one for each of `rounds`, since a pass sees what those
+/// before it wrote. With 0 rounds the kernel runs once and doesn't ask for a number. One that is added again must have the
+/// same slots.
+priv fn add_kernel(mut k: LightKernels, mut list: FrameList, main: str, rows: u64, rounds: u64, shared: [LightUse], own: [LightUse]) {
+    let slots: Vec<PipelineSlot> = []
+    let uses: Vec<PassUse> = []
+    for list_of in [shared, own] {
+        for u in list_of {
+            slots.push(PipelineSlot { slot: u.slot, stages: STAGE_COMPUTE, access: u.access, min_bytes: u.min_bytes })
+            uses.push(PassUse { resource: u.resource, slot: u.slot, access: u.access, stages: STAGE_COMPUTE })
+        }
+    }
+    if rounds > 0 { slots.push(PipelineSlot { slot: AT_ROUND, stages: STAGE_COMPUTE, min_bytes: 4 }) }
+    let known: Option<u64> = .None
+    for one in k.made { if one.0 == main { known = .Some(one.1) } }
+    let pipeline = known ?? list.pipeline(FramePipeline {
+        name: main.clone(), id: k.next_id, kind: .Compute, main: main.clone(), slots: move slots, group: GroupSize { x: BATCH_SIZE.to_u32() }
+    })
+    if known == .None {
+        k.made.push((main.clone(), pipeline))
+        k.next_id += 1
+    }
+    let groups = ((rows + BATCH_SIZE - 1) / BATCH_SIZE).to_u32()
+    for round in 0..std.num.max(rounds, 1) {
+        let now = uses.clone()
+        if rounds > 0 { now.push(PassUse { resource: k.rounds, slot: AT_ROUND, stages: STAGE_COMPUTE, from: round * FRAME_USE_ALIGN }) }
+        list.passes.push(FramePass { name: main.clone(), kind: .Compute, uses: move now, dispatches: [PassDispatch { pipeline, groups: GroupSize { x: groups } }] })
+    }
+}
+
+/// Adds the passes that find the light from surface to surface, and that which the air throws back if `from_air` has any
+/// columns. Returns the buffer for `AT_BOUNCED` and what says how bright the air is, which is `dark` without that.
+priv fn add_light_passes(
+    mut list: FrameList,
+    mut b: GpuBounce,
+    mut numbers: GpuNumbers,
+    camera: CameraFrame,
+    p: Projection,
+    air: u64,
+    sources: BendSources,
+    from_air: GlowPlan,
+    dark: GlowTables,
+) -> (u64, GlowTables) {
+    let plan = light_plan_of(p, glow_rays(from_air))
+    let tiles = plan.columns * plan.rows
+    let shift = camera.origin.sub(b.world.anchor)
+    let k = add_light_tables(mut list, mut b, mut numbers, light_plan_words(plan, camera, p, b.world.anchor, shift), shift, air)
+    add_bend_passes(mut list, mut b.figures, mut numbers, k, b.world, b.looks, sources)
+    let plain: Vec<LightUse> = [k.plan]
+    let sized: Vec<LightUse> = [k.looks[0], k.plan]
+    let walls: Vec<LightUse> = k.world.clone()
+    walls.append_copy(sized)
+    let everything: Vec<LightUse> = k.world.clone()
+    everything.append_copy(k.looks)
+    everything.push(k.plan)
+    let sky: Vec<LightUse> = [k.looks[0], k.looks[9], k.plan]
+
+    // Where light is looked for: probes on what the picture shows.
+    let corners = (plan.columns + 1) * (plan.rows + 1)
+    let extras_most = EXTRAS_PER_TILE * tiles
+    let looks_most = TILE_LOOKS * TILE_LOOKS * tiles
+    let seen = light_rows(mut list, "looks at the picture", looks_most + 5 * tiles, LIGHT_LOOK_WORDS)
+    let probes = light_rows(mut list, "light probes", plan.probes, LIGHT_PROBE_WORDS)
+    let probe_founders = light_rows(mut list, "founders of probes", extras_most + tiles, 1)
+    let squares = light_rows(mut list, "squares of probes", corners, 1)
+    let extras = light_rows(mut list, "extra probes", extras_most, 1)
+    let probe_sums = light_rows(mut list, "counts of probes", 1 + batches_of(extras_most), 1)
+    let shiny = light_rows(mut list, "shiny looks", looks_most, 1)
+    add_kernel(mut k, mut list, "look_ahead", looks_most + 5 * tiles, 0, everything, [write_rows(seen, 23), write_rows(shiny, 30)])
+    // Later passes change what the looks say.
+    let glow: Vec<GlowKernels> = []
+    if from_air.wide > 0 { glow.push(place_glow(mut list, k, from_air, p, rays_of_surfaces(tiles), seen)) }
+    add_kernel(mut k, mut list, "place_probes", plan.probes, 0, plain, [read_rows(seen, 23), write_rows(probe_founders, 24), write_rows(probes, 30)])
+    add_kernel(mut k, mut list, "split_squares", corners, 0, walls, [write_rows(squares, 25), read_rows(probes, 30)])
+    add_kernel(mut k, mut list, "cover_looks", looks_most, 0, walls, [write_rows(seen, 23), write_rows(probe_founders, 24), read_rows(squares, 25), read_rows(probes, 30)])
+    add_kernel(mut k, mut list, "add_extras", looks_most, EXTRAS_PER_TILE, walls, [write_rows(seen, 23), write_rows(probe_founders, 24)])
+    add_kernel(mut k, mut list, "count_extras", batches_of(extras_most), 0, plain, [read_rows(probe_founders, 24), write_rows(probe_sums, 29)])
+    add_kernel(mut k, mut list, "number_extras", extras_most, 0, plain, [read_rows(seen, 23), read_rows(probe_founders, 24), write_rows(extras, 26), read_rows(probe_sums, 29), write_rows(probes, 30)])
+
+    // What their rays meet, gathered in cells that many rays share.
+    let rays = light_rows(mut list, "light rays", plan.rays, LIGHT_RAY_WORDS)
+    let prints = light_rows(mut list, "prints of cells", plan.slots, 1)
+    let founders = light_rows(mut list, "founders of cells", plan.slots, CELL_SHARES)
+    let users = light_rows(mut list, "users of cells", 2 * MAX_LIGHT_CELLS, 1)
+    let cells = light_rows(mut list, "light cells", MAX_LIGHT_CELLS, LIGHT_CELL_WORDS)
+    let batches = batches_of(plan.rays)
+    let sums = light_rows(mut list, "counts of cells", 1 + batches, 1)
+    let links = light_rows(mut list, "links of cells", MAX_LIGHT_CELLS * RAYS_OF_CELL, CELL_LINK_WORDS)
+    let cell_batches = batches_of(MAX_LIGHT_CELLS)
+    let light = light_rows(mut list, "light of cells", 5 * MAX_LIGHT_CELLS + 2 * cell_batches, 4)
+    add_kernel(mut k, mut list, "clear_cells", std.num.max(plan.slots, 2 * MAX_LIGHT_CELLS), 0, plain, [write_rows(prints, 23), write_rows(founders, 24), write_rows(users, 26)])
+    let probe_rays = rays_of_probes(tiles)
+    add_kernel(mut k, mut list, "send_probe_rays", probe_rays, 0, everything, [write_rows(rays, 22), read_rows(probes, 30)])
+
+    // Rays of mirrors, whose ends share the cells with those of the probes.
+    let blocks_most = std.num.max(MAX_MIRROR_BLOCKS, looks_most)
+    let mirrors = light_rows(mut list, "plan of mirrors", 1, MIRROR_PLAN_WORDS)
+    let mirror_looks = light_rows(mut list, "looks at mirrors", looks_most, 1)
+    let first_blocks = light_rows(mut list, "first blocks of looks", looks_most, 1)
+    let blocks = light_rows(mut list, "blocks of mirrors", blocks_most, MIRROR_BLOCK_WORDS)
+    let flags = light_rows(mut list, "lonely blocks", blocks_most, 1)
+    let jobs = light_rows(mut list, "blocks with more rays", 2 * blocks_most, 1)
+    let look_sums = light_rows(mut list, "counts of shiny looks", 1 + batches_of(looks_most), 1)
+    let block_sums = light_rows(mut list, "counts of lonely blocks", batches_of(blocks_most), 2)
+    add_kernel(mut k, mut list, "count_mirrors", batches_of(looks_most), 0, plain, [write_rows(look_sums, 29), read_rows(shiny, 30)])
+    add_kernel(mut k, mut list, "plan_mirrors", 1, 0, plain, [write_rows(mirrors, 23), write_rows(look_sums, 29)])
+    add_kernel(mut k, mut list, "number_mirrors", batches_of(looks_most), 0, plain, [
+        read_rows(mirrors, 23), write_rows(mirror_looks, 24), write_rows(first_blocks, 26), read_rows(look_sums, 29), read_rows(shiny, 30)
+    ])
+    add_kernel(mut k, mut list, "place_mirrors", blocks_most, 0, everything, [write_rows(rays, 22), read_rows(mirrors, 23), read_rows(mirror_looks, 24), write_rows(blocks, 25)])
+    add_kernel(mut k, mut list, "find_lonely", blocks_most, 0, plain, [
+        read_rows(rays, 22), read_rows(mirrors, 23), read_rows(mirror_looks, 24), read_rows(blocks, 25), read_rows(first_blocks, 26), write_rows(flags, 27)
+    ])
+    add_kernel(mut k, mut list, "count_more", batches_of(blocks_most), 0, plain, [read_rows(mirrors, 23), read_rows(flags, 27), write_rows(block_sums, 29)])
+    add_kernel(mut k, mut list, "plan_more", 1, 0, plain, [write_rows(mirrors, 23), write_rows(block_sums, 29)])
+    add_kernel(mut k, mut list, "number_more", batches_of(blocks_most), 0, plain, [
+        read_rows(mirrors, 23), write_rows(blocks, 25), read_rows(flags, 27), write_rows(jobs, 28), read_rows(block_sums, 29)
+    ])
+    add_kernel(mut k, mut list, "send_more_mirrors", MAX_MIRROR_RAYS, 0, everything, [
+        write_rows(rays, 22), read_rows(mirrors, 23), read_rows(mirror_looks, 24), read_rows(jobs, 28)
+    ])
+    for g in mut glow { send_glow_rays(mut g, mut list, rays) }
+
+    add_kernel(mut k, mut list, "place_ends", plan.rays, 0, sized, [write_rows(rays, 22), write_rows(prints, 23), write_rows(founders, 24)])
+    add_kernel(mut k, mut list, "share_cells", plan.rays, CELL_SHARES, walls, [write_rows(rays, 22), write_rows(founders, 24)])
+    add_kernel(mut k, mut list, "count_founders", batches, 0, plain, [read_rows(rays, 22), write_rows(sums, 29)])
+    add_kernel(mut k, mut list, "add_founders", 1, 0, plain, [write_rows(sums, 29)])
+    add_kernel(mut k, mut list, "number_cells", batches, 0, sized, [write_rows(rays, 22), read_rows(prints, 23), write_rows(founders, 24), write_rows(cells, 25), read_rows(sums, 29)])
+    add_kernel(mut k, mut list, "join_cells", plan.rays, 0, plain, [write_rows(rays, 22), write_rows(users, 26)])
+    add_kernel(mut k, mut list, "send_cell_rays", MAX_LIGHT_CELLS * RAYS_OF_CELL, 0, everything, [
+        read_rows(prints, 23), read_rows(founders, 24), read_rows(cells, 25), read_rows(users, 26), write_rows(links, 27), read_rows(sums, 29)
+    ])
+    add_kernel(mut k, mut list, "start_cells", MAX_LIGHT_CELLS, 0, plain, [read_rows(users, 26), read_rows(links, 27), write_rows(light, 28), read_rows(sums, 29)])
+    // Once more when the air has light: first it gets that of the surfaces, then they get what it throws back.
+    for turn in 0..1 + glow.len() {
+        add_kernel(mut k, mut list, "bounce_light", MAX_LIGHT_CELLS, LIGHT_BOUNCES, plain, [read_rows(users, 26), read_rows(links, 27), write_rows(light, 28), read_rows(sums, 29)])
+        add_kernel(mut k, mut list, "add_steps", cell_batches, 0, plain, [write_rows(light, 28), read_rows(sums, 29)])
+        add_kernel(mut k, mut list, "finish_cells", MAX_LIGHT_CELLS, 0, plain, [write_rows(light, 28), read_rows(sums, 29)])
+        for g in mut glow {
+            mix_glow(mut g, mut list, rays, light, if turn == 0 { FIRST_AIR_ROUNDS } else { AIR_ROUNDS })
+            if turn == 0 { light_cells_from_air(mut g, mut list, cells, users, links, light, sums) } else { fill_glow_table(mut g, mut list) }
+        }
+    }
+
+    // And back to the probes and the pixels.
+    let found = light_rows(mut list, "light of rays", probe_rays, FOUND_RAY_WORDS)
+    let lit = light_rows(mut list, "light at probes", plan.probes, PROBE_LIT_WORDS)
+    let loose = light_rows(mut list, "light between probes", 3 * tiles, 4)
+    let of_mirrors = MIRROR_PLAN_WORDS + looks_most + SHOWN_MIRROR_WORDS * blocks_most + MIRROR_RAY_WORDS * MAX_MIRROR_RAYS
+    let packed_rows = LIGHT_PLAN_WORDS + PROBE_LIT_WORDS * plan.probes + corners + extras_most + LIGHT_LOOK_WORDS * looks_most + of_mirrors
+    let packed = LightNumbers { resource: list.buffer("light from surfaces", packed_rows * 4), row_bytes: LIGHT_PLAN_WORDS * 4 }
+    add_kernel(mut k, mut list, "light_rays", probe_rays, 0, sky, [read_rows(rays, 22), write_rows(found, 27), read_rows(light, 28), read_rows(probes, 30)])
+    let tables = if glow.len() > 0 { glow_tables(glow[0]) } else { dark }
+    add_kernel(mut k, mut list, "share_light", plan.probes, 0, sky, [
+        tables.plan, tables.table, write_rows(lit, 24), read_rows(squares, 25), read_rows(found, 27), write_rows(loose, 28), read_rows(probes, 30)
+    ])
+    add_kernel(mut k, mut list, "spread_light", tiles, SPREAD_ROUNDS, plain, [read_rows(lit, 24), write_rows(loose, 28)])
+    add_kernel(mut k, mut list, "finish_probes", tiles, 0, plain, [write_rows(lit, 24), read_rows(loose, 28)])
+    let copies = std.num.max(std.num.max(looks_most, plan.probes), std.num.max(corners, LIGHT_PLAN_WORDS))
+    add_kernel(mut k, mut list, "pack_light", copies, 0, plain, [read_rows(seen, 23), read_rows(lit, 24), read_rows(squares, 25), read_rows(extras, 26), write_rows(packed, 28)])
+
+    // And to the blocks of mirrors, whose rays show the cells themselves.
+    let beside = light_rows(mut list, "cells beside cells", CELLS_BESIDE * MAX_LIGHT_CELLS, 1)
+    let mirrored = light_rows(mut list, "light of mirror rays", MAX_MIRROR_RAYS, MIRROR_RAY_WORDS)
+    add_kernel(mut k, mut list, "cells_beside", MAX_LIGHT_CELLS, 0, walls, [
+        read_rows(prints, 23), read_rows(founders, 24), read_rows(cells, 25), write_rows(beside, 26), read_rows(users, 27), read_rows(sums, 29)
+    ])
+    add_kernel(mut k, mut list, "light_mirrors", MAX_MIRROR_RAYS, 0, sized, [read_rows(rays, 22), read_rows(beside, 26), write_rows(mirrored, 27), read_rows(light, 28)])
+    add_kernel(mut k, mut list, "mean_mirrors", blocks_most, 0, plain, [read_rows(mirrors, 23), write_rows(blocks, 25), read_rows(mirrored, 27)])
+    add_kernel(mut k, mut list, "share_mirrors", std.num.max(blocks_most, MAX_MIRROR_RAYS), 0, plain, [
+        read_rows(mirrors, 23), read_rows(mirror_looks, 24), read_rows(blocks, 25), read_rows(first_blocks, 26), read_rows(mirrored, 27), write_rows(packed, 28)
+    ])
+    (packed.resource, tables)
+}

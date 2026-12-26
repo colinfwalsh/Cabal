@@ -1,6 +1,7 @@
-// Gives a body to those functions of metal_stand_in.h that the shaders for air, dust, exposure and chips use, so that they
-// can run on the processor (scripts/check_air_shader.py and check_chip_shader.py). Where Metal leaves a result open, such
-// as the last bits of `exp`, this is one of the results it allows, and not the one of a graphics processor.
+// Gives a body to those functions of metal_stand_in.h that the shaders for air, dust, exposure, chips and rays use, so that
+// they can run on the processor (scripts/check_air_shader.py, check_chip_shader.py and check_ray_shader.py). Where Metal
+// leaves a result open, such as the last bits of `exp`, this is one of the results it allows, and not the one of a
+// graphics processor.
 //
 // Include it within a namespace and after every header of C++, or its names meet those of C.
 #include "metal_stand_in.h"
@@ -20,6 +21,7 @@
     static float4 NAME(float4 a) { for (int k = 0; k < 4; k++) { a[k] = NAME(a[k]); } return a; }
 EACH(sqrt, __builtin_sqrtf(x))
 EACH(floor, __builtin_floorf(x))
+EACH(round, __builtin_roundf(x))
 EACH(ceil, __builtin_ceilf(x))
 EACH(abs, __builtin_fabsf(x))
 EACH(fabs, __builtin_fabsf(x))
@@ -45,6 +47,7 @@ PAIRS(uint, 2)
 PAIRS(float, 2)
 PAIRS(float, 3)
 PAIRS(float, 4)
+PAIRS(int, 3)
 static float2 min(float2 a, float b) { return min(a, (float2){b, b}); }
 static float3 min(float3 a, float b) { return min(a, (float3){b, b, b}); }
 static float3 max(float3 a, float b) { return max(a, (float3){b, b, b}); }
@@ -54,6 +57,7 @@ static uint clamp(uint x, uint low, uint high) { return min(max(x, low), high); 
 static int clamp(int x, int low, int high) { return min(max(x, low), high); }
 static float2 clamp(float2 a, float2 low, float2 high) { return min(max(a, low), high); }
 static float3 clamp(float3 a, float3 low, float3 high) { return min(max(a, low), high); }
+static int3 clamp(int3 a, int3 low, int3 high) { return min(max(a, low), high); }
 static float2 clamp(float2 a, float low, float high) { return clamp(a, (float2){low, low}, (float2){high, high}); }
 static float3 clamp(float3 a, float low, float high) { return clamp(a, (float3){low, low, low}, (float3){high, high, high}); }
 
@@ -78,6 +82,13 @@ static float3 select(float3 no, float3 yes, bool3 which) {
     for (int k = 0; k < 3; k++) { no[k] = which[k] ? yes[k] : no[k]; }
     return no;
 }
+static int3 select(int3 no, int3 yes, bool3 which) {
+    for (int k = 0; k < 3; k++) { no[k] = which[k] ? yes[k] : no[k]; }
+    return no;
+}
+static bool any(bool3 a) { return a.x != 0 || a.y != 0 || a.z != 0; }
+static bool all(bool2 a) { return a.x != 0 && a.y != 0; }
+static bool all(bool3 a) { return a.x != 0 && a.y != 0 && a.z != 0; }
 template <class T, class U> static T as_type(U a) {
     static_assert(sizeof(T) == sizeof(U));
     T out;
@@ -85,11 +96,28 @@ template <class T, class U> static T as_type(U a) {
     return out;
 }
 
+static uint popcount(uint a) { return uint(__builtin_popcount(a)); }
+
 // One thread runs after the other here.
 static uint atomic_fetch_add_explicit(volatile atomic_uint* a, uint more, memory_order) {
     uint before = a->kept;
     a->kept = before + more;
     return before;
+}
+static uint atomic_fetch_min_explicit(volatile atomic_uint* a, uint other, memory_order) {
+    uint before = a->kept;
+    a->kept = other < before ? other : before;
+    return before;
+}
+static uint atomic_load_explicit(const volatile atomic_uint* a, memory_order) { return a->kept; }
+// Every fifth try fails for no reason, as it may on a GPU.
+static bool atomic_compare_exchange_weak_explicit(volatile atomic_uint* a, uint* expected, uint wanted, memory_order, memory_order) {
+    static uint tries = 0;
+    uint before = a->kept;
+    bool good = before == *expected && ++tries % 5 != 0;
+    if (good) { a->kept = wanted; }
+    *expected = before;
+    return good;
 }
 
 static float3 operator*(float3x3 m, float3 v) { return m[0] * v.x + m[1] * v.y + m[2] * v.z; }

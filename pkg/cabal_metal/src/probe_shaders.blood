@@ -1,0 +1,531 @@
+namespace cabal_metal
+
+// Probes: places on the surfaces that a picture shows, where light is measured. Kernels find these places, add up what
+// the rays from there bring, and a pixel takes its light from the probes around it. The software does the same in
+// `soft_light.blood` of `pkg/cabal_render`. What a pixel does with them is in `bounced_shaders.blood`.
+//
+// One probe lies in each tile of the picture. Where the four around a pixel don't fit its surface, the tile gets more, up
+// to eight. The software adds them one after the other. Here every tile looks at 64 of its pixels at once, and in each of
+// eight rounds the first one that no probe fits becomes a probe. That gives the same probes.
+//
+// Where a wall stands between probes of one surface, a pixel must know which of them it sees. The software sends rays from
+// the pixels. Here each of the 64 looks of a tile sends them, and a pixel asks the looks beside it, so that no pixel needs
+// a ray.
+//
+// `scripts/check_probe_shader.py` runs these kernels on the processor and compares them with the software.
+
+priv const PROBE_SHADERS: str = """
+
+// Probes on the surfaces of a picture.
+
+/// Pixels of a tile where its own probe may lie. The first that shows something gets it.
+constant uint GRID_TRIES = 5;
+constant uint MOST_EXTRAS = 1024;
+/// The weight of a look that shows nothing.
+constant float SHOWS_NOTHING = -1.0f;
+/// Backs of things that a look passes.
+constant uint MOST_BACKS = 8;
+/// How often probes mix the light in doubt with those beside them. An even number.
+constant uint SPREAD_ROUNDS = 12;
+/// So many rays with equal light are enough to know it.
+constant float ENOUGH_RAYS = 24.0f;
+
+/// The number of a triangle of a mesh, or 1. A probe of the grid has it in `is_used`.
+static uint piece_of(const thread RayMet& hit, uint kind) { return (kind & KINDS) == KIND_MESH ? mixed(hit.item, hit.row, 0) | 2 : 1; }
+
+/// The direction through a pixel, one metre deep.
+static float3 way_ahead(uint2 pixel, const device LightPlan& p) {
+    const float u = (float(pixel.x) + 0.5f) / (0.5f * float(p.width)) - 1.0f;
+    const float v = 1.0f - (float(pixel.y) + 0.5f) / (0.5f * float(p.height));
+    return p.ahead.xyz + p.right.xyz * u + p.up.xyz * v;
+}
+
+/// Pixel `k` of a tile: 64 looks, then the tries for its own probe.
+static uint2 pixel_of_look(uint tile, uint k, const device LightPlan& p) {
+    const uint2 corner = uint2(tile % p.columns, tile / p.columns) * p.spacing;
+    if (k < LOOKS_OF_TILE) {
+        const uint step = p.spacing / LOOKS_ALONG;
+        return corner + uint2(k % LOOKS_ALONG, k / LOOKS_ALONG) * step + step / 2;
+    }
+    const uint half_side = p.spacing / 2, quarter = p.spacing / 4;
+    if (k == LOOKS_OF_TILE) { return min(corner + half_side, uint2(p.width - 1, p.height - 1)); }
+    const uint n = k - LOOKS_OF_TILE - 1;
+    return min(corner + quarter + uint2(n % 2, n / 2) * half_side, uint2(p.width - 1, p.height - 1));
+}
+
+/// Whether two points on one surface see each other a little above it. Probes on two sides of a wall don't.
+static bool sees_probe(float3 at, float3 n, float3 other, float3 other_n, float slack, const thread RayWorld& w) {
+    const float3 from = at + n * (0.5f * slack);
+    const float3 way = other + other_n * (0.5f * slack) - from;
+    const float distance = length(way);
+    if (distance < 1.0e-6f) { return true; }
+    return walk_world<true>(from, way / distance, distance, NO_ITEM, 0, w).item == NO_ITEM;
+}
+
+/// Whether two probes of the grid side by side, also diagonally, lie on one surface and see each other. Two in one row or
+/// column have a square on either side of them.
+static bool is_connected(uint2 a, uint2 b, const device uint* squares, const device LightPlan& p) {
+    const uint2 first = max(a, b);
+    for (uint n = 0; n < 2; n++) {
+        if (n == 1 && a.x != b.x && a.y != b.y) { break; }
+        const uint2 square = n == 0 ? first : a.y == b.y ? first + uint2(0, 1) : first + uint2(1, 0);
+        const uint groups = squares[square.y * (p.columns + 1) + square.x];
+        // The probe left above the square is the first of the four.
+        const uint2 of_a = a + 1 - square, of_b = b + 1 - square;
+        if (((groups >> (2 * (of_a.y * 2 + of_a.x))) & 3) == ((groups >> (2 * (of_b.y * 2 + of_b.x))) & 3)) { return true; }
+    }
+    return false;
+}
+
+/// The surface that a pixel shows, if any. `dir` leads from the eye to it, `at` is the place itself, and `piece` says of
+/// what it is a part.
+static bool surface_ahead(float3 dir, const device LightPlan& p, const thread RayWorld& w, const thread LightWorld& l,
+                          thread SurfaceMet& s, thread float3& at, thread uint& piece) {
+    float3 from = l.n.shift.xyz + dir * p.ahead.w;
+    uint skip = NO_ITEM;
+    for (uint n = 0; n < MOST_BACKS; n++) {
+        const RayMet hit = walk_world<false>(from, dir, NOWHERE, skip, 0, w);
+        if (hit.item == NO_ITEM) { return false; }
+        s = surface_met(from, dir, hit, w, l);
+        from += dir * hit.t;
+        if ((!hit.from_behind || s.two_sided) && !s.is_glass) {
+            at = from;
+            piece = piece_of(hit, w.items[min(hit.item, w.n.items - 1)].kind);
+            return true;
+        }
+        // Pictures leave out what turns its back, and glass has no probes: they lie on what is behind it.
+        from += dir * ray_lift(from);
+        skip = s.skip;
+    }
+    return false;
+}
+
+// What the picture shows at the looks of all tiles, then at the tries for their probes. `shiny` is 1 for the looks at
+// something smooth enough to mirror shapes.
+kernel void look_ahead(uint t [[thread_position_in_grid]],
+                       const device TraceSizes& ray_sizes [[buffer(0)]],
+                       const device RayNode* ray_nodes [[buffer(1)]],
+                       const device uint* ray_order [[buffer(2)]],
+                       const device RayItem* ray_items [[buffer(3)]],
+                       const device RayNode* mesh_nodes [[buffer(4)]],
+                       const device RayTriangle* triangles [[buffer(5)]],
+                       const device GridVolume* volumes [[buffer(6)]],
+                       const device uint* places [[buffer(7)]],
+                       const device uint* chunks [[buffer(8)]],
+                       const device uint2* bricks [[buffer(9)]],
+                       const device LightSizes& light_sizes [[buffer(10)]],
+                       const device ItemLook* item_looks [[buffer(11)]],
+                       const device MeanLook* looks [[buffer(12)]],
+                       const device TriangleLook* triangle_looks [[buffer(13)]],
+                       const device uint* voxels [[buffer(14)]],
+                       const device uint* worn [[buffer(15)]],
+                       const device uint* built [[buffer(16)]],
+                       const device RayLamp* lamps [[buffer(17)]],
+                       const device RayNode* lamp_nodes [[buffer(18)]],
+                       const device uint* air [[buffer(19)]],
+                       const device LightPlan& p [[buffer(20)]],
+                       device LightLook* seen [[buffer(23)]],
+                       device uint* shiny [[buffer(30)]]) {
+    if (t >= p.tiles * (LOOKS_OF_TILE + GRID_TRIES)) { return; }
+    const uint of_looks = p.tiles * LOOKS_OF_TILE;
+    const uint2 pixel = t < of_looks ? pixel_of_look(t / LOOKS_OF_TILE, t % LOOKS_OF_TILE, p)
+                                     : pixel_of_look((t - of_looks) / GRID_TRIES, LOOKS_OF_TILE + (t - of_looks) % GRID_TRIES, p);
+    LightLook look = {float3(0.0f), NO_ITEM, float3(0.0f), 0, float3(0.0f), SHOWS_NOTHING};
+    bool is_shiny = false;
+    if (pixel.x < p.width && pixel.y < p.height) {
+        const TraceSizes ray_n = ray_sizes;
+        const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+        const LightSizes light_n = light_sizes;
+        const LightWorld l = {light_n, item_looks, looks, triangle_looks, voxels, worn, built, lamps, lamp_nodes, air};
+        const float3 dir = way_ahead(pixel, p);
+        SurfaceMet s;
+        float3 at;
+        uint piece;
+        if (surface_ahead(dir, p, w, l, s, at, piece)) {
+            look.origin = s.origin;
+            look.skip = s.skip;
+            look.face = s.face;
+            look.normal = s.smooth;
+            look.weight = 0.0f;
+            look.hidden = piece;
+            is_shiny = traced_part(lobes(s.normal, -normalize(dir), s.base, s.metallic, s.roughness)) > 0.0f;
+        }
+    }
+    seen[t] = look;
+    if (t < of_looks) { shiny[t] = is_shiny ? 1 : 0; }
+}
+
+// The probes of the grid. The others come later, and until then they are not used.
+kernel void place_probes(uint t [[thread_position_in_grid]],
+                         const device LightPlan& p [[buffer(20)]],
+                         const device LightLook* seen [[buffer(23)]],
+                         device uint* founders [[buffer(24)]],
+                         device LightProbe* probes [[buffer(30)]]) {
+    if (t >= p.probes) { return; }
+    LightProbe q = {float3(0.0f), NO_ITEM, float3(0.0f, 1.0f, 0.0f), 0, float3(0.0f, 1.0f, 0.0f), 0};
+    if (t < p.tiles) {
+        for (uint round = 0; round <= EXTRAS_OF_TILE; round++) { founders[round * p.tiles + t] = NO_PROBE; }
+        for (uint n = 0; n < GRID_TRIES && q.is_used == 0; n++) {
+            const device LightLook& look = seen[p.tiles * LOOKS_OF_TILE + t * GRID_TRIES + n];
+            if (look.weight < 0.0f) { continue; }
+            q.origin = look.origin;
+            q.skip = look.skip;
+            q.face = look.face;
+            q.normal = look.normal;
+            q.set = t % p.columns % 4 + 4 * (t / p.columns % 4);
+            q.is_used = look.hidden;
+        }
+    }
+    probes[t] = q;
+}
+
+// Which of the four probes around each square lie on one surface and see each other: two bits each, equal ones do.
+kernel void split_squares(uint t [[thread_position_in_grid]],
+                          const device TraceSizes& ray_sizes [[buffer(0)]],
+                          const device RayNode* ray_nodes [[buffer(1)]],
+                          const device uint* ray_order [[buffer(2)]],
+                          const device RayItem* ray_items [[buffer(3)]],
+                          const device RayNode* mesh_nodes [[buffer(4)]],
+                          const device RayTriangle* triangles [[buffer(5)]],
+                          const device GridVolume* volumes [[buffer(6)]],
+                          const device uint* places [[buffer(7)]],
+                          const device uint* chunks [[buffer(8)]],
+                          const device uint2* bricks [[buffer(9)]],
+                          const device LightSizes& light_sizes [[buffer(10)]],
+                          const device LightPlan& p [[buffer(20)]],
+                          device uint* squares [[buffer(25)]],
+                          const device LightProbe* probes [[buffer(30)]]) {
+    if (t >= (p.columns + 1) * (p.rows + 1)) { return; }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    const uint4 numbers = probes_around(uint2(t % (p.columns + 1), t / (p.columns + 1)), p);
+    uint group[4] = {0, 1, 2, 3};
+    bool is_split = false;
+    // Its sides first, then its diagonals.
+    const uint pairs[12] = {0, 1, 2, 3, 0, 2, 1, 3, 0, 3, 1, 2};
+    for (uint n = 0; n < 6; n++) {
+        const uint i = pairs[2 * n], k = pairs[2 * n + 1];
+        if (group[i] == group[k] || numbers[i] == NO_PROBE || numbers[k] == NO_PROBE) { continue; }
+        const device LightProbe& a = probes[numbers[i]];
+        const device LightProbe& b = probes[numbers[k]];
+        if (a.is_used == 0 || b.is_used == 0) { continue; }
+        const float3 shift = light_sizes.shift.xyz, a_at = a.origin, a_normal = a.normal, b_at = b.origin, b_normal = b.normal;
+        if (probe_weight(a_at, a_normal, b_at, b_normal, plane_slack(b_at, shift), 1.0f) == 0.0f) { continue; }
+        if (!sees_probe(a_at, a_normal, b_at, b_normal, plane_slack(a_at, shift), w)) {
+            is_split = true;
+            continue;
+        }
+        const uint old = group[k];
+        for (uint m = 0; m < 4; m++) { group[m] = group[m] == old ? group[i] : group[m]; }
+    }
+    const bool is_one = group[0] == group[1] && group[1] == group[2] && group[2] == group[3];
+    squares[t] = group[0] | (group[1] << 2) | (group[2] << 4) | (group[3] << 6) | (is_split && !is_one ? IS_SPLIT : 0);
+}
+
+// How well the probes of the grid fit each look. The first look of a tile that none fits asks for a probe.
+kernel void cover_looks(uint t [[thread_position_in_grid]],
+                        const device TraceSizes& ray_sizes [[buffer(0)]],
+                        const device RayNode* ray_nodes [[buffer(1)]],
+                        const device uint* ray_order [[buffer(2)]],
+                        const device RayItem* ray_items [[buffer(3)]],
+                        const device RayNode* mesh_nodes [[buffer(4)]],
+                        const device RayTriangle* triangles [[buffer(5)]],
+                        const device GridVolume* volumes [[buffer(6)]],
+                        const device uint* places [[buffer(7)]],
+                        const device uint* chunks [[buffer(8)]],
+                        const device uint2* bricks [[buffer(9)]],
+                        const device LightSizes& light_sizes [[buffer(10)]],
+                        const device LightPlan& p [[buffer(20)]],
+                        device LightLook* seen [[buffer(23)]],
+                        device atomic_uint* founders [[buffer(24)]],
+                        const device uint* squares [[buffer(25)]],
+                        const device LightProbe* probes [[buffer(30)]]) {
+    if (t >= p.tiles * LOOKS_OF_TILE || seen[t].weight < 0.0f) { return; }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    const uint tile = t / LOOKS_OF_TILE;
+    const GridPlace place = grid_place(pixel_of_look(tile, t % LOOKS_OF_TILE, p), p);
+    const uint4 numbers = probes_around(place.square, p);
+    const float4 shares = shares_at(place.way);
+    const float3 at = seen[t].origin, n = seen[t].normal;
+    const float slack = plane_slack(at, light_sizes.shift.xyz);
+    const uint piece = seen[t].hidden;
+    uint hidden = squares[place.square.y * (p.columns + 1) + place.square.x] & IS_SPLIT;
+    if (hidden == 0 && piece > 1 && probes[tile].is_used == piece) {
+        // The same flat piece as at the probe of the tile, even if its smoothed normal turns.
+        seen[t].hidden = 0;
+        seen[t].weight = 1.0f;
+        return;
+    }
+    float sum = 0.0f;
+    for (uint k = 0; k < 4; k++) {
+        if (numbers[k] == NO_PROBE || probes[numbers[k]].is_used == 0) { continue; }
+        const float3 position = probes[numbers[k]].origin, normal = probes[numbers[k]].normal;
+        const float weight = probe_weight(position, normal, at, n, slack, shares[k]);
+        if (weight > 0.0f && hidden >= IS_SPLIT && !sees_probe(at, n, position, normal, slack, w)) {
+            hidden |= 1u << k;
+        } else {
+            sum += weight;
+        }
+    }
+    seen[t].weight = sum;
+    seen[t].hidden = hidden;
+    if (!(sum > LEAST_WEIGHT)) { atomic_fetch_min_explicit(&founders[tile], t % LOOKS_OF_TILE, memory_order_relaxed); }
+}
+
+// One round: each tile that still needs a probe has one at the look that asked first, and the looks that it doesn't fit
+// either ask for the next one.
+kernel void add_extras(uint t [[thread_position_in_grid]],
+                       const device TraceSizes& ray_sizes [[buffer(0)]],
+                       const device RayNode* ray_nodes [[buffer(1)]],
+                       const device uint* ray_order [[buffer(2)]],
+                       const device RayItem* ray_items [[buffer(3)]],
+                       const device RayNode* mesh_nodes [[buffer(4)]],
+                       const device RayTriangle* triangles [[buffer(5)]],
+                       const device GridVolume* volumes [[buffer(6)]],
+                       const device uint* places [[buffer(7)]],
+                       const device uint* chunks [[buffer(8)]],
+                       const device uint2* bricks [[buffer(9)]],
+                       const device LightSizes& light_sizes [[buffer(10)]],
+                       const device LightPlan& p [[buffer(20)]],
+                       const device uint& round [[buffer(21)]],
+                       device LightLook* seen [[buffer(23)]],
+                       device atomic_uint* founders [[buffer(24)]]) {
+    if (t >= p.tiles * LOOKS_OF_TILE || seen[t].weight < 0.0f) { return; }
+    const uint tile = t / LOOKS_OF_TILE, own = t % LOOKS_OF_TILE;
+    const uint founder = atomic_load_explicit(&founders[round * p.tiles + tile], memory_order_relaxed);
+    if (founder == NO_PROBE) { return; }
+    float sum = seen[t].weight;
+    if (own == founder) {
+        seen[t].weight = 1.0f;
+        return;
+    }
+    const uint hidden = seen[t].hidden;
+    if (sum > LEAST_WEIGHT && hidden < IS_SPLIT) { return; }
+    const float3 at = seen[t].origin, n = seen[t].normal;
+    const float3 position = seen[tile * LOOKS_OF_TILE + founder].origin, normal = seen[tile * LOOKS_OF_TILE + founder].normal;
+    const float slack = plane_slack(at, light_sizes.shift.xyz);
+    const float weight = probe_weight(position, normal, at, n, slack, 1.0f);
+    if (weight > 0.0f) {
+        const TraceSizes ray_n = ray_sizes;
+        const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+        if (hidden >= IS_SPLIT && !sees_probe(at, n, position, normal, slack, w)) {
+            seen[t].hidden = hidden | (16u << round);
+        } else {
+            sum += weight;
+            seen[t].weight = sum;
+        }
+    }
+    if (!(sum > LEAST_WEIGHT)) { atomic_fetch_min_explicit(&founders[(round + 1) * p.tiles + tile], own, memory_order_relaxed); }
+}
+
+// How many further probes there are in each 256 of the places for them: the first of all tiles, then the second ones.
+kernel void count_extras(uint t [[thread_position_in_grid]],
+                         const device LightPlan& p [[buffer(20)]],
+                         const device uint* founders [[buffer(24)]],
+                         device uint* sums [[buffer(29)]]) {
+    const uint first = t * COUNTED_AT_ONCE, all = p.tiles * EXTRAS_OF_TILE;
+    if (first >= all) { return; }
+    uint count = 0;
+    for (uint k = first; k < min(first + COUNTED_AT_ONCE, all); k++) { count += founders[k] != NO_PROBE ? 1 : 0; }
+    sums[t] = count;
+}
+
+// Gives them their numbers. What is more than all tiles together may have is left out.
+kernel void number_extras(uint t [[thread_position_in_grid]],
+                          const device LightPlan& p [[buffer(20)]],
+                          const device LightLook* seen [[buffer(23)]],
+                          const device uint* founders [[buffer(24)]],
+                          device uint* extras [[buffer(26)]],
+                          const device uint* sums [[buffer(29)]],
+                          device LightProbe* probes [[buffer(30)]]) {
+    if (t >= p.tiles * EXTRAS_OF_TILE) { return; }
+    extras[t] = NO_PROBE;
+    if (founders[t] == NO_PROBE) { return; }
+    uint number = p.tiles;
+    for (uint k = 0; k < t / COUNTED_AT_ONCE; k++) { number += sums[k]; }
+    for (uint k = t / COUNTED_AT_ONCE * COUNTED_AT_ONCE; k < t; k++) { number += founders[k] != NO_PROBE ? 1 : 0; }
+    if (number >= p.probes) { return; }
+    const uint tile = t % p.tiles;
+    const device LightLook& look = seen[tile * LOOKS_OF_TILE + founders[t]];
+    LightProbe q = {look.origin, look.skip, look.face, 0, look.normal, 1};
+    q.set = tile % p.columns % 4 + 4 * (tile / p.columns % 4) + 5 * (t / p.tiles + 1);
+    probes[number] = q;
+    extras[t] = number;
+}
+
+static float brightness(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
+
+/// Whether the rays of two probes of the grid side by side may count for each other: they lie on one surface with nothing
+/// between them. `reach` belongs to the first of them.
+static bool lie_together(const device LightProbe& a, const device LightProbe& b, float reach) {
+    return dot(float3(b.normal), float3(a.normal)) >= 0.95f && abs(dot(float3(b.origin) - float3(a.origin), float3(a.normal))) <= 0.1f * reach;
+}
+
+/// How far away a ray must end so that it says something about the places around a probe too.
+static float reach_of(const device LightProbe& q, float3 shift, const device LightPlan& p) {
+    return length(float3(q.origin) - shift) * p.right.w * float(p.spacing) * 2.0f;
+}
+
+/// How little a few rays say about light that hardly any of them brings: 0 when many do, up to 1 when one does.
+static float doubt_about(float sum, float squares, uint samples) {
+    if (samples == 0) { return 0.0f; }
+    if (!(squares > 0.0f)) { return 1.0f; }
+    return max(0.0f, 1.0f - sum * sum / (squares * min(ENOUGH_RAYS, 0.5f * float(samples))));
+}
+
+// Adds up the rays of one probe. A ray that ends far away counts together with the same ray of the probes around, if they
+// lie on the same surface. One that ends near counts alone: it belongs to a corner.
+/// The light that a probe gets from the air in front of it, of which its rays met the share `held`.
+static float3 glow_on_probe(const device LightProbe& probe, float held, const device LightPlan& p, const device GlowPlan& g, const device uint* glow) {
+    if (g.wide == 0) { return float3(0.0f); }
+    const float3 at = float3(probe.origin) - p.shift;
+    const float3 right = p.right.xyz, up = p.up.xyz;
+    const float depth = max(dot(at, p.ahead.xyz), 1e-6f);
+    const float across = dot(at, right) / (dot(right, right) * depth), above = dot(at, up) / (dot(up, up) * depth);
+    const float2 pixel = float2(across + 1.0f, 1.0f - above) * float2(0.5f * float(p.width), 0.5f * float(p.height));
+    return brightness_of_air(pixel, depth, float3(probe.normal), g, glow) * held;
+}
+
+kernel void share_light(uint t [[thread_position_in_grid]],
+                        const device LightSizes& light_sizes [[buffer(10)]],
+                        const device uint* air [[buffer(19)]],
+                        const device LightPlan& p [[buffer(20)]],
+                        const device GlowPlan& g [[buffer(22)]],
+                        const device uint* glow [[buffer(23)]],
+                        const device uint* squares [[buffer(25)]],
+                        const device FoundRay* found [[buffer(27)]],
+                        device ProbeLit* lit [[buffer(24)]],
+                        device float4* loose [[buffer(28)]],
+                        const device LightProbe* probes [[buffer(30)]]) {
+    if (t >= p.probes) { return; }
+    ProbeLit out = {probes[t].origin, 0.0f, probes[t].normal, probes[t].is_used, float3(0.0f), 0};
+    float4 in_doubt = float4(0.0f);
+    if (probes[t].is_used != 0) {
+        const float3 shift = light_sizes.shift.xyz;
+        const float reach = reach_of(probes[t], shift, p);
+        const uint rays = t < p.tiles ? CELL_RAYS : FEW_RAYS;
+        uint first[9];
+        first[0] = t < p.tiles ? t * CELL_RAYS : p.tiles * CELL_RAYS + (t - p.tiles) * FEW_RAYS;
+        uint sources = 1;
+        for (uint k = 0; k < 8 && t < p.tiles; k++) {
+            const uint m = k < 4 ? k : k + 1;
+            const uint2 own = uint2(t % p.columns, t / p.columns), beside = own + uint2(m % 3, m / 3) - 1;
+            // Left of the first column comes the largest number.
+            if (beside.x >= p.columns || beside.y >= p.rows) { continue; }
+            const uint other = beside.y * p.columns + beside.x;
+            if (probes[other].is_used == 0 || !is_connected(own, beside, squares, p)) { continue; }
+            const bool is_mine = lie_together(probes[t], probes[other], reach);
+            if (is_mine) { first[sources++] = other * CELL_RAYS; }
+            // Of two probes the first one says whether they mix, so that neither gives what the other doesn't take.
+            if (k >= 4 ? is_mine : lie_together(probes[other], probes[t], reach_of(probes[other], shift, p))) { out.ties |= 1u << k; }
+        }
+        const device AirHead& h = *(const device AirHead*)air;
+        const bool has_sky = h.has_sky != 0;
+        const float sky_brightness = has_sky ? 1.0f : brightness(light_sizes.ambient.xyz);
+        float sky = 0.0f, open = 0.0f, sum_of_rays = 0.0f, sum_of_squares = 0.0f, clear = 0.0f;
+        uint samples = 0;
+        // What came from the sky, and what would have come if nothing had hidden any of it.
+        float3 near = float3(0.0f), far = float3(0.0f), came = float3(0.0f), whole = float3(0.0f);
+        for (uint i = 0; i < rays; i++) {
+            const bool is_near = found[first[0] + i].t < reach;
+            const float own = found[first[0] + i].left;
+            clear += own >= 0.0f ? own : -1.0f - own;
+            float count = 0.0f, ray_sky = 0.0f, ray_open = 0.0f;
+            float3 sum = float3(0.0f), came_here = float3(0.0f), whole_here = float3(0.0f);
+            for (uint k = 0; k < sources; k++) {
+                const FoundRay e = found[first[k] + i];
+                if (k > 0 && (is_near || e.t < reach)) { continue; }
+                count += 1.0f;
+                const float3 color = e.sky;
+                const float all = has_sky ? brightness(color) : color.x;
+                ray_sky += all;
+                whole_here += color;
+                float brings = 0.0f;
+                if (e.left >= 0.0f) {
+                    ray_open += all * e.left;
+                    came_here += color * e.left;
+                    brings = all * e.left * sky_brightness;
+                } else {
+                    sum += float3(e.light);
+                    brings = brightness(e.light);
+                }
+                if (!is_near) {
+                    samples++;
+                    sum_of_rays += brings;
+                    sum_of_squares += brings * brings;
+                }
+            }
+            const float part = 1.0f / count;
+            sky += ray_sky * part;
+            open += ray_open * part;
+            came += came_here * part;
+            whole += whole_here * part;
+            if (is_near) { near += sum * part; } else { far += sum * part; }
+        }
+        const float each = 1.0f / float(rays);
+        const float visible = sky > 0.0f ? open / sky : 0.0f;
+        // The share is the same for all colours. What the open part of the sky has more or less of a colour than all of it
+        // comes on top.
+        if (has_sky) { far += came - whole * visible; }
+        out.visible = visible;
+        out.light = (near + far) * each + glow_on_probe(probes[t], 1.0f - clear * each, p, g, glow);
+        in_doubt = float4(far * each, visible) * doubt_about(sum_of_rays, sum_of_squares, samples);
+    }
+    lit[t] = out;
+    if (t < p.tiles) {
+        loose[t] = in_doubt;
+        loose[p.tiles + t] = in_doubt;
+    }
+}
+
+// One round: what is in doubt spreads along the surface. What one probe loses another one gets.
+kernel void spread_light(uint t [[thread_position_in_grid]],
+                         const device LightPlan& p [[buffer(20)]],
+                         const device uint& round [[buffer(21)]],
+                         const device ProbeLit* lit [[buffer(24)]],
+                         device float4* loose [[buffer(28)]]) {
+    if (t >= p.tiles) { return; }
+    const uint from = (1 + round % 2) * p.tiles, to = (2 - round % 2) * p.tiles;
+    const float4 own = loose[from + t];
+    float4 sum = own;
+    for (uint k = 0; k < 8; k++) {
+        if (((lit[t].ties >> k) & 1) == 0) { continue; }
+        const uint m = k < 4 ? k : k + 1;
+        sum += (loose[from + t + m / 3 * p.columns + m % 3 - p.columns - 1] - own) * (1.0f / 9.0f);
+    }
+    loose[to + t] = sum;
+}
+
+// Exchanges what was in doubt for what it has become.
+kernel void finish_probes(uint t [[thread_position_in_grid]],
+                          const device LightPlan& p [[buffer(20)]],
+                          device ProbeLit* lit [[buffer(24)]],
+                          const device float4* loose [[buffer(28)]]) {
+    if (t >= p.tiles || lit[t].is_used == 0) { return; }
+    const float4 change = loose[p.tiles + t] - loose[t];
+    lit[t].light = float3(lit[t].light) + change.xyz;
+    lit[t].visible += change.w;
+}
+
+/// Puts all that pixels ask into one buffer.
+kernel void pack_light(uint t [[thread_position_in_grid]],
+                       const device LightPlan& p [[buffer(20)]],
+                       const device uint* seen [[buffer(23)]],
+                       const device uint* lit [[buffer(24)]],
+                       const device uint* squares [[buffer(25)]],
+                       const device uint* extras [[buffer(26)]],
+                       device uint* table [[buffer(28)]]) {
+    const PackedLight at = packed_light(p);
+    const uint plan_words = sizeof(LightPlan) / 4, lit_words = sizeof(ProbeLit) / 4, look_words = sizeof(LightLook) / 4;
+    if (t < plan_words) { table[t] = ((const device uint*)&p)[t]; }
+    if (t < p.probes) {
+        for (uint k = 0; k < lit_words; k++) { table[at.lit + t * lit_words + k] = lit[t * lit_words + k]; }
+    }
+    if (t < (p.columns + 1) * (p.rows + 1)) { table[at.squares + t] = squares[t]; }
+    if (t < p.tiles * EXTRAS_OF_TILE) { table[at.extras + t] = extras[t]; }
+    if (t < p.tiles * LOOKS_OF_TILE) {
+        for (uint k = 0; k < look_words; k++) { table[at.seen + t * look_words + k] = seen[t * look_words + k]; }
+    }
+}
+"""

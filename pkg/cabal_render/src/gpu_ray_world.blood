@@ -1,0 +1,274 @@
+namespace cabal_render
+
+// Everything that rays of light can meet, in tables that stay in the GPU's memory: what `RayScene` holds for the
+// software. The kernel's side of them is `trace_shaders.blood` of `pkg/cabal_metal`, in plain compute: no hardware ray
+// tracing is involved.
+//
+// Places are relative to an anchor, a point of a coarse grid near the camera. So nothing is sent when only the camera
+// moves, and f32 keeps its digits far from the origin of the world. Three things differ from the software:
+//
+// - A material with holes or glass stops all light or none, by what it covers on average.
+// - The GPU itself bends a mesh that its joints have moved, see `gpu_figures.blood`.
+// - The corners of boxes are rounded outwards, so a ray may look into a box that it only touches.
+
+/// Triangles of all meshes that rays can meet. Meshes count once, however many items show them.
+pub const MAX_GPU_RAY_TRIANGLES: u64 = 4_194_304
+/// Items that rays can meet: objects and voxel volumes.
+pub const MAX_GPU_RAY_ITEMS: u64 = 1_048_576
+
+/// Metres between the places where the anchor can be.
+priv const ANCHOR_STEP: f64 = 32.0
+
+/// Words of `RayNode`, `RayItem` and `RayTriangle` in the shaders.
+priv const RAY_NODE_WORDS: u64 = 8
+priv const RAY_ITEM_WORDS: u64 = 16
+priv const RAY_TRIANGLE_WORDS: u64 = 12
+
+/// What an item is; the shapes before these two are in the order of `ShadowShape`.
+priv const RAY_KIND_MESH: u32 = 7
+priv const RAY_KIND_VOLUME: u32 = 8
+/// Rays pass it.
+priv const RAY_KIND_NOTHING: u32 = 9
+/// Beside the kind: it casts shadows; a material of its own covers the mesh; light that comes back from things meets it.
+priv const RAY_CASTS: u32 = 16
+priv const RAY_COVERED: u32 = 32
+priv const RAY_HOLDS: u32 = 64
+
+priv struct GpuRayWorld {
+    grid: GridTables
+    /// The tree over the items, and the items of its leaves.
+    nodes: GpuTable
+    order: GpuTable
+    items: GpuTable
+    /// The trees over the triangles of each mesh, one after the other.
+    mesh_nodes: GpuTable
+    triangles: GpuTable
+    /// Nodes of the items' tree and items of the last scene.
+    node_count: u64 = 0
+    item_count: u64 = 0
+    mesh_node_count: u64 = 0
+    triangle_count: u64 = 0
+    /// The first node of each mesh of the library, or `NO_ROW`, and its first triangle.
+    roots: Vec<u32> = []
+    starts: Vec<u32> = []
+    /// `MeshLibrary.replacements` when the first of them was made.
+    replacements: u64 = 0
+    anchor: Vec3r = Vec3r {}
+}
+
+priv fn new_ray_world() -> GpuRayWorld {
+    GpuRayWorld {
+        grid: new_grid_tables()
+        nodes: new_table("ray nodes", RAY_NODE_WORDS, 16, 2 * MAX_GPU_RAY_ITEMS)
+        order: new_table("ray order", 1, 16, MAX_GPU_RAY_ITEMS)
+        items: new_table("ray items", RAY_ITEM_WORDS, 16, MAX_GPU_RAY_ITEMS)
+        mesh_nodes: new_table("ray mesh nodes", RAY_NODE_WORDS, 16, 2 * MAX_GPU_RAY_TRIANGLES)
+        triangles: new_table("ray triangles", RAY_TRIANGLE_WORDS, 16, MAX_GPU_RAY_TRIANGLES)
+    }
+}
+
+/// The largest f32 that isn't above `x`.
+priv fn rounded_down(x: f64) -> f32 {
+    let near = x.to_f32()
+    if !(near.to_f64() > x) { return near }
+    if near == 0.0f32 { return f32.from_bits(0x8000_0001) }
+    f32.from_bits(if near > 0.0f32 { near.to_bits() - 1 } else { near.to_bits() + 1 })
+}
+
+priv fn rounded_up(x: f64) -> f32 { -rounded_down(-x) }
+
+/// Steps per metre of the places where the boxes of the scene's tree may end, about 60 nanometres apart.
+priv const BOX_STEPS: f64 = 16_777_216.0
+
+/// The end of a box on the lattice, a little further out than `x`. The same place, calculated from two cameras, differs
+/// in its last digits. Without the lattice that would send half of the tree again for every step of the camera. A
+/// round number of steps doesn't lie on the edge between two answers either, because of the billionth of a metre.
+priv fn box_end_below(x: f64) -> f64 { ((x - 1.0e-9) * BOX_STEPS).floor() / BOX_STEPS }
+
+priv fn box_end_above(x: f64) -> f64 { -box_end_below(-x) }
+
+/// A node of the scene's tree, moved by `shift` and with steady ends.
+priv fn steady_node(n: BvhNode, shift: Vec3r) -> BvhNode {
+    BvhNode {
+        min_x: box_end_below(n.min_x + shift.x), min_y: box_end_below(n.min_y + shift.y), min_z: box_end_below(n.min_z + shift.z)
+        max_x: box_end_above(n.max_x + shift.x), max_y: box_end_above(n.max_y + shift.y), max_z: box_end_above(n.max_z + shift.z)
+        ..n
+    }
+}
+
+/// A node's row. `first` is what it says on the GPU, where all trees lie in one table.
+priv fn ray_node_row(n: BvhNode, first: u32) -> [u32; 8] {
+    [
+        rounded_down(n.min_x).to_bits(), rounded_down(n.min_y).to_bits(), rounded_down(n.min_z).to_bits(), first
+        rounded_up(n.max_x).to_bits(), rounded_up(n.max_y).to_bits(), rounded_up(n.max_z).to_bits(), n.count
+    ]
+}
+
+/// Whether a material stops at least half of the light that meets it, on average.
+priv fn stops_light(m: SurfaceMaterial, textures: [Texture]) -> bool {
+    if m.alpha_mode == .Opaque { return true }
+    // So wide a step reads the smallest copy of a texture, which has a single texel.
+    let wide = TextureStep { u_right: 1.0e6, v_right: 0.0, u_down: 0.0, v_down: 1.0e6 }
+    is_solid(m, textures, TexturePlace { u: [0.0; 2], v: [0.0; 2], step: [wide; 2] })
+}
+
+/// What a ray finds of an item: its kind and flags.
+priv fn ray_kind(item: DrawItem, library: MeshLibrary, casts_shadow: bool, lets_light_by: bool) -> u32 {
+    let flags = (if casts_shadow { RAY_CASTS } else { 0u32 }) | (if lets_light_by { 0u32 } else { RAY_HOLDS })
+    if item.volume != NO_VOLUME { return RAY_KIND_VOLUME | flags }
+    // A figure that the GPU doesn't bend would stand there as in its file.
+    if item.figure == LEFT_OUT || (item.posed.len() > 0 && item.figure == NO_FIGURE) { return RAY_KIND_NOTHING }
+    if item.coat is .Some(c) {
+        if !stops_light(library.store.materials[c.material.to_u64()], library.store.textures) { return RAY_KIND_NOTHING }
+        flags |= RAY_COVERED
+    }
+    let mesh: view SoftMesh = library.meshes[item.mesh]
+    flags | match mesh.shape {
+        .Box => 0u32
+        .Sphere => 1
+        .Capsule => 2
+        .Cylinder => 3
+        .Cone => 4
+        .PlaneXz => 5
+        .QuadXy => 6
+        .Triangles => if mesh.bvh.nodes.len() == 0 { RAY_KIND_NOTHING } else { RAY_KIND_MESH }
+    }
+}
+
+/// The anchor of a camera at this place.
+priv fn anchor_near(camera: Vec3r) -> Vec3r {
+    Vec3r.new(
+        (camera.x / ANCHOR_STEP).round() * ANCHOR_STEP
+        (camera.y / ANCHOR_STEP).round() * ANCHOR_STEP
+        (camera.z / ANCHOR_STEP).round() * ANCHOR_STEP
+    )
+}
+
+/// Makes the tables equal to a scene that is ready for rays. `figures` are those of its items, whose rows a kernel fills:
+/// they lie behind those of all meshes. `camera` is its place in the world. The result leads from places relative to the
+/// camera to those of the tables. When it is refused, the tables stay what they were.
+priv fn follow_scene(
+    mut w: GpuRayWorld,
+    mut numbers: GpuNumbers,
+    scene: RayScene,
+    figures: GpuFigures,
+    library: MeshLibrary,
+    camera: Vec3r,
+) -> Vec3r fails { GpuGridError } {
+    if scene.items.len() > MAX_GPU_RAY_ITEMS {
+        fail GpuGridError { message: "${scene.items.len()} objects and volumes are too many for rays of light; there is room for $MAX_GPU_RAY_ITEMS" }
+    }
+    // Another model has the name of an old one: all trees again. What is refused below changes nothing that counts,
+    // because the next scene makes the missing ones.
+    if w.replacements != library.replacements {
+        w.replacements = library.replacements
+        w.roots.clear()
+        w.starts.clear()
+        w.mesh_node_count = 0
+        w.triangle_count = 0
+    }
+    let kinds: Vec<u32> = Vec.with_capacity(scene.items.len())
+    let is_new: Vec<bool> = Vec.filled(library.meshes.len(), false)
+    let new_meshes: Vec<u64> = []
+    let (triangles, nodes) = (w.triangle_count, w.mesh_node_count)
+    for i in 0..scene.items.len() {
+        let kind = ray_kind(scene.items[i], library, scene.casts_shadow[i], scene.lets_light_by[i])
+        kinds.push(kind)
+        let mesh = scene.items[i].mesh
+        if kind & 15 != RAY_KIND_MESH || is_new[mesh] || (mesh < w.roots.len() && w.roots[mesh] != NO_ROW) { continue }
+        is_new[mesh] = true
+        new_meshes.push(mesh)
+        triangles += library.meshes[mesh].bvh.order.len()
+        nodes += library.meshes[mesh].bvh.nodes.len()
+    }
+    triangles += figures.triangle_count
+    nodes += figures.node_count
+    if triangles > MAX_GPU_RAY_TRIANGLES {
+        fail GpuGridError { message: "the meshes of the scene have $triangles triangles, and those of figures in a pose count for each figure; rays of light have room for $MAX_GPU_RAY_TRIANGLES, so use simpler meshes" }
+    }
+    follow_grid(mut w.grid, mut numbers, library.voxels)?
+
+    // From here on nothing can be refused: a tree has at most two nodes for each thing in it.
+    let _ = reserve_rows(mut w.triangles, mut numbers, triangles)
+    let _ = reserve_rows(mut w.mesh_nodes, mut numbers, nodes)
+    let _ = reserve_rows(mut w.items, mut numbers, scene.items.len())
+    let _ = reserve_rows(mut w.nodes, mut numbers, scene.tree.nodes.len())
+    let _ = reserve_rows(mut w.order, mut numbers, scene.tree.order.len())
+    while w.roots.len() < library.meshes.len() {
+        w.roots.push(NO_ROW)
+        w.starts.push(NO_ROW)
+    }
+    for mesh in new_meshes { add_ray_mesh(mut w, library, mesh) }
+
+    w.anchor = anchor_near(camera)
+    let shift = camera.sub(w.anchor)
+    for i in 0..scene.items.len() {
+        let item: view DrawItem = scene.items[i]
+        let m = scene.to_local[i]
+        let back = affine_vector(m, shift)
+        let first = match kinds[i] & 15 {
+            RAY_KIND_MESH => if item.figure == NO_FIGURE { w.roots[item.mesh] } else { (w.mesh_node_count + figures.all[item.figure].node).to_u32() }
+            RAY_KIND_VOLUME => item.volume.to_u32()
+            _ => 0
+        }
+        set_row(mut w.items, i, [
+            m.xx.to_f32().to_bits(), m.xy.to_f32().to_bits(), m.xz.to_f32().to_bits(), (m.tx - back.x).to_f32().to_bits()
+            m.yx.to_f32().to_bits(), m.yy.to_f32().to_bits(), m.yz.to_f32().to_bits(), (m.ty - back.y).to_f32().to_bits()
+            m.zx.to_f32().to_bits(), m.zy.to_f32().to_bits(), m.zz.to_f32().to_bits(), (m.tz - back.z).to_f32().to_bits()
+            kinds[i], first, item.shaft.to_f32().to_bits(), 0
+        ])
+    }
+    for k in 0..scene.tree.nodes.len() {
+        let n = scene.tree.nodes[k]
+        set_row(mut w.nodes, k, ray_node_row(steady_node(n, shift), n.first))
+    }
+    for k in 0..scene.tree.order.len() { set_row(mut w.order, k, [scene.tree.order[k]]) }
+    w.item_count = scene.items.len()
+    w.node_count = scene.tree.nodes.len()
+    shift
+}
+
+/// Adds the tree and the triangles of a mesh, in the order of the tree's leaves. There is room for them.
+priv fn add_ray_mesh(mut w: GpuRayWorld, library: MeshLibrary, index: u64) {
+    let mesh: view SoftMesh = library.meshes[index]
+    w.roots[index] = w.mesh_node_count.to_u32()
+    w.starts[index] = w.triangle_count.to_u32()
+    for k in 0..mesh.bvh.nodes.len() {
+        let n = mesh.bvh.nodes[k]
+        let base = if n.count == 0 { w.mesh_node_count } else { w.triangle_count }
+        put_row(mut w.mesh_nodes, w.mesh_node_count + k, ray_node_row(n, n.first + base.to_u32()))
+    }
+    w.mesh_node_count += mesh.bvh.nodes.len()
+    let lets_light: Vec<u32> = []
+    for part in mesh.submeshes {
+        let stops = if part.surface is .Some(m) { stops_light(library.store.materials[m.to_u64()], library.store.textures) } else { true }
+        lets_light.push(if stops { 0 } else { 1 })
+    }
+    for number in mesh.bvh.order {
+        let k = number.to_u64() * 3
+        let a = vec3_at(mesh.positions, mesh.indices[k].to_u64())
+        let u = vec3_at(mesh.positions, mesh.indices[k + 1].to_u64()).sub(a)
+        let v = vec3_at(mesh.positions, mesh.indices[k + 2].to_u64()).sub(a)
+        put_row(mut w.triangles, w.triangle_count, [
+            a.x.to_f32().to_bits(), a.y.to_f32().to_bits(), a.z.to_f32().to_bits(), number
+            u.x.to_f32().to_bits(), u.y.to_f32().to_bits(), u.z.to_f32().to_bits(), lets_light[submesh_of(mesh, number.to_u64())]
+            v.x.to_f32().to_bits(), v.y.to_f32().to_bits(), v.z.to_f32().to_bits(), 0
+        ])
+        w.triangle_count += 1
+    }
+}
+
+/// `TraceSizes` in the shaders. The items' tree has as many nodes as it says; the other numbers keep indices inside of
+/// their tables.
+priv fn ray_world_sizes(w: GpuRayWorld) -> [u32; 12] {
+    [
+        w.node_count.to_u32(), table_rows(w.order).to_u32(), w.item_count.to_u32(), table_rows(w.mesh_nodes).to_u32()
+        table_rows(w.triangles).to_u32()
+        table_rows(w.grid.volumes).to_u32(), table_rows(w.grid.places).to_u32(), table_rows(w.grid.chunks).to_u32(), table_rows(w.grid.bricks).to_u32()
+        0, 0, 0
+    ]
+}
+
+/// How far above a surface a ray starts that leaves it, so that it doesn't meet it again: some steps of f32 at this
+/// place, which is relative to the anchor.
+priv fn ray_lift(at: Vec3r) -> f64 { 1.0e-5 + 1.0e-6 * (at.x.abs() + at.y.abs() + at.z.abs()) }

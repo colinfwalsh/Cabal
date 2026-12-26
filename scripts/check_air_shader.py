@@ -72,6 +72,60 @@ struct Tally {
 
 template <class T> static const T* as(const std::vector<uint>& words) { return (const T*)words.data(); }
 
+// The light that the air throws back comes out of a table. check_light_frame.py compares the table and what a corner of the
+// picture reads out of it (`glow_on_way`). Here the table is made up, with other light at every knot of every column, and
+// what `light_air` makes of it is added up in small steps.
+static bool adds_thrown_back(const Frame& frame, const View* v, const uint* a, const depth2d_array<float>& maps) {
+    const AirHead& h = *(const AirHead*)a;
+    Frame f = frame;
+    f.lights = 0;
+    const Light none[1] = {};
+    GlowPlan g = {};
+    g.wide = 3;
+    g.high = 2;
+    g.corners_wide = h.wide;
+    g.corners_high = h.high;
+    g.side = h.side;
+    g.width = uint(f.origin.w);
+    g.height = uint(f.origin_rest.w);
+    const uint corners = h.wide * h.high;
+    std::vector<float4> rows((first_glow_corner(g) + corners + 3) / 4, float4(0.0f));
+    uint* table = (uint*)rows.data();
+    // One column is outdoors after three metres, and every fifth corner shows something far away.
+    table[0] = 1;
+    for (uint c = 0; c < g.wide * g.high; c++) { table[4 + c] = as_type<uint>(c == 1 ? 3.0f : ENDLESS_WAY); }
+    for (uint c = 0; c < corners; c += 5) { table[first_glow_corner(g) + c] = as_type<uint>(50.0f); }
+    for (uint k = first_glow_row(g); k < first_glow_corner(g) / 4; k++) {
+        rows[k] = make_float4(0.1f + fract(0.618034f * float(k)), 0.1f + fract(0.754878f * float(k)), 0.1f + fract(0.569840f * float(k)), 0.0f);
+    }
+    std::vector<AirRay> rays(corners);
+    for (uint t = 0; t < corners; t++) { light_air(t, f, none, v, a, rays.data(), g, table, maps); }
+
+    Tally near{"thrown-back light in five metres"}, far{"thrown-back light on the whole way"};
+    const uint small = 32;
+    for (uint t = 0; t < corners; t += 7) {
+        const float2 ndc = make_float2(float(t % h.wide * h.side) / f.origin.w * 2.0f - 1.0f, 1.0f - float(t / h.wide * h.side) / f.origin_rest.w * 2.0f);
+        const float3 dir = f.forward.xyz + f.right.xyz * (ndc.x * f.right.w) + f.up.xyz * (ndc.y * f.up.w);
+        const GlowOnWay glow = glow_on_way(t, g, table);
+        double sum[3] = {}, left = 1;
+        float before = 0.0f;
+        for (uint n = 0; n < AIR_STEPS * small; n++) {
+            const float depth = AIR_NEAR * (exp2(float(n + 1) / float(small) * AIR_GROWS) - 1.0f);
+            const double after = left * __builtin_exp(-double(through_air(a, float3(0.0f), dir, before, depth) * length(dir)));
+            const float at = (float(n) + 0.5f) / float(small * STEPS_PER_KNOT);
+            const float3 light = mix(glow.knots[uint(at)], glow.knots[uint(at) + 1], fract(at)) * h.color.rgb;
+            for (uint i = 0; i < 3; i++) { sum[i] += light[i] * (left - after); }
+            left = after;
+            before = depth;
+            if (n + 1 == 7 * small) { near.see(rays[t].upto[6].xyz, make_float3(sum[0], sum[1], sum[2])); }
+        }
+        const float after = left * __builtin_exp(-double(min(through_air(a, float3(0.0f), normalize(dir), before * length(dir), AIR_END), 80.0f)));
+        for (uint i = 0; i < 3; i++) { sum[i] += glow.knots[AIR_KNOTS - 1][i] * h.color[i] * (left - after); }
+        far.see(rays[t].upto[AIR_STEPS].xyz, make_float3(sum[0], sum[1], sum[2]));
+    }
+    return near.tell(0.003, 0.015, true) & far.tell(0.003, 0.015, true);
+}
+
 static bool check_scene(Words& w, const char* name, const Limits& most) {
     printf("%s\n", name);
     std::vector<uint> frame = w.table(), lights = w.table(), views = w.table(), air = w.table();
@@ -93,7 +147,9 @@ static bool check_scene(Words& w, const char* name, const Limits& most) {
 
     std::vector<AirRay> rays(h.wide * h.high);
     __builtin_memset((void*)rays.data(), 255, rays.size() * sizeof(AirRay));
-    for (uint t = 0; t < rays.size() + 3; t++) { light_air(t, f, as<Light>(lights), v, a, rays.data(), maps); }
+    const GlowPlan dark = {}; // `adds_thrown_back` looks at the light that air throws back.
+    const uint no_glow[4] = {};
+    for (uint t = 0; t < rays.size() + 3; t++) { light_air(t, f, as<Light>(lights), v, a, rays.data(), dark, no_glow, maps); }
 
     Tally corner{"light in rays through corners"}, pixel{"light in rays through pixels"}, left{"what the air leaves"};
     for (uint n = w.next(), k = 0; k < n; k++) {
@@ -138,6 +194,7 @@ static bool check_scene(Words& w, const char* name, const Limits& most) {
     good &= thick.tell(0.0005, 0.01, true);
     good &= lamp.tell(0.0001, 0.001, false);
     if (row != 0xffffffffu) { good &= sunny.tell(0.0001, 0.001, false); }
+    good &= adds_thrown_back(f, v, a, maps);
     return good;
 }
 
