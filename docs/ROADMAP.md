@@ -31,9 +31,9 @@ An item is done when its checks pass in CI, its methods are described in `engine
 | --- | --- | --- |
 | 2.1 | **A renderer that measures itself:** time per pass, picture difference, a slow path tracer as the truth. Done for the software renderer, which also draws with several threads: with 8 of them the drawing of 1280 × 720 takes about a sixth of the time, and the same threads pack the PNG file. The new GPU driver has to join the same tables | [rendering](research/rendering.md), step 1 |
 | 2.2 | **Done: a new GPU driver** on Metal 4. A frame is a list of passes that Blood checks before the GPU sees it. The mill takes 0.7 to 0.8 ms of GPU time at 1920 × 1080, and 3.0 to 3.2 ms in a slow state whose cause isn't known. Rays through the voxels are fast enough for light from probes, not for one bounced ray per pixel. Still to come: coarser voxels for the distance, because 144 mills take 8 to 22 ms | [gpu-renderer](specs/gpu-renderer.md), [rendering](research/rendering.md), steps 2 and 3 |
-| 2.3 | **Player.** `cabal play GAME.json` runs a game at its own pace in a window, with keys, mouse, gamepad and sound, records it, and lets agents join over HTTP. Still to come: proof on a display. No window has been opened yet, no real device tried, and the frame times aren't measured. Sound is played on Macs only | [gpu-renderer](specs/gpu-renderer.md#the-player) |
+| 2.3 | **Player.** `cabal play GAME.json` runs a game at its own pace in a window, with keys, mouse, gamepad and sound, records it, and lets agents join over HTTP. On a Mac it ran without a window at 1920 × 1080 and in four windows that others covered. Still to come: proof on a display with a person at the keys. Sound is played on Macs only | [gpu-renderer](specs/gpu-renderer.md#the-player) |
 | 2.4 | **Done: physics on several cores,** with the same bits as on one. With 8 threads a net of 10,000 balls takes 2.4 ms per tick. A breaking wall of 10,000 bricks takes 5.5 ms and misses its goal of 4: its chunks should wait only for those that push the same bodies | [core](research/core-performance.md), steps 4 and 5 |
-| 2.5 | **Characters** that walk, climb and fall, with skins and clips from `.glb` files | [models-and-animation](specs/models-and-animation.md), [content](research/characters-and-content.md) |
+| 2.5 | **Done: characters** that walk, climb stairs, stand on rubble, fall and get up, with skins and clips from `.glb` files. Still to come: finding their way through a world that breaks, and many at once in a game | [models-and-animation](specs/models-and-animation.md), [content](research/characters-and-content.md) |
 | 2.6 | **Done: sound,** with hits, slides and breaks computed from the physics, `audio.listen` for agents and the check `heard` for tests. On a Mac, `cabal play` lets a game be heard. Still to come: a person who listens and compares with recordings, output on Linux and in browsers, echo and walls that muffle | [sound](specs/sound.md), [content](research/characters-and-content.md) |
 | 2.7 | **Done: interface.** Text, bars, pictures, buttons and menus as entities, which people use with mouse, keys and gamepad and agents read and press without a picture. Still to come: proof on a GPU and a display, fields to type in, lists that scroll, scripts such as Arabic and Hindi | [interface](specs/interface.md) |
 | 2.8 | **More shapes and joints.** Compounds, hulls, triangle meshes, ragdolls, vehicles | [collision](specs/collision.md), [physics](research/physics.md), steps 4 and 9 |
@@ -57,7 +57,7 @@ An item is done when its checks pass in CI, its methods are described in `engine
 
 ## 4. The demo: "Load-bearing"
 
-About three minutes, playable, in real time, built by agents through the public API. The player breaks light into a dark brick mill, takes away its columns and brings it down. Then the player rewinds: the mill stands up again, the same input gives the same collapse and the same hash, and another choice makes it fall another way. At the end an agent reinforces the building until it survives the same attack. The [report](research/targets-and-demo.md#the-demo-shot-by-shot) describes every shot with its budget.
+Playable, in real time, built by agents through the public API. [The plan for its second version](specs/demo.md) shows every part of the engine in ten shots, with people in the mill and an agent that joins the running game. The player breaks light into a dark brick mill, takes away its columns and brings it down. Then the player rewinds: the mill stands up again, the same input gives the same collapse and the same hash, and another choice makes it fall another way. At the end an agent reinforces the building until it survives the same attack. The [report](research/targets-and-demo.md#the-demo-shot-by-shot) describes every shot with its budget.
 
 | | Outcome | Basis |
 | --- | --- | --- |
@@ -70,7 +70,7 @@ About three minutes, playable, in real time, built by agents through the public 
 
 **Done when** `scripts/check_demo.py` passes: frame times, an exact replay on three platforms, pictures, memory, an empty error log, and 200 random players without a crash. A script can't judge whether the demo is exciting. That takes people.
 
-The demo needs milestones 1 and 2 without 2.5 (characters), and 3.2 to 3.5 without rain. A traveller in a storm can follow as a second demo.
+The demo needs milestones 1 and 2, and 3.2 to 3.5 without rain. A traveller in a storm can follow as a second demo.
 
 ## 5. A game you can ship, everywhere
 
