@@ -28,7 +28,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Walkers with a weight:** the actions `drive`, `move_towards` and `move_away` take `acceleration` and `turn_speed`, and `face` takes `turn_speed`.
 - **Descriptions of every method,** its parameters, limits and error codes, and what each check of a rule or a test asks: `engine.describe`.
 - **`cabal screenshot --gpu-experimental`** (Mac only): draws the picture with the GPU, with buildings of voxels, shadows and smooth edges. It is experimental; see [the spec](docs/specs/gpu-renderer.md).
-- **`cabal play GAME.json`** (Mac with Metal 4): a game in a window, with keys, mouse and gamepad, a free camera for games without a player, `--record` for `cabal replay`, and `--bench` for the times of every part of a picture. The clock of the game starts once the first picture is there, and a place where the `--bench` report or the recording can't be written is refused before the game begins. It is new, and nobody has seen its window on a display yet; see [the spec](docs/specs/gpu-renderer.md#the-player). `--no-gpu` works on every computer.
+- **`cabal play GAME.json`** (Mac with Metal 4): a game in a window, with keys, mouse and gamepad, a free camera for games without a player, `--record` for `cabal replay`, and `--bench` for the times of every part of a picture and of every pass of the GPU. The clock of the game starts once the first picture is there, and a place where the `--bench` report or the recording can't be written is refused before the game begins. It is new, and nobody has seen its window on a display yet; see [the spec](docs/specs/gpu-renderer.md#the-player). `--no-gpu` works on every computer.
 - **A person and agents in the same game:** `cabal play GAME.json --http PORT` serves the API while somebody plays.
 - **`sim.set_controls` and `sim.list_controls`:** which key, mouse button or gamepad control sets which input. The mapping is saved in the game file.
 - **`cabal_crew`,** a package that spreads work over several CPU cores and gives the same bits with every number of threads. Pictures and physics use it.
@@ -153,6 +153,7 @@ The first version meant for others. If you used an earlier state of the reposito
 ### Fixed
 
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
+- With `cabal play`, a model that was imported again kept its old shape in the window. Now the next picture shows it.
 - The experimental GPU renderer drew voxels with the wrong triangles since it knows haze. On a GPU they are now within 0.3% of the software picture.
 - What lies evenly on a building presses evenly. Several contacts in one cube of 8 voxels were added up at the one that was pushed the hardest, often a corner, so a joint could seem to carry up to four times its load.
 - Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
@@ -188,6 +189,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - The rule action `set_velocity` can leave out an axis, which then keeps what it was, as it always did in the engine; the API demanded all three. With none at all the rule is refused.
 - An error that shows an example of a missing value could show `1.0` where only a whole number is accepted.
 - A game saved in the middle of a collapse could go another way after it was loaded, or be refused on loading. A contact that was no longer rough kept the impulse that had held back its rolling, although neither the file nor the hash said so. And a piece that turned to dust while it waited for its load to be calculated stayed in the list of those that wait. `scripts/check_saves.py` now saves and loads at 16 moments of a collapse. Of the 539 stored answers, 64 changed, all from games in which something breaks.
+- In a dark room with haze or dust and the sun outside, screenshots showed an even glow: in the shuttered hall of `first_light` five times the light that there is. The sun's map covers only what the camera sees, and the light of the air took everywhere else for sunlit, also closed rooms behind the camera. A ray finds out there now. The stored answers of 11 pictures in that hall changed with it.
 
 ### Removed
 
