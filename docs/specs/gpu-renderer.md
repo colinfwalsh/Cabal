@@ -112,7 +112,7 @@ Not measured: a level larger than the mill, the search for the right volume amon
 What takes long belongs into the first picture, because the clock of the game starts once that has been sent:
 
 - **Patterns of materials** are painted in blocks of 32 rows by the `Painter`, on several threads and with the same bits for any number of them. `orb_run` has five such materials. On one thread they took 340 of the 395 ms until its first picture; now that is there after 100 ms.
-- **The pipelines for dust** are in the first frame of a window that shows voxels. The driver makes a pipeline when a frame first lists it. Before, that was when the first wall fell, and once a picture took 103 ms there, 98 of them for sending it. In the five collapses since, no picture took more than 31 ms to send, and that one was the 311th, long after the first dust. That is no proof, because macOS keeps pipelines that it has made once.
+- **The pipelines for dust and chips** are in the first frame of a window that shows voxels. The driver makes a pipeline when a frame first lists it. Before, that was when the first wall fell, and once a picture took 103 ms there, 98 of them for sending it. In the five collapses since, no picture took more than 31 ms to send, and that one was the 311th, long after the first dust. That is no proof, because macOS keeps pipelines that it has made once.
 
 Pipelines for glass and for materials with holes are still made when the first such thing appears.
 
@@ -126,9 +126,11 @@ The software renderer traces a ray per pixel and light. The GPU draws the scene 
 
 The shader reads 4 × 4 texels around a point and compares each with the depth that the lit surface itself has at that texel. So a slanted surface doesn't shadow itself, and the shadow stays where it belongs: in the example game its edge is at most one pixel row away from the ray-traced one. Edges are soft over about three texels. Far away, where a texel is large, that shows as a slightly darker row of pixels where a wall meets the ground.
 
-## Dust
+## Dust and chips
 
-Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Chips aren't drawn.
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked.
+
+The chips of what broke are placed by one pass of the GPU, on up to four maps of the ground of 1024 × 1024 that are drawn before it, and then drawn like everything else. These passes have only been checked on the processor and haven't run on a GPU.
 
 ## Lockups
 

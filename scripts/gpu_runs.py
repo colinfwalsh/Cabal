@@ -67,6 +67,8 @@ def runs(stage):
             # Before any game in which something breaks.
             test("a small picture of dust", LAYERS),
             test("a larger picture of dust", LAYERS),
+            test("a small picture of chips", LAYERS),
+            test("a larger picture of chips", LAYERS),
             test("a small picture of a figure", LAYERS),
             test("a larger picture of a figure", LAYERS),
             *[test(name, LAYERS) for name in (

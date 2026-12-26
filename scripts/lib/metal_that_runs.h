@@ -1,5 +1,5 @@
-// Gives a body to those functions of metal_stand_in.h that the shaders for air and exposure use, so that they can run on
-// the processor (scripts/check_air_shader.py). Where Metal leaves a result open, such as the last bits of `exp`, this is
+// Gives a body to those functions of metal_stand_in.h that the shaders for air, exposure and chips use, so that they can
+// run on the processor (scripts/check_air_shader.py and check_chip_shader.py). Where Metal leaves a result open, such as the last bits of `exp`, this is
 // one of the results it allows, and not the one of a graphics processor.
 //
 // Include it within a namespace and after every header of C++, or its names meet those of C.
@@ -27,6 +27,9 @@ EACH(exp, __builtin_expf(x))
 EACH(exp2, __builtin_exp2f(x))
 EACH(log, __builtin_logf(x))
 EACH(log2, __builtin_log2f(x))
+EACH(sin, __builtin_sinf(x))
+EACH(cos, __builtin_cosf(x))
+EACH(fract, x - __builtin_floorf(x))
 
 // Like Metal's, these give the other number when one is none.
 static float min(float a, float b) { return __builtin_fminf(a, b); }
@@ -41,6 +44,7 @@ static int max(int a, int b) { return a > b ? a : b; }
 PAIRS(float, 2)
 PAIRS(float, 3)
 PAIRS(float, 4)
+static float2 min(float2 a, float b) { return min(a, (float2){b, b}); }
 static float3 min(float3 a, float b) { return min(a, (float3){b, b, b}); }
 static float3 max(float3 a, float b) { return max(a, (float3){b, b, b}); }
 

@@ -1,0 +1,324 @@
+namespace cabal_metal
+
+// The shaders for chips. `gpu_chips.blood` in `pkg/cabal_render` describes the passes and the tables. The dice, the
+// curves and the sizes are those of `soft_chips.blood` there: change both or neither. `scripts/check_chip_shader.py`
+// compares what the two come to.
+
+priv const CHIP_SHADERS: str = """
+// ---------------------------------------------------------------------------------------------- chips
+
+struct ChipHead {
+    uint puffs, chips, grounds, first_view; // first_view: the view of the first ground map
+};
+
+struct ChipPuff {
+    packed_float3 middle; // relative to the camera
+    float radius;
+    packed_float3 push;
+    float age;
+    float floor;          // height of the ground, if knows_floor
+    float seconds;        // until the last chip is gone
+    float size, stretch;
+    uint seed;
+    uint ground;          // its ground map, or NONE
+    uint count, first;    // its chips, and the first of them among those of all puffs
+    float4 inside;        // w: roughness
+    float4 outside;
+    float inside_metallic, outside_metallic;
+    uint knows_floor;
+    uint spare;
+};
+
+struct Chip {
+    float4 center;  // relative to the camera; w: the samples of a pixel that it covers, a bit for each, 0 for no chip
+    float4 x, y, z; // from the middle to its sides; w: roughness, metallic, and 1 if it casts shadows
+    float4 color;
+};
+
+struct ChipDice { ulong state; };
+
+static float roll(thread ChipDice& d) {
+    d.state += 0x9E3779B97F4A7C15ul;
+    ulong v = d.state;
+    v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ul;
+    v = (v ^ (v >> 27)) * 0x94D049BB133111EBul;
+    v = v ^ (v >> 31);
+    // The highest 24 bits: a float has no more.
+    return float(uint(v >> 40)) / 16777216.0;
+}
+
+static float roll_between(thread ChipDice& d, float low, float high) { return low + (high - low) * roll(d); }
+
+static float3 roll_within_ball(thread ChipDice& d) {
+    float x = roll_between(d, -1.0, 1.0);
+    float y = roll_between(d, -1.0, 1.0);
+    float z = roll_between(d, -1.0, 1.0);
+    float3 v = float3(x, y, z);
+    float l = length(v);
+    return l > 1.0 ? v / l : v;
+}
+
+struct ChipCurve { float3 start, speed; };
+
+static float3 place_on(thread const ChipCurve& c, float t) {
+    float way = (1.0 - exp(-CHIP_DRAG * t)) / CHIP_DRAG;
+    float sink = CHIP_FALL / CHIP_DRAG;
+    return c.start + c.speed * way + float3(0.0, sink * (way - t), 0.0);
+}
+
+// After how many seconds a chip comes down to a height: at most 64.
+static float comes_down_after(thread const ChipCurve& c, float height) {
+    float above = 0.0;
+    float below = 0.5;
+    for (int k = 0; k < 7; k++) {
+        if (!(place_on(c, below).y > height)) { break; }
+        above = below;
+        below *= 2.0;
+    }
+    for (int k = 0; k < 20; k++) {
+        float middle = 0.5 * (above + below);
+        if (place_on(c, middle).y > height) { above = middle; } else { below = middle; }
+    }
+    return below;
+}
+
+// Where a chip comes to rest: x, height, z and after how many seconds. `way` is 0 where nothing is below, 1 where it
+// lies on something, and 2 where it is within something.
+struct ChipRest { float3 place; float after; uint way; };
+
+static ChipRest rest_of(thread const ChipCurve& c, const device ChipPuff& p, float pile, uint grounds, uint first_view,
+                        constant Frame& f, constant View* views, depth2d_array<float> maps) {
+    bool knows = p.knows_floor != 0;
+    float top = knows ? min(c.start.y, p.floor + pile) : c.start.y;
+    ChipRest r;
+    r.place = float3(0.0);
+    r.after = comes_down_after(c, knows ? p.floor : c.start.y - 0.5 * CHIP_SIGHT);
+    r.way = 0;
+    // First where it would come down on the ground, then where it does on what lies there.
+    bool hidden = false;
+    for (int n = 0; n < 2; n++) {
+        float3 over = place_on(c, r.after);
+        float height = p.floor;
+        bool found = false;
+        if (p.ground < grounds) {
+            constant View& v = views[min(first_view + p.ground, f.views - 1)];
+            float4 at = float4(over, 1.0);
+            float2 q = float2(dot(v.x, at), dot(v.y, at));
+            if (max(abs(q.x), abs(q.y)) < 1.0) {
+                float side = float(maps.get_width());
+                uint2 texel = uint2(min(float2(0.5 + 0.5 * q.x, 0.5 - 0.5 * q.y) * side, side - 1.0));
+                float depth = maps.read(texel, min(p.ground, maps.get_array_size() - 1));
+                if (!(depth > 0.0)) { r.way = 0; return r; }
+                float seen = (depth - v.z.w) / v.z.y;
+                // Otherwise what hides the ground here begins above the chip: something tall, or a roof.
+                if (seen <= top) {
+                    height = seen;
+                    found = true;
+                }
+            }
+        }
+        if (!found && !knows) { r.way = 2; return r; }
+        if (!found && n == 0) {
+            // It meets something tall on its way, and lies beside it.
+            hidden = true;
+            r.after = comes_down_after(c, top);
+            continue;
+        }
+        if (!found && hidden) {
+            // Below a roof the ground is all that is known.
+            r.after = comes_down_after(c, height);
+            over = place_on(c, r.after);
+        }
+        r.after = comes_down_after(c, height);
+        r.place = float3(over.x, height, over.z);
+        r.way = height < top ? 1 : 2;
+    }
+    return r;
+}
+
+// One axis of something that has turned about the unit vector `axis`, given as it was before.
+static float3 turned(float3 v, float3 axis, float turns) {
+    float angle = 6.283185307179586 * fract(turns);
+    float c = cos(angle);
+    return normalize(v * c + cross(axis, v) * sin(angle) + axis * (dot(axis, v) * (1.0 - c)));
+}
+
+// One group of threads for each puff.
+kernel void place_chips(uint t [[thread_position_in_grid]],
+                        constant Frame& f [[buffer(3)]],
+                        constant View* views [[buffer(7)]],
+                        device Chip* chips [[buffer(28)]],
+                        const device uint* table [[buffer(29)]],
+                        depth2d_array<float> ground_maps [[texture(8)]]) {
+    const device ChipHead& head = *(const device ChipHead*)table;
+    uint which = t / MAX_PUFF_CHIPS;
+    uint i = t % MAX_PUFF_CHIPS;
+    if (which >= min(head.puffs, MAX_CHIP_PUFFS)) { return; }
+    const device ChipPuff& p = ((const device ChipPuff*)(table + CHIP_HEAD_WORDS))[which];
+    uint slot = p.first + i;
+    if (i >= p.count || slot >= min(head.chips, MAX_CHIP_PUFFS * MAX_PUFF_CHIPS)) { return; }
+    Chip out;
+    out.center = float4(0.0);
+    out.x = float4(0.0);
+    out.y = float4(0.0);
+    out.z = float4(0.0);
+    out.color = float4(0.0);
+    chips[slot] = out;
+
+    float3 push = float3(p.push);
+    float pushed = length(push);
+    ChipDice d;
+    d.state = (ulong(p.seed) << 32) ^ (ulong(i + 1) * 0xD6E8FEB86659FD93ul);
+    float life = p.seconds * roll_between(d, 0.45, 1.0);
+    float small = roll(d);
+    small *= roll(d);
+    float width = p.size * (0.08 + 0.45 * small);
+    float length_of = width * roll_between(d, 1.0, 1.4);
+    length_of *= 1.0 + (p.stretch - 1.0) * roll_between(d, 0.2, 0.7);
+    float3 half_of = float3(0.5 * length_of, 0.5 * width * roll_between(d, 0.4, 0.8), 0.5 * width);
+    ChipCurve curve;
+    curve.start = float3(p.middle) + roll_within_ball(d) * (0.8 * p.radius);
+    curve.speed = roll_within_ball(d) * (1.2 + 0.35 * pushed);
+    curve.speed += push * roll_between(d, 0.35, 1.25);
+    curve.speed.y += roll_between(d, 0.3, 1.8);
+    float3 axis = normalize(roll_within_ball(d) + float3(0.001, 0.002, 0.003));
+    float first = roll(d);
+    float spin = roll_between(d, 0.6, 3.5);
+    float bright = roll_between(d, 0.75, 1.15);
+    bool worn = roll(d) < 0.8;
+    float pile = roll_between(d, 0.2, CHIP_PILE);
+    if (!(p.age < life)) { return; }
+    half_of *= min((life - p.age) / SHRINK_SEC, 1.0);
+
+    float3 center = place_on(curve, p.age);
+    float turns = first + spin * p.age;
+    // Until it comes down below the place where it started, nothing can be under it.
+    if (center.y < curve.start.y) {
+        ChipRest rest = rest_of(curve, p, pile, head.grounds, head.first_view, f, views, ground_maps);
+        if (rest.way != 0 && p.age >= rest.after) {
+            if (rest.way == 2) { return; }
+            center = rest.place + float3(0.0, half_of.y, 0.0);
+            float since = p.age - rest.after;
+            if (since < HOP_SEC) {
+                float u = since / HOP_SEC;
+                center.y += 0.35 * u * (1.0 - u);
+            } else {
+                axis = float3(0.0, 1.0, 0.0);
+                turns = first;
+            }
+        }
+    }
+
+    // In pixels. A chip smaller than one would come and go with the middles of the pixels, so it is drawn larger and
+    // covers fewer of their samples.
+    float seen = length(half_of) / (max(dot(center, f.forward.xyz), f.forward.w) * f.flags.w);
+    float grown = clamp(0.8 / max(seen, 1e-6), 1.0, 5.0);
+    float dither = fract(float(i) * 0.6180339887);
+    uint samples = min(uint(4.0 / (grown * grown) + dither), 4u);
+    if (grown >= 5.0) { samples = 0; }
+    uint mask = ((1u << samples) - 1u) << (i & 3u);
+    mask = (mask | mask >> 4) & 15u;
+
+    half_of *= grown;
+    float4 look = worn ? p.inside : p.outside;
+    out.center = float4(center, float(mask));
+    out.x = float4(turned(float3(1.0, 0.0, 0.0), axis, turns) * half_of.x, look.w);
+    out.y = float4(turned(float3(0.0, 1.0, 0.0), axis, turns) * half_of.y, worn ? p.inside_metallic : p.outside_metallic);
+    out.z = float4(turned(float3(0.0, 0.0, 1.0), axis, turns) * half_of.z, grown > 1.0 ? 0.0 : 1.0);
+    out.color = float4(look.xyz * bright, 0.0);
+    chips[slot] = out;
+}
+
+struct ChipCorner { uint chip; float3 normal; float3 world; bool seen; };
+
+// The corners of the triangles of a chip's sides, three sides for each chip. Each axis has two, and only one of them
+// can be seen.
+static ChipCorner chip_corner(uint vid, constant View& view, const device Chip* chips, const device uint* table) {
+    const device ChipHead& head = *(const device ChipHead*)table;
+    ChipCorner out;
+    out.chip = min(vid / CHIP_CORNERS, min(head.chips, MAX_CHIP_PUFFS * MAX_PUFF_CHIPS) - 1);
+    const device Chip& c = chips[out.chip];
+    uint k = vid % CHIP_CORNERS;
+    float3 middle = c.center.xyz;
+    float3 ahead = c.x.xyz;
+    float3 u = c.y.xyz;
+    float3 v = c.z.xyz;
+    if (k >= 12) {
+        ahead = c.z.xyz;
+        u = c.x.xyz;
+        v = c.y.xyz;
+    } else if (k >= 6) {
+        ahead = c.y.xyz;
+        u = c.z.xyz;
+        v = c.x.xyz;
+    }
+    float along = dot(ahead, view.eye.xyz - middle * view.eye.w);
+    float size = dot(ahead, ahead);
+    out.seen = c.center.w > 0.0 && size > 0.0 && abs(along) > size * view.eye.w;
+    if (along < 0.0) { ahead = -ahead; }
+    out.normal = ahead / sqrt(max(size, 1e-30));
+    // Two triangles: corners 0 1 2 and 2 1 3.
+    uint q = k % 6;
+    uint corner = q < 3 ? q : (q == 3 ? 2 : (q == 4 ? 1 : 3));
+    out.world = middle + ahead + ((corner & 1) != 0 ? u : -u) + ((corner & 2) != 0 ? v : -v);
+    return out;
+}
+
+struct ChipPoint {
+    float4 clip [[position]];
+    float3 world [[centroid_perspective]];
+    float3 normal [[flat]];
+    uint chip [[flat]];
+    float4 color [[flat]];   // w: the samples that it covers
+    float2 surface [[flat]]; // roughness and metallic
+};
+
+vertex ChipPoint chip_vertex(uint vid [[vertex_id]],
+                             constant Frame& f [[buffer(3)]],
+                             constant View& view [[buffer(8)]],
+                             const device Chip* chips [[buffer(28)]],
+                             const device uint* table [[buffer(29)]]) {
+    ChipCorner c = chip_corner(vid, view, chips, table);
+    const device Chip& chip = chips[c.chip];
+    ChipPoint out;
+    out.clip = c.seen ? project(view, c.world) : float4(0.0, 0.0, 0.0, 1.0);
+    out.world = c.world;
+    out.normal = c.normal;
+    out.chip = c.chip;
+    out.color = float4(chip.color.xyz, chip.center.w);
+    out.surface = float2(chip.x.w, chip.y.w);
+    return out;
+}
+
+// A chip smaller than half a texel of a shadow map would only make its shadows flicker.
+vertex float4 chip_shadow_vertex(uint vid [[vertex_id]],
+                                 constant Frame& f [[buffer(3)]],
+                                 constant View& view [[buffer(8)]],
+                                 const device Chip* chips [[buffer(28)]],
+                                 const device uint* table [[buffer(29)]]) {
+    ChipCorner c = chip_corner(vid, view, chips, table);
+    const device Chip& chip = chips[c.chip];
+    float texel = 2.0 * max(dot(view.w, float4(chip.center.xyz, 1.0)), 0.0) / (length(view.x.xyz) * view.size);
+    bool casts = c.seen && chip.z.w > 0.0 && length(chip.x.xyz) > 0.5 * texel;
+    return casts ? project(view, c.world) : float4(0.0, 0.0, 0.0, 1.0);
+}
+
+struct ChipLight {
+    float4 color [[color(0)]];
+    uint samples [[sample_mask]];
+};
+
+fragment ChipLight chip_fragment(ChipPoint in [[stage_in]],
+                                 constant Frame& f [[buffer(3)]],
+                                 constant Light* lights [[buffer(6)]],
+                                 constant View* views [[buffer(7)]],
+                                 const device uint* air [[buffer(27)]],
+                                 const device AirRay* rays [[buffer(30)]],
+                                 depth2d_array<float> shadow_maps [[texture(3)]]) {
+    Lobes l = lobes(in.normal, -normalize(in.world), in.color.xyz, in.surface.y, in.surface.x);
+    ChipLight out;
+    out.color = with_nearness(shade(l, in.world, in.normal, 1.0, f, lights, views, shadow_maps, air), f, in.world, air, rays, in.clip.xy);
+    out.samples = uint(in.color.w);
+    return out;
+}
+"""

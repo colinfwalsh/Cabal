@@ -80,6 +80,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Pictures in numbers:** `render.capture_fx` says whether a sunbeam is visible, where and how strong, and whether the picture is too dark or burnt out. A play test asks the same with `picture`.
 - **["First light"](examples/mill/README.md#first-light)** in the example of the mill: a hammer opens the sunny wall of a dark room, a beam stands in the dust, and the room gets brighter. Two play tests prove it.
 - **Shaders for all of this,** for `cabal play`. `scripts/check_air_shader.py` runs their text on the processor and compares it with the software renderer. On an M4 Max their pictures are less than 0.6 % away from the software's. A closed room isn't dark there yet.
+- **Shaders for chips.** The GPU places all chips of a picture itself, so they cost the processor one row for each break. `scripts/check_chip_shader.py` compares them with the software renderer on the processor. They have not run on a GPU yet.
 - **Checks:** fuzzers for calls and for damaged files, smoke test, bit-exact comparison between platforms, saves in the middle of a collapse, CI workflow.
 - **CI compiles the Metal shaders** with Apple's compiler, which needs no graphics processor: `scripts/check_shaders.sh`, or `scripts/check.sh shaders`. `cabal_bench shaders` prints their text.
 
@@ -144,6 +145,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- Chips that would be inside of a box, a ball or another simple shape are no longer drawn at its bottom. That was so for walls of voxels already.
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
 - The experimental GPU renderer drew voxels with the wrong triangles since it knows haze. On a GPU they are now within 0.3% of the software picture.
 - What lies evenly on a building presses evenly. Several contacts in one cube of 8 voxels were added up at the one that was pushed the hardest, often a corner, so a joint could seem to carry up to four times its load.

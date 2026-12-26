@@ -28,10 +28,10 @@ if ! xcrun metal --version >/dev/null 2>&1; then
   if command -v clang++ >/dev/null; then
     WRONG="$(read_as_cpp)"
     if [ -z "$WRONG" ]; then
-      # C++ can't copy a structure out of another address space and Metal can, so the second reading leaves that out, in
-      # the words of clang 21 and of clang 18. The first one finds constructors and conversions that are really missing.
+      # C++ can't copy a structure out of another address space or into one, and Metal can, so the second reading leaves
+      # that out, in the words of clang 21 and of clang 18. The first one finds what is really missing.
       WRONG="$(read_as_cpp -DWITH_ADDRESS_SPACES |
-        grep -vE "no matching constructor for initialization|no viable conversion from '(device|constant) " || true)"
+        grep -vE "no matching constructor for initialization|no viable conversion from '(device|constant) |no viable overloaded '='" || true)"
     fi
     if [ -n "$WRONG" ]; then
       echo "$WRONG"
