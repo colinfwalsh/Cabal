@@ -344,7 +344,7 @@ The simulation decides what sounds, and a mixer plays it. Nothing comes back fro
 
 ### Who listens
 
-- `audio.listen` runs ticks with a mixer of its own and lists what was heard, with cause, loudness, direction and distance. With `go_on` the next call goes on where the last one ended. `project.listen` also saves a WAV file, and the check `heard` lets play tests ask. The same session gives the same samples, bit for bit.
+- `audio.listen` runs ticks with a mixer of its own and lists what was heard, with cause, loudness, direction and distance. `began_tick` is when it began at its place, `loudest_tick` when the listener heard it loudest. With `go_on` the next call goes on where the last one ended. `project.listen` also saves a WAV file, and the check `heard` lets play tests ask. The same session gives the same samples, bit for bit.
 - `cabal play` sends what each tick says to a mixer that runs beside the game (`live_sound.blood`). It gets the same commands from the same code, so it makes the same samples as long as no tick is late.
 - `cabal_speakers` has a thread of its own that mixes about 20 ms ahead into a ring. The thread of the sound card runs a few lines of C that empty the ring and never lock or wait. The mixer doesn't run on that thread itself, because Blood doesn't say that its code may run on a thread it didn't start. If the game stalls, what plays goes on; if the ring ever runs dry, more is mixed ahead from then on.
 
@@ -355,6 +355,7 @@ The simulation decides what sounds, and a mixer plays it. Nothing comes back fro
 - **Recordings** are WAV or FLAC. 64 voices are heard: those with the highest priority, and among them the loudest. The others go on silently and fade in where they would be.
 - **Hits** are computed (`hits.blood`, `bank.blood`): a body rings at up to 32 frequencies that follow from its material and size, plus noise. A row of `common_sounds` says how a material does that, in the order of the materials of `cabal_voxel`. Of the hits in a tick the 256 strongest count, spread over the tick. Bodies of one material and nearly the same pitch share a voice, and `audio.listen` then names the loudest of them. `break_apart` adds a crack and the pieces that fall after it, and `slide` a scraping noise.
 - **Rubble** has up to 8 beds (`rubble.blood`), one for each material and place: noise in the colours of the material, and small random hits whose number follows from the energy. A hit that finds no voice goes into a bed as well.
+- **Sound takes time** (`travel.blood`): 343 m in a second. Hits, breaks, rubble and bangs wait in the air until they have come to the listener. A recording is read later by its way, so one that moves changes its pitch. If the camera or a source jumps, the old place fades out and the new one in, without a squeal. Ringing bodies, slides and beds keep their pitch.
 - **Explosions** are computed too (`blasts.blood`), from their charge. While one bangs, everything else is quieter: see [the spec](specs/sound.md#the-bang).
 - A caller takes off the speed that gravity adds in a tick before it reports a hit. Otherwise everything that lies still drums.
 - **A limiter** keeps the peak below −1 dB, also between the samples, and delays everything by 128 samples.

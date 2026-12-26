@@ -9,7 +9,9 @@ It plays the mill, the collapses of examples/load_bearing and ten random ones: t
 at other times. From the first piece that falls to the last large hit, no 50 ms may be more than 12 dB quieter than the
 half second around them. The loudness is weighted as in ITU-R BS.1770, so a rumble that nobody hears fills no hole.
 A hole counts as silence, and not as a fault, if the bodies lose less than a hundredth of the energy in it that they
-lose in the half second around: a floor that has come loose and hits nothing yet. It is printed all the same. Nothing is played through the loudspeakers.
+lose in the half second around, or next to nothing at all: a floor that has come loose and hits nothing yet. It is
+printed all the same. What the bodies do is compared with what is heard later by the time that sound needs to the
+listener. Nothing is played through the loudspeakers.
 """
 import argparse
 import array
@@ -19,6 +21,7 @@ import math
 import os
 import random
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -36,7 +39,10 @@ import play  # noqa: E402
 FRAMES = 800  # Samples in a tick.
 LANDS_J = 100.0  # A piece that lands loses so much in a tick: a brick that falls from 3 m.
 FALLS_J = 100.0  # Something falls once bodies have so much motion: a brick that has fallen 3 m.
+MOST = 50  # Sounds that are listed, which say how far away it is.
 LARGE = 0.01  # The last large hit has at least this share of the strongest tick.
+TICKS_PER_M = 60 / 343  # Sound's way.
+NOTHING_J = 1.0  # All bodies together lose so little in a tick only while they fly: a brick that lands from 3 cm.
 STILL = 0.01  # Bodies touch next to nothing if they lose less than this share of what they lose in the half second around.
 WORKERS = max(1, min(6, (os.cpu_count() or 2) // 2))
 
@@ -46,7 +52,7 @@ class Listener(play.Person):
 
     def __init__(self, binary, home):
         self.home = home
-        self.sound, self.course, self.listens = array.array("h"), [], False
+        self.sound, self.course, self.far, self.listens = array.array("h"), [], [], False
         shutil.copytree(play.HERE, home, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
         was, build.HERE = build.HERE, home
         try:
@@ -56,11 +62,22 @@ class Listener(play.Person):
 
     def step(self, ticks=1):
         if self.listens:
-            heard = self.call("project.listen", path="heard.wav", ticks=ticks, most=0, course=True, go_on=len(self.sound) > 0)
+            heard = self.call("project.listen", path="heard.wav", ticks=ticks, most=MOST, course=True, go_on=len(self.sound) > 0)
             with wave.open(os.path.join(self.home, "heard.wav")) as file:
                 self.sound.frombytes(file.readframes(file.getnframes()))
             self.course += zip(heard["course"]["lost_j"], heard["course"]["moving_j"])
+            self.far += distances(heard)
         super().step(ticks)
+
+
+def distances(heard):
+    return [one["distance"] for one in heard["sounds"] if "distance" in one]
+
+
+def as_heard(course, far):
+    """What the bodies did, put at the time when the listener hears it."""
+    late = [(0.0, 0.0)] * round(statistics.median(far or [0.0]) * TICKS_PER_M)
+    return (late + course)[:len(course)]
 
 
 def write(path, samples):
@@ -80,12 +97,12 @@ def load_bearing(binary, home, keep):
         # The horn, blows and people of the other shots are no collapse.
         person.listens = shot in (play.another_charge, play.to_the_ground, play.the_same, play.another_way, play.to_the_ground_again)
         if person.listens and shot in (play.another_charge, play.the_same, play.another_way):
-            person.sound, person.course = array.array("h"), []
+            person.sound, person.course, person.far = array.array("h"), [], []
         shot(person)
         if shot in (play.to_the_ground, play.the_same, play.to_the_ground_again):
             path = os.path.join(keep, f"load_bearing-{shot.__name__}.wav")
             write(path, person.sound)
-            out.append((f"Load-bearing, {shot.__name__}", path, person.course))
+            out.append((f"Load-bearing, {shot.__name__}", path, as_heard(person.course, person.far)))
     person.engine.end()
     return out
 
@@ -115,13 +132,14 @@ def mill(binary, home, keep, name, side, wait, seed=None):
     call("scene.load", scene=scene)
     call("sim.step", ticks=wait)
     call("sim.set_input", name=side, value=1)
-    heard = call("project.listen", path="heard.wav", ticks=720, most=0, course=True,
+    heard = call("project.listen", path="heard.wav", ticks=720, most=MOST, course=True,
                  listener={"position": {"x": 0, "y": 1.7, "z": -40}, "look_at": {"x": 0, "y": 8, "z": 0}})
     engine.stdin.close()
     engine.wait()
     path = os.path.join(keep, f"{name}.wav")
     shutil.move(os.path.join(project, "heard.wav"), path)
-    return [(name.replace("-", " "), path, list(zip(heard["course"]["lost_j"], heard["course"]["moving_j"])))]
+    course = list(zip(heard["course"]["lost_j"], heard["course"]["moving_j"]))
+    return [(name.replace("-", " "), path, as_heard(course, distances(heard)))]
 
 
 def judge(name, path, course):
@@ -142,7 +160,7 @@ def judge(name, path, course):
         middle = int((begin + steps / 2) / per_tick)
         around = lost[max(0, middle - 15):middle + 15]
         here, there = sum(inside) / len(inside), sum(around) / len(around)
-        silent = here <= STILL * there
+        silent = here <= max(STILL * there, NOTHING_J)
         faults, silences = faults + (not silent), silences + silent
         lines.append(f"  {'silence' if silent else 'HOLE'} at {begin / 100:.2f} s for {steps * 10} ms, {deep:.0f} dB deep; bodies lost "
                      f"{here:.1f} J in a tick, and {there:.0f} J in the half second around it")

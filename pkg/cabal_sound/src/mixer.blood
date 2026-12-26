@@ -90,7 +90,21 @@ priv struct Playing {
     step: u64
     done: bool
     chosen: bool
-    fresh: bool
+    /// The first sample is still to come.
+    starts: bool
+    /// How long ago it began when the mixer heard of it, and whether its way is known since then.
+    age: u64
+    aimed: bool
+    /// The way to the listener in samples: as it is heard, what it goes to in `glides` blocks, and what was told last.
+    way: f64
+    way_to: f64
+    asked: f64
+    glides: u64
+    /// So many samples pass before its first one arrives, and so many have arrived.
+    wait: f64
+    come: f64
+    /// After it was stopped: what is still in the air.
+    tail: f64
     /// From 0 to 1, while it is taken away or comes back.
     fade: f32
     left: f32
@@ -111,17 +125,24 @@ pub struct SoundMixer {
     priv odds: Vec<simd<f32, 4>>
     /// Sorted by their numbers.
     priv playing: Vec<Playing>
-    /// Those that were stopped and fade.
+    /// Those that were stopped, until the listener has heard that.
     priv ending: Vec<Playing>
     /// The voices of bodies, and after them the beds of rubble.
     priv banks: Vec<Bank>
     priv hits: Vec<SoundHit>
     priv breaks: Vec<SoundBreak>
     priv blasts: Blasts
-    /// Strikes that wait, in one list per block, and the free places among them.
+    priv slides: Vec<SoundSlide>
+    priv rubbles: Vec<SoundRubble>
+    /// What was told once and hasn't arrived yet.
+    priv air: Air
+    /// What slides at the listener, by the numbers of the bodies, and what that gives each voice.
+    priv scrapes: Vec<Scrape>
+    priv scraping: bool
+    priv powers: [f32; 128]
+    /// The strikes of the voices in this block, and the free places among them.
     priv strikes: Vec<Strike>
     priv free: Vec<u64>
-    priv due: [u64; 8]
     priv listener: SoundListener
     priv volume_effects: f32
     priv volume_music: f32
@@ -131,6 +152,9 @@ pub struct SoundMixer {
     /// Samples made since the beginning.
     priv now: u64
     priv changed: bool
+    /// Something may have another way to the listener, and the listener has jumped.
+    priv moved: bool
+    priv jumped: bool
     priv keys: Vec<u64>
     priv lost: u64
     priv voices: u64
@@ -204,12 +228,14 @@ pub fn SoundMixer.new() -> SoundMixer {
         breaks: Vec.with_capacity(MAX_SOUND_BREAKS)
         blasts: no_blasts()
         strikes: Vec.filled(MOST_STRIKES, no_strike)
-        free, due: [NONE; 8]
+        free
+        slides: Vec.with_capacity(MAX_SOUND_SLIDES), rubbles: Vec.with_capacity(MAX_SOUND_RUBBLES)
+        air: empty_air(), scrapes: Vec.with_capacity(MAX_SOUND_SLIDES), scraping: false, powers: [0.0f32; 128]
         listener: SoundListener {}
         volume_effects: 1.0f32, volume_music: 1.0f32, volume_speech: 1.0f32
         master: 1.0f32, master_to: 1.0f32
-        now: 0, changed: false
-        keys: Vec.with_capacity(MAX_SOUND_SOURCES + BANKS)
+        now: 0, changed: false, moved: false, jumped: false
+        keys: Vec.with_capacity(MAX_SOUND_SOURCES + BANKS + MOST_ENDING)
         lost: 0, voices: 0
         measuring: false, heard: Vec.with_capacity(MOST_HEARD)
         limiter: new_limiter()
@@ -297,20 +323,22 @@ pub fn SoundMixer.play(mut m: SoundMixer, source: SoundSource) -> bool {
     let speed = s.pitch * m.clips[s.clip].rate.to_f64() / SOUND_RATE.to_f64()
     let step = most(std.f64.floor(speed * WHOLE.to_f64() + 0.5).to_u64(), 1)
     m.changed = true
+    m.moved = true
     if there && m.playing[i].source.started == s.started && m.playing[i].source.clip == s.clip {
         m.playing[i].source = s
         m.playing[i].step = step
         return true
     }
     let begun = Playing {
-        source: s, place: 0, step, done: false, chosen: false, fresh: true
+        source: s, place: 0, step, done: false, chosen: false, starts: false
+        // Longer than any clip lasts is over, and a loop goes round.
+        age: least(s.age_frames, 1 << 40), aimed: false
+        way: 0.0, way_to: 0.0, asked: 0.0, glides: 0, wait: 0.0, come: 0.0, tail: 0.0
         fade: 0.0f32, left: 0.0f32, right: 0.0f32, to_left: 0.0f32, to_right: 0.0f32, ramp: 0
     }
-    // Longer than any clip lasts is over, and a loop goes round.
-    let age = least(s.age_frames, 1 << 40)
-    begun.skip(m.clips[s.clip], age)
     if there {
         let old = m.playing[i]
+        old.tail = old.way
         m.playing[i] = begun
         m.let_end(old)
     } else {
@@ -325,13 +353,13 @@ pub fn SoundMixer.play(mut m: SoundMixer, source: SoundSource) -> bool {
 }
 
 /// Moves on by so many samples without a sound.
-priv fn Playing.skip(mut p: Playing, clip: SoundClip, frames: u64) {
+priv fn skip_ahead(mut p: Playing, clip: SoundClip, step: u64, frames: u64) {
     let end = clip.frames << 32
     let round = (clip.frames - clip.seam) << 32
     if !p.source.looping {
-        let left = (end - least(p.place, end) + p.step - 1) / p.step
+        let left = (end - least(p.place, end) + step - 1) / step
         p.done = frames >= left
-        p.place = if p.done { end } else { p.place + frames * p.step }
+        p.place = if p.done { end } else { p.place + frames * step }
         return
     }
     let seam = clip.seam << 32
@@ -339,7 +367,7 @@ priv fn Playing.skip(mut p: Playing, clip: SoundClip, frames: u64) {
     while rest > 0 {
         // In parts that fit into 64 bits with the 37 of the largest step.
         let part = least(rest, 1 << 26)
-        let place = p.place + part * p.step
+        let place = p.place + part * step
         p.place = if place >= end { seam + (place - seam) % round } else { place }
         rest = rest - part
     }
@@ -353,36 +381,48 @@ priv fn drop_at(mut list: Vec<Playing>, at: u64) {
     list.truncate(list.len() - 1)
 }
 
-priv fn SoundMixer.let_end(mut m: SoundMixer, old: Playing) {
-    if old.done || old.fade == 0.0f32 {
+fn SoundMixer.let_end(mut m: SoundMixer, old: Playing) {
+    if old.done || (old.fade == 0.0f32 && old.tail <= 0.0) {
         return
     }
     if m.ending.len() >= MOST_ENDING {
-        drop_at(mut m.ending, 0)
+        // Rather one that isn't heard, or the oldest.
+        let at: u64 = 0
+        for i in 0u64..m.ending.len() {
+            if m.ending[i].fade == 0.0f32 {
+                at = i
+                break
+            }
+        }
+        drop_at(mut m.ending, at)
     }
     m.ending.push(old)
 }
 
-/// Ends a recording within 7 ms. False when it doesn't play.
+/// Ends a recording. That is heard within 7 ms, or as much later as it is far away. False when it doesn't play.
 pub fn SoundMixer.stop(mut m: SoundMixer, id: u64) -> bool {
     let i = m.find(id)
     if i >= m.playing.len() || m.playing[i].source.id != id {
         return false
     }
     let old = m.playing[i]
+    old.tail = old.way
     drop_at(mut m.playing, i)
     m.let_end(old)
     m.changed = true
     true
 }
 
-/// Ends every recording and every explosion. Bodies that ring go on.
+/// Ends every recording and every explosion, also those that haven't arrived yet. Bodies that ring go on, and so does
+/// what was told since the last block.
 pub fn SoundMixer.stop_all(mut m: SoundMixer) {
+    for i in 0u64..m.ending.len() { m.ending[i].tail = 0.0 }
     for i in 0u64..m.playing.len() {
         let old = m.playing[i]
         m.let_end(old)
     }
     m.playing.clear()
+    m.clear_air()
     for i in 0u64..m.blasts.bangs.len() {
         m.blasts.bangs[i].ending = true
     }
@@ -395,8 +435,8 @@ pub fn SoundMixer.plays(m: SoundMixer, id: u64) -> bool {
     i < m.playing.len() && m.playing[i].source.id == id && !m.playing[i].done
 }
 
-/// Two bodies hit each other. It's heard within a tick from the next block on: many hits are spread over it,
-/// so that rubble rattles.
+/// Two bodies hit each other. Many hits are spread over a tick, so that rubble rattles. Each is heard when it has
+/// come as far as the listener.
 pub fn SoundMixer.hit(mut m: SoundMixer, hit: SoundHit) -> bool {
     if hit.a.material >= m.timbres.len() || hit.b.material >= m.timbres.len() || !is_hit(hit) {
         return false
@@ -446,37 +486,12 @@ pub fn SoundMixer.slide(mut m: SoundMixer, slide: SoundSlide) -> bool {
         || !std.f64.is_finite(slide.speed) || !std.f64.is_finite(slide.force) || !is_body(slide.a) || !is_body(slide.b) {
         return false
     }
-    let .Some(first) = slide.first_sounds() else { return true }
-    let watts = slide.speed.abs() * slide.force.abs()
-    let own = if first { slide.a } else { slide.b }
-    let other = if first { slide.b } else { slide.a }
-    let rough = m.timbres[own.material].roughness * m.timbres[other.material].roughness
-    // The part of the power that isn't heat is chosen so that a chair on a floor is as loud as speech.
-    let loud = loudness_of(watts * 0.002) * std.f64.sqrt(rough)
-    let (length, thickness, mass) = sounding_part(own, other, m.timbres[own.material])
-    // The bumps of a surface touch for a shorter time the faster it goes.
-    let touch = between(0.0005 / most_of(slide.speed.abs(), 0.01), 0.00005, 0.002)
-    let s = strike_on(own, m.timbres[own.material], length, thickness, slide.at, loud, touch, own.id)
-    let heard = s.amp * m.nearness(slide.at, 0.0)
-    if heard < UNHEARD { return true }
-    let i = m.voice_for(s, heard)
-    if i == NONE { return true }
-    // What the others told in this tick goes on too. Together they have the power of all.
-    let others = if m.banks[i].untold == 0 { m.banks[i].hold_to * m.nearness(m.banks[i].at, 0.0) } else { 0.0f32 }
-    // Sliding is only noise, and half of its strength is how loud `settle_bank` finds it.
-    let arrives = m.move_voice(i, s, s.amp * m.banks[i].noise * 0.5f32)
-    let hold = heard / arrives * m.banks[i].noise
-    if m.banks[i].env < hold {
-        // Only how hard the noise is: a strike without strength.
-        strike_bank(mut m.banks[i], m.odds, 0.0f32, s.noise, s.touch2, s.crumbs2, 1.0f32, 0, false)
-        harden_bank(mut m.banks[i], s.touch2)
+    if slide.first_sounds() is .None { return true }
+    if m.slides.len() >= MAX_SOUND_SLIDES {
+        m.lost = m.lost + 1
+        return false
     }
-    let rest = others / arrives
-    m.banks[i].hold_to = std.f32.sqrt(hold * hold + rest * rest)
-    // So that the next one of this tick finds it there.
-    m.banks[i].level = m.banks[i].level + hold * 0.5f32
-    m.banks[i].untold = 0
-    m.changed = true
+    m.slides.push(slide)
     true
 }
 
@@ -485,8 +500,10 @@ pub fn SoundMixer.listen_from(mut m: SoundMixer, listener: SoundListener) -> boo
     if !is_place(listener.at) || !is_place(listener.forward) || !is_place(listener.up) {
         return false
     }
+    if length_of(way_from(listener.at, m.listener.at)) > LISTENER_JUMPS_M { m.jumped = true }
     m.listener = listener
     m.changed = true
+    m.moved = true
     true
 }
 
@@ -592,10 +609,9 @@ pub fn SoundMixer.render(mut m: SoundMixer, mut out: [f32]) {
 }
 
 priv fn SoundMixer.make_block(mut m: SoundMixer) {
-    if !m.hits.is_empty() || !m.breaks.is_empty() {
-        m.plan_strikes()
-    }
-    m.place_strikes()
+    m.pass_air()
+    m.hold_scrapes()
+    if m.moved { m.aim_sources() }
     for i in 0u64..BLOCK_FRAMES {
         m.mix_left[i] = 0.0f32
         m.mix_right[i] = 0.0f32
@@ -659,12 +675,12 @@ priv fn SoundMixer.volume_of(m: SoundMixer, group: SoundGroup) -> f32 {
 /// that play count a quarter more, so that two alike don't take turns.
 priv fn SoundMixer.choose_voices(mut m: SoundMixer) {
     m.keys.clear()
-    for i in 0u64..m.playing.len() {
-        let s = m.playing[i].source
-        if m.playing[i].done {
-            m.playing[i].chosen = false
-            continue
-        }
+    for i in 0u64..(m.playing.len() + m.ending.len()) {
+        // After those that play, those that stopped and are still in the air.
+        let ends = i >= m.playing.len()
+        let p = if ends { m.ending[i - m.playing.len()] } else { m.playing[i] }
+        let s = p.source
+        if p.done || (ends && p.tail <= 0.0) { continue }
         let group = m.volume_of(s.group)
         let gain = s.volume.to_f32() * group * (if s.spatial { m.nearness(s.at, s.max_distance) } else { 1.0f32 })
         let (l, r) = if s.spatial {
@@ -674,14 +690,16 @@ priv fn SoundMixer.choose_voices(mut m: SoundMixer) {
         } else {
             (0.70710677f32, 0.70710677f32)
         }
-        m.playing[i].to_left = gain * l
-        m.playing[i].to_right = gain * r
-        m.playing[i].ramp = 5
-        let loud = gain * m.clips[s.clip].level * (if m.playing[i].chosen { 1.25f32 } else { 1.0f32 })
-        if loud >= UNHEARD {
-            m.keys.push(key_of(s.priority.to_u64(), loud, i))
+        p.to_left = gain * l
+        p.to_right = gain * r
+        p.ramp = 5
+        let loud = gain * m.clips[s.clip].level * (if p.chosen { 1.25f32 } else { 1.0f32 })
+        // What arrives later than in the next tick needs no voice yet.
+        if loud >= UNHEARD && p.wait < (2 * TICK_FRAMES).to_f64() {
+            m.keys.push(key_of(s.priority.to_u64(), loud, if ends { MAX_SOUND_SOURCES + BANKS + i - m.playing.len() } else { i }))
         }
-        m.playing[i].chosen = false
+        p.chosen = false
+        if ends { m.ending[i - m.playing.len()] = p } else { m.playing[i] = p }
     }
     for i in 0u64..BANKS {
         if !m.banks[i].alive { continue }
@@ -699,8 +717,10 @@ priv fn SoundMixer.choose_voices(mut m: SoundMixer) {
         let i = 2047 - (m.keys[k] & 2047)
         if i < MAX_SOUND_SOURCES {
             m.playing[i].chosen = true
-        } else {
+        } else if i < MAX_SOUND_SOURCES + BANKS {
             m.banks[i - MAX_SOUND_SOURCES].chosen = true
+        } else {
+            m.ending[i - MAX_SOUND_SOURCES - BANKS].chosen = true
         }
     }
     m.voices = m.keys.len() - first
@@ -716,20 +736,16 @@ priv fn SoundMixer.mix_sources(mut m: SoundMixer) {
     for i in 0u64..m.playing.len() {
         if m.playing[i].done { continue }
         let p = m.playing[i]
-        if !p.chosen && p.fade == 0.0f32 {
-            p.skip(m.clips[p.source.clip], BLOCK_FRAMES)
-        } else {
-            m.mix_one(mut p)
-        }
+        m.mix_one(mut p)
         m.playing[i] = p
     }
     let i: u64 = 0
     while i < m.ending.len() {
         let p = m.ending[i]
-        p.chosen = false
+        if p.tail <= 0.0 { p.chosen = false }
         m.mix_one(mut p)
         m.ending[i] = p
-        if p.done || p.fade == 0.0f32 {
+        if p.done || (p.fade == 0.0f32 && p.tail <= 0.0) {
             drop_at(mut m.ending, i)
         } else {
             i = i + 1
@@ -739,15 +755,35 @@ priv fn SoundMixer.mix_sources(mut m: SoundMixer) {
 
 /// Adds one block of a recording to the mix.
 priv fn SoundMixer.mix_one(mut m: SoundMixer, mut p: Playing) {
+    let passed = pass_block(mut p)
+    let first: u64 = 0
+    if p.wait > 0.0 {
+        if p.wait >= passed {
+            p.wait = p.wait - passed
+            return
+        }
+        first = least(whole_of(p.wait * BLOCK_FRAMES.to_f64() / passed).to_u64(), BLOCK_FRAMES - 1)
+        p.wait = 0.0
+    }
+    let run = BLOCK_FRAMES - first
+    // What comes closer arrives faster. That is all there is to the Doppler effect.
+    let share = passed / BLOCK_FRAMES.to_f64()
+    let step = if share == 1.0 { p.step } else { most(whole_of(p.step.to_f64() * share).to_u64(), 1) }
+    p.come = p.come + share * run.to_f64()
+    let starts = p.starts
+    p.starts = false
     let s = p.source
-    let begins = p.fresh && p.place == 0
-    if p.fresh || p.fade == 0.0f32 {
+    if !p.chosen && p.fade == 0.0f32 {
+        skip_ahead(mut p, m.clips[s.clip], step, run)
+        settle_place(mut p)
+        return
+    }
+    if p.fade == 0.0f32 {
         p.left = p.to_left
         p.right = p.to_right
-        p.fresh = false
     }
     // The first sample of a recording is played as it is. Everything else that comes in the middle fades.
-    let from = if begins && p.chosen { 1.0f32 } else { p.fade }
+    let from = if starts && p.chosen { 1.0f32 } else { p.fade }
     let to = if p.chosen { 1.0f32 } else { (from - 0.5f32).max(0.0f32) }
     let left = p.left
     let right = p.right
@@ -760,9 +796,13 @@ priv fn SoundMixer.mix_one(mut m: SoundMixer, mut p: Playing) {
     let looping = s.looping
     let set = tap_set(p.step)
     let stereo = m.clips[s.clip].stereo
-    let next = read_side(m.clips[s.clip], m.clips[s.clip].left, m.taps, set, looping, p.place, p.step, mut m.side_a)
+    for k in 0u64..first {
+        m.side_a[k] = 0.0f32
+        m.side_b[k] = 0.0f32
+    }
+    let next = read_side(m.clips[s.clip], m.clips[s.clip].left, m.taps, set, looping, p.place, step, mut m.side_a[first..BLOCK_FRAMES])
     if stereo {
-        read_side(m.clips[s.clip], m.clips[s.clip].right, m.taps, set, looping, p.place, p.step, mut m.side_b)
+        read_side(m.clips[s.clip], m.clips[s.clip].right, m.taps, set, looping, p.place, step, mut m.side_b[first..BLOCK_FRAMES])
     }
     if stereo && s.spatial {
         // A place has one sound, not two.
@@ -791,6 +831,7 @@ priv fn SoundMixer.mix_one(mut m: SoundMixer, mut p: Playing) {
     p.left = left
     p.right = right
     p.fade = to
+    settle_place(mut p)
 }
 
 /// Adds a block, with a factor that goes evenly from one value to another.
@@ -808,97 +849,31 @@ priv fn add_scaled(block: [f32], from: f32, to: f32, mut mix: [f32]) {
     }
 }
 
-/// Turns the hits and breaks that were told into strikes, spread over the time of a tick.
-priv fn SoundMixer.plan_strikes(mut m: SoundMixer) {
-    if m.hits.len() > MAX_SOUND_HITS { m.spill_hits() }
-    sort_hits(mut m.hits)
-    // One hit sounds at once, and many take the whole tick.
-    let spread = least(TICK_FRAMES, 40 * (m.hits.len() + m.breaks.len() - 1))
-    for i in 0u64..m.hits.len() {
-        let h = m.hits[i]
-        let (a, b) = strikes_of(h, m.timbres[h.a.material], m.timbres[h.b.material])
-        let frame = m.now + (unit_of(a.mix ^ 0x51) * spread.to_f64()).to_u64()
-        m.queue(a, frame)
-        m.queue(b, frame)
-        m.queue(crumbs_from(a, h.a, m.timbres[h.a.material], energy_of(h)), frame)
-        m.queue(crumbs_from(b, h.b, m.timbres[h.b.material], energy_of(h)), frame)
+/// Gives a strike of this block its voice, or its bed. Without either it counts as rubble.
+fn SoundMixer.strike(mut m: SoundMixer, strike: Strike, frame: u64) {
+    let heard = strike.amp * m.nearness(strike.at, 0.0)
+    if heard < UNHEARD { return }
+    if strike.bed {
+        m.pour(strike)
+        return
     }
-    m.hits.clear()
-    m.breaks.sort_unstable_by({ x, y =>
-        if x.id < y.id { std.Ordering.Less } else if x.id > y.id { std.Ordering.Greater } else if weaker_break(x, y) { std.Ordering.Greater } else if weaker_break(y, x) { std.Ordering.Less } else { std.Ordering.Equal }
-    })
-    for i in 0u64..m.breaks.len() {
-        let b = m.breaks[i]
-        let t = m.timbres[b.material]
-        let mix = scrambled(b.id ^ scrambled(std.f64.to_bits(b.energy_j)))
-        let frame = m.now + (unit_of(mix ^ 0x52) * spread.to_f64()).to_u64()
-        m.queue(crack_of(b, t, mix), frame)
-        if b.pieces > 0 { m.queue(pieces_of(b, t, scrambled(mix)), frame) }
-    }
-    m.breaks.clear()
-}
-
-/// Keeps the strongest hits, and lets the others be rubble.
-priv fn SoundMixer.spill_hits(mut m: SoundMixer) {
-    m.hits.sort_unstable_by({ x, y =>
-        if x.weaker(y) { std.Ordering.Greater } else if y.weaker(x) { std.Ordering.Less } else { std.Ordering.Equal }
-    })
-    for i in MAX_SOUND_HITS..m.hits.len() {
-        let h = m.hits[i]
-        let (a, b) = strikes_of(h, m.timbres[h.a.material], m.timbres[h.b.material])
-        m.queue(as_rubble(a, m.timbres[h.a.material], 1.0), m.now)
-        m.queue(as_rubble(b, m.timbres[h.b.material], 1.0), m.now)
-    }
-    m.hits.truncate(MAX_SOUND_HITS)
-}
-
-/// Puts a strike into the list of its block. When there is no place left it's lost.
-fn SoundMixer.queue(mut m: SoundMixer, strike: Strike, frame: u64) {
-    if strike.amp * m.nearness(strike.at, 0.0) < UNHEARD { return }
-    if m.free.is_empty() {
+    let i = if m.free.is_empty() { NONE } else { m.voice_for(strike, heard) }
+    if i == NONE {
         m.lost = m.lost + 1
+        m.pour(as_rubble(strike, m.timbres[strike.material], 1.0))
         return
     }
     let slot = m.free.pop() ?? NONE
-    let block = (frame / BLOCK_FRAMES) % 8
     let s = strike
     s.frame = frame
-    s.next = m.due[block]
     m.strikes[slot] = s
-    m.due[block] = slot
-}
-
-/// Finds a voice for every strike of this block.
-priv fn SoundMixer.place_strikes(mut m: SoundMixer) {
-    let block = (m.now / BLOCK_FRAMES) % 8
-    let at = m.due[block]
-    m.due[block] = NONE
-    while at != NONE {
-        let s = m.strikes[at]
-        let next = s.next
-        if s.bed {
-            m.pour(s)
-            m.free.push(at)
-            at = next
-            continue
-        }
-        let heard = s.amp * m.nearness(s.at, 0.0)
-        let i = m.voice_for(s, heard)
-        if i == NONE {
-            m.lost = m.lost + 1
-            m.pour(as_rubble(s, m.timbres[s.material], 1.0))
-            m.free.push(at)
-        } else {
-            m.join(at, i, heard)
-        }
-        at = next
-    }
+    m.join(slot, i, heard)
 }
 
 /// Moves a voice towards a strike by how loud it makes the voice beside what that already has, and gives what
 /// arrives from there. Without that, something faint beside the ear would bring along what crashes far away.
 /// The voice counts for the body that is the loudest in it.
-priv fn SoundMixer.move_voice(mut m: SoundMixer, i: u64, s: Strike, loud: f32) -> f32 {
+fn SoundMixer.move_voice(mut m: SoundMixer, i: u64, s: Strike, loud: f32) -> f32 {
     let share = (loud / (loud + m.banks[i].level + 1.0e-9f32)).to_f64()
     if share > 0.5 { m.banks[i].owner = s.owner }
     let at = m.banks[i].at
@@ -930,7 +905,7 @@ priv fn SoundMixer.join(mut m: SoundMixer, slot: u64, i: u64, heard: f32) {
 
 /// The voice for a strike: that of the same body, or of one that sounds alike, or a free one, or that of the
 /// quietest if it is quieter, or of the most similar body of the same material. `NONE` if none is left.
-priv fn SoundMixer.voice_for(mut m: SoundMixer, s: Strike, heard: f32) -> u64 {
+fn SoundMixer.voice_for(mut m: SoundMixer, s: Strike, heard: f32) -> u64 {
     let free = NONE
     let quiet = NONE
     let quietest = heard
@@ -995,9 +970,6 @@ priv fn SoundMixer.mix_body(mut m: SoundMixer, i: u64) {
         m.side_a[k] = 0.0f32
     }
     m.plan_grains(i)
-    // Sliding that nobody told again for a tick is over.
-    m.banks[i].untold = m.banks[i].untold + 1
-    if m.banks[i].untold > 6 { m.banks[i].hold_to = 0.0f32 }
     let rise = (m.banks[i].hold_to - m.banks[i].hold) / (4 * BLOCK_FRAMES).to_f32()
     let done: u64 = 0
     while done < BLOCK_FRAMES {
