@@ -1,0 +1,184 @@
+namespace cabal_voxel
+
+// Voxels that somebody lays or takes one by one, such as rubble that falls on a heap. A shape or a stamp can't say
+// that: each of these voxels has a place and a material of its own.
+
+/// One voxel and what it is to be.
+@derive(Copy, Eq, Show)
+pub struct LaidVoxel {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+    /// 0 for air.
+    pub material: u8
+}
+
+/// Voxels that one call of `lay_voxels` takes.
+pub const MAX_VOXEL_LAID: u64 = 4096
+
+/// Gives voxels a material, or takes them away. Marks of those that become something else are gone. Nothing changes if
+/// one of them is outside of the volume or of a material that doesn't exist. If one is named twice, the last counts.
+pub fn lay_voxels(mut w: VoxelWorld, volume: u32, laid: Vec<LaidVoxel>) -> EditReport fails { VoxelError } {
+    let slot = volume_slot(w, volume)?
+    let node = w.now.volumes[slot].to_u64()
+    let v = w.store.volumes[node]
+    if laid.len() > MAX_VOXEL_LAID {
+        fail VoxelError.BadQuery { detail: "at most ${MAX_VOXEL_LAID} voxels can be laid at once, not ${laid.len()}" }
+    }
+    // Chunk, brick, and the place in the list, so that equal ones keep their order.
+    let order: Vec<(u64, u64)> = Vec.with_capacity(laid.len())
+    let (side_x, side_y, side_z) = (32 * v.spec.chunks_x, 32 * v.spec.chunks_y, 32 * v.spec.chunks_z)
+    for i in 0u64..laid.len() {
+        let one = laid[i]
+        if one.x >= side_x || one.y >= side_y || one.z >= side_z {
+            fail VoxelError.BadQuery { detail: "voxel (${one.x}, ${one.y}, ${one.z}) is outside of the volume, which has ${side_x} x ${side_y} x ${side_z} voxels" }
+        }
+        if one.material != 0 { known_material(w, one.material)? }
+        let place = v.place((one.x / 32).to_u64(), (one.y / 32).to_u64(), (one.z / 32).to_u64())
+        let brick = (((one.x / 8) & 3) | ((one.y / 8) & 3) << 2 | ((one.z / 8) & 3) << 4).to_u64()
+        order.push((place << 6 | brick, i))
+    }
+    order.sort()
+    let (bricks, chunks): (u64, u64) = (0, 0)
+    for i in 0u64..order.len() {
+        if i == 0 || order[i].0 != order[i - 1].0 { bricks += 1 }
+        if i == 0 || order[i].0 >> 6 != order[i - 1].0 >> 6 { chunks += 1 }
+    }
+    w.check_room(bricks, chunks)?
+    let tally = Tally {}
+    let rows: [u64; 64] = [0u64; 64]
+    let extra: [u64; 64] = [0u64; 64]
+    let i: u64 = 0
+    while i < order.len() {
+        let place = order[i].0 >> 6
+        let now = w.bricks_at(slot, place)
+        let changed: u64 = 0
+        while i < order.len() && order[i].0 >> 6 == place {
+            let key = order[i].0
+            let b = key & 63
+            w.store.read_brick(now[b], mut rows, mut extra)
+            let voxels: u64 = 0
+            while i < order.len() && order[i].0 == key {
+                let one = laid[order[i].1]
+                let k = ((one.y & 7) + 8 * (one.z & 7)).to_u64()
+                let shift = (8 * (one.x & 7)).to_u64()
+                let old = (rows[k] >> shift) & 255
+                if old != one.material.to_u64() {
+                    voxels += 1
+                    if one.material == 0 { tally.removed[old] += 1 }
+                    rows[k] = (rows[k] & ~(255u64 << shift)) | (one.material.to_u64() << shift)
+                    extra[k] = extra[k] & ~(255u64 << shift)
+                }
+                i += 1
+            }
+            if voxels > 0 {
+                tally.changed_voxels += voxels
+                tally.changed_bricks += 1
+                now[b] = w.add_brick(rows, extra, true)
+                changed = changed | (1u64 << b)
+            }
+        }
+        if changed != 0 {
+            tally.chunks.push(place.to_u32())
+            w.put_bricks(slot, place, now, changed)
+        }
+    }
+    tally.report()
+}
+
+/// A voxel at the top of a slope that is too steep, and where it would slide to.
+@derive(Copy, Eq, Show)
+pub struct SteepVoxel {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+    pub to_x: i64
+    pub to_z: i64
+}
+
+/// What `loose_edges` found in the part of a volume that it looked at.
+pub struct LooseEdges {
+    /// Voxels with air below them, or that lie at the bottom of the volume.
+    pub undersides: Vec<[u32; 3]> = []
+    pub steep: Vec<SteepVoxel> = []
+    /// Where to go on, or none at the end of the volume.
+    pub next: Option<u64> = .None
+}
+
+/// Voxels that stand on each other at the edge of a drop before the highest slides down.
+pub const LOOSE_STEP: u32 = 4
+
+/// Looks through the bricks of a volume from `from` on for voxels that would not stay where they are if nothing held
+/// them together. It stops when it has looked at `looks` chunks and bricks, at the end of a chunk. What lies outside of
+/// the volume counts as air, so the caller has to check there.
+pub fn loose_edges(w: VoxelWorld, volume: u32, from: u64, looks: u64) -> LooseEdges fails { VoxelError } {
+    let view = view_volume(w, volume)?
+    let found = LooseEdges {}
+    let (wide, high) = ((view.bricks_x >> 2).to_u64(), (view.bricks_y >> 2).to_u64())
+    let chunks = wide * high * (view.bricks_z >> 2).to_u64()
+    let looked: u64 = 0
+    for place in from..chunks {
+        if looked >= looks {
+            found.next = .Some(place)
+            return found
+        }
+        looked += 1
+        let chunk = w.store.chunk_at(view.node, place)
+        if chunk == 0 { continue }
+        let (cx, cy, cz) = ((place % wide) * 4, (place / wide % high) * 4, (place / (wide * high)) * 4)
+        for b in 0u64..64 {
+            let brick = w.store.brick_of(chunk, b)
+            if brick == 0 { continue }
+            looked += 1
+            let (bx, by, bz) = ((cx + (b & 3)).to_i64(), (cy + ((b >> 2) & 3)).to_i64(), (cz + (b >> 4)).to_i64())
+            let (below, above) = (view.brick(w, bx, by - 1, bz), view.brick(w, bx, by + 1, bz))
+            for z in 0u64..8 {
+                let now = w.store.layer_of(brick, z)
+                if now == 0 { continue }
+                let bottoms = now & ~((now << 8) | (w.store.layer_of(below, z) >> 56))
+                while bottoms != 0 {
+                    let i = bottoms.trailing_zeros()
+                    bottoms = bottoms & (bottoms - 1)
+                    found.undersides.push([(bx * 8).to_u32() + (i & 7).to_u32(), (by * 8).to_u32() + (i >> 3).to_u32(), (bz * 8).to_u32() + z.to_u32()])
+                }
+                let tops = now & ~((now >> 8) | (w.store.layer_of(above, z) << 56))
+                while tops != 0 {
+                    let i = tops.trailing_zeros()
+                    tops = tops & (tops - 1)
+                    let (x, y, deep) = (bx * 8 + (i & 7).to_i64(), by * 8 + (i >> 3).to_i64(), bz * 8 + z.to_i64())
+                    if view.steep_side(w, x, y, deep) is .Some((to_x, to_z)) {
+                        found.steep.push(SteepVoxel { x: x.to_u32(), y: y.to_u32(), z: deep.to_u32(), to_x, to_z })
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The side to which a voxel at the top of its column would slide.
+priv fn VolumeView.steep_side(v: VolumeView, w: VoxelWorld, x: i64, y: i64, z: i64) -> Option<(i64, i64)> {
+    for down in 1i64..LOOSE_STEP.to_i64() {
+        if !v.is_filled(w, x, y - down, z) { return .None }
+    }
+    for (dx, dz) in [(1i64, 0i64), (0, 1), (-1, 0), (0, -1)] {
+        // The lowest first, since on an even slope it is the one that is filled.
+        let down = LOOSE_STEP.to_i64() - 1
+        while down >= 0 && !v.is_filled(w, x + dx, y - down, z + dz) { down -= 1 }
+        if down < 0 { return .Some((x + dx, z + dz)) }
+    }
+    .None
+}
+
+/// Which voxels of layer `z` of a brick are filled.
+@inline
+priv fn Store.layer_of(s: Store, brick: u32, z: u64) -> u64 {
+    if brick == 0 { 0 } else if brick < STORED { std.u64.MAX } else { s.solid[brick - STORED][z] }
+}
+
+/// Material of a voxel, 0 for air and everything outside.
+pub fn VolumeView.material(v: VolumeView, w: VoxelWorld, x: i64, y: i64, z: i64) -> u8 {
+    let brick = v.brick(w, x >> 3, y >> 3, z >> 3)
+    if brick < STORED { return brick.to_u8() }
+    ((w.store.rows[brick - STORED][((y & 7) + 8 * (z & 7)).to_u64()] >> (8 * (x & 7)).to_u64()) & 255).to_u8()
+}
