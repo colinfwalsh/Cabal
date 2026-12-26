@@ -166,13 +166,13 @@ The server listens on the loopback address only and wants a token on every reque
 
 Walls hold back the light of the sky, and surfaces light each other. Everything for that is built anew for each picture, so an edit shows at once and no picture depends on the one before:
 
-1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges. In pictures of up to 320 × 240 pixels, half of them do where a quarter or more find the sky.
+1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges. In pictures of up to 320 × 240 pixels, half of them do where a quarter or more find the sky. Where few rays found light, so that chance decides, probes near each other on the same surface share what they found.
 2. **Cells** are pieces of surface about a metre wide where those rays end. They look around too, and a few rounds of adding up give the light after several bounces.
 3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
 
 What broke lately throws chips and hangs in the air as dust. The engine remembers small records of it (`break_records.blood`), and `soft_chips.blood` and `soft_dust.blood` calculate every place from those and the tick: see [the spec](specs/effects-and-weather.md).
 
-A game can have a sky (`soft_sky.blood`), haze with sunbeams (`soft_air.blood`, `sun_map.blood`, `air_grid.blood`) and an eye that gets used to the light (`soft_eye.blood`); [the same spec](specs/effects-and-weather.md#the-air-of-a-game) describes them. The air is state of the game. What an eye has seen isn't: it belongs to whoever asks for the picture.
+A game can have a sky (`soft_sky.blood`), haze with sunbeams (`soft_air.blood`, `sun_map.blood`, `air_grid.blood`) and an eye that gets used to the light (`soft_eye.blood`) and in which light scatters (`soft_glare.blood`); [the same spec](specs/effects-and-weather.md#the-air-of-a-game) describes them. The air is state of the game. What an eye has seen isn't: it belongs to whoever asks for the picture.
 
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 

@@ -26,7 +26,8 @@ struct ChipPuff {
     float4 outside;
     float inside_metallic, outside_metallic;
     uint knows_floor;
-    uint spare;
+    uint has_walls;       // 0: nothing is in the way around it, and `open` says nothing
+    uint4 open;           // centimetres that the way is open in eight directions, two in each number
 };
 
 struct Chip {
@@ -58,28 +59,63 @@ static float3 roll_within_ball(thread ChipDice& d) {
     return l > 1.0 ? v / l : v;
 }
 
-struct ChipCurve { float3 start, speed; };
+// `stops` is the way after which something stops the chip, and `springs` the part of the rest of its way that it
+// springs back from there.
+struct ChipCurve { float3 start, speed; float stops, springs; };
 
 static float3 place_on(thread const ChipCurve& c, float t) {
     float way = (1.0 - exp(-CHIP_DRAG * t)) / CHIP_DRAG;
     float sink = CHIP_FALL / CHIP_DRAG;
-    return c.start + c.speed * way + float3(0.0, sink * (way - t), 0.0);
+    float level = way > c.stops ? max(c.stops - c.springs * (way - c.stops), 0.0) : way;
+    return c.start + float3(c.speed.x * level, c.speed.y * way + sink * (way - t), c.speed.z * level);
 }
 
-// After how many seconds a chip comes down to a height: at most 64.
+constant float2 OPEN_DIRECTIONS[8] = {
+    float2(1.0, 0.0), float2(0.7071067811865476, 0.7071067811865476), float2(0.0, 1.0), float2(-0.7071067811865476, 0.7071067811865476),
+    float2(-1.0, 0.0), float2(-0.7071067811865476, -0.7071067811865476), float2(0.0, -1.0), float2(0.7071067811865476, -0.7071067811865476)
+};
+
+// A corner of the open space around a break, seen from above, with (0, 0) in its middle.
+static float2 open_corner(uint4 open, uint k) {
+    float far = float((open[k >> 1] >> ((k & 1u) * 16u)) & 0xFFFFu);
+    return OPEN_DIRECTIONS[k] * max(far / 100.0 - CHIP_GAP, 0.01);
+}
+
+// The part of the way from `from` along `d` that lies within the corners. 1 is all of `d`. On which side of the way a
+// corner lies is found once for both of its edges, so that rounding leaves no gap between them.
+static float way_within(uint4 open, float2 from, float2 d) {
+    float first = INFINITY;
+    float2 a = open_corner(open, 0) - from;
+    float side_a = a.x * d.y - a.y * d.x;
+    for (uint k = 1; k <= 8; k++) {
+        float2 b = open_corner(open, k & 7u) - from;
+        float side_b = b.x * d.y - b.y * d.x;
+        if ((side_a >= 0.0) != (side_b >= 0.0)) {
+            float way = (a.x * b.y - a.y * b.x) / (side_a - side_b);
+            if (way >= 0.0) { first = min(first, way); }
+        }
+        a = b;
+        side_a = side_b;
+    }
+    return first;
+}
+
+// After how many seconds a chip comes down to a height: at most 60. Without drag it would be there at `t`. The curve
+// bends down all the way, so from there on each tangent meets the height a little after the chip does, and each time
+// much closer to it.
 static float comes_down_after(thread const ChipCurve& c, float height) {
-    float above = 0.0;
-    float below = 0.5;
-    for (int k = 0; k < 7; k++) {
-        if (!(place_on(c, below).y > height)) { break; }
-        above = below;
-        below *= 2.0;
+    float square = c.speed.y * c.speed.y + 2.0 * CHIP_FALL * (c.start.y - height);
+    if (!(square > 0.0)) { return 0.0; }
+    float t = (c.speed.y + sqrt(square)) / CHIP_FALL;
+    float sink = CHIP_FALL / CHIP_DRAG;
+    for (int k = 0; k < 4; k++) {
+        float left = exp(-CHIP_DRAG * t);
+        float y = c.start.y + (c.speed.y + sink) * (1.0 - left) / CHIP_DRAG - sink * t;
+        float falls = sink - (c.speed.y + sink) * left;
+        if (!(falls > 1e-3)) { break; }
+        t += (y - height) / falls;
     }
-    for (int k = 0; k < 20; k++) {
-        float middle = 0.5 * (above + below);
-        if (place_on(c, middle).y > height) { above = middle; } else { below = middle; }
-    }
-    return below;
+    return clamp(t, 0.0, 60.0);
 }
 
 // Where a chip comes to rest: x, height, z and after how many seconds. `way` is 0 where nothing is below, 1 where it
@@ -92,7 +128,8 @@ static ChipRest rest_of(thread const ChipCurve& c, const device ChipPuff& p, flo
     float top = knows ? min(c.start.y, p.floor + pile) : c.start.y;
     ChipRest r;
     r.place = float3(0.0);
-    r.after = comes_down_after(c, knows ? p.floor : c.start.y - 0.5 * CHIP_SIGHT);
+    float guess = knows ? p.floor : c.start.y - 0.5 * CHIP_SIGHT;
+    r.after = comes_down_after(c, guess);
     r.way = 0;
     // First where it would come down on the ground, then where it does on what lies there.
     bool hidden = false;
@@ -132,6 +169,7 @@ static ChipRest rest_of(thread const ChipCurve& c, const device ChipPuff& p, flo
         r.after = comes_down_after(c, height);
         r.place = float3(over.x, height, over.z);
         r.way = height < top ? 1 : 2;
+        if (abs(height - guess) < 0.02) { break; }
     }
     return r;
 }
@@ -177,16 +215,25 @@ kernel void place_chips(uint t [[thread_position_in_grid]],
     length_of *= 1.0 + (p.stretch - 1.0) * roll_between(d, 0.2, 0.7);
     float3 half_of = float3(0.5 * length_of, 0.5 * width * roll_between(d, 0.4, 0.8), 0.5 * width);
     ChipCurve curve;
-    curve.start = float3(p.middle) + roll_within_ball(d) * (0.8 * p.radius);
+    float3 off = roll_within_ball(d) * (0.8 * p.radius);
     curve.speed = roll_within_ball(d) * (1.2 + 0.35 * pushed);
     curve.speed += push * roll_between(d, 0.35, 1.25);
     curve.speed.y += roll_between(d, 0.3, 1.8);
+    curve.stops = INFINITY;
+    if (p.has_walls != 0) {
+        // One that would start behind a wall starts in front of it.
+        off.xz *= min(way_within(p.open, float2(0.0), off.xz) * 0.98, 1.0);
+        curve.stops = way_within(p.open, off.xz, curve.speed.xz);
+    }
+    curve.start = float3(p.middle) + off;
     float3 axis = normalize(roll_within_ball(d) + float3(0.001, 0.002, 0.003));
     float first = roll(d);
     float spin = roll_between(d, 0.6, 3.5);
     float bright = roll_between(d, 0.75, 1.15);
     bool worn = roll(d) < 0.8;
     float pile = roll_between(d, 0.2, CHIP_PILE);
+    curve.springs = SPRINGS_BACK * roll(d);
+    curve.springs *= roll(d);
     if (!(p.age < life)) { return; }
     half_of *= min((life - p.age) / SHRINK_SEC, 1.0);
 
@@ -212,10 +259,10 @@ kernel void place_chips(uint t [[thread_position_in_grid]],
     // In pixels. A chip smaller than one would come and go with the middles of the pixels, so it is drawn larger and
     // covers fewer of their samples.
     float seen = length(half_of) / (max(dot(center, f.forward.xyz), f.forward.w) * f.flags.w);
-    float grown = clamp(0.8 / max(seen, 1e-6), 1.0, 5.0);
+    float grown = clamp(0.8 / max(seen, 1e-6), 1.0, MOST_GROWN);
     float dither = fract(float(i) * 0.6180339887);
     uint samples = min(uint(4.0 / (grown * grown) + dither), 4u);
-    if (grown >= 5.0) { samples = 0; }
+    if (grown >= MOST_GROWN) { samples = 0; }
     uint mask = ((1u << samples) - 1u) << (i & 3u);
     mask = (mask | mask >> 4) & 15u;
 

@@ -4,7 +4,8 @@ namespace cabal_render
 //
 // Haze is found along rays through the corners of squares of pixels, as in the software renderer (`air_grid.blood`),
 // and laid over each surface by its own shader. The eye counts the brightness of a picture in three small steps and
-// answers what it came to, so that whoever looks can hand it to the next picture.
+// answers what it came to, so that whoever looks can hand it to the next picture. Light that scatters in the eye goes
+// through the same small pictures as in `soft_glare.blood`.
 //
 // There is no light here that bounced off walls, and nothing shades the light of the sky within the air: a room
 // through whose door one sees the sky has air as bright as outside. The software renderer knows better.
@@ -18,12 +19,17 @@ priv const AT_AIR_RAYS: u32 = 30
 priv const AT_EYE: u32 = 27
 priv const AT_EYE_COUNTS: u32 = 28
 priv const AT_EYE_ANSWER: u32 = 30
+/// Slots of the light that scatters in the eye: its levels one after another, four numbers for each pixel, and what a
+/// pass does with them. For draws these slots hold the skins and poses of figures, so only the last passes see the glare in them.
+priv const AT_GLARE: u32 = 14
+priv const AT_GLARE_STEP: u32 = 22
 
-/// Words of `AirHead`, `AirBox`, `AirRay` and `EyeHead` in the shaders.
+/// Words of `AirHead`, `AirBox`, `AirRay`, `EyeHead` and `GlareStep` in the shaders.
 priv const AIR_HEAD_WORDS: u64 = 76
 priv const AIR_BOX_WORDS: u64 = 16
 priv const AIR_RAY_WORDS: u64 = 164
 priv const EYE_HEAD_WORDS: u64 = 8
+priv const GLARE_STEP_WORDS: u64 = 12
 
 /// Halvings with which the shader looks for the edge of a shadow in the air.
 priv const AIR_HALVINGS: u64 = 3
@@ -36,8 +42,9 @@ pub fn air_limits() -> str {
     let out = ""
     let counts: [(str, u64)] = [
         ("AIR_STEPS", AIR_STEPS), ("AIR_HALVINGS", AIR_HALVINGS), ("AIR_LOOKS", AIR_LOOKS), ("MAX_AIR_BOXES", MAX_AIR_BOXES)
-        ("MAX_AIR_SUNS", MAX_AIR_SUNS), ("MAX_AIR_LAMPS", MAX_AIR_LAMPS), ("SHADE_LAYERS", SHADE_LAYERS)
+        ("MAX_AIR_SUNS", MAX_AIR_SUNS), ("MAX_AIR_LAMPS", MAX_AIR_LAMPS), ("SHADE_LAYERS", CROSSED_LAYERS)
         ("VIEW_ABOVE", VIEW_ABOVE), ("VIEW_BELOW", VIEW_BELOW), ("VIEW_SIDES", VIEW_SIDES), ("EYE_BINS", EYE_BINS)
+        ("GLARE_SIDE", GLARE_SIDE)
     ]
     // Some are lengths of lists, which must be plain numbers.
     for c in counts { out = "${out}#define ${c.0} ${c.1}u\n" }
@@ -73,10 +80,11 @@ priv fn shade_of_dust(air: PlacedAir, scene: SoftScene, inside: [RgbColor], came
     let .Some((_, toward)) = sun else { return no_dust_shade() }
     if !air.on || scene.puffs.is_empty() { return no_dust_shade() }
     let balls: Vec<DustBall> = []
+    let flows = dust_flows(scene.puffs)
     for i in 0..scene.puffs.len() {
         let p: view SoftPuff = scene.puffs[i]
         if !is_usable_puff(p) { continue }
-        balls_of_puff(camera.origin, p, i, inside_color(inside, p.material), mut balls)
+        balls_of_puff(camera.origin, p, i, flows[i], inside_color(inside, p.material), mut balls)
     }
     let out: Vec<AirBall> = Vec.with_capacity(balls.len())
     for b in balls { out.push(AirBall { center: b.center, radius: b.radius, thick: b.thick, color: sent_on(b.color, air.forward) }) }
@@ -107,7 +115,7 @@ priv fn air_words(air: PlacedAir, sky: PlacedSky, shade: DustShade, sun: Option<
     push_floats(mut out, [shade.right.x, shade.right.y, shade.right.z, shade.x0])
     push_floats(mut out, [shade.up.x, shade.up.y, shade.up.z, shade.y0])
     push_floats(mut out, [shade.toward.x, shade.toward.y, shade.toward.z, shade.top])
-    push_floats(mut out, [shade.per_square, shade.per_layer, 0.0, 0.0])
+    push_floats(mut out, [shade.per_square, shade.per_layer * CROSSED_PER_LAYER.to_f64(), 0.0, 0.0])
     push_floats(mut out, [sky.sun.x, sky.sun.y, sky.sun.z, sky.horizon])
     push_floats(mut out, [sky.side.x, sky.side.y, sky.side.z, 0.0])
     push_floats(mut out, [sky.disc.r, sky.disc.g, sky.disc.b, 0.0])
@@ -159,6 +167,14 @@ priv fn compute_pass(s: SceneSlots, list: FrameList, name: str, pipeline: u64, r
 /// The slot in which the last passes find what the eye multiplies light with.
 priv fn eye_slot() -> PipelineSlot { PipelineSlot { slot: AT_EYE, stages: STAGE_FRAGMENT, min_bytes: 16 } }
 
+/// The slots in which the last pass finds the light that scattered in the eye.
+priv fn glare_slots() -> [PipelineSlot; 2] {
+    [
+        PipelineSlot { slot: AT_GLARE, stages: STAGE_FRAGMENT, min_bytes: 16 }
+        PipelineSlot { slot: AT_GLARE_STEP, stages: STAGE_FRAGMENT, min_bytes: GLARE_STEP_WORDS * 4 }
+    ]
+}
+
 priv fn eye_buffer(slot: u32, access: Access, min_bytes: u64) -> PipelineSlot {
     PipelineSlot { slot, stages: STAGE_COMPUTE, access, min_bytes }
 }
@@ -209,4 +225,94 @@ priv fn add_eye(mut list: FrameList, mut s: SceneSlots, options: SoftRenderOptio
     list.passes.push(compute_pass(s, list, "eye", set, 1))
     s.buffers[AT_EYE.to_u64()] = answer
     answer
+}
+
+// --- Light that scatters in the eye ---
+
+/// The kernels of the three kinds of steps.
+priv const GLARE_KERNELS: [str; 3] = ["gather_glare", "shrink_glare", "spread_glare"]
+
+/// What `soft_glare.blood` does, as steps for the GPU.
+priv struct GlareSteps {
+    /// Pixels of all levels together.
+    pixels: u64
+    /// Which of `GLARE_KERNELS` a step is, a `GlareStep` of the shaders for it, and how many pixels it finds.
+    steps: Vec<(u64, Vec<u32>, u64)>
+    /// The `GlareStep` with which the first level is laid over the picture.
+    shown: Vec<u32>
+}
+
+/// A place in the levels: pixels along both sides, and where the level begins.
+@derive(Copy)
+priv struct GlarePlace {
+    wide: u64
+    high: u64
+    first: u64
+}
+
+/// `finer` is the share of the level that is written, `coarser` that of the one that is read.
+priv fn glare_words(from: GlarePlace, to: GlarePlace, finer: f64, coarser: f64, keeps: f64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in [from.wide, from.high, from.first, to.wide, to.high, to.first] { out.push(n.to_u32()) }
+    push_floats(mut out, [finer, coarser, keeps, 0.0, 0.0, 0.0])
+    out
+}
+
+/// The steps for a picture of this size, or none if nothing of its light would be seen elsewhere.
+priv fn glare_steps(width: u64, height: u64, share: f64) -> Option<GlareSteps> {
+    let shares = glare_shares(height, share)
+    if width == 0 || shares.is_empty() { return .None }
+    let keeps = 1.0f64
+    for s in shares { keeps -= s }
+    let levels: Vec<GlarePlace> = [GlarePlace { wide: tiles_along(width, GLARE_SIDE), high: tiles_along(height, GLARE_SIDE), first: 0 }]
+    for k in 1..shares.len() {
+        let l = levels[k - 1]
+        levels.push(GlarePlace { wide: tiles_along(l.wide, 2), high: tiles_along(l.high, 2), first: l.first + l.wide * l.high })
+    }
+    let last = shares.len() - 1
+    let steps: Vec<(u64, Vec<u32>, u64)> = [(0, glare_words(levels[0], levels[0], 1.0, 1.0, 1.0), levels[0].wide * levels[0].high)]
+    for k in 1..levels.len() {
+        steps.push((1, glare_words(levels[k - 1], levels[k], 1.0, 1.0, 1.0), levels[k].wide * levels[k].high))
+    }
+    for back in 0..last {
+        let k = last - 1 - back
+        // The last level gets its share here, each other one when the next was laid over it.
+        let coarser = if k + 1 == last { shares[last] } else { 1.0 }
+        steps.push((2, glare_words(levels[k + 1], levels[k], shares[k], coarser, 1.0), levels[k].wide * levels[k].high))
+    }
+    .Some(GlareSteps {
+        pixels: levels[last].first + levels[last].wide * levels[last].high
+        steps
+        shown: glare_words(levels[0], levels[0], 1.0, if last == 0 { shares[0] } else { 1.0 }, keeps)
+    })
+}
+
+/// Adds the passes in which the light of the picture, the texture in `AT_HDR`, scatters in the eye, and puts what comes
+/// of it into the slots of `glare_slots`.
+priv fn add_glare(mut list: FrameList, mut s: SceneSlots, options: SoftRenderOptions, p: Projection) {
+    let share = 0.0f64
+    if options.view == SoftViewMode.Shaded && options.post.enabled {
+        if options.post.eye is .Some(eye) { share = eye.glare }
+    }
+    let .Some(glare) = glare_steps(p.width, p.height, share) else {
+        // The shader wants something there, and sees in it that nothing scatters.
+        s.buffers[AT_GLARE.to_u64()] = list.constants("no glare", [0u32, 0u32, 0u32, 0u32])
+        s.buffers[AT_GLARE_STEP.to_u64()] = list.constants("no glare to show", Vec.filled(GLARE_STEP_WORDS, 0u32))
+        return
+    }
+    s.buffers[AT_GLARE.to_u64()] = list.buffer("glare", glare.pixels * 16)
+    let pipelines: Vec<Option<u64>> = Vec.filled(GLARE_KERNELS.len(), .None)
+    for (kind, words, pixels) in glare.steps {
+        let pipeline = if pipelines[kind] is .Some(there) { there } else {
+            let made = kernel(34 + kind, GLARE_KERNELS[kind], [], [])
+            made.slots.push(eye_buffer(AT_GLARE_STEP, .Read, GLARE_STEP_WORDS * 4))
+            made.slots.push(eye_buffer(AT_GLARE, .Write, 16))
+            if kind == 0 { made.slots.push(PipelineSlot { slot: AT_HDR, stages: STAGE_COMPUTE, texture: true }) }
+            list.pipeline(move made)
+        }
+        pipelines[kind] = .Some(pipeline)
+        s.buffers[AT_GLARE_STEP.to_u64()] = list.constants("step of the glare", words)
+        list.passes.push(compute_pass(s, list, GLARE_KERNELS[kind], pipeline, pixels))
+    }
+    s.buffers[AT_GLARE_STEP.to_u64()] = list.constants("glare to show", glare.shown)
 }

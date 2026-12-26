@@ -14,7 +14,8 @@ namespace cabal_render
 // 4. Each cell sends up to `CELL_RAYS` rays, which end at other cells. A few rounds of adding up give the light
 //    after several bounces.
 // 5. Neighbouring probes on one surface share what their rays found, except for near ends, so that
-//    corners keep their shade. Pixels mix the probes around them.
+//    corners keep their shade. Where only a few of all these rays bring the light, as in a dark room with a
+//    bright crack, the probes spread it further among themselves. Pixels mix the probes around them.
 //
 // There is no chance in it, no history, and no step whose result depends on how work is divided. All
 // tables have a fixed greatest size. A GPU can do the same: the first ray to reach a cell is the one with
@@ -69,6 +70,19 @@ priv struct ProbeLight {
     visible: f64
     /// Light arriving from surfaces, as the mean over all directions.
     light: RgbColor
+}
+
+/// What the rays of a probe and of its neighbours add up to.
+@derive(Copy)
+priv struct SharedLight {
+    /// Share of the sky's light that arrives.
+    visible: f64 = 0.0
+    /// Light from surfaces nearby and from lit air. It belongs to this place alone.
+    near: RgbColor = RgbColor {}
+    /// Light from everything further away.
+    far: RgbColor = RgbColor {}
+    /// How little can be said about the far light: 0 when many rays bring it, up to 1 when one or none does.
+    doubt: f64 = 0.0
 }
 
 /// Light of all probes of one picture.
@@ -547,7 +561,7 @@ priv fn shared_light(
     index: u64,
     tiles: u64,
     pixel_size: f64,
-) -> (f64, RgbColor) {
+) -> SharedLight {
     let probe: view LightProbe = probes[index]
     let (own_first, own_rays) = lists[index / PROBES_AT_ONCE].spans[index % PROBES_AT_ONCE]
     let reach = probe.s.origin.length() * pixel_size * field.spacing.to_f64() * 2.0
@@ -563,9 +577,7 @@ priv fn shared_light(
                 let other = y * field.columns + x
                 let q: view LightProbe = probes[other]
                 if (x == column && y == row) || !q.used { continue }
-                if q.s.normal.dot(probe.s.normal) < 0.95 { continue }
-                if q.s.origin.sub(probe.s.origin).dot(probe.s.normal).abs() > 0.1 * reach { continue }
-                if !is_connected(field, index, other) { continue }
+                if !lie_together(field, probes, index, other, reach) { continue }
                 let (first, rays) = lists[other / PROBES_AT_ONCE].spans[other % PROBES_AT_ONCE]
                 list_of[sources] = other / PROBES_AT_ONCE
                 first_of[sources] = first.to_u64()
@@ -574,9 +586,15 @@ priv fn shared_light(
             }
         }
     }
+    let sky_brightness = if field.sky.on { 1.0 } else { luminance(field.sky.ambient) }
     let sky = 0.0
     let open = 0.0
-    let light = RgbColor {}
+    let near = RgbColor {}
+    let far = RgbColor {}
+    // How bright the light of single far rays is, and its squares.
+    let sum_of_rays = 0.0
+    let sum_of_squares = 0.0
+    let samples: u64 = 0
     // With a sky of many colours: what came from it, and what would have come if nothing had hidden any of it.
     let found = RgbColor {}
     let whole = RgbColor {}
@@ -599,23 +617,115 @@ priv fn shared_light(
                 whole_here = add_color(whole_here, c)
                 if e.open { found_here = add_color(found_here, scale_color(c, left_on_way(lists[list_of[k]], first_of[k] + i))) }
             }
-            if e.open { ray_open += e.sky * left_on_way(lists[list_of[k]], first_of[k] + i) } else { sum = add_color(sum, lights[list_of[k]][first_of[k] + i]) }
+            let brings = 0.0
+            if e.open {
+                let left = e.sky * left_on_way(lists[list_of[k]], first_of[k] + i)
+                ray_open += left
+                brings = left * sky_brightness
+            } else {
+                let c = lights[list_of[k]][first_of[k] + i]
+                sum = add_color(sum, c)
+                brings = luminance(c)
+            }
+            if !is_near {
+                samples += 1u64
+                sum_of_rays += brings
+                sum_of_squares += brings * brings
+            }
         }
         sky += ray_sky / count
         open += ray_open / count
-        light = add_color(light, scale_color(sum, 1.0 / count))
+        if is_near { near = add_color(near, scale_color(sum, 1.0 / count)) } else { far = add_color(far, scale_color(sum, 1.0 / count)) }
         if field.sky.on {
             found = add_color(found, scale_color(found_here, 1.0 / count))
             whole = add_color(whole, scale_color(whole_here, 1.0 / count))
         }
     }
     let each = 1.0 / rays_of[0u64].to_f64()
-    if !field.sky.on { return (open / sky, scale_color(light, each)) }
+    let doubt = doubt_about(sum_of_rays, sum_of_squares, samples)
+    if !field.sky.on { return SharedLight { visible: open / sky, near: scale_color(near, each), far: scale_color(far, each), doubt } }
     // The share is the same for all colours. What the open part of the sky has more or less of a colour than all of it
     // comes on top; that is nothing where all or none of it is open.
     let visible = if sky > 0.0 { open / sky } else { 0.0 }
-    light = add_color(light, add_color(found, scale_color(whole, -visible)))
-    (visible, scale_color(light, each))
+    far = add_color(far, add_color(found, scale_color(whole, -visible)))
+    SharedLight { visible, near: scale_color(near, each), far: scale_color(far, each), doubt }
+}
+
+/// Whether two neighbouring probes of the grid lie on one surface with nothing between them.
+@inline(always)
+priv fn lie_together(field: LightField, probes: [LightProbe], index: u64, other: u64, reach: f64) -> bool {
+    let a: view PathSurface = probes[index].s
+    let b: view PathSurface = probes[other].s
+    b.normal.dot(a.normal) >= 0.95 && b.origin.sub(a.origin).dot(a.normal).abs() <= 0.1 * reach && is_connected(field, index, other)
+}
+
+/// So many rays with equal light are enough to know it.
+priv const ENOUGH_RAYS: f64 = 24.0
+/// How often probes mix the light in doubt with those beside them. It goes about three probes far.
+priv const SPREAD_ROUNDS: u64 = 12
+
+/// See `SharedLight.doubt`. When a few rays bring nearly all light, it depends on chance which probes have them.
+/// `sum` squared by `squares` is the number of rays with equal light that would be as good.
+@inline(always)
+priv fn doubt_about(sum: f64, squares: f64, samples: u64) -> f64 {
+    if samples == 0u64 { return 0.0 }
+    if !(squares > 0.0) { return 1.0 }
+    std.f64.max(0.0, 1.0 - sum * sum / (squares * std.f64.min(ENOUGH_RAYS, 0.5 * samples.to_f64())))
+}
+
+/// Gives the probes their light. The part of it that is in doubt spreads along the surface first; the rest stays.
+/// What one probe loses another one gets, so a surface has as much light as before.
+@overflow(wrap)
+priv fn spread_light(mut field: LightField, probes: [LightProbe], found: [SharedLight], tiles: u64, pixel_size: f64) {
+    // The part in doubt of each probe of the grid: its light, and its share of the sky.
+    let loose: Vec<(RgbColor, f64)> = Vec.with_capacity(tiles)
+    let is_any = false
+    for i in 0..found.len() {
+        let f = found[i]
+        field.probes[i].light = add_color(f.near, f.far)
+        field.probes[i].visible = f.visible
+        if i >= tiles { continue }
+        is_any = is_any || f.doubt > 0.0
+        loose.push((scale_color(f.far, f.doubt), f.visible * f.doubt))
+    }
+    if !is_any { return }
+    let pairs = neighbours_on_surfaces(field, probes, tiles, pixel_size)
+    let still = loose.clone()
+    for _ in 0..SPREAD_ROUNDS {
+        let next = loose.clone()
+        for (a, b) in pairs {
+            let (i, k) = (a.to_u64(), b.to_u64())
+            let (light_i, open_i) = loose[i]
+            let (light_k, open_k) = loose[k]
+            let light = scale_color(add_color(light_k, scale_color(light_i, -1.0)), 1.0 / 9.0)
+            let open = (open_k - open_i) / 9.0
+            next[i] = (add_color(next[i].0, light), next[i].1 + open)
+            next[k] = (add_color(next[k].0, scale_color(light, -1.0)), next[k].1 - open)
+        }
+        loose = next
+    }
+    for i in 0..tiles {
+        if !probes[i].used { continue }
+        field.probes[i].light = add_color(field.probes[i].light, add_color(loose[i].0, scale_color(still[i].0, -1.0)))
+        field.probes[i].visible += loose[i].1 - still[i].1
+    }
+}
+
+/// All pairs of probes of the grid that lie side by side, also diagonally, on one surface.
+@overflow(wrap)
+priv fn neighbours_on_surfaces(field: LightField, probes: [LightProbe], tiles: u64, pixel_size: f64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..tiles {
+        if !probes[i].used { continue }
+        let (column, row) = (i % field.columns, i / field.columns)
+        let reach = probes[i].s.origin.length() * pixel_size * field.spacing.to_f64() * 2.0
+        for (x, y) in [(column + 1u64, row), (column.wrapping_sub(1u64), row + 1u64), (column, row + 1u64), (column + 1u64, row + 1u64)] {
+            if x >= field.columns || y >= field.rows { continue }
+            let other = y * field.columns + x
+            if probes[other].used && lie_together(field, probes, i, other, reach) { out.push((i.to_u32(), other.to_u32())) }
+        }
+    }
+    out
 }
 
 /// A field for a picture whose surfaces all see the whole sky.
