@@ -68,6 +68,14 @@ A colour is `#RGB`, `#RRGGBB`, `#RRGGBBAA` or a name: `text`, `muted`, `accent`,
 
 A picture of 9:16 is only 608 units wide, and one of 16:9 has 1,920. A card that fits both has `"fill": "width"`, a `margin` and a `max_width`, as the menu above. A text in it breaks its lines at spaces. A word that is longer than the line isn't broken and counts as cut off.
 
+**A second layout** goes into `tall`, for pictures that are taller than wide. It holds only what is different: `anchor`, `x`, `y`, `margin`, `padding`, `gap`, `width`, `height`, their limits, `fill`, `arrange`, `align`, `justify`, `size` and `text_align`. What an element says and whether it is shown is the same in both, so rules never have to ask what shape the window has. A list that stands at the side of a wide picture and lies above the edge of a tall one:
+
+```json
+{"anchor": "left", "margin": 40, "arrange": "column", "gap": 12, "tall": {"anchor": "bottom", "y": -240, "arrange": "row"}}
+```
+
+A call that sets `tall` sets all of it, and `null` takes it away. A clip moves the element's own `x`, `y`, `width` and `height`, so it does nothing in a tall picture if `tall` sets the same field.
+
 Text that has no room isn't cut silently: `ui.tree` says in `cut_off` what is missing where, and the check `ui_fits` fails.
 
 ### Values
@@ -109,7 +117,7 @@ A bar takes the same in `value` and `max`, and needs no braces: `"value": "Playe
 | `ui_uncovered` | nothing covers a part of it. If something does, the answer names all of it |
 | `ui_fits` | nothing of it is cut off, and no other panel or button lies partly on it and partly beside it. One that lies on it as a whole is meant. Without `of` it asks that of the whole interface |
 
-The picture is 16:9 unless a check has a `width` and a `height`. Put the same check with 9:16 beside it if the game should run on a phone. An input `{"tick": 60, "press": "name:Start"}` presses a button.
+The picture is 16:9 unless a check has a `width` and a `height`. Put the same check with 9:16 beside it if the game should run on a phone: there `tall` counts. An input `{"tick": 60, "press": "name:Start"}` presses a button.
 
 ### Fonts and pictures
 
