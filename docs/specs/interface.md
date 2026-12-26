@@ -1,6 +1,6 @@
 # Spec: interface in the game
 
-**Status:** done, except for the display: games show text, bars, pictures, buttons and menus in screenshots and play tests, and `cabal play` lets a person use them. The pass for the GPU has never run on a GPU. **Why:** a game needs a score, a menu and a "play again" button.
+**Status:** done, except for the display: games show text, bars, pictures, buttons and menus in screenshots and play tests, and `cabal play` lets a person use them. The pass for the GPU has run on a hidden screen, where nobody has looked at it. **Why:** a game needs a score, a menu and a "play again" button.
 
 Write a game? Go to [the chapter for you](#writing-an-interface). [Orb Run](../../examples/orb_run/README.md) and [the mill](../../examples/mill/README.md) use all of it.
 
@@ -149,7 +149,7 @@ The built-in font is Noto Sans, regular and bold, with the letters of most Europ
 
 ## Open
 
-- **On a GPU.** The pass has never run on one, and nobody has used the window on a display.
+- **On a GPU.** The pass has run without an error, but no test compares its picture with the software's, and nobody has used the window on a display.
 - **Text to type.** There is no field for a name.
 - **Lists that scroll.** What doesn't fit has to be left out by the game.
 - **Other scripts.** A font of the project can bring Greek, Cyrillic or others that go from left to right with one shape for each letter. Arabic, Hebrew and the scripts of India need more.

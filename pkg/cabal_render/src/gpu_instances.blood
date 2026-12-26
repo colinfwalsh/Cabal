@@ -92,6 +92,11 @@ priv struct GpuInstances {
     moved: bool = true
     /// What is wrong with a row.
     complaints: Map<u64, Vec<str>>
+    /// Matrices of the links of figures in a pose, those of each row in `pose_of`: `gpu_skins.blood`.
+    poses: GpuTable
+    pose_runs: GpuRuns
+    pose_of: Vec<PoseRun> = []
+    posed_vertices: u64 = 0
 
     groups: Vec<GpuGroup> = []
     /// By twice the mesh slot, one more for mirrored ones, and what covers them above that.
@@ -128,6 +133,8 @@ priv fn new_gpu_instances() -> GpuInstances {
         complaints: Map.new()
         group_of: Map.new()
         runs: GpuRuns { unit: BATCH_SIZE }
+        poses: new_table("poses", POSE_WORDS, 32, MAX_GPU_POSE_LINKS)
+        pose_runs: GpuRuns { unit: 16 }
         members: new_table("members", 1, 1024, MAX_GPU_INSTANCES * 4)
         batches: new_table("batches", 4, 64, MAX_GPU_INSTANCES)
         draws: new_table("draws", 8, 64, MAX_GPU_DRAWS * 2)
@@ -193,7 +200,7 @@ priv fn GpuInstances.join_group(mut g: GpuInstances, mut numbers: GpuNumbers, ro
     true
 }
 
-priv fn GpuInstances.complain(mut g: GpuInstances, row: u64, move what: str) {
+priv fn complain(mut g: GpuInstances, row: u64, move what: str) {
     let all = g.complaints.lookup(row) ?? []
     all.push(move what)
     g.complaints.insert(row, move all)
@@ -206,6 +213,7 @@ priv fn forget_complaints(mut g: GpuInstances, row: u64) {
 /// Stops drawing what a row says.
 priv fn GpuInstances.clear(mut g: GpuInstances, row: u64) {
     g.leave_group(row)
+    drop_pose(mut g, row)
     g.moved = true
     g.spheres[4 * row + 3] = -1.0
     forget_complaints(mut g, row)
@@ -224,7 +232,7 @@ priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
     let item = place_instance(inst, mesh_index, library.meshes[mesh_index], world_frame(), 0, NO_SURFACE_SLOT, NO_SURFACE_SLOT, .None)
     if item is .None {
         g.clear(row)
-        g.complain(row, "entity ${inst.entity_id} has an unusable transform")
+        complain(mut g, row, "entity ${inst.entity_id} has an unusable transform")
         return true
     }
     let .Some(d) = item else { return true }
@@ -232,12 +240,12 @@ priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
         .Ok(s) => s.to_u64()
         .Err(why) => {
             g.clear(row)
-            g.complain(row, "entity ${inst.entity_id} is not drawn: $why")
+            complain(mut g, row, "entity ${inst.entity_id} is not drawn: $why")
             return false
         }
     }
     if source == MeshSource.Unresolved {
-        g.complain(row, "missing mesh '${inst.mesh_asset}' drawn as a box for entity ${inst.entity_id}")
+        complain(mut g, row, "missing mesh '${inst.mesh_asset}' drawn as a box for entity ${inst.entity_id}")
     }
 
     let w = d.to_world
@@ -254,13 +262,19 @@ priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
     if coat is .Some(c) {
         let .Some(number) = gpu_coat(mut assets, mut numbers, library, c, mesh) else {
             g.clear(row)
-            g.complain(row, "entity ${inst.entity_id} is not drawn: the table of materials is full")
+            complain(mut g, row, "entity ${inst.entity_id} is not drawn: the table of materials is full")
             return false
         }
         cover = COATED + number
     }
     // Without textures nothing has to be covered, and one group is enough.
     if cover == COVERED && !(mesh.submeshes.any { s => s.surface.is_some() }) { cover = OWN_SURFACE }
+    // A figure in a pose may reach farther than as it stands in its file.
+    let (pose, radius) = (0u32, d.radius)
+    if write_pose(mut g, mut numbers, assets.slots[slot].skin, mesh, row, inst, d.to_world) is .Some(p) {
+        pose = p.0
+        radius = p.1 * 1.0000001
+    }
     set_row(mut g.table, row, [
         bits(w.xx), bits(w.xy), bits(w.xz), x
         bits(w.yx), bits(w.yy), bits(w.yz), y
@@ -270,12 +284,12 @@ priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
         bits(d.emissive.r), bits(d.emissive.g), bits(d.emissive.b), bits(d.metallic ?? -1.0)
         bits(d.unit_m.x), bits(d.unit_m.y), bits(d.unit_m.z), recipe
         // A hair more, because the GPU's numbers are rounded.
-        flags, texture, bits(d.radius * 1.00001), 0
+        flags, texture, bits(radius * 1.00001), pose
     ])
     g.spheres[4 * row] = d.center.x
     g.spheres[4 * row + 1] = d.center.y
     g.spheres[4 * row + 2] = d.center.z
-    g.spheres[4 * row + 3] = d.radius
+    g.spheres[4 * row + 3] = radius
 
     let m = g.member_of[row]
     let stays = m.group != NOWHERE && g.groups[m.group].slot == slot && g.groups[m.group].mirrored == d.mirrored && g.groups[m.group].cover == cover
@@ -284,7 +298,7 @@ priv fn write_instance(mut g: GpuInstances, mut numbers: GpuNumbers, mut assets:
         g.leave_group(row)
         if !g.join_group(mut numbers, row, slot, d.mirrored, cover) {
             g.clear(row)
-            g.complain(row, "entity ${inst.entity_id} is not drawn: the table of instances is full")
+            complain(mut g, row, "entity ${inst.entity_id} is not drawn: the table of instances is full")
             return false
         }
     } else if m.casts {
@@ -334,6 +348,7 @@ priv fn GpuInstances.match_rows(mut g: GpuInstances, mut numbers: GpuNumbers, in
         g.seen.push(SoftInstance { entity_id: 0 })
         g.member_of.push(GpuMember { group: NOWHERE, place: 0, casts: false })
         for x in [0.0f64, 0.0, 0.0, -1.0] { g.spheres.push(x) }
+        g.pose_of.push(PoseRun {})
         let _ = reserve_rows(mut g.table, mut numbers, g.seen.len())
     }
     g.order = move order

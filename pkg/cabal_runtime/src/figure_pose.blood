@@ -1,0 +1,332 @@
+namespace cabal_runtime
+
+// Where the joints of a figure stand. A pose is kept nowhere: it follows from the numbers in the component `animator`,
+// the machine and the clips of the model, and is worked out only when somebody looks, a rule asks or something hangs on
+// a joint. `cabal_anim` mixes the clips in arithmetic that gives the same bits on every machine.
+
+/// Length of a clip in nanoseconds. A clip that isn't there is over at once, so nobody waits for it.
+fn clip_length_ns(model: cabal_anim.Model, clip: str) -> u64 {
+    let .Some(i) = model.find_clip(clip) else { return 1 }
+    std.num.max((model.clips[i].seconds * 1.0e9 + 0.5).to_u64(), 1)
+}
+
+/// The time in a clip of this length: a clip starts again after its end, but the end itself can be held.
+fn time_in_clip(time_ns: u64, length_ns: u64) -> u64 {
+    if time_ns <= length_ns { time_ns } else { time_ns % std.num.max(length_ns, 1) }
+}
+
+/// `shift` seconds from `now`, but not over an end of the clip: beyond it the joints may be anywhere.
+priv fn shifted(now: f64, shift: f64, length: f64) -> f64 {
+    let there = now + shift
+    if there >= 0.0 && there <= length { there } else { now }
+}
+
+/// How much each clip of a mix counts when its number is `value`. At most two do.
+fn blend_weights(blend: [BlendClip], value: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(blend.len(), 0.0)
+    let last = blend.len() - 1
+    if !(value > blend[0].at) {
+        out[0] = 1.0
+    } else if value >= blend[last].at {
+        out[last] = 1.0
+    } else {
+        for i in 0..last {
+            if value < blend[i + 1].at {
+                let share = (value - blend[i].at) / (blend[i + 1].at - blend[i].at)
+                out[i] = 1.0 - share
+                out[i + 1] = share
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Whether a clip of a mix runs by itself and not in step with the others: standing still has no steps.
+fn MachineState.runs_alone(s: MachineState, i: u64) -> bool { s.follows_ground() && s.blend[i].at == 0.0 }
+
+/// What a state shows `shift` seconds from where `play` is. The body decides where a figure with states is, so what
+/// a clip travels by itself is left out.
+fn state_shares(s: MachineState, model: cabal_anim.Model, play: cabal_core.AnimatorPlay, shift: f64) -> Vec<cabal_anim.ClipShare> {
+    if s.blend.is_empty() { return clip_shares(model, s.clip, play, shift, true) }
+    let out: Vec<cabal_anim.ClipShare> = []
+    let weights = blend_weights(s.blend, play.value)
+    for i in 0..weights.len() {
+        if weights[i] == 0.0 { continue }
+        let .Some(clip) = model.find_clip(s.blend[i].clip) else { continue }
+        let length = model.clips[clip].seconds
+        let seconds = if s.runs_alone(i) {
+            shifted(time_in_clip(play.time_ns, clip_length_ns(model, s.blend[i].clip)).to_f64() / 1.0e9, shift, length)
+        } else {
+            shifted((play.phase % 1_000_000_000).to_f64() / 1.0e9, shift * play.rate, 1.0) * length
+        }
+        out.push(cabal_anim.ClipShare { clip, seconds, weight: weights[i], stays: true })
+    }
+    out
+}
+
+priv fn clip_shares(model: cabal_anim.Model, name: str, play: cabal_core.AnimatorPlay, shift: f64, stays: bool) -> Vec<cabal_anim.ClipShare> {
+    let .Some(clip) = model.find_clip(name) else { return [] }
+    let now = time_in_clip(play.time_ns, clip_length_ns(model, name)).to_f64() / 1.0e9
+    [cabal_anim.ClipShare { clip, seconds: shifted(now, shift * play.rate, model.clips[clip].seconds), stays }]
+}
+
+/// Without states, `play.state` is the name of a clip.
+fn play_shares(states: [MachineState], model: cabal_anim.Model, play: cabal_core.AnimatorPlay, shift: f64) -> Vec<cabal_anim.ClipShare> {
+    if states.len() == 0 { return clip_shares(model, play.state, play, shift, false) }
+    for s in states {
+        if s.name == play.state { return state_shares(s, model, play, shift) }
+    }
+    []
+}
+
+priv fn pose_changes(states: [MachineState], model: cabal_anim.Model, changes: [cabal_core.AnimatorChange], dt: f64) -> Vec<cabal_anim.PoseChange> {
+    let out: Vec<cabal_anim.PoseChange> = []
+    let gap = cabal_anim.CHANGE_GAP_SECONDS
+    for c in changes {
+        if c.ticks >= c.of { continue }
+        out.push(cabal_anim.PoseChange {
+            before: play_shares(states, model, c.left, 0.0 - gap)
+            left: play_shares(states, model, c.left, 0.0)
+            begun: play_shares(states, model, c.begun, 0.0)
+            after: play_shares(states, model, c.begun, gap)
+            gap
+            since: c.ticks.to_f64() * dt
+            seconds: c.of.to_f64() * dt
+        })
+    }
+    out
+}
+
+/// What the whole body plays, out of the fields of the component.
+fn body_play(anim: cabal_core.AnimatorComp, machine: Option<view AnimatorMachine>) -> cabal_core.AnimatorPlay {
+    let state = match machine {
+        .Some(m) => m.states[state_place(m.states, m.start, anim.state)].name.clone(),
+        .None => anim.clip_name.clone(),
+    }
+    match anim.motion {
+        .Some(m) => cabal_core.AnimatorPlay { state, time_ns: anim.time_ns, phase: m.phase, rate: m.rate, value: m.value },
+        .None => cabal_core.AnimatorPlay { state, time_ns: anim.time_ns },
+    }
+}
+
+/// What a figure shows, layer by layer, the whole body first.
+priv fn pose_layers(anim: cabal_core.AnimatorComp, machine: Option<view AnimatorMachine>, model: cabal_anim.Model, dt: f64) -> Vec<cabal_anim.PoseLayer> {
+    let out: Vec<cabal_anim.PoseLayer> = []
+    let play = body_play(anim, machine)
+    let changes: Vec<cabal_core.AnimatorChange> = if anim.motion is .Some(m) { m.changes } else { [] }
+    let .Some(m) = machine else {
+        out.push(cabal_anim.PoseLayer {
+            now: clip_shares(model, play.state, play, 0.0, false)
+            changes: pose_changes([], model, changes, dt)
+        })
+        return out
+    }
+    out.push(cabal_anim.PoseLayer { now: play_shares(m.states, model, play, 0.0), changes: pose_changes(m.states, model, changes, dt) })
+    let running: Vec<cabal_core.AnimatorLayer> = if anim.motion is .Some(motion) { motion.layers } else { [] }
+    for i in 0..std.num.min(running.len(), m.layers.len()) {
+        let l: view MachineLayer = m.layers[i]
+        if running[i].name != l.name || !(running[i].share > 0.0) { continue }
+        let .Ok(joints) = try model.skeleton.below(l.joints) else { continue }
+        let share = std.f64.min(running[i].share, 1.0)
+        out.push(cabal_anim.PoseLayer {
+            now: play_shares(l.states, model, running[i].shown, 0.0)
+            changes: pose_changes(l.states, model, running[i].changes, dt)
+            weight: share * share * (3.0 - 2.0 * share) * (l.weight ?? 1.0)
+            joints
+        })
+    }
+    out
+}
+
+/// The skeleton and clips that the game counts on for a mesh: those of the file that it had when it first moved a figure
+/// with it. Without joints if nobody has that file.
+fn figure_model(engine: Engine, mesh: str) -> view cabal_anim.Model {
+    let file = engine.game.figures.model_file(mesh)
+    if file.is_empty() { engine.meshes.model_of(mesh) } else { engine.meshes.model_of_file(mesh, file) }
+}
+
+/// Every clip that an entity could play: those of its mesh and those of the timeline.
+fn clips_for(engine: Engine, id: cabal_core.EntityId) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in figure_model(engine, mesh_of(engine.world, id)).clips { out.push(c.name.clone()) }
+    for c in engine.sequencer.clips { out.push(c.name.clone()) }
+    out
+}
+
+/// The mesh of an entity, or "".
+fn mesh_of(w: cabal_core.World, id: cabal_core.EntityId) -> str {
+    match cabal_core.get_mesh_renderer(w, id) {
+        .Some(mesh) => mesh.mesh_asset,
+        .None => "",
+    }
+}
+
+/// Whether the engine poses the entity: it has a machine, or the clip that it names came with its mesh.
+fn is_figure(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp) -> bool {
+    if !anim.machine.is_empty() { return true }
+    let mesh = mesh_of(engine.world, id)
+    if mesh.is_empty() { return false }
+    let model: view cabal_anim.Model = figure_model(engine, mesh)
+    // One whose file is missing stands still. It doesn't turn into something else.
+    model.find_clip(anim.clip_name) is .Some(_) || model.skeleton.joints() == 0 && !engine.game.figures.model_file(mesh).is_empty()
+}
+
+/// Matrices from the joints of an entity's mesh to the mesh, as `cabal_anim.Skeleton.place` gives them. Empty if the
+/// joints are at rest.
+fn figure_joints(engine: Engine, id: cabal_core.EntityId) -> Vec<cabal_anim.Affine> {
+    let .Some(anim) = cabal_core.get_animator(engine.world, id) else { return [] }
+    joints_shown(engine, id, anim, cabal_core.Vec3Data.zero())
+}
+
+/// The same for a figure whose animator is `anim`, and which is `behind` where its entity is.
+fn joints_shown(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp, behind: cabal_core.Vec3Data) -> Vec<cabal_anim.Affine> {
+    let mesh = mesh_of(engine.world, id)
+    if mesh.is_empty() { return [] }
+    let model: view cabal_anim.Model = figure_model(engine, mesh)
+    if model.skeleton.joints() == 0 { return [] }
+    let layers = if anim.machine.is_empty() {
+        if model.find_clip(anim.clip_name) is .None { return [] }
+        pose_layers(anim, .None, model, engine.fixed_dt)
+    } else {
+        let .Some(at) = engine.game.figures.machine_of(anim.machine) else { return [] }
+        pose_layers(anim, .Some(engine.game.figures.machines[at]), model, engine.fixed_dt)
+    }
+    let pose: Vec<cabal_anim.JointPose> = []
+    let scratch = cabal_anim.PoseScratch {}
+    model.pose(layers, mut pose, mut scratch)
+    let out: Vec<cabal_anim.Affine> = []
+    model.skeleton.place(pose, mut out)
+    if anim.motion is .Some(motion) && !(motion.feet.is_empty() && motion.hips == 0.0) {
+        let goals = foot_goals(engine, id, model, motion.feet, behind)
+        let length = longest_leg(model)
+        let late = hips_or_none(motion.hips, length) - hips_needed(model, goals, false)
+        model.put_feet(goals, DEEPEST_HIPS * length, late, mut out)
+    }
+    lay_joints(engine, id, model, mut out)
+    out
+}
+
+/// How a figure is turned against its entity. Entities look along -z and glTF models along +z, so a machine turns its
+/// model round, unless it says that the model already looks along -z.
+fn figure_turn(engine: Engine, id: cabal_core.EntityId) -> cabal_core.QuatData {
+    let none = cabal_core.QuatData.identity()
+    let .Some(anim) = cabal_core.get_animator(engine.world, id) else { return none }
+    if anim.machine.is_empty() { return none }
+    let .Some(at) = engine.game.figures.machine_of(anim.machine) else { return none }
+    if !engine.game.figures.machines[at].turns_model() { return none }
+    if engine.meshes.model_file(mesh_of(engine.world, id)).is_empty() { return none }
+    cabal_core.QuatData.new(0.0, 1.0, 0.0, 0.0)
+}
+
+// --- What hangs on them ---
+
+/// Whom a follower follows: the entity that it names, or its parent.
+fn leader_of(w: cabal_core.World, id: cabal_core.EntityId, follow: cabal_core.FollowComp) -> Option<cabal_core.EntityId> {
+    if follow.entity is .Some(leader) { return .Some(leader) }
+    let .Some(place) = cabal_core.get_hierarchy(w, id) else { return .None }
+    place.parent
+}
+
+/// How many followers have to be placed before this one: a lamp in the hand of a rider follows the rider, who
+/// follows the horse.
+priv fn follow_depth(w: cabal_core.World, id: cabal_core.EntityId) -> u64 {
+    let depth: u64 = 0
+    let at = id
+    // Whoever follows in a circle stops counting here.
+    for _ in 0u64..64 {
+        let next: Option<cabal_core.EntityId> = .None
+        if cabal_core.get_follow(w, at) is .Some(follow) {
+            depth += 1
+            next = leader_of(w, at, follow)
+        } else if cabal_core.get_hierarchy(w, at) is .Some(place) {
+            next = place.parent
+        }
+        let .Some(up) = next else { break }
+        at = up
+    }
+    depth
+}
+
+/// Puts every entity with the component `follow` where its joint is.
+fn place_followers(mut engine: Engine) {
+    let order: Vec<(u64, u64)> = []
+    for id in cabal_core.query_followers(engine.world) { order.push((follow_depth(engine.world, id), id.to_u64())) }
+    if order.is_empty() { return }
+    order.sort()
+    // One pose for all that hang on a figure.
+    let posed: Map<u64, Vec<cabal_anim.Affine>> = Map.new()
+    for (_, raw) in order {
+        let id = cabal_core.EntityId.from_u64(raw)
+        let .Some(follow) = cabal_core.get_follow(engine.world, id) else { continue }
+        let leader = leader_of(engine.world, id, follow)
+        if follow.entity is .Some(gone) && !cabal_core.is_alive(engine.world, gone) {
+            // It stays where it was last.
+            let _ = try cabal_core.remove_follow(mut engine.world, id)
+            continue
+        }
+        let .Some(whom) = leader else {
+            engine.note_problem(.Some(raw), "entity ${raw} follows the joint ${follow.joint} of its parent, but has none. Give `follow` an `entity`, or the entity a parent")
+            continue
+        }
+        if is_dynamic(engine.world, id) {
+            engine.note_problem(.Some(raw), "entity ${raw} can't follow a joint, because physics moves it. Make its rigid body kinematic, or take the body away")
+            continue
+        }
+        if !posed.contains(whom.to_u64()) {
+            let _ = posed.insert(whom.to_u64(), joints_or_rest(engine, whom))
+        }
+        let mesh = mesh_of(engine.world, whom)
+        let model: view cabal_anim.Model = figure_model(engine, mesh)
+        let .Some(joint) = model.skeleton.find(follow.joint) else {
+            engine.note_problem(.Some(raw), "entity ${raw} follows the joint ${follow.joint}: ${no_joint(engine, whom, follow.joint)}")
+            continue
+        }
+        let place: Option<cabal_anim.Affine> = .None
+        if posed.get_view(whom.to_u64()) is .Some(joints) && joint < joints.len() { place = .Some(joints[joint]) }
+        let .Some(m) = place else { continue }
+        put_follower(mut engine, id, whom, follow, m)
+    }
+}
+
+fn joints_or_rest(engine: Engine, id: cabal_core.EntityId) -> Vec<cabal_anim.Affine> {
+    let joints = figure_joints(engine, id)
+    if !joints.is_empty() { return joints }
+    let model: view cabal_anim.Model = figure_model(engine, mesh_of(engine.world, id))
+    let out: Vec<cabal_anim.Affine> = []
+    model.skeleton.place(model.skeleton.rest, mut out)
+    out
+}
+
+/// Why an entity has no joint of this name.
+fn no_joint(engine: Engine, id: cabal_core.EntityId, name: str) -> str {
+    let mesh = mesh_of(engine.world, id)
+    let model: view cabal_anim.Model = figure_model(engine, mesh)
+    if model.skeleton.joints() == 0 { return "entity ${id.to_u64()} has no mesh with joints" }
+    "the model '$mesh' has no such joint. ${known_names(name, model.skeleton.names)}"
+}
+
+/// Where a joint is, or a place beside it, as the entity with the mesh sees it. `.None` for a joint without a size.
+fn place_at_joint(engine: Engine, whom: cabal_core.EntityId, m: cabal_anim.Affine, offset: cabal_core.Vec3Data, rotation: cabal_core.QuatData) -> Option<cabal_core.TransformComp> {
+    let joint = m.taken_apart()?
+    let turned = figure_turn(engine, whom)
+    let to = m.point(cabal_anim.Vec3p.new(offset.x, offset.y, offset.z))
+    .Some(cabal_core.TransformComp {
+        position: turned.rotate(cabal_core.Vec3Data.new(to.x, to.y, to.z))
+        rotation: turned.mul(cabal_core.QuatData.new(joint.turn.x, joint.turn.y, joint.turn.z, joint.turn.w)).mul(rotation.normalized())
+        ..cabal_core.TransformComp.identity()
+    })
+}
+
+priv fn put_follower(mut engine: Engine, id: cabal_core.EntityId, whom: cabal_core.EntityId, follow: cabal_core.FollowComp, m: cabal_anim.Affine) {
+    let .Some(local) = place_at_joint(engine, whom, m, follow.offset, follow.rotation) else { return }
+    let parent: Option<cabal_core.EntityId> = if cabal_core.get_hierarchy(engine.world, id) is .Some(place) { place.parent } else { .None }
+    if parent != .Some(whom) {
+        local = cabal_core.TransformComp.compose(cabal_core.compute_world_transform(engine.world, whom), local)
+        if parent is .Some(up) { local = cabal_core.TransformComp.to_local(cabal_core.compute_world_transform(engine.world, up), local) }
+    }
+    if !local.position.is_finite() || !local.rotation.is_finite() { return }
+    let now = cabal_core.get_transform(engine.world, id) ?? cabal_core.TransformComp.identity()
+    let next = cabal_core.TransformComp { position: local.position, rotation: local.rotation, ..now }
+    if next != now { let _ = try cabal_core.set_transform(mut engine.world, id, next) }
+}

@@ -4,6 +4,7 @@ Each function takes a random generator. What it makes is valid, unless `odd` is 
 like a good one, with right lengths and checksums, but says something that a reader may not expect.
 """
 import json
+import math
 import struct
 import zlib
 
@@ -375,3 +376,94 @@ def model(rnd, pictures):
         "textures": [{"sampler": i % 2, "source": i} for i in range(count)], "materials": [material],
         "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3}, "indices": 4, "material": 0}]}],
         "nodes": [{"mesh": 0}], "scenes": [{"nodes": [0]}], "scene": 0}, binary
+
+
+# A small person: enough for the engine to find legs, a spine and limbs. Name, what it hangs on, and where.
+BONES = [("hips", None, (0, 0.9, 0)), ("spine", 0, (0, 1.1, 0)), ("head", 1, (0, 1.5, 0)), ("hand_l", 1, (0.4, 1.2, 0))]
+for _side, _x in (("l", 0.1), ("r", -0.1)):
+    _at = len(BONES)
+    BONES += [(f"thigh_{_side}", 0, (_x, 0.85, 0)), (f"shin_{_side}", _at, (_x, 0.45, 0.01)),
+              (f"foot_{_side}", _at + 1, (_x, 0.08, 0)), (f"toe_{_side}", _at + 2, (_x, 0.05, 0.12))]
+ODD_FLOATS = [float("nan"), float("inf"), -float("inf"), 0.0, -1.0, 1e30, -1e30, 1e-30, 3.4e38, 1000.0]
+
+
+def figure(rnd, odd=False):
+    """A person of boxes with a skin and clips that have every kind of keys. Returns the tree of the file and its bytes.
+    With `odd`, one of the lists of numbers holds something that it shouldn't, or the joints go in a circle."""
+    count = len(BONES)
+    places, joints, weights, corners = [], [], [], []
+    for number, (_, parent, (x, y, z)) in enumerate(BONES):
+        first = len(places) // 3
+        for corner in range(8):
+            places += [x + (0.05 if corner & 1 else -0.05), max(0, y + (0.1 if corner & 2 else -0.1)), z + (0.05 if corner & 4 else -0.05)]
+            joints += [number, parent or 0, 0, 0]
+            weights += [0.8, 0.2, 0, 0]
+        for a, b, c, d in ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)):
+            corners += [first + n for n in (a, b, c, a, c, d)]
+    binds = []
+    for _, _, at in BONES:
+        binds += [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -at[0], -at[1], -at[2], 1]
+    # What the lists are made of, so that one of them can be spoilt before it's written.
+    lists = [["VEC3", 5126, places], ["VEC4", rnd.choice([5121, 5123]), joints], ["VEC4", 5126, weights],
+             ["SCALAR", 5123, corners], ["MAT4", 5126, binds]]
+    clips = []
+    for name, seconds, wide in (("idle", 2.0, 0.02), ("walk", 1.0, 0.5), ("run", 0.6, 0.9), ("fall", 0.5, 0.3)):
+        way, keys = rnd.choice(["STEP", "LINEAR", "CUBICSPLINE"]), rnd.choice([1, 2, 9])
+        times = [seconds * k / max(keys - 1, 1) for k in range(keys)]
+        clip = {"name": name, "samplers": [], "channels": []}
+        lists.append(["SCALAR", 5126, times])
+        input_at = len(lists) - 1
+        for number, (bone, _, at) in enumerate(BONES):
+            if bone.startswith("thigh") or bone == "hips" or rnd.random() < 0.2:
+                values, still = [], [0, 0, 0] if bone == "hips" else [0] * 4
+                for t in times:
+                    swing = wide * math.sin(2 * math.pi * t / seconds + (math.pi if bone.endswith("_r") else 0))
+                    value = [at[0], at[1] + 0.02 * swing, at[2]] if bone == "hips" else [math.sin(swing / 2), 0, 0, math.cos(swing / 2)]
+                    values += still + value + still if way == "CUBICSPLINE" else value
+                lists.append(["VEC3" if bone == "hips" else "VEC4", 5126, values])
+                clip["channels"].append({"sampler": len(clip["samplers"]), "target": {"node": number, "path": "translation" if bone == "hips" else "rotation"}})
+                clip["samplers"].append({"input": input_at, "output": len(lists) - 1, "interpolation": way})
+        clips.append(clip)
+    nodes = [{"name": name, "translation": list(sub_places(at, BONES[parent][2]) if parent is not None else at),
+              "children": [n for n, bone in enumerate(BONES) if bone[1] == number]} for number, (name, parent, at) in enumerate(BONES)]
+    for node in nodes:
+        if not node["children"]:
+            del node["children"]
+    nodes.append({"mesh": 0, "skin": 0})
+    if odd:
+        spoil(rnd, lists, nodes)
+    binary, views, accessors = b"", [], []
+    for kind, component, values in lists:
+        width = {"SCALAR": 1, "VEC3": 3, "VEC4": 4, "MAT4": 16}[kind]
+        part = struct.pack(f"<{len(values)}{ {5121: 'B', 5123: 'H', 5126: 'f'}[component] }", *values)
+        binary += b"\0" * (-len(binary) % 4)
+        views.append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(part)})
+        accessors.append({"bufferView": len(views) - 1, "componentType": component, "count": len(values) // width, "type": kind})
+        binary += part
+    accessors[0].update(min=[-1, 0, -1], max=[1, 2, 1])
+    return {
+        "asset": {"version": "2.0"}, "buffers": [{"byteLength": len(binary)}], "bufferViews": views, "accessors": accessors,
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}, "indices": 3}]}],
+        "skins": [{"joints": list(range(count)), "inverseBindMatrices": 4, "skeleton": 0}], "animations": clips,
+        "nodes": nodes, "scenes": [{"nodes": [0, count]}], "scene": 0}, binary
+
+
+def sub_places(a, b):
+    return [x - y for x, y in zip(a, b)]
+
+
+def spoil(rnd, lists, nodes):
+    chance = rnd.random()
+    if chance < 0.15:  # A circle: a joint hangs on one that hangs on it.
+        low = rnd.randrange(1, len(BONES))
+        nodes[low].setdefault("children", []).append(rnd.choice([0, low, BONES[low][1]]))
+        return
+    if chance < 0.3:  # Keys that go back, or stand still.
+        times = rnd.choice([entry for entry in lists[5:] if entry[0] == "SCALAR"])[2]
+        times[rnd.randrange(len(times))] = rnd.choice([0.0, times[-1], -1.0, 1e9, 1e30])
+        times[:] = times[::-1] if rnd.random() < 0.3 else times
+        return
+    kind, component, values = rnd.choice([lists[1], lists[2], lists[2], lists[4], lists[4], rnd.choice(lists[5:]), rnd.choice(lists)])
+    for _ in range(rnd.choice([1, 1, 4, len(values)])):
+        at = rnd.randrange(len(values))
+        values[at] = rnd.choice(ODD_FLOATS) if component == 5126 else rnd.choice([0, 1, len(BONES) - 1, len(BONES), 127, 255])

@@ -1,0 +1,228 @@
+namespace cabal_anim
+
+// A pose out of several clips: mixes, changes from one mix to another, and layers that take only some joints.
+//
+// A change doesn't mix the old clip with the new one. The new one shows at once, and what was shown before stays on
+// top of it as a difference that fades: where it was, and how fast it moved. So nothing jumps, and after the change
+// only one mix has to be read. The difference isn't kept anywhere. It follows from what showed when the change began,
+// which is a few numbers, so a game that is saved or goes back in the middle of a change has the same pose.
+// The idea is from D. Bollo, "Inertialization: High-Performance Animation Transitions in Gears of War", GDC 2018.
+
+/// How far a clip of a mix is, and how much it counts. The weights of a mix needn't add up to 1.
+@derive(Copy, Eq, Show)
+pub struct ClipShare {
+    pub clip: u64
+    pub seconds: f64
+    pub weight: f64 = 1.0
+    /// What the clip itself carries the figure away is left out, because something else moves it.
+    pub stays: bool = false
+}
+
+/// A change from one mix to the next. Two moments of each say how fast the joints move.
+@derive(Eq, Show)
+pub struct PoseChange {
+    /// What showed `gap` seconds before the change, and when it began.
+    pub before: Vec<ClipShare> = []
+    pub left: Vec<ClipShare> = []
+    /// The mix that it changes to, when it began and `gap` seconds later.
+    pub begun: Vec<ClipShare> = []
+    pub after: Vec<ClipShare> = []
+    pub gap: f64
+    /// Seconds since it began.
+    pub since: f64
+    /// Seconds until nothing is left of the difference.
+    pub seconds: f64
+}
+
+@derive(Eq, Show)
+pub struct PoseLayer {
+    /// What it shows now. Without a clip it is the pose at rest.
+    pub now: Vec<ClipShare> = []
+    /// The oldest first.
+    pub changes: Vec<PoseChange> = []
+    /// From 0 to 1: how much it counts against the layers below.
+    pub weight: f64 = 1.0
+    /// Whether each joint belongs to it. Empty for all of them.
+    pub joints: Vec<bool> = []
+}
+
+/// Seconds that a movement from before the change goes on at most. A longer change only fades the distance: an arm
+/// that swings fast would otherwise swing on far past where it should be.
+const SLOWING_SECONDS: f64 = 0.25
+
+/// Seconds between the two moments that say how fast something moves at a change: short against how fast speeds change.
+pub const CHANGE_GAP_SECONDS: f64 = 1.0 / 1024.0
+
+/// The difference between two poses of a joint, and how fast it grows. A turn is kept as its axis times the tangent
+/// of a quarter of its angle, which goes back and forth without sines.
+@derive(Copy)
+struct JointGap {
+    at: Vec3p
+    at_speed: Vec3p
+    turn: Vec3p
+    turn_speed: Vec3p
+    size: Vec3p
+    size_speed: Vec3p
+}
+
+/// Memory that calls of [[Model.pose]] can share.
+pub struct PoseScratch {
+    clip: ClipScratch = ClipScratch {}
+    mixed: Vec<JointPose> = []
+    layer: Vec<JointPose> = []
+    before: Vec<JointPose> = []
+    left: Vec<JointPose> = []
+    begun: Vec<JointPose> = []
+    after: Vec<JointPose> = []
+    gaps: Vec<JointGap> = []
+}
+
+/// The axis of a turn times the tangent of a quarter of its angle, for the short way round.
+priv fn quarter_of(q: Quatp) -> Vec3p {
+    let s = if q.w < 0.0 { -1.0 } else { 1.0 }
+    Vec3p { x: q.x, y: q.y, z: q.z }.scale(s / (1.0 + q.w * s))
+}
+
+priv fn turn_of_quarter(p: Vec3p) -> Quatp {
+    let square = p.dot(p)
+    let k = 1.0 / (1.0 + square)
+    Quatp { x: 2.0 * p.x * k, y: 2.0 * p.y * k, z: 2.0 * p.z * k, w: (1.0 - square) * k }
+}
+
+/// How much of the distance is left after the share `s` of a change. Starts and ends without speed or jerk.
+priv fn left_of_distance(s: f64) -> f64 {
+    if s >= 1.0 { return 0.0 }
+    1.0 - s * s * s * (10.0 - s * (15.0 - 6.0 * s))
+}
+
+/// How far a movement of 1 m/s at the start has come, in shares of its time. It is back at 0 at the end.
+priv fn left_of_speed(s: f64) -> f64 {
+    if s >= 1.0 { return 0.0 }
+    s * (1.0 - s * s * (6.0 - s * (8.0 - 3.0 * s)))
+}
+
+/// Puts what is left of a change on top of a pose.
+priv fn put_gaps(gaps: [JointGap], since: f64, seconds: f64, mut pose: Vec<JointPose>) {
+    if !(since < seconds) { return }
+    let slowing = std.f64.min(seconds, SLOWING_SECONDS)
+    let distance = left_of_distance(since / seconds)
+    let speed = left_of_speed(since / slowing) * slowing
+    for i in 0..pose.len() {
+        let g = gaps[i]
+        let p = pose[i]
+        pose[i] = JointPose {
+            at: p.at.add(g.at.scale(distance)).add(g.at_speed.scale(speed))
+            turn: turn_of_quarter(g.turn.scale(distance).add(g.turn_speed.scale(speed))).mul(p.turn).normalize()
+            size: p.size.add(g.size.scale(distance)).add(g.size_speed.scale(speed))
+        }
+    }
+}
+
+/// The pose of a mix. Clips that don't exist count as the pose at rest.
+fn Model.mix_of(m: Model, shares: [ClipShare], mut out: Vec<JointPose>, mut clip: ClipScratch, mut mixed: Vec<JointPose>) {
+    copy_pose(m.skeleton.rest, mut out)
+    let sum = 0.0
+    for share in shares {
+        if !(share.weight > 0.0) { continue }
+        sum += share.weight
+        let first = sum == share.weight
+        if first {
+            m.sample_share(share, mut out, mut clip)
+            continue
+        }
+        copy_pose(m.skeleton.rest, mut mixed)
+        m.sample_share(share, mut mixed, mut clip)
+        let part = share.weight / sum
+        for i in 0..out.len() { out[i] = out[i].mix(mixed[i], part) }
+    }
+}
+
+priv fn Model.sample_share(m: Model, share: ClipShare, mut pose: Vec<JointPose>, mut scratch: ClipScratch) {
+    if share.clip >= m.clips.len() { return }
+    m.clips[share.clip].sample(share.seconds, mut pose, mut scratch)
+    if !share.stays || share.clip >= m.steps.len() || m.steps[share.clip].travel == (Vec3p {}) { return }
+    let gone = m.steps[share.clip].travel.scale(share.seconds / m.clips[share.clip].seconds)
+    for i in 0..pose.len() {
+        if m.skeleton.parents[i] == NO_JOINT { pose[i].at = pose[i].at.sub(gone) }
+    }
+}
+
+priv fn copy_pose(from: [JointPose], mut to: Vec<JointPose>) {
+    to.clear()
+    for p in from { to.push(p) }
+}
+
+/// The pose of one layer, all changes included, in `scratch.layer`.
+priv fn Model.layer_pose(m: Model, layer: PoseLayer, mut scratch: PoseScratch) {
+    let first: u64 = 0
+    // What a change that is over has left counts for nothing.
+    for i in 0..layer.changes.len() {
+        if layer.changes[i].since >= layer.changes[i].seconds { first = i + 1 }
+    }
+    for i in first..layer.changes.len() {
+        let c: view PoseChange = layer.changes[i]
+        m.mix_of(c.before, mut scratch.before, mut scratch.clip, mut scratch.mixed)
+        m.mix_of(c.left, mut scratch.left, mut scratch.clip, mut scratch.mixed)
+        m.mix_of(c.begun, mut scratch.begun, mut scratch.clip, mut scratch.mixed)
+        m.mix_of(c.after, mut scratch.after, mut scratch.clip, mut scratch.mixed)
+        if i > first {
+            // The change before wasn't over yet.
+            let ran = std.f64.max(layer.changes[i - 1].since - c.since, 0.0)
+            put_gaps(scratch.gaps, ran, layer.changes[i - 1].seconds, mut scratch.left)
+            put_gaps(scratch.gaps, std.f64.max(ran - c.gap, 0.0), layer.changes[i - 1].seconds, mut scratch.before)
+        }
+        scratch.gaps.clear()
+        let rate = if c.gap > 0.0 { 1.0 / c.gap } else { 0.0 }
+        for j in 0..scratch.left.len() {
+            let (a, b, n, l) = (scratch.left[j], scratch.before[j], scratch.begun[j], scratch.after[j])
+            let turn = a.turn.mul(n.turn.back())
+            // Where the old movement would be `gap` seconds later.
+            let on = a.turn.mul(b.turn.back()).mul(a.turn).mul(l.turn.back())
+            if on.dot(turn) < 0.0 { on = Quatp { x: -on.x, y: -on.y, z: -on.z, w: -on.w } }
+            let from = quarter_of(turn)
+            let flip = if turn.w < 0.0 { -1.0 } else { 1.0 }
+            let to = Vec3p { x: on.x, y: on.y, z: on.z }.scale(flip / std.f64.max(1.0 + on.w * flip, 0.1))
+            scratch.gaps.push(JointGap {
+                at: a.at.sub(n.at)
+                at_speed: a.at.sub(b.at).sub(l.at.sub(n.at)).scale(rate)
+                turn: from
+                turn_speed: to.sub(from).scale(rate)
+                size: a.size.sub(n.size)
+                size_speed: a.size.sub(b.size).sub(l.size.sub(n.size)).scale(rate)
+            })
+        }
+    }
+    m.mix_of(layer.now, mut scratch.layer, mut scratch.clip, mut scratch.mixed)
+    if first < layer.changes.len() {
+        let last = layer.changes.len() - 1
+        put_gaps(scratch.gaps, layer.changes[last].since, layer.changes[last].seconds, mut scratch.layer)
+    }
+}
+
+/// The pose that layers give together, the lowest first, measured from parents. Without a layer it is the pose at
+/// rest.
+pub fn Model.pose(m: Model, layers: [PoseLayer], mut out: Vec<JointPose>, mut scratch: PoseScratch) {
+    copy_pose(m.skeleton.rest, mut out)
+    for i in 0..layers.len() {
+        let weight = std.f64.clamp(layers[i].weight, 0.0, 1.0)
+        if weight == 0.0 { continue }
+        m.layer_pose(layers[i], mut scratch)
+        for j in 0..out.len() {
+            if j < layers[i].joints.len() && !layers[i].joints[j] { continue }
+            out[j] = if weight == 1.0 { scratch.layer[j] } else { out[j].mix(scratch.layer[j], weight) }
+        }
+    }
+}
+
+/// Which joints a layer has: those named and everything below them. Fails with the first name that no joint has.
+pub fn Skeleton.below(s: Skeleton, names: [str]) -> Vec<bool> fails { AnimError } {
+    let out: Vec<bool> = Vec.filled(s.joints(), false)
+    for name in names {
+        let .Some(joint) = s.find(name) else { fail AnimError { detail: name.clone() } }
+        out[joint] = true
+    }
+    for i in 0..s.joints() {
+        if s.parents[i] != NO_JOINT && out[s.parents[i].to_u64()] { out[i] = true }
+    }
+    out
+}

@@ -1,0 +1,140 @@
+namespace cabal_render
+
+// Figures whose joints move, on the GPU. Its vertex shaders bend a mesh themselves: they find a vertex as it was
+// modelled in the table of skins, and in the table of poses a matrix for each link of the figure that they draw. So
+// figures of one mesh stay one draw, and only the matrices are sent when they move. `skin_shader.blood` has the same
+// arithmetic as `pose_vertices`.
+
+/// Words of a vertex as it was modelled, with the links that move it: `SkinVertex` in the shaders.
+priv const SKIN_WORDS: u64 = 16
+/// Words of the matrix of a link: `LinkRow`.
+priv const POSE_WORDS: u64 = 12
+/// How many vertices all meshes with joints on the GPU can have together: 128 MB.
+pub const MAX_GPU_SKIN_VERTICES: u64 = 2097152
+/// How many matrices all figures of a picture can have together: 12 MB.
+pub const MAX_GPU_POSE_LINKS: u64 = 262144
+
+/// What the driver keeps of a mesh with joints that the GPU has.
+priv struct GpuSkin {
+    /// For each link a box around the vertices that it moves, as they were modelled; an empty one if it moves none.
+    boxes: Vec<Aabb>
+}
+
+/// The rows of an instance's matrices, or none.
+@derive(Copy)
+priv struct PoseRun {
+    first: u64 = 0
+    length: u64 = 0
+    /// What the figure counts for `MAX_POSED_VERTICES`.
+    cost: u64 = 0
+}
+
+/// Sends the vertices of a mesh as they were modelled. Answers their first row, or `None` if there is no room for them.
+priv fn add_skin(mut skins: GpuTable, mut numbers: GpuNumbers, first: u64, skin: MeshSkin) -> Option<GpuSkin> {
+    let count = skin.positions.len() / 3
+    if !reserve_rows(mut skins, mut numbers, first + count) { return .None }
+    let boxes: Vec<Aabb> = Vec.filled(skin.links.len(), aabb_empty())
+    for v in 0..count {
+        let (p, n) = (vec3_at(skin.positions, v), vec3_at(skin.normals, v))
+        let words = [
+            bits(p.x), bits(p.y), bits(p.z), two_links(skin.joints, 4 * v)
+            bits(n.x), bits(n.y), bits(n.z), two_links(skin.joints, 4 * v + 2)
+            0u32, 0, 0, 0
+            0, 0, 0, 0
+        ]
+        for k in 0..4u64 {
+            if skin.tangents.len() > 0 { words[8 + k] = skin.tangents[4 * v + k].to_bits() }
+            let w = skin.weights[4 * v + k]
+            words[12 + k] = w.to_bits()
+            let link = skin.joints[4 * v + k].to_u64()
+            if w > 0.0f32 { boxes[link] = aabb_grow(boxes[link], p) }
+        }
+        set_row(mut skins, first + v, words)
+    }
+    .Some(GpuSkin { boxes })
+}
+
+priv fn two_links(joints: [u16], at: u64) -> u32 { joints[at].to_u32() | joints[at + 1].to_u32() << 16 }
+
+/// The farthest that a point of the bent mesh can be from `middle`, measured in the world. A vertex lies between the
+/// places where its links would put it, so the boxes of the links hold all of them.
+priv fn bent_radius(skin: GpuSkin, links: [Affine3], to_world: Affine3, middle: Vec3r) -> f64 {
+    let all = aabb_empty()
+    for k in 0..links.len() {
+        if skin.boxes[k].min_x > skin.boxes[k].max_x { continue }
+        for c in 0u64..8 { all = aabb_grow(all, affine_point(links[k], corner_of(skin.boxes[k], c))) }
+    }
+    let far = 0.0f64
+    for c in 0u64..8 { far = std.f64.max(far, affine_vector(to_world, corner_of(all, c).sub(middle)).length()) }
+    far
+}
+
+priv fn corner_of(b: Aabb, corner: u64) -> Vec3r {
+    Vec3r.new(
+        if corner & 1 == 0 { b.min_x } else { b.max_x },
+        if corner & 2 == 0 { b.min_y } else { b.max_y },
+        if corner & 4 == 0 { b.min_z } else { b.max_z },
+    )
+}
+
+/// Gives back the matrices of a row.
+priv fn drop_pose(mut g: GpuInstances, row: u64) {
+    let run = g.pose_of[row]
+    if run.length == 0 { return }
+    give_back_run(mut g.pose_runs, run.first, run.length)
+    g.posed_vertices -= run.cost
+    g.pose_of[row] = PoseRun {}
+}
+
+/// Writes the matrices of an instance's links and says which row is the first, plus one, and how far the figure
+/// reaches from the middle of its mesh. `None` for one that stands as in its file: it has no pose, or a complaint
+/// says why it can't have it.
+///
+/// As many figures are posed as in `render_soft_scene`, but the first ones there are the first of the list, and here
+/// those that were shown first. A figure that got no room asks again when it moves.
+priv fn write_pose(mut g: GpuInstances, mut numbers: GpuNumbers, skins: [GpuSkin], mesh: SoftMesh, row: u64, inst: SoftInstance, to_world: Affine3) -> Option<(u32, f64)> {
+    let before = g.pose_of[row]
+    if inst.pose.is_empty() || mesh.skin.is_empty() {
+        drop_pose(mut g, row)
+        return .None
+    }
+    let why = ""
+    let cost = posing_cost(mesh)
+    if skins.is_empty() {
+        why = "the meshes with joints of a picture can have $MAX_GPU_SKIN_VERTICES vertices in all"
+    } else if !fits_skin(mesh, inst.pose) {
+        why = "its pose belongs to another file"
+    } else if g.posed_vertices - before.cost + cost > MAX_POSED_VERTICES {
+        why = "joints can move $MAX_POSED_VERTICES vertices in a picture"
+    }
+    if !why.is_empty() {
+        drop_pose(mut g, row)
+        complain(mut g, row, "entity ${inst.entity_id} stands as in its file: $why")
+        return .None
+    }
+    let links = link_matrices(mesh.skin[0].links, inst.pose)
+    let run = before
+    if links.len() > run.length {
+        drop_pose(mut g, row)
+        let (first, length) = take_run(mut g.pose_runs, links.len())
+        run = PoseRun { first, length }
+        if !reserve_rows(mut g.poses, mut numbers, first + length) {
+            // Free runs have a place in the table, so this one is new. Among the free ones it would be taken again.
+            g.pose_runs.end -= length
+            complain(mut g, row, "entity ${inst.entity_id} stands as in its file: the figures of a picture can have $MAX_GPU_POSE_LINKS joints in all")
+            return .None
+        }
+    }
+    g.posed_vertices += cost
+    g.posed_vertices -= g.pose_of[row].cost
+    g.pose_of[row] = PoseRun { cost, ..run }
+    for k in 0..links.len() {
+        let m: view Affine3 = links[k]
+        set_row(mut g.poses, run.first + k, [
+            bits(m.xx), bits(m.xy), bits(m.xz), bits(m.tx)
+            bits(m.yx), bits(m.yy), bits(m.yz), bits(m.ty)
+            bits(m.zx), bits(m.zy), bits(m.zz), bits(m.tz)
+        ])
+    }
+    .Some((run.first.to_u32() + 1, bent_radius(skins[0], links, to_world, mesh.center)))
+}
