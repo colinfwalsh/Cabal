@@ -42,7 +42,7 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 
 1. Describe it in `api_methods.blood` or `api_methods_services.blood`: name, summary, parameters, what it writes.
 2. Handle it in the matching `rpc_*.blood` file.
-3. If it adds engine state, add the state to `capture_state`, `restore_state` and the scene file, or undo and saving will lose it. Files leave out what a reader assumes anyway; a new type in them needs a line in `ShortForms.build` in `short_text.blood`, and a test names it if it is missing.
+3. If it adds engine state, add the state to `capture_state`, `restore_state` and the scene file, or undo and saving will lose it. Files leave out what a reader assumes anyway; a new type in them needs a line in `ShortForms.build` in `short_text.blood`, and a test names it if it is missing. A file with a field that nobody knows is refused, so run `scripts/file_types.py --write` after giving a saved struct another field; `check.sh lint` says when that is due. A field that goes away stays in its struct, or old games no longer load.
 4. Test it with the helpers in `rpc_test_tools.blood`, including one refused call.
 
 ## Time

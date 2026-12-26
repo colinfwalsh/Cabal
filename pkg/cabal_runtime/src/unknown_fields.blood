@@ -1,0 +1,245 @@
+namespace cabal_runtime
+
+// A field that doesn't exist is refused, wherever it is given: in a call, in a rule, a prefab or a file. The decoder
+// skips it without a word, and whoever wrote `cast_shadows` on a lamp would never learn why the lamp casts none.
+//
+// A call is held to its whole notation, by `check_api_value`. In a file only the names of the fields are looked at here,
+// because its values have checks of their own.
+
+const UNKNOWN_FIELD: str = "is not a known field"
+
+/// The types whose name a reader looks for, how they are called, and the field with their name.
+priv const OWNERS: [(str, str, str); 12] = [
+    ("Prefab", "prefab", "name")
+    ("GameRule", "rule", "id")
+    ("AnimatorMachine", "machine", "name")
+    ("Material", "material", "name")
+    ("GameMaterial", "material", "name")
+    ("GameTexture", "texture", "name")
+    ("GameModel", "model", "name")
+    ("GameClip", "sound", "name")
+    ("EmitterConfig", "emitter", "id")
+    ("BehaviorTree", "behavior tree", "name")
+    ("EventRule", "event rule", "id")
+    ("UiImage", "image", "name")
+]
+
+/// `entity 7 "Lamp"`, with as much of it as is known.
+fn entity_in_words(id: Option<u64>, name: str) -> str {
+    let words = "entity"
+    if id is .Some(n) { words.push(" $n") }
+    if !name.is_empty() { words.push(" \"$name\"") }
+    words
+}
+
+priv fn entity_words(v: std.json.Value) -> str {
+    let id: Option<u64> = .None
+    if v.get_view("id") is .Some(given) {
+        let read: Option<cabal_core.EntityId> = try std.json.decode<cabal_core.EntityId>(given.encode())
+        if read is .Some(known) { id = .Some(known.to_u64()) }
+    }
+    let name = match v.get_view("name") {
+        .Some(comp) => given_str(comp.to_owned(), "name") ?? "",
+        .None => "",
+    }
+    entity_in_words(id, name)
+}
+
+/// The place where another component takes this field, if only one does: `mesh_renderer.cast_shadows`.
+priv fn other_component(given: str, types: Map<str, ApiType>) -> str {
+    let found: Vec<str> = []
+    let near: Vec<str> = []
+    if types.get_view("ComponentSet") is .Some(.Object { fields }) {
+        for f in fields {
+            let .Named { name } = f.kind else { continue }
+            let .Some(.Object { fields: inner }) = types.get_view(name) else { continue }
+            let names: Vec<str> = []
+            for x in inner { names.push(x.name.clone()) }
+            let meant = closest_name(given, names)
+            if meant == given { found.push("${f.name}.$given") }
+            // Only one letter off: in so many components something is always similar.
+            if !meant.is_empty() && std.text.damerau_levenshtein(given, meant, 1) is .Some(_) { near.push("${f.name}.$meant") }
+        }
+    }
+    if found.is_empty() { found = near }
+    if found.len() == 1 { found[0].clone() } else { "" }
+}
+
+/// Adds the component to a problem with an unknown field in it.
+fn ParamProblem.in_component(mut p: ParamProblem, component: str, types: Map<str, ApiType>) {
+    if p.problem != UNKNOWN_FIELD || !p.component.is_empty() { return }
+    p.component = component.clone()
+    if p.did_you_mean.is_empty() {
+        let field = p.param.clone()
+        let last: Option<u64> = try p.param.rfind(".")
+        if last is .Some(dot) { field = substring(p.param, dot + 1, p.param.len()) }
+        p.did_you_mean = other_component(field, types)
+    }
+}
+
+/// Adds what the caller needs to find an unknown field in `v`, a value of the type `kind` at `path`: which component it
+/// is in, and whose.
+fn ParamProblem.tell_owner(mut p: ParamProblem, kind: str, v: std.json.Value, path: str, types: Map<str, ApiType>) {
+    if p.problem != UNKNOWN_FIELD { return }
+    if kind == "EntitySnapshot" || kind == "ComponentSet" {
+        // What follows `path` up to the next point: `light` of `components.light.cast_shadow`.
+        let from = if path.is_empty() { 0u64 } else { path.len() + 1 }
+        let rest = substring(p.param, from, p.param.len())
+        let end: Option<u64> = try rest.find(".")
+        if end is .Some(dot) { p.in_component(substring(rest, 0, dot), types) }
+        if kind == "EntitySnapshot" && p.owner.is_empty() { p.owner = entity_words(v) }
+        return
+    }
+    for (type_name, words, field) in OWNERS {
+        // The entities in a prefab don't exist yet, so the prefab says more than they do.
+        if kind == type_name && (p.owner.is_empty() || kind == "Prefab" && p.owner.starts_with("entity")) {
+            let name = given_str(v, field) ?? ""
+            p.owner = if name.is_empty() { words.clone() } else { "$words \"$name\"" }
+        }
+    }
+}
+
+/// The type that the `value` of the action `set_component` has.
+fn type_set_by(action: std.json.Value, types: Map<str, ApiType>) -> Option<str> {
+    if (given_str(action, "action") ?? "") != "set_component" { return .None }
+    let component = given_str(action, "component") ?? ""
+    let .Some(.Object { fields }) = types.get_view("ComponentSet") else { return .None }
+    for f in fields {
+        if f.name == component && f.kind is .Named { name } { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn inside(outer: str, inner: str) -> str {
+    if inner.starts_with("[") { "$outer$inner" } else { "$outer.$inner" }
+}
+
+/// Finds fields in a file that nobody reads.
+struct FileReader {
+    types: Map<str, ApiType>
+    /// Of the types that take other fields for each kind: what stands for "not given".
+    assumed: Map<str, std.json.Value>
+}
+
+fn FileReader.build() -> FileReader fails { ApiNotationError } {
+    FileReader { types: ApiCatalog.of([])?.types, assumed: ShortForms.build()?.assumed }
+}
+
+/// The fields of an object, or of the type with this name if it is one.
+priv fn FileReader.fields_of(r: FileReader, kind: ApiType) -> Option<Vec<ApiField>> {
+    match kind {
+        .Object { fields } => .Some(fields.clone()),
+        .Named { name } => match r.types.get_view(name) {
+            .Some(.Object { fields }) => .Some(fields.clone()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The object among the choices of a union that `v` was meant as.
+priv fn FileReader.meant(r: FileReader, options: Vec<ApiType>, v: std.json.Value) -> Option<ApiType> {
+    let .Object { keys, .. } = v else { return .None }
+    if named_option(options, v) is .Some(i) { return .Some(options[i].clone()) }
+    let best: Option<ApiType> = .None
+    let most: u64 = 0
+    let choices: Vec<ApiField> = []
+    for o in options {
+        let .Some(fields) = r.fields_of(o) else { continue }
+        // Told apart by a word that none of them has: the decoder says so.
+        if !fields.is_empty() && !literal_words(fields[0].kind).is_empty() { return .None }
+        let known: u64 = 0
+        for k in 0u64..keys.len() {
+            if (fields.any { f => f.name == keys[k] }) { known += 1 }
+        }
+        choices.append_move(fields.clone())
+        if known > most {
+            most = known
+            best = .Some(o.clone())
+        }
+    }
+    if best is .None && !choices.is_empty() { return .Some(ApiType.Object { fields: choices }) }
+    best
+}
+
+/// The first field in `v` that `kind` doesn't have, with its place counted from `v`.
+priv fn FileReader.unknown_field(r: FileReader, v: std.json.Value, kind: ApiType, assumed: Option<view std.json.Value> = .None) -> Option<ParamProblem> {
+    match kind {
+        .Named { name } => {
+            let .Some(inner) = r.types.get_view(name) else { return .None }
+            if r.unknown_field(v, inner, r.assumed.get_view(name)) is .Some(problem) {
+                problem.tell_owner(name, v, "", r.types)
+                return .Some(problem)
+            }
+            if name == "GameAction" && type_set_by(v, r.types) is .Some(component_type) && v.get_view("value") is .Some(value) {
+                if r.unknown_field(value, .Named { name: component_type }) is .Some(problem) {
+                    problem.param = inside("value", problem.param)
+                    problem.in_component(given_str(v, "component") ?? "", r.types)
+                    return .Some(problem)
+                }
+            }
+            .None
+        },
+        .List { item } => {
+            let .List { items } = v else { return .None }
+            for i in 0u64..items.len() {
+                if r.unknown_field(items[i], item[0]) is .Some(problem) {
+                    problem.param = inside("[$i]", problem.param)
+                    return .Some(problem)
+                }
+            }
+            .None
+        },
+        .Map { item } => {
+            let .Object { keys, values } = v else { return .None }
+            for i in 0u64..keys.len() {
+                if r.unknown_field(values[i], item[0]) is .Some(problem) {
+                    problem.param = inside(keys[i], problem.param)
+                    return .Some(problem)
+                }
+            }
+            .None
+        },
+        .OneOf { options } => {
+            let .Some(one) = r.meant(options, v) else { return .None }
+            r.unknown_field(v, one, assumed)
+        },
+        .Object { fields } => {
+            let .Object { keys, values } = v else { return .None }
+            for i in 0u64..keys.len() {
+                let known: Option<u64> = .None
+                for f in 0u64..fields.len() {
+                    if fields[f].name == keys[i] { known = .Some(f) }
+                }
+                if known is .Some(f) {
+                    if r.unknown_field(values[i], fields[f].kind) is .Some(problem) {
+                        problem.param = inside(keys[i], problem.param)
+                        return .Some(problem)
+                    }
+                    continue
+                }
+                // Earlier engines wrote every field of an action, also those that it has nothing to do with.
+                if assumed is .Some(usual) && usual.get_view(keys[i]) is .Some(left_out) {
+                    if values[i].is_null() || left_out == values[i] { continue }
+                }
+                return .Some(ParamProblem.unknown_field(keys[i].clone(), keys[i], fields, r.types))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// A field of the file `document` that nobody would read, or `.None`. `kind` is what the file is, such as `GameFile`.
+pub fn unknown_field_in_file(document: std.json.Value, kind: str) -> Option<ParamProblem> {
+    let .Ok(reader) = try FileReader.build() else { return .None }
+    reader.unknown_field(document, .Named { name: kind.clone() })
+}
+
+/// Refuses a file with a field that this engine doesn't have. One of a later version than `newest` is refused for that.
+fn refuse_unknown_fields(document: std.json.Value, kind: str, newest: u32) fails { jsonrpc.RpcError } {
+    if document.get_view("version") is .Some(given) && (given.as_u64() ?? 0) > newest.to_u64() { return }
+    let .Some(problem) = unknown_field_in_file(document, kind) else { return }
+    let hint = if problem.did_you_mean.is_empty() { ". If a newer engine than this one (${version()}) wrote the file, load it there" } else { "" }
+    fail jsonrpc.RpcError.with_data(-32007i32, "invalid_scene: ${problem.without_method()}$hint", problem)
+}
