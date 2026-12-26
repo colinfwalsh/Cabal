@@ -256,14 +256,18 @@ static bool check_dust(Words& w) {
             behind[dust_pixel(p, head.cell, hdr).y * hdr.width + dust_pixel(p, head.cell, hdr).x].w = 1 / w.number();
             float4 at = {float(p.x) + 0.5f, float(p.y) + 0.5f, 0, 1};
             float4 got = dust_fragment(at, f, dust.data(), shine.data(), hdr, billows);
-            light.see(got.xyz, w.three());
-            clear.see(got.w, w.number());
+            float3 light_there = w.three();
+            float clear_there = w.number();
+            // Rays that meet no dust would make the average small, and any difference large beside it.
+            if (got.w == 1 && clear_there == 1) { continue; }
+            light.see(got.xyz, light_there);
+            clear.see(got.w, clear_there);
         }
-        // At the edge of a shadow a map is off by its texels, and beyond the edge of a spotlight's map all is lit.
+        // At the edge of a shadow a map is off by its texels.
         bool mapped = maps.layers > 0;
-        good &= even.tell(mapped ? 0.006 : 0.0001, mapped ? 0.2 : 0.001, true);
+        good &= even.tell(mapped ? 0.0002 : 0.0001, mapped ? 0.02 : 0.001, true);
         if (head.sun != NONE) { good &= lit.tell(0.0001, 0.001, true); }
-        good &= light.tell(mapped ? 0.01 : 0.002, mapped ? 1.2 : 0.15, true);
+        good &= light.tell(0.002, 0.02, true);
         good &= clear.tell(0.001, 0.01, false);
     }
     return good;
