@@ -16,12 +16,16 @@ import threading
 import time
 import unittest
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from with_input import run_with_input  # noqa: E402
+
 BINARY = ""
 EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "orb_run")
 RUIN = os.path.join(os.path.dirname(EXAMPLE), "powder_house")
 MILL = os.path.join(os.path.dirname(EXAMPLE), "mill")
 LOAD_BEARING = os.path.join(os.path.dirname(EXAMPLE), "load_bearing")
 WALKER = os.path.join(os.path.dirname(EXAMPLE), "walker")
+MILLHANDS = os.path.join(os.path.dirname(EXAMPLE), "millhands")
 MCP_VERSION = "2026-07-28"
 META = {"io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}
 FLOOR = {"name": "Floor", "position": {"x": 0, "y": -0.5, "z": 0},
@@ -36,7 +40,7 @@ def environment(**more):
 
 
 def cabal(*args, stdin="", timeout=60):
-    return subprocess.run([BINARY, *args], input=stdin, capture_output=True, text=True, timeout=timeout, env=environment())
+    return run_with_input([BINARY, *args], stdin, text=True, timeout=timeout, env=environment())
 
 
 def tool_call(number, name, arguments):
@@ -59,7 +63,7 @@ class Commands(unittest.TestCase):
         self.assertIn("nam", done.stdout + done.stderr)
 
     def test_the_examples_pass_their_tests(self):
-        for folder in (EXAMPLE, RUIN, MILL, LOAD_BEARING, WALKER):
+        for folder in (EXAMPLE, RUIN, MILL, LOAD_BEARING, WALKER, MILLHANDS):
             # Load-bearing takes about 25 seconds. The limit is for a game that hangs, not for a busy computer.
             done = cabal("test", "--project", folder, timeout=240)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)

@@ -21,6 +21,7 @@ The game was made and tested without a window: with the inputs that the keys set
 | L, held | left shoulder | show the loads in colour, first from outside, then in the hall |
 | Tab | Y | open and close the board of the sixteen charges |
 | R | X | go back, when the line at the top says so |
+| G | B | in the ruin and at the end: ask [a program](RESCUE.md) for better steel |
 
 When there is something to see that the player can't see from where they stand, a second camera shows it: the mill as it rises, the racks as they fall, the red posts, each charge, and the collapse with the tower in the picture. The first step with W A S D gives the player their own eyes back, and so does the end of a view that leads there. In the replay of shot 5 the keys belong to the replay.
 
@@ -37,6 +38,8 @@ When there is something to see that the player can't see from where they stand, 
 | 7 It holds | press R, then R again | the whole mill is back, blue steel goes in beside the five posts that were orange or red, and your charges go off again, all of them. The mill stands, and the screen shows what the steel carries |
 
 If the mill falls with the steel in it, the end says that instead.
+
+Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), tries sixteen ways to save the mill while you walk about, and builds the lightest that holds.
 
 ## What to know about it
 
@@ -63,7 +66,7 @@ If the mill falls with the steel in it, the end says that instead.
 
 | File | What it is |
 | --- | --- |
-| `load_bearing.game.json` | the game: 588 entities and 306 rules. The mill is in it as a recipe, not as voxels |
+| `load_bearing.game.json` | the game: 663 entities and 343 rules. The mill is in it as a recipe, not as voxels |
 | `build.py` | builds the game through the API and saves it. The mill's walls, floors and tower come from [examples/mill](../mill/README.md), by import; its posts, its corner and its steel are its own |
 | `look.py` | what the game looks like, as data: its materials, the hour, the air, and what stands around the yard |
 | `views.py` | the ways of the second camera, as places and times. Each becomes a clip of the entity `Crane` |
@@ -71,6 +74,7 @@ If the mill falls with the steel in it, the end says that instead.
 | `cabal.project.json` | the project's list of its pictures and models, written by the engine |
 | `play.py` | plays the game like a person, with inputs and buttons only. `--write` turns that into the play tests, `--pictures` and `--frames` draw it |
 | `tests/story.test.json` | the course: each shot goes on where the one above it ended |
+| `agent.py`, `rescue.py`, `tests/rescue_*.test.json` and others | [the program that saves the mill](RESCUE.md) |
 
 ## How it is made
 

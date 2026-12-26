@@ -1,0 +1,639 @@
+namespace cabal_ai
+
+// The ground that people walk on, calculated from the solid things of a world. It is divided into square tiles of
+// `TILE_CELLS` by `TILE_CELLS` cells, and a tile depends on nothing but the solids above and around it. So a tile can
+// be calculated again by itself when something breaks, and gives the same as if everything were calculated anew.
+//
+// A cell can have several floors one above the other. A floor of a cell where somebody can stand is called a spot.
+
+/// Cells along one side of a tile.
+pub const TILE_CELLS: u64 = 16
+
+/// Most floors that count in one cell, from the lowest up.
+pub const GROUND_MAX_FLOORS: u64 = 16
+
+/// Most tiles of one ground.
+pub const GROUND_MAX_TILES: u64 = 4096
+
+/// How upright the normal of a surface must be to stand on it, about 50 degrees. Steeper ground carries no legs.
+pub const GROUND_STEEPEST: f64 = 0.64
+
+/// No neighbour in this direction.
+const NO_LINK: u16 = 65535
+
+/// The neighbour lies in another tile.
+const OUT_LINK: u16 = 65534
+
+/// Heights are whole millimetres, at most this many from zero.
+const FARTHEST_MM: f64 = 2.0e9
+
+/// Where there is ground to walk on, and for whom.
+@derive(Copy, Eq, std.Json)
+pub struct GroundConfig {
+    /// The box in which floors count.
+    pub min: Vec3a
+    pub max: Vec3a
+    /// Side of a cell in metres.
+    pub cell: f64 = 0.2
+    /// Of whoever walks here.
+    pub radius: f64 = 0.25
+    pub height: f64 = 1.8
+    /// The highest step that legs take, up or down.
+    pub step: f64 = 0.35
+}
+
+pub fn GroundConfig.cols(c: GroundConfig) -> u64 {
+    tiles_along(c.max.x - c.min.x, c.cell)
+}
+
+pub fn GroundConfig.rows(c: GroundConfig) -> u64 {
+    tiles_along(c.max.z - c.min.z, c.cell)
+}
+
+priv fn tiles_along(length: f64, cell: f64) -> u64 {
+    std.f64.ceil(std.f64.clamp(length / (cell * TILE_CELLS.to_f64()) - 1.0e-9, 1.0, 1.0e6)).to_u64()
+}
+
+/// How many cells around a tile matter to it.
+fn GroundConfig.margin(c: GroundConfig) -> u64 {
+    std.f64.ceil(c.radius / c.cell + 0.5).to_u64()
+}
+
+/// How far from a tile a solid still matters to it, in metres.
+pub fn GroundConfig.reach(c: GroundConfig) -> f64 {
+    c.margin().to_f64() * c.cell
+}
+
+/// What is wrong with a ground, in a sentence that says what would be right.
+pub fn ground_problem(c: GroundConfig) -> Option<str> {
+    for v in [c.min.x, c.min.y, c.min.z, c.max.x, c.max.y, c.max.z] {
+        if !(v.abs() <= 1.0e6) {
+            return .Some("min and max must lie within 1000000 metres of zero, not at $v")
+        }
+    }
+    if !(c.max.x > c.min.x && c.max.y > c.min.y && c.max.z > c.min.z) {
+        return .Some("max must be greater than min on every axis")
+    }
+    if !(c.cell >= 0.05 && c.cell <= 2.0) {
+        return .Some("cell must be 0.05 to 2 metres, not ${c.cell}. Doors must be at least two cells wider than people")
+    }
+    if !(c.radius >= 0.05 && c.radius <= 4.0 * c.cell) {
+        return .Some("radius must be 0.05 metres to four cells (${4.0 * c.cell}), not ${c.radius}")
+    }
+    if !(c.height >= 0.2 && c.height <= 20.0) {
+        return .Some("height must be 0.2 to 20 metres, not ${c.height}")
+    }
+    if !(c.step >= 0.0 && c.step <= 0.5 * c.height) {
+        return .Some("step must be 0 to half of height (${0.5 * c.height}), not ${c.step}")
+    }
+    let (cols, rows) = (c.cols(), c.rows())
+    if cols * rows > GROUND_MAX_TILES {
+        return .Some("the box needs $cols by $rows tiles of $TILE_CELLS cells; at most $GROUND_MAX_TILES are allowed. Use larger cells or a smaller box")
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct RawSpan {
+    column: u32
+    lo: i32
+    hi: i32
+    firm: bool
+}
+
+/// Something solid in one column, from `lo` to `hi`.
+@derive(Copy)
+priv struct Span {
+    lo: i32
+    hi: i32
+    /// Somebody can stand on top.
+    firm: bool
+}
+
+/// A neighbouring cell that decides whether somebody has room.
+@derive(Copy)
+priv struct Around {
+    column: i64
+    /// Something solid there leaves no room at all.
+    near: bool
+    /// It touches the cell.
+    beside: bool
+}
+
+/// The spots of one tile.
+@derive(Eq)
+pub struct GroundTile {
+    /// Where the spots of each cell begin; one more at the end. Cells go row by row, from low x to high x.
+    first: Vec<u16> = []
+    height: Vec<i32> = []
+    cell: Vec<u8> = []
+    /// Beside a wall or an edge. People go there only if they must.
+    tight: Vec<bool> = []
+    /// For each spot the spots of the same tile in eight directions, or `NO_LINK` or `OUT_LINK`.
+    links: Vec<[u16; 8]> = []
+    /// Spots of a tile with the same area are connected within the tile.
+    area: Vec<u16> = []
+    areas: u64 = 0
+}
+
+pub fn GroundTile.spots(t: GroundTile) -> u64 { t.height.len() }
+
+/// The spots of a cell, as first and one past the last. A tile that isn't known has none.
+@inline
+fn GroundTile.in_cell(t: GroundTile, cell: u64) -> (u64, u64) {
+    if t.first.is_empty() { (0, 0) } else { (t.first[cell].to_u64(), t.first[cell + 1].to_u64()) }
+}
+
+/// Steps to the neighbours: +x, +z, -x, -z, then the diagonals between each of them and the next.
+const STEP_X: [i64; 8] = [1, 0, -1, 0, 1, -1, -1, 1]
+const STEP_Z: [i64; 8] = [0, 1, 0, -1, 1, 1, -1, -1]
+
+/// Collects what is solid around one tile. The lists are kept from tile to tile, so that nothing is asked of the
+/// memory for the next one.
+pub struct GroundSketch {
+    config: GroundConfig
+    /// Low corner of the first column.
+    x0: f64 = 0.0
+    z0: f64 = 0.0
+    margin: u64
+    /// Columns along one side, the margin included.
+    side: u64
+    around: Vec<Around>
+    raw: Vec<RawSpan> = []
+    // Voxels of the volume that is being added: one bit per voxel, column by column.
+    bits: Vec<u64> = []
+    words: u64 = 0
+    origin: Vec3a = Vec3a.ZERO
+    size: f64 = 1.0
+    from_x: Vec<i64> = []
+    to_x: Vec<i64> = []
+    from_z: Vec<i64> = []
+    to_z: Vec<i64> = []
+    // Where vertical lines enter and leave a turned box.
+    line_lo: Vec<f64> = []
+    line_hi: Vec<f64> = []
+    line_firm: Vec<bool> = []
+    // While a tile is made.
+    begin: Vec<u32> = []
+    spans: Vec<Span> = []
+    sorted: Vec<RawSpan> = []
+    pending: Vec<u32> = []
+}
+
+pub fn GroundSketch.new(config: GroundConfig) -> GroundSketch {
+    let margin = config.margin()
+    let side = TILE_CELLS + 2 * margin
+    let around: Vec<Around> = []
+    let m = margin.to_i64()
+    // How far a neighbouring cell is from the middle of this one, at its nearest edge.
+    for dz in -m..=m {
+        for dx in -m..=m {
+            if dx == 0 && dz == 0 { continue }
+            let ax = std.f64.max(dx.abs().to_f64() - 0.5, 0.0) * config.cell
+            let az = std.f64.max(dz.abs().to_f64() - 0.5, 0.0) * config.cell
+            let away = std.f64.sqrt(ax * ax + az * az)
+            around.push(Around { column: dz * side.to_i64() + dx, near: away < config.radius - 1.0e-9, beside: dx.abs() <= 1 && dz.abs() <= 1 })
+        }
+    }
+    GroundSketch { config, margin, side, around }
+}
+
+/// Starts with the tile in this column and row, and nothing in it.
+pub fn GroundSketch.begin_tile(mut s: GroundSketch, col: u64, row: u64) {
+    let m = s.margin.to_f64()
+    s.x0 = s.config.min.x + ((col * TILE_CELLS).to_f64() - m) * s.config.cell
+    s.z0 = s.config.min.z + ((row * TILE_CELLS).to_f64() - m) * s.config.cell
+    s.raw.clear()
+}
+
+/// The box on the ground that matters to the tile: low x, low z, high x, high z.
+pub fn GroundSketch.window(s: GroundSketch) -> (f64, f64, f64, f64) {
+    let long = s.side.to_f64() * s.config.cell
+    (s.x0, s.z0, s.x0 + long, s.z0 + long)
+}
+
+priv fn to_mm(v: f64) -> i32 {
+    std.f64.round(std.f64.clamp(v * 1000.0, -FARTHEST_MM, FARTHEST_MM)).to_i32()
+}
+
+/// The columns that `lo..hi` overlaps by more than a hair, as first and one past the last.
+priv fn GroundSketch.columns(s: GroundSketch, lo: f64, hi: f64, zero: f64) -> (u64, u64) {
+    let most = s.side.to_f64()
+    let a = std.f64.floor(std.f64.clamp((lo - zero) / s.config.cell + 1.0e-6, 0.0, most))
+    let b = std.f64.ceil(std.f64.clamp((hi - zero) / s.config.cell - 1.0e-6, 0.0, most))
+    (a.to_u64(), b.to_u64())
+}
+
+/// Adds everything below a height, everywhere.
+pub fn GroundSketch.add_floor(mut s: GroundSketch, y: f64) {
+    for column in 0u32..(s.side * s.side).to_u32() {
+        s.raw.push(RawSpan { column, lo: to_mm(-1.0e9), hi: to_mm(y), firm: true })
+    }
+}
+
+pub fn GroundSketch.add_sphere(mut s: GroundSketch, centre: Vec3a, radius: f64) {
+    let (c0, c1) = s.columns(centre.x - radius, centre.x + radius, s.x0)
+    let (r0, r1) = s.columns(centre.z - radius, centre.z + radius, s.z0)
+    for r in r0..r1 {
+        for c in c0..c1 {
+            // The point of the cell nearest to the middle of the sphere, where it is highest.
+            let x = s.x0 + c.to_f64() * s.config.cell
+            let z = s.z0 + r.to_f64() * s.config.cell
+            let dx = std.f64.clamp(centre.x, x, x + s.config.cell) - centre.x
+            let dz = std.f64.clamp(centre.z, z, z + s.config.cell) - centre.z
+            let left = radius * radius - dx * dx - dz * dz
+            if left > 0.0 {
+                let up = std.f64.sqrt(left)
+                s.raw.push(RawSpan { column: (r * s.side + c).to_u32(), lo: to_mm(centre.y - up), hi: to_mm(centre.y + up), firm: up >= GROUND_STEEPEST * radius })
+            }
+        }
+    }
+}
+
+/// Adds a box with its three axes, each of length 1, and half its size along each of them.
+pub fn GroundSketch.add_box(mut s: GroundSketch, centre: Vec3a, half: Vec3a, ax: Vec3a, ay: Vec3a, az: Vec3a) {
+    let axes: [Vec3a; 3] = [ax, ay, az]
+    let long: [f64; 3] = [half.x, half.y, half.z]
+    let ex: f64 = 0.0
+    let ey: f64 = 0.0
+    let ez: f64 = 0.0
+    let straight = true
+    for i in 0u64..3 {
+        let a = axes[i]
+        ex += a.x.abs() * long[i]
+        ey += a.y.abs() * long[i]
+        ez += a.z.abs() * long[i]
+        straight = straight && (a.x.abs() > 0.999999 || a.y.abs() > 0.999999 || a.z.abs() > 0.999999)
+    }
+    if straight {
+        let (c0, c1) = s.columns(centre.x - ex, centre.x + ex, s.x0)
+        let (r0, r1) = s.columns(centre.z - ez, centre.z + ez, s.z0)
+        let (lo, hi) = (to_mm(centre.y - ey), to_mm(centre.y + ey))
+        for r in r0..r1 {
+            for c in c0..c1 {
+                s.raw.push(RawSpan { column: (r * s.side + c).to_u32(), lo, hi, firm: true })
+            }
+        }
+        return
+    }
+    // Vertical lines, three by three in every cell with those on its edges shared. No side is thinner than what lies
+    // between two of them, so that a thin wall can't slip through.
+    let gap = 0.5 * s.config.cell
+    ex = 0.0
+    ez = 0.0
+    for i in 0u64..3 {
+        long[i] = std.f64.max(long[i], 0.5 * gap)
+        ex += axes[i].x.abs() * long[i]
+        ez += axes[i].z.abs() * long[i]
+    }
+    let (c0, c1) = s.columns(centre.x - ex, centre.x + ex, s.x0)
+    let (r0, r1) = s.columns(centre.z - ez, centre.z + ez, s.z0)
+    if c0 >= c1 || r0 >= r1 { return }
+    let wide = 2 * (c1 - c0) + 1
+    let deep = 2 * (r1 - r0) + 1
+    s.line_lo.clear()
+    s.line_hi.clear()
+    s.line_firm.clear()
+    for j in 0u64..deep {
+        let dz = s.z0 + (2 * r0 + j).to_f64() * gap - centre.z
+        for i in 0u64..wide {
+            let dx = s.x0 + (2 * c0 + i).to_f64() * gap - centre.x
+            let lo = -std.f64.INFINITY
+            let hi = std.f64.INFINITY
+            let top: f64 = 0.0
+            for k in 0u64..3 {
+                let a = axes[k]
+                let at = a.x * dx + a.z * dz
+                if a.y.abs() > 1.0e-9 {
+                    let p = (-long[k] - at) / a.y
+                    let q = (long[k] - at) / a.y
+                    let far = std.f64.max(p, q)
+                    lo = std.f64.max(lo, std.f64.min(p, q))
+                    if far < hi {
+                        hi = far
+                        top = a.y.abs()
+                    }
+                } else if at.abs() > long[k] {
+                    hi = -std.f64.INFINITY
+                }
+            }
+            s.line_lo.push(lo)
+            s.line_hi.push(hi)
+            s.line_firm.push(top >= GROUND_STEEPEST)
+        }
+    }
+    for r in r0..r1 {
+        for c in c0..c1 {
+            let lo = std.f64.INFINITY
+            let hi = -std.f64.INFINITY
+            let firm = false
+            for j in 0u64..3 {
+                for i in 0u64..3 {
+                    let at = (2 * (r - r0) + j) * wide + 2 * (c - c0) + i
+                    if s.line_lo[at] < s.line_hi[at] {
+                        lo = std.f64.min(lo, s.line_lo[at])
+                        if s.line_hi[at] > hi {
+                            hi = s.line_hi[at]
+                            firm = s.line_firm[at]
+                        }
+                    }
+                }
+            }
+            if lo < hi {
+                s.raw.push(RawSpan { column: (r * s.side + c).to_u32(), lo: to_mm(centre.y + lo), hi: to_mm(centre.y + hi), firm })
+            }
+        }
+    }
+}
+
+/// Starts to add voxels that stand straight: where voxel (0, 0, 0) begins, how large one is and how many there are
+/// from bottom to top. `add_brick` and `end_voxels` must follow.
+pub fn GroundSketch.begin_voxels(mut s: GroundSketch, origin: Vec3a, size: f64, high: u64) {
+    s.origin = origin
+    s.size = size
+    s.words = (high + 63) / 64
+    s.bits.clear()
+    for _ in 0u64..(s.side * s.side * s.words) { s.bits.push(0) }
+    s.from_x.clear()
+    s.to_x.clear()
+    s.from_z.clear()
+    s.to_z.clear()
+    for k in 0u64..s.side {
+        let x = s.x0 + k.to_f64() * s.config.cell - origin.x
+        let z = s.z0 + k.to_f64() * s.config.cell - origin.z
+        s.from_x.push(std.f64.floor(x / size + 1.0e-6).to_i64())
+        s.to_x.push(std.f64.ceil((x + s.config.cell) / size - 1.0e-6).to_i64())
+        s.from_z.push(std.f64.floor(z / size + 1.0e-6).to_i64())
+        s.to_z.push(std.f64.ceil((z + s.config.cell) / size - 1.0e-6).to_i64())
+    }
+}
+
+const EVERY_BYTE: u64 = 0x0101010101010101
+
+/// Bits `lo` up to but not including `hi` of a byte. Both may lie outside.
+@inline
+priv fn byte_bits(lo: i64, hi: i64) -> u64 {
+    let a = std.num.max(lo, 0).to_u64()
+    let b = std.num.min(std.num.max(hi, 0), 8).to_u64()
+    if a >= b { 0 } else { ((1u64 << b) - 1) & ~((1u64 << a) - 1) }
+}
+
+/// Adds the brick of 8 x 8 x 8 voxels with this number along each axis. Bit `x + 8 y` of `mask[z]` says that a voxel is solid.
+pub fn GroundSketch.add_brick(mut s: GroundSketch, bx: u64, by: u64, bz: u64, mask: [u64; 8]) {
+    let wide = 8.0 * s.size
+    let (c0, c1) = s.columns(s.origin.x + bx.to_f64() * wide, s.origin.x + (bx + 1).to_f64() * wide, s.x0)
+    let (r0, r1) = s.columns(s.origin.z + bz.to_f64() * wide, s.origin.z + (bz + 1).to_f64() * wide, s.z0)
+    let word = by / 8
+    let shift = (by % 8) * 8
+    let left = (bx * 8).to_i64()
+    let front = (bz * 8).to_i64()
+    for r in r0..r1 {
+        let any: u64 = 0
+        let a = std.num.max(s.from_z[r] - front, 0)
+        let b = std.num.min(s.to_z[r] - front, 8)
+        for k in a..b { any = any | mask[k.to_u64()] }
+        if any == 0 { continue }
+        for c in c0..c1 {
+            let t = any & byte_bits(s.from_x[c] - left, s.to_x[c] - left).wrapping_mul(EVERY_BYTE)
+            if t == 0 { continue }
+            // One bit for each byte that isn't zero, gathered in the lowest byte.
+            t = t | (t >> 4)
+            t = t | (t >> 2)
+            t = (t | (t >> 1)) & EVERY_BYTE
+            let rows = t.wrapping_mul(0x0102040810204080) >> 56
+            let at = (r * s.side + c) * s.words + word
+            s.bits[at] = s.bits[at] | (rows << shift)
+        }
+    }
+}
+
+pub fn GroundSketch.end_voxels(mut s: GroundSketch) {
+    let words = s.words
+    for column in 0u64..(s.side * s.side) {
+        // Where the run began that is still open, in voxels.
+        let open: Option<u64> = .None
+        for w in 0u64..words {
+            let bits = s.bits[column * words + w]
+            let at: u64 = 0
+            while at < 64 {
+                let left = bits >> at
+                if open is .Some(start) {
+                    let ones = (~left).trailing_zeros()
+                    if at + ones >= 64 { break }
+                    at += ones
+                    s.push_run(column, start, w * 64 + at)
+                    open = .None
+                } else {
+                    if left == 0 { break }
+                    at += left.trailing_zeros()
+                    open = .Some(w * 64 + at)
+                }
+            }
+        }
+        if open is .Some(start) { s.push_run(column, start, words * 64) }
+    }
+}
+
+priv fn GroundSketch.push_run(mut s: GroundSketch, column: u64, from: u64, to: u64) {
+    s.raw.push(RawSpan { column: column.to_u32(), lo: to_mm(s.origin.y + from.to_f64() * s.size), hi: to_mm(s.origin.y + to.to_f64() * s.size), firm: true })
+}
+
+/// Solids with less than this between them are one, in millimetres.
+const JOINED_MM: i32 = 60
+
+/// Sorts what was added by column and height, and joins what touches.
+priv fn GroundSketch.join_spans(mut s: GroundSketch) {
+    let columns = s.side * s.side
+    s.begin.clear()
+    for _ in 0u64..=columns { s.begin.push(0) }
+    for r in s.raw { s.begin[r.column.to_u64() + 1] += 1 }
+    for k in 0u64..columns { s.begin[k + 1] += s.begin[k] }
+    // Every span to its place, column by column.
+    s.sorted.clear()
+    for r in s.raw { s.sorted.push(r) }
+    s.pending.clear()
+    for k in 0u64..columns { s.pending.push(s.begin[k]) }
+    for r in s.raw {
+        let c = r.column.to_u64()
+        let at = s.pending[c].to_u64()
+        s.pending[c] += 1
+        // Few lie in one column, so they are put in order at once.
+        let low = s.begin[c].to_u64()
+        while at > low && (s.sorted[at - 1].lo > r.lo || (s.sorted[at - 1].lo == r.lo && s.sorted[at - 1].hi > r.hi)) {
+            s.sorted[at] = s.sorted[at - 1]
+            at -= 1
+        }
+        s.sorted[at] = r
+    }
+    s.spans.clear()
+    let next: u64 = 0
+    for c in 0u64..columns {
+        let end = s.begin[c + 1].to_u64()
+        s.begin[c] = s.spans.len().to_u32()
+        while next < end {
+            let r = s.sorted[next]
+            let now = Span { lo: r.lo, hi: r.hi, firm: r.firm }
+            next += 1
+            while next < end && s.sorted[next].lo <= now.hi + JOINED_MM {
+                let more = s.sorted[next]
+                if more.hi > now.hi {
+                    now.hi = more.hi
+                    now.firm = more.firm
+                } else if more.hi == now.hi {
+                    now.firm = now.firm || more.firm
+                }
+                next += 1
+            }
+            s.spans.push(now)
+        }
+    }
+    s.begin[columns] = s.spans.len().to_u32()
+}
+
+/// Calculates the spots of the tile from everything that was added since `begin_tile`.
+pub fn GroundSketch.finish_tile(mut s: GroundSketch) -> GroundTile {
+    s.join_spans()
+    let high = to_mm(s.config.height)
+    let step = to_mm(s.config.step)
+    let (floor, roof) = (to_mm(s.config.min.y), to_mm(s.config.max.y))
+    let t = GroundTile {}
+    for r in 0u64..TILE_CELLS {
+        for c in 0u64..TILE_CELLS {
+            t.first.push(t.height.len().to_u16())
+            let column = (r + s.margin) * s.side + c + s.margin
+            let end = s.begin[column + 1].to_u64()
+            let floors: u64 = 0
+            for k in s.begin[column].to_u64()..end {
+                let below = s.spans[k]
+                if !below.firm || below.hi < floor || below.hi > roof { continue }
+                if k + 1 < end && s.spans[k + 1].lo < below.hi + high { continue }
+                if floors == GROUND_MAX_FLOORS { break }
+                let (room, tight) = s.room_at(column, below.hi, step, high)
+                if room {
+                    t.height.push(below.hi)
+                    t.tight.push(tight)
+                    t.cell.push((r * TILE_CELLS + c).to_u8())
+                    floors += 1
+                }
+            }
+        }
+    }
+    t.first.push(t.height.len().to_u16())
+    t.link_spots(step)
+    t.mark_areas(mut s.pending)
+    t
+}
+
+/// Whether somebody has room at height `at` of a column, and whether a wall or an edge is close. Legs that reach a
+/// step beside them stand on it, so there must be room above that as well.
+priv fn GroundSketch.room_at(s: GroundSketch, column: u64, at: i32, step: i32, high: i32) -> (bool, bool) {
+    let tight = false
+    let stands = at
+    let roof: i32 = 2147483647
+    let own = s.begin[column + 1].to_u64()
+    for k in s.begin[column].to_u64()..own {
+        if s.spans[k].lo > at {
+            roof = s.spans[k].lo
+            break
+        }
+    }
+    for n in s.around {
+        let there = (column.to_i64() + n.column).to_u64()
+        let end = s.begin[there + 1].to_u64()
+        let holds = false
+        let blocked = false
+        for k in s.begin[there].to_u64()..end {
+            let span = s.spans[k]
+            if span.lo >= at + high {
+                if n.near { roof = std.num.min(roof, span.lo) }
+                break
+            }
+            if span.hi > at + step {
+                blocked = true
+                break
+            }
+            holds = holds || span.hi >= at - step
+            if n.near { stands = std.num.max(stands, span.hi) }
+        }
+        if blocked {
+            if n.near { return (false, true) }
+            tight = true
+        } else if n.beside && !holds {
+            tight = true
+        }
+    }
+    (roof.to_i64() >= stands.to_i64() + high.to_i64(), tight)
+}
+
+/// The spot of a cell that is at most `step` higher or lower than `at`, or `NO_LINK`.
+@inline
+fn GroundTile.floor_near(t: GroundTile, cell: u64, at: i32, step: i32) -> u16 {
+    let (from, to) = t.in_cell(cell)
+    for k in from..to {
+        let up = t.height[k] - at
+        if up <= step && up >= -step { return k.to_u16() }
+    }
+    NO_LINK
+}
+
+priv fn GroundTile.link_spots(mut t: GroundTile, step: i32) {
+    let side = TILE_CELLS.to_i64()
+    for r in 0i64..side {
+        for c in 0i64..side {
+            let cell = (r * side + c).to_u64()
+            for k in t.first[cell].to_u64()..t.first[cell + 1].to_u64() {
+                let row: [u16; 8] = [NO_LINK; 8]
+                for d in 0u64..4 {
+                    let nc = c + STEP_X[d]
+                    let nr = r + STEP_Z[d]
+                    row[d] = if nc < 0 || nr < 0 || nc >= side || nr >= side {
+                        OUT_LINK
+                    } else {
+                        t.floor_near((nr * side + nc).to_u64(), t.height[k], step)
+                    }
+                }
+                t.links.push(row)
+            }
+        }
+    }
+    // Across a corner only if both ways around it lead to the same spot.
+    for k in 0u64..t.links.len() {
+        let row = t.links[k]
+        for d in 0u64..4 {
+            let e = (d + 1) % 4
+            row[4 + d] = if row[d] == OUT_LINK || row[e] == OUT_LINK {
+                OUT_LINK
+            } else if row[d] == NO_LINK || row[e] == NO_LINK {
+                NO_LINK
+            } else {
+                let one = t.links[row[d].to_u64()][e]
+                let two = t.links[row[e].to_u64()][d]
+                if one == two { one } else { NO_LINK }
+            }
+        }
+        t.links[k] = row
+    }
+}
+
+priv fn GroundTile.mark_areas(mut t: GroundTile, mut pending: Vec<u32>) {
+    for _ in 0u64..t.height.len() { t.area.push(NO_LINK) }
+    for start in 0u64..t.height.len() {
+        if t.area[start] != NO_LINK { continue }
+        let name = t.areas.to_u16()
+        t.areas += 1
+        t.area[start] = name
+        pending.clear()
+        pending.push(start.to_u32())
+        while pending.len() > 0 {
+            let at = pending[pending.len() - 1].to_u64()
+            pending.truncate(pending.len() - 1)
+            for d in 0u64..4 {
+                let n = t.links[at][d]
+                if n < OUT_LINK && t.area[n.to_u64()] == NO_LINK {
+                    t.area[n.to_u64()] = name
+                    pending.push(n.to_u32())
+                }
+            }
+        }
+    }
+}
