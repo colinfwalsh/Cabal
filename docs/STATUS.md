@@ -54,7 +54,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.1 ms at worst |
 | Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.9 ms; [more numbers](specs/models-and-animation.md#cost) |
-| Tick with 100 figures that leave a mill of voxels, each on their own legs | 1.6 ms, 2.5 ms when all set out at once, 2.2 ms at worst after a wall has gone ***** |
+| Tick with 100 figures that leave a mill of voxels, each on their own legs | 1.2 ms, 1.9 ms when all set out at once, 1.7 ms at worst after a wall has gone ***** |
 | Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
 | Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
 | Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
@@ -81,7 +81,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | [The mill example](../examples/mill/README.md), a million voxels, from the first charge until all is at rest, whole engine per tick | with one thread in the west 3.9 ms, 7.8 ms at worst, for 14 s; in the east 3.7 ms, 8.6 ms at worst, for 18 s. With 8 threads 2.5 and 2.6 ms, 5.4 ms at worst ** |
 | The same with a state stored for `sim.rewind` at every tick | 0.2 ms more, and 1.7 to 2.0 MB each ** |
 | `sim.rewind` into the middle of it | 0.5 ms ** |
-| The mill standing, per tick | 0.03 ms, 3.5 ms once, when its loads are calculated for the first time ** |
+| The mill standing, per tick | 0.03 ms, 0.9 ms once, when its loads are calculated for the first time ** |
 
 The pictures are measured with `cabal_bench frames`, without packing the PNG file.
 
@@ -93,7 +93,7 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 
 \*\*\*\* The first row `cabal_ui_bench`, best of 5 runs, at a load of 9. The second is measured from outside, against the same game with 200 entities that show nothing.
 
-\*\*\*\*\* `cabal_bench ways`, best of 5 runs, at a load of 15 to 22.
+\*\*\*\*\* `cabal_bench ways`, best of 7 runs, at a load of 10 to 16.
 
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a third of that, and a breaking wall of 10,000 bricks nearly all of it, or a third with 8 threads. The software renderer doesn't fit play at all, and isn't meant to.
 
