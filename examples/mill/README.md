@@ -25,7 +25,8 @@ No more than 256 pieces are to move at once, where those that hardly stir count 
 | `mill.game.json` | the game. The mill takes little room in it: the recipe is saved, not the voxels |
 | `mill_reinforced.game.json` | the same game after `reinforce.py`. Its mill was changed after it was built, so its voxels are saved, packed, and not the recipe |
 | `mill_textured.game.json` | the same game with pictures on its surfaces, made by `textured.py` |
-| `tests/mill.test.json` | plays all three |
+| `first_light.game.json` | the mill without charges, its windows and its door bricked up, seen from inside, made by `first_light.py` |
+| `tests/mill.test.json` | plays all four |
 | `build.py` | builds the game through the API and saves it. `MILL` is the recipe, with a module for each part: window, floor, column, storey, clock, tower |
 | `reinforce.py` | makes a building survive an attack. It works for any game file, building and input |
 | `make_textures.py` | draws the eight pictures in `textures/` from formulas and a seed, 1 MB in all |
@@ -41,6 +42,23 @@ python3 examples/mill/textured.py build/cabal_cli      # makes mill_textured.gam
 ```
 
 A look is only for the eye: the mill stands and falls exactly as without it, piece by piece.
+
+## First light
+
+`first_light.game.json` shows [air, sky and the eye](../../docs/specs/effects-and-weather.md). The ground floor is bricked up and full of dust, and only a little light of the sky comes in under the arches on the shady sides. The input `hammer` breaks a hole into the wall that the sun shines on: a beam stands in the dust, the dust of the bricks drifts through it, and the light that the floor sends back brightens the room.
+
+```sh
+python3 examples/mill/first_light.py build/cabal_cli      # makes the game, plays it, and says in numbers what one sees
+```
+
+| | Average brightness | Nearly black | Beam |
+| --- | --- | --- | --- |
+| Before the blow | 0.033 | 62 % | none |
+| Half a second after it | 0.059 | 18 % | yes |
+| 2 s | 0.129 | 1 % | yes |
+| 6 s, when the dust of the bricks has thinned out | 0.320 | none | yes |
+
+The eye makes all of these pictures 30 times brighter, the most that it may here. So the room gets brighter because light comes in, not because the eye opens. That much light in the dark also shows a weakness of the renderer: before the blow, faint square patches lie on the floor.
 
 ## The interface
 
@@ -80,6 +98,8 @@ The end card comes when the tower has sunk to the roof, or after ten seconds if 
 | textured, west | with pictures on its walls the mill comes down as well |
 | reinforced, West in the menu | the card says that the tower still stands |
 | reinforced, west | the tower's top stays above 20 m, and some voxels are gone |
+| first light, before the blow | the picture is nearly dark, and no beam shows |
+| first light, after it | a beam stands in the air, the picture is at least three times as bright, and the mill still stands |
 
 The checks `height` and `voxels` count only what is still joined to the ground. A wall that has come off doesn't count, even if it stands on its own rubble. The pieces have the tag `voxel_piece`; `touching` and `speed` say where they are and whether they lie still.
 

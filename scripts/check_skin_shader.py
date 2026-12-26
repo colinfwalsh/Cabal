@@ -5,7 +5,7 @@
     scripts/check_skin_shader.py build/cabal_bench
 
 `pkg/cabal_metal/src/skin_shader.blood` calculates once more what `mesh_skin.blood` and `soft_posed.blood` do. This
-compiles the whole text of the shaders as C++, with `scripts/lib/metal_stand_in.h` in the place of Metal's library, and
+compiles the whole text of the shaders as C++, with `scripts/lib/metal_that_runs.h` in the place of Metal's library, and
 gives `scene_vertex`, `id_vertex` and `shadow_vertex` the tables that the driver would send. `cabal_bench skin-cases`
 makes them, with the answers of the software renderer. No GPU is used. It needs `clang++`.
 
@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-STAND_IN = ROOT / "scripts/lib/metal_stand_in.h"
+RUNNING = ROOT / "scripts/lib/metal_that_runs.h"
 
 BEFORE = """
 #include <cstddef>
@@ -187,14 +187,14 @@ def main() -> int:
     text = re.sub(r"^(#include <metal_stdlib>|using namespace metal;)", "", text, flags=re.M)
     with tempfile.TemporaryDirectory() as made:
         folder = pathlib.Path(made)
-        (folder / "shader.cpp").write_text(BEFORE + f'#include "{STAND_IN}"\n' + text + AFTER)
+        (folder / "shader.cpp").write_text(BEFORE + f'#include "{RUNNING}"\n' + text + AFTER)
         # Numbers without a suffix have 32 bits in Metal. Warnings are left to scripts/check_shaders.sh.
         built = subprocess.run(
-            ["clang++", "-std=c++20", "-O2", "-DCAN_RUN", "-Xclang", "-cl-single-precision-constant", "-ffp-contract=off",
+            ["clang++", "-std=c++20", "-O2", "-Xclang", "-cl-single-precision-constant", "-ffp-contract=off",
              "-fsanitize=undefined", "-fsanitize-trap=undefined", "-Wno-everything", "-o", folder / "shader", folder / "shader.cpp"],
             capture_output=True, text=True)
         if built.returncode != 0:
-            print("the shaders can't be run with scripts/lib/metal_stand_in.h:\n" + built.stderr[:4000])
+            print("the shaders can't be run with scripts/lib/metal_that_runs.h:\n" + built.stderr[:4000])
             return 1
         subprocess.run([bench, "skin-cases", "--out", folder / "cases"], check=True, stdout=subprocess.DEVNULL)
         r = subprocess.run([folder / "shader", folder / "cases"], capture_output=True, text=True)

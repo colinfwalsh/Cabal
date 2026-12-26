@@ -1,0 +1,298 @@
+namespace cabal_render
+
+// Dust as a part of the air: balls that are thickest in their middle and have no edge. The path tracer meets them like
+// any other air. The software picture draws them in `soft_dust.blood` and keeps here the shadow that they throw: seen
+// from the sun, a grid says how much dust the light has crossed by each distance.
+
+/// A ball of dust. Its place is relative to the camera.
+@derive(Copy)
+priv struct AirBall {
+    center: Vec3r
+    radius: f64
+    /// How much light it holds back for each metre through its middle.
+    thick: f64
+    color: RgbColor
+}
+
+/// Squares of a `DustShade` along its longer side, and layers behind each other.
+priv const SHADE_SQUARES: f64 = 64.0
+priv const SHADE_LAYERS: u64 = 12
+
+/// Squares of a `DustShade` aren't smaller than this, in metres.
+priv const LEAST_SQUARE: f64 = 0.05
+
+/// Dust turns much of the light that it takes from a beam only a little aside. In the shadow of a wide cloud about half
+/// of it arrives all the same; from a narrow beam nearly all of it is gone. This lies between the two.
+priv const DUST_HOLDS: f64 = 0.7
+
+/// The shadow that dust throws in the light from one direction.
+priv struct DustShade {
+    /// Whether there is any.
+    on: bool
+    /// Direction to the light, and two directions across.
+    toward: Vec3r
+    right: Vec3r
+    up: Vec3r
+    /// The corner of the grid along `right` and `up`, the corners in a row and the rows.
+    x0: f64
+    y0: f64
+    per_square: f64
+    wide: u64
+    high: u64
+    /// Where the dust begins along `toward`, and layers per metre.
+    top: f64
+    per_layer: f64
+    /// For each corner of a square, row by row: how much dust the light has crossed at the end of each layer.
+    crossed: Vec<f32>
+}
+
+priv fn no_dust_shade() -> DustShade {
+    let o = Vec3r { x: 0.0, y: 0.0, z: 0.0 }
+    DustShade { on: false, toward: o, right: o, up: o, x0: 0.0, y0: 0.0, per_square: 1.0, wide: 0, high: 0, top: 0.0, per_layer: 1.0, crossed: [] }
+}
+
+/// The part of the way `origin + t * dir` inside a ball: its middle and half its length, both in `t`.
+@inline(always)
+priv fn way_in_ball(b: AirBall, origin: Vec3r, dir: Vec3r) -> Option<(f64, f64)> {
+    let a = dir.length_sq()
+    let toward = b.center.sub(origin)
+    let along = dir.dot(toward)
+    let disc = along * along - a * (toward.length_sq() - b.radius * b.radius)
+    if !(disc > 0.0) { return .None }
+    .Some((along / a, std.f64.sqrt(disc) / a))
+}
+
+/// How much dust there is on the way `origin + t * dir` through a ball, for each metre that `dir` is long.
+priv fn through_ball(b: AirBall, origin: Vec3r, dir: Vec3r, from: f64, to: f64) -> f64 {
+    let .Some((middle, half)) = way_in_ball(b, origin, dir) else { return 0.0 }
+    let q = half * half * dir.length_sq() / (b.radius * b.radius)
+    let begins = std.f64.clamp((from - middle) / half, -1.0, 1.0)
+    let ends = std.f64.clamp((to - middle) / half, -1.0, 1.0)
+    b.thick * q * q * half * (dust_until(ends) - dust_until(begins))
+}
+
+priv fn ball_density(b: AirBall, at: Vec3r) -> f64 {
+    let q = 1.0 - at.sub(b.center).length_sq() / (b.radius * b.radius)
+    if q > 0.0 { b.thick * q * q } else { 0.0 }
+}
+
+/// The colour of the air at a place: of the haze and of the dust, each as much as there is of it.
+priv fn color_of_air(a: PlacedAir, at: Vec3r) -> RgbColor {
+    if a.balls.is_empty() { return a.color }
+    let sum = 0.0
+    let dust = RgbColor {}
+    for b in a.balls {
+        let d = ball_density(b, at)
+        sum += d
+        dust = add_color(dust, scale_color(b.color, d))
+    }
+    let whole = air_density(a, at)
+    if !(sum > 0.0) || !(whole > 0.0) { return a.color }
+    add_color(scale_color(a.color, (whole - sum) / whole), scale_color(dust, 1.0 / whole))
+}
+
+/// The share of light that dust sends on each time it meets a grain, so that a thick cloud has the colour `look`. Most
+/// light meets many grains before it leaves the cloud, and each takes some. The formula is van de Hulst's for the light
+/// that comes back from endless depth, solved for the share. `forward` is that of `SoftAir`.
+priv fn sent_on(look: RgbColor, forward: f64) -> RgbColor {
+    RgbColor { r: sent_on_channel(look.r, forward), g: sent_on_channel(look.g, forward), b: sent_on_channel(look.b, forward) }
+}
+
+/// How fast light fades deep inside dust that looks like `look`, for each unit of dust: the square root of
+/// 3 (1 - share) (1 - forward x share), after the theory of diffusion.
+priv fn fading_within(look: RgbColor, forward: f64) -> simd<f64, 4> {
+    let one = std.simd.f64x4.splat(1.0)
+    let share = sent_on(look, forward)
+    let shares = std.simd.f64x4.from_array([share.r, share.g, share.b, 1.0])
+    std.simd.f64x4.sqrt(std.simd.f64x4.splat(3.0) * (one - shares) * (one - std.simd.f64x4.splat(forward) * shares))
+}
+
+priv fn sent_on_channel(look: f64, forward: f64) -> f64 {
+    let r = std.f64.clamp(look, 0.0, 1.0)
+    let s = 4.09712 + 4.20863 * r - std.f64.sqrt(9.59217 + 41.6808 * r + 17.7126 * r * r)
+    std.f64.clamp((1.0 - s * s) / (1.0 - forward * s * s), 0.0, 1.0)
+}
+
+/// The dust of all puffs, whether in view or not.
+priv fn dust_in_air(f: PreparedFrame, puffs: [SoftPuff]) -> Vec<AirBall> {
+    let balls: Vec<DustBall> = []
+    for i in 0..puffs.len() {
+        let p: view SoftPuff = puffs[i]
+        if is_usable_puff(p) { balls_of_puff(f.camera.origin, p, i, f.rays.looks[p.material.to_u64()].inside.color, mut balls) }
+    }
+    let out: Vec<AirBall> = Vec.with_capacity(balls.len())
+    for b in balls { out.push(AirBall { center: b.center, radius: b.radius, thick: b.thick, color: sent_on(b.color, f.rays.air.forward) }) }
+    out
+}
+
+/// Balls of dust in a tree of larger balls around them, so that a ray which misses them finds out soon.
+priv struct DustClouds {
+    /// In the order of the tree.
+    balls: Vec<AirBall>
+    /// Each part of the tree stands before the parts within it.
+    parts: Vec<DustPart>
+}
+
+/// A ball around some balls of dust.
+@derive(Copy)
+priv struct DustPart {
+    middle: Vec3r
+    radius: f64
+    /// The balls that hang here and not on a part within this one.
+    first: u32
+    end: u32
+    /// The part that comes after this one and all within it.
+    next: u32
+}
+
+/// So many balls of dust aren't divided any further.
+priv const DUST_TOGETHER: u64 = 3
+
+priv fn no_clouds() -> DustClouds { DustClouds { balls: [], parts: [] } }
+
+priv fn dust_clouds(balls: [AirBall]) -> DustClouds {
+    let out = DustClouds { balls: Vec.with_capacity(balls.len()), parts: [] }
+    let all: Vec<u64> = []
+    for i in 0..balls.len() { all.push(i) }
+    if !all.is_empty() { add_dust_part(balls, all, mut out) }
+    out
+}
+
+priv fn add_dust_part(balls: [AirBall], chosen: [u64], mut out: DustClouds) {
+    let (low, high) = (balls[chosen[0]].center, balls[chosen[0]].center)
+    for i in chosen {
+        let c = balls[i].center
+        low = Vec3r { x: lesser(low.x, c.x), y: lesser(low.y, c.y), z: lesser(low.z, c.z) }
+        high = Vec3r { x: greater(high.x, c.x), y: greater(high.y, c.y), z: greater(high.z, c.z) }
+    }
+    let middle = low.add(high).scale(0.5)
+    let radius = 0.0
+    for i in chosen { radius = greater(radius, balls[i].center.sub(middle).length() + balls[i].radius) }
+    let here = out.parts.len()
+    let first = out.balls.len().to_u32()
+    if chosen.len() <= DUST_TOGETHER { for i in chosen { out.balls.push(balls[i]) } }
+    out.parts.push(DustPart { middle, radius, first, end: out.balls.len().to_u32(), next: 0 })
+    if chosen.len() > DUST_TOGETHER {
+        // Halves along the longest side. Equal places keep their order, so that the tree is the same each time.
+        let size = high.sub(low)
+        let side: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+        let order = chosen.to_vec()
+        order.sort_by { a, b =>
+            let (x, y) = (numbers(balls[a].center)[side], numbers(balls[b].center)[side])
+            if x == y { a.cmp(b) } else if x < y { std.Ordering.Less } else { std.Ordering.Greater }
+        }
+        let half = order.len() / 2u64
+        add_dust_part(balls, order[0..half], mut out)
+        add_dust_part(balls, order[half..order.len()], mut out)
+    }
+    let part = out.parts[here]
+    part.next = out.parts.len().to_u32()
+    out.parts[here] = part
+}
+
+/// Whether the way `origin + t * dir` for `t` from 0 to `to` comes into a part. `per_length_sq` belongs to `dir`.
+priv fn comes_into(part: DustPart, origin: Vec3r, dir: Vec3r, per_length_sq: f64, to: f64) -> bool {
+    let toward = part.middle.sub(origin)
+    let nearest = lesser(greater(toward.dot(dir) * per_length_sq, 0.0), to)
+    toward.sub(dir.scale(nearest)).length_sq() < part.radius * part.radius
+}
+
+/// Share of the light that the dust lets through on the way `origin + t * dir` for `t` from 0 to `to`.
+priv fn left_by_clouds(c: DustClouds, origin: Vec3r, dir: Vec3r, to: f64) -> f64 {
+    let sum = 0.0
+    let per_length_sq = 1.0 / dir.length_sq()
+    // No more than a hundred-thousandth gets through so much.
+    let dark = 12.0 / (DUST_HOLDS * dir.length())
+    let i: u64 = 0
+    while i < c.parts.len() {
+        let part = c.parts[i]
+        if !comes_into(part, origin, dir, per_length_sq, to) {
+            i = part.next.to_u64()
+            continue
+        }
+        for b in c.balls[part.first.to_u64()..part.end.to_u64()] { sum += through_ball(b, origin, dir, 0.0, to) }
+        if sum > dark { return 0.0 }
+        i += 1u64
+    }
+    if sum > 0.0 { faded(DUST_HOLDS * sum * dir.length()) } else { 1.0 }
+}
+
+/// The shadow of the dust in light from `toward`.
+priv fn dust_shade(balls: [AirBall], toward: Vec3r) -> DustShade {
+    if balls.is_empty() { return no_dust_shade() }
+    let (right, up) = tangents(toward)
+    let (x0, y0, low) = (std.f64.MAX, std.f64.MAX, std.f64.MAX)
+    let (x1, y1, top) = (-std.f64.MAX, -std.f64.MAX, -std.f64.MAX)
+    for b in balls {
+        let (x, y, z) = (right.dot(b.center), up.dot(b.center), toward.dot(b.center))
+        x0 = lesser(x0, x - b.radius)
+        x1 = greater(x1, x + b.radius)
+        y0 = lesser(y0, y - b.radius)
+        y1 = greater(y1, y + b.radius)
+        low = lesser(low, z - b.radius)
+        top = greater(top, z + b.radius)
+    }
+    let square = greater(greater(x1 - x0, y1 - y0) / SHADE_SQUARES, LEAST_SQUARE)
+    let wide = ((x1 - x0) / square).to_u64() + 2u64
+    let high = ((y1 - y0) / square).to_u64() + 2u64
+    let layer = greater((top - low) / SHADE_LAYERS.to_f64(), 1.0e-6)
+    let crossed: Vec<f32> = Vec.filled(wide * high * SHADE_LAYERS, 0.0f32)
+    for b in balls {
+        let (x, y, z) = ((right.dot(b.center) - x0) / square, (up.dot(b.center) - y0) / square, toward.dot(b.center))
+        let reach = b.radius / square
+        for cy in greater(y - reach, 0.0).to_u64()..std.num.min((y + reach).to_u64() + 1u64, high) {
+            for cx in greater(x - reach, 0.0).to_u64()..std.num.min((x + reach).to_u64() + 1u64, wide) {
+                let (dx, dy) = ((cx.to_f64() - x) / reach, (cy.to_f64() - y) / reach)
+                let q = 1.0 - dx * dx - dy * dy
+                if !(q > 0.0) { continue }
+                let half = b.radius * std.f64.sqrt(q)
+                let much = b.thick * q * q * half
+                let begins = z + half
+                let before = 0.0
+                for k in std.num.min((greater(top - begins, 0.0) / layer).to_u64(), SHADE_LAYERS - 1u64)..SHADE_LAYERS {
+                    let u = std.f64.clamp((begins - top + (k + 1u64).to_f64() * layer) / half - 1.0, -1.0, 1.0)
+                    let sum = much * (dust_until(u) + 8.0 / 15.0)
+                    crossed[(cy * wide + cx) * SHADE_LAYERS + k] += (sum - before).to_f32()
+                    before = sum
+                    if u >= 1.0 { break }
+                }
+            }
+        }
+    }
+    // So far each layer has what is in it.
+    for i in 0..wide * high {
+        for k in 1..SHADE_LAYERS { crossed[i * SHADE_LAYERS + k] += crossed[i * SHADE_LAYERS + k - 1u64] }
+    }
+    DustShade { on: true, toward, right, up, x0, y0, per_square: 1.0 / square, wide, high, top, per_layer: 1.0 / layer, crossed }
+}
+
+/// How much dust the light has crossed when it gets to `at`.
+priv fn dust_before(s: DustShade, at: Vec3r) -> f64 { dust_on_way(s, at).0 }
+
+/// How much dust the light has crossed when it gets to `at`, and how much when it has left the dust.
+priv fn dust_on_way(s: DustShade, at: Vec3r) -> (f64, f64) {
+    let x = (s.right.dot(at) - s.x0) * s.per_square
+    let y = (s.up.dot(at) - s.y0) * s.per_square
+    let z = (s.top - s.toward.dot(at)) * s.per_layer
+    if !(x > 0.0 && y > 0.0 && z > 0.0 && x < (s.wide - 1u64).to_f64() && y < (s.high - 1u64).to_f64()) { return (0.0, 0.0) }
+    z = lesser(z, SHADE_LAYERS.to_f64())
+    let (cx, cy, k) = (x.to_u64(), y.to_u64(), std.num.min(z.to_u64(), SHADE_LAYERS - 1u64))
+    let (fx, fy, fz) = (x - cx.to_f64(), y - cy.to_f64(), z - k.to_f64())
+    let (sum, all) = (0.0f64, 0.0f64)
+    for (at_y, wy) in [(cy, 1.0 - fy), (cy + 1u64, fy)] {
+        for (at_x, wx) in [(cx, 1.0 - fx), (cx + 1u64, fx)] {
+            let i = (at_y * s.wide + at_x) * SHADE_LAYERS + k
+            let before = if k == 0u64 { 0.0 } else { s.crossed[i - 1u64].to_f64() }
+            sum += wy * wx * (before + (s.crossed[i].to_f64() - before) * fz)
+            all += wy * wx * s.crossed[(at_y * s.wide + at_x) * SHADE_LAYERS + SHADE_LAYERS - 1u64].to_f64()
+        }
+    }
+    (sum, all)
+}
+
+/// Share of the light from `toward` that the dust leaves at `at`.
+@inline(always)
+priv fn left_by_dust(s: DustShade, at: Vec3r) -> f64 {
+    let much = dust_before(s, at)
+    if much > 0.0 { faded(DUST_HOLDS * much) } else { 1.0 }
+}

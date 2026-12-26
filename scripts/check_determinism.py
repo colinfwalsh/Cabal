@@ -8,8 +8,9 @@
 It plays one fixed session that uses physics, joints, rules, clips, navigation, crowds, particles, terrain,
 inverse kinematics, the renderer, buildings of voxels, pictures of them, sounds and interfaces. At the same time a second
 engine plays examples/load_bearing from the beginning to the end, as its play tests do, and a third one shows the mill
-with its textures, whole and broken. Numbers are printed with all their digits, so equal text means equal bits. The
-stored answers in tests/determinism/golden.json must hold on every supported CPU and system.
+with its textures, whole and broken. A fourth one shows the mill in haze, under several skies and as an eye sees it that
+gets used to the dark. Numbers are printed with all their digits, so equal text means equal bits. The stored answers in
+tests/determinism/golden.json must hold on every supported CPU and system.
 """
 import argparse
 import concurrent.futures
@@ -437,6 +438,34 @@ def surface_session():
     ]
 
 
+def air_session():
+    """The mill in haze: dark, then with a hole and a beam in the dust of the break, under other skies, with a lamp."""
+    with open(os.path.join(MILL, "first_light.game.json")) as file:
+        mill = ("scene.load", {"scene": json.load(file)})
+
+    def outside(**more):
+        return "render.screenshot", {"width": 240, "height": 136, "image": False, "ui": False, "post_fx": True,
+                                     "from": {"position": at(34, 14, 38), "target": at(4, 8, 0)}, **more}
+
+    def inside(**more):
+        return "render.capture_fx", {"width": 240, "height": 136, **more}
+
+    lamp = {"light": {"kind": "Point", "color": {"r": 1, "g": 0.8, "b": 0.5}, "intensity": 6, "range": 9}}
+    skies = [call for word in ("clear_day", "hazy_day", "clear_evening", "hazy_evening", "foggy_morning")
+             for call in (("render.set_air", {"like": word}), outside(), inside())]
+    return [
+        mill, ("render.get_air", {}), inside(), outside(), ("sim.keep_states", {"every": 30}),
+        ("sim.step", {"ticks": 30}), ("sim.set_input", {"name": "hammer", "value": 1}), ("sim.step", {"ticks": 30}),
+        inside(), outside(), ("sim.step", {"ticks": 90}), inside(),
+        inside(eye_was={"factor": 2.5, "at_sec": 1.5}), *skies,
+        ("render.set_air", {"like": "dusty_room", "sun": {"height_deg": -3, "compass_deg": 200}}), outside(),
+        spawn("Lamp", at(-4, 2.5, 0), components=lamp), inside(),
+        ("render.set_air", {"sky": None, "haze": {"density": 0.05, "base": 0, "thins_over": 3, "forward": -0.4}}),
+        inside(), ("engine.status", {}), ("sim.rewind", {"tick": 60}), ("render.get_air", {}), inside(),
+        ("engine.status", {}),
+    ]
+
+
 def course_session():
     """All seven shots of examples/load_bearing in a row, with the recorded inputs of its play tests."""
     def read(*names):
@@ -451,9 +480,10 @@ def course_session():
 
 def play_all(binary, threads):
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        # The last one needs the folder of the mill, where its textures are.
+        # The last two need the folder of the mill, where its textures are.
         parts = [pool.submit(play, binary, threads, *what)
-                 for what in ((session(),), (course_session(),), (surface_session(), ("--project", MILL)))]
+                 for what in ((session(),), (course_session(),), (surface_session(), ("--project", MILL)),
+                              (air_session(), ("--project", MILL)))]
         return [answer for part in parts for answer in part.result()]
 
 

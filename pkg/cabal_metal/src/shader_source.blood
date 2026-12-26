@@ -6,18 +6,17 @@ namespace cabal_metal
 // Shadows are different: there they are rays, here they are maps, because tracing rays locked up the GPU
 // (docs/specs/gpu-renderer.md).
 //
-// The tables are described in `gpu_scene.blood`, `gpu_instances.blood`, `gpu_voxels.blood` and
-// `gpu_assets.blood`, `gpu_textures.blood`, `gpu_skins.blood` and `gpu_glass.blood` of `pkg/cabal_render`. A wrong index can stop the
-// GPU for every program on the computer. So every index into a buffer is held below its length, and every loop has
-// a fixed end.
+// The tables are described in `gpu_scene.blood`, `gpu_instances.blood`, `gpu_voxels.blood`, `gpu_assets.blood`,
+// `gpu_textures.blood`, `gpu_skins.blood`, `gpu_glass.blood`, `gpu_dust.blood` and `gpu_air.blood` of `pkg/cabal_render`. A wrong index
+// can stop the GPU for every program on the computer. So every index into a buffer is held below its length, and every
+// loop has a fixed end.
 
 /// The whole text: the tables of the material model come from the software renderer.
 pub fn scene_shaders() -> str {
-    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}${cabal_render.dust_limits()}$TEXTURE_SHADERS$SKIN_SHADERS$SCENE_SHADERS${cabal_render.shader_row_checks()}$DUST_SHADERS$INTERFACE_SHADERS"
+    "#include <metal_stdlib>\nusing namespace metal;\n${cabal_render.shader_tables()}${cabal_render.dust_limits()}${cabal_render.air_limits()}$AIR_SHADERS$TEXTURE_SHADERS$SKIN_SHADERS$SCENE_SHADERS${cabal_render.shader_row_checks()}$DUST_SHADERS$AIR_PASSES$INTERFACE_SHADERS"
 }
 
 priv const SCENE_SHADERS: str = """
-constant uint NONE = 0xFFFFFFFFu;
 constant uint BATCH = 64;
 constant uint CASTS_SHADOW = 1;
 constant uint MIRRORED = 2;
@@ -329,7 +328,7 @@ vertex Surface scene_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             constant View& view [[buffer(8)]],
                             const device Extra* extras [[buffer(13)]],
                             const device SkinVertex* skins [[buffer(14)]],
-                            const device LinkRow* poses [[buffer(27)]]) {
+                            const device LinkRow* poses [[buffer(22)]]) {
     return surface_of(vid, seen(f, visible, iid), f, view, vertices, instances, meshes, extras, skins, poses);
 }
 
@@ -343,7 +342,7 @@ vertex Surface glass_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device uint2* glass [[buffer(12)]],
                             const device Extra* extras [[buffer(13)]],
                             const device SkinVertex* skins [[buffer(14)]],
-                            const device LinkRow* poses [[buffer(27)]]) {
+                            const device LinkRow* poses [[buffer(22)]]) {
     uint2 which = glass[min(iid, f.glass - 1)];
     which.x = min(which.x, f.instances - 1);
     return surface_of(vid, which, f, view, vertices, instances, meshes, extras, skins, poses);
@@ -367,7 +366,7 @@ vertex IdSurface id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                            const device Mesh* meshes [[buffer(4)]],
                            constant View& view [[buffer(8)]],
                            const device SkinVertex* skins [[buffer(14)]],
-                           const device LinkRow* poses [[buffer(27)]]) {
+                           const device LinkRow* poses [[buffer(22)]]) {
     uint index = seen(f, visible, iid).x;
     float3 world = place_of_vertex(vid, instances[index], f, vertices, meshes, skins, poses);
     IdSurface out;
@@ -386,7 +385,7 @@ vertex float4 shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Mesh* meshes [[buffer(4)]],
                             constant View& view [[buffer(8)]],
                             const device SkinVertex* skins [[buffer(14)]],
-                            const device LinkRow* poses [[buffer(27)]]) {
+                            const device LinkRow* poses [[buffer(22)]]) {
     return project(view, place_of_vertex(vid, instances[seen(f, visible, iid).x], f, vertices, meshes, skins, poses));
 }
 
@@ -476,22 +475,15 @@ static float3 lobes_toward(thread const Lobes& s, float3 dir, float nl) {
     return out + mix(s.steep, s.grazing, f2 * f2 * f) * peak;
 }
 
-static float surroundings(float up, float blur) {
-    float t = saturate(0.5 + 0.5 * up / (0.08 + 0.92 * blur));
-    return mix(0.8, 2.3, t * t * (3.0 - 2.0 * t));
-}
-
-static float3 sky_light(thread const Lobes& s, float3 ambient) {
+static float3 sky_light(thread const Lobes& s, const device uint* air, float3 ambient) {
+    if (((const device AirHead*)air)->has_sky != 0) {
+        float3 ahead = s.normal * (2.0 * s.nv) - s.to_viewer;
+        return s.scatter_total * blurred_sky(air, s.normal, 2.0 / 3.0, 0.25) + s.mirror_total * sky_mirrored(air, ahead, s.roughness);
+    }
     float mirrored_up = 2.0 * s.nv * s.normal.y - s.to_viewer.y;
     float scattered = surroundings(s.normal.y, 1.0);
     float mirrored = surroundings(mirrored_up, s.roughness);
     return ambient * (s.scatter_total * scattered + s.mirror_total * mirrored);
-}
-
-static float3 sky_color(float3 dir, float3 ambient) {
-    float3 low = float3(0.06, 0.08, 0.12) + ambient * 0.5;
-    float3 high = float3(0.22, 0.34, 0.62) + ambient * 0.85;
-    return max(mix(low, high, saturate(0.5 * (dir.y + 1.0))), 0.0);
 }
 
 // The share of a light that reaches a point: 1 in the open, 0 in shadow.
@@ -547,17 +539,18 @@ static float reach(depth2d_array<float> maps, constant View* views, uint first, 
 
 // The light that leaves a surface toward the viewer.
 static float3 shade(thread const Lobes& s, float3 world, float3 face, float ao, constant Frame& f, constant Light* lights,
-                    constant View* views, depth2d_array<float> shadow_maps) {
-    float3 lit = sky_light(s, f.ambient.rgb) * ao;
+                    constant View* views, depth2d_array<float> shadow_maps, const device uint* air) {
+    float3 lit = sky_light(s, air, f.ambient.rgb) * ao;
     float bias = min(f.flags.z, length(world) * 1e-3);
     for (uint k = 0; k < 32; k++) {
         if (k >= f.lights) { break; }
         constant Light& light = lights[k];
         float3 dir = light.axis;
         float power = 1.0;
+        float dist = AIR_END;
         if (light.kind > 0) {
             float3 d = from_camera(f, light.position, light.position_rest) - world;
-            float dist = length(d);
+            dist = length(d);
             float range = light.range > 0.0 ? light.range : INFINITY;
             if (dist >= range || !(dist > 1e-9)) { continue; }
             dir = d / dist;
@@ -575,6 +568,7 @@ static float3 shade(thread const Lobes& s, float3 world, float3 face, float ao, 
             if (open <= 0.0) { continue; }
             power *= open;
         }
+        power *= left_of_light(air, k, light.kind == 0, world, dir, dist);
         lit += lobes_toward(s, dir, n_dot_l) * light.color * (n_dot_l * power);
     }
     return lit;
@@ -676,7 +670,7 @@ static float3 mapped_normal(float3 normal, float3 lean, thread const Surface& in
 // What a pixel of a thing gives off, and in alpha how much it covers.
 static float4 look_of(thread const Surface& in, bool front, thread const Steps& steps, constant Frame& f,
                       const device Instance* instances, const device Mesh* meshes, const device Material* materials,
-                      constant Light* lights, constant View* views, TextureData data, const device SurfaceRow* surfaces,
+                      constant Light* lights, constant View* views, TextureData data, const device SurfaceRow* surfaces, const device uint* air,
                       texture2d_array<float> recipe_color, texture2d_array<float> recipe_surface,
                       texture2d_array<float> shader_texture, depth2d_array<float> shadow_maps) {
     const device Instance& i = instances[min(in.index, f.instances - 1)];
@@ -707,7 +701,7 @@ static float4 look_of(thread const Surface& in, bool front, thread const Steps& 
         if (f.view == 2) { return float4(normal * 0.5 + 0.5, covers); }
         if (f.view == 1) { return float4(skin.color + glow, covers); }
         Lobes l = lobes(normal, to_viewer, skin.color, skin.metallic, skin.roughness);
-        return float4(shade(l, in.world, face, skin.ao, f, lights, views, shadow_maps) + glow, covers);
+        return float4(shade(l, in.world, face, skin.ao, f, lights, views, shadow_maps, air) + glow, covers);
     }
     if (from_behind) { normal = -normal; }
     const device Material& m = i.recipe == NONE ? own : materials[min(i.recipe, f.materials - 1)];
@@ -740,11 +734,13 @@ static float4 look_of(thread const Surface& in, bool front, thread const Steps& 
     if (f.view == 2) { return float4(normal * 0.5 + 0.5, 1.0); }
     if (f.view == 1) { return float4(base + emissive, 1.0); }
     Lobes s = lobes(normal, to_viewer, base, i.emissive.w >= 0.0 ? i.emissive.w : skin.metallic, i.tint.w >= 0.0 ? i.tint.w : skin.roughness);
-    return float4(shade(s, in.world, face, skin.ao, f, lights, views, shadow_maps) + emissive, 1.0);
+    return float4(shade(s, in.world, face, skin.ao, f, lights, views, shadow_maps, air) + emissive, 1.0);
 }
 
-static float4 with_nearness(float4 look, constant Frame& f, float3 world) {
-    return float4(look.rgb, f.view == 0 ? nearness_of(f, world) : 1.0);
+// A surface as the camera sees it, through the air, and one divided by its distance.
+static float4 with_nearness(float3 look, constant Frame& f, float3 world, const device uint* air, const device AirRay* rays, float2 at) {
+    if (f.view != 0) { return float4(look, 1.0); }
+    return float4(seen_through_air(look, air, rays, at, dot(world, f.forward.xyz)), nearness_of(f, world));
 }
 
 // Things without holes. A pipeline that may throw pixels away can't leave out what is hidden before it is shaded, so
@@ -759,14 +755,16 @@ fragment float4 scene_fragment(Surface in [[stage_in]], bool front [[front_facin
                                const device uint* texels [[buffer(9)]],
                                const device TextureRow* textures [[buffer(10)]],
                                const device SurfaceRow* surfaces [[buffer(11)]],
+                               const device uint* air [[buffer(27)]],
+                               const device AirRay* rays [[buffer(30)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
                                texture2d_array<float> recipe_surface [[texture(1)]],
                                texture2d_array<float> shader_texture [[texture(2)]],
                                depth2d_array<float> shadow_maps [[texture(3)]]) {
     Steps steps = steps_of(in);
     TextureData data = TextureData { texels, textures, f.texels, f.textures };
-    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces,
-                                 recipe_color, recipe_surface, shader_texture, shadow_maps), f, in.world);
+    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air,
+                                 recipe_color, recipe_surface, shader_texture, shadow_maps).rgb, f, in.world, air, rays, in.clip.xy);
 }
 
 // What the camera finds at a pixel: 0 a hole, 1 glass, 2 something solid.
@@ -789,6 +787,8 @@ fragment float4 holes_fragment(Surface in [[stage_in]], bool front [[front_facin
                                const device uint* texels [[buffer(9)]],
                                const device TextureRow* textures [[buffer(10)]],
                                const device SurfaceRow* surfaces [[buffer(11)]],
+                               const device uint* air [[buffer(27)]],
+                               const device AirRay* rays [[buffer(30)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
                                texture2d_array<float> recipe_surface [[texture(1)]],
                                texture2d_array<float> shader_texture [[texture(2)]],
@@ -796,8 +796,8 @@ fragment float4 holes_fragment(Surface in [[stage_in]], bool front [[front_facin
     Steps steps = steps_of(in);
     TextureData data = TextureData { texels, textures, f.texels, f.textures };
     if (opening_of(in, steps, f, instances, meshes, materials, data, surfaces) != 2) { discard_fragment(); return float4(0.0); }
-    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces,
-                                 recipe_color, recipe_surface, shader_texture, shadow_maps), f, in.world);
+    return with_nearness(look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air,
+                                 recipe_color, recipe_surface, shader_texture, shadow_maps).rgb, f, in.world, air, rays, in.clip.xy);
 }
 
 // The parts that show what is behind them. The colour is multiplied with what they cover, and the pipeline leaves the
@@ -812,6 +812,8 @@ fragment float4 glass_fragment(Surface in [[stage_in]], bool front [[front_facin
                                const device uint* texels [[buffer(9)]],
                                const device TextureRow* textures [[buffer(10)]],
                                const device SurfaceRow* surfaces [[buffer(11)]],
+                               const device uint* air [[buffer(27)]],
+                               const device AirRay* rays [[buffer(30)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
                                texture2d_array<float> recipe_surface [[texture(1)]],
                                texture2d_array<float> shader_texture [[texture(2)]],
@@ -819,9 +821,10 @@ fragment float4 glass_fragment(Surface in [[stage_in]], bool front [[front_facin
     Steps steps = steps_of(in);
     TextureData data = TextureData { texels, textures, f.texels, f.textures };
     if (opening_of(in, steps, f, instances, meshes, materials, data, surfaces) != 1) { discard_fragment(); return float4(0.0); }
-    float4 look = look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces,
+    float4 look = look_of(in, front, steps, f, instances, meshes, materials, lights, views, data, surfaces, air,
                           recipe_color, recipe_surface, shader_texture, shadow_maps);
     float covers = saturate(look.w);
+    if (f.view == 0) { look.rgb = seen_through_air(look.rgb, air, rays, in.clip.xy, dot(in.world, f.forward.xyz)); }
     return float4(look.rgb * covers, covers);
 }
 
@@ -1190,6 +1193,8 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
                                const device uint* built [[buffer(21)]],
                                const device uint* worn [[buffer(25)]],
                                const device uint* chunks [[buffer(26)]],
+                               const device uint* air [[buffer(27)]],
+                               const device AirRay* rays [[buffer(30)]],
                                texture2d_array<float> recipe_color [[texture(0)]],
                                texture2d_array<float> recipe_surface [[texture(1)]],
                                depth2d_array<float> shadow_maps [[texture(3)]]) {
@@ -1249,7 +1254,7 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
         if (f.view == 2) { return float4(leaned * 0.5 + 0.5, 1.0); }
         if (f.view == 1) { return float4(skin.color + glow, 1.0); }
         Lobes l = lobes(leaned, -normalize(in.world), skin.color, skin.metallic, skin.roughness);
-        return float4(shade(l, in.world, normal, skin.ao, f, lights, views, shadow_maps) + glow, nearness_of(f, in.world));
+        return with_nearness(shade(l, in.world, normal, skin.ao, f, lights, views, shadow_maps, air) + glow, f, in.world, air, rays, in.clip.xy);
     }
     float2 metres = float2(a == 0 ? inside.z : inside.x, a == 1 ? inside.z : inside.y);
     Skin s;
@@ -1281,7 +1286,7 @@ fragment float4 voxel_fragment(VoxelPoint in [[stage_in]],
     if (f.view == 2) { return float4(normal * 0.5 + 0.5, 1.0); }
     if (f.view == 1) { return float4(s.color, 1.0); }
     Lobes l = lobes(normal, -normalize(in.world), s.color, s.metallic, s.roughness);
-    return float4(shade(l, in.world, normal, s.ao, f, lights, views, shadow_maps), nearness_of(f, in.world));
+    return with_nearness(shade(l, in.world, normal, s.ao, f, lights, views, shadow_maps, air), f, in.world, air, rays, in.clip.xy);
 }
 
 // ----------------------------------------------------------------------------------- the whole picture
@@ -1291,12 +1296,14 @@ vertex float4 cover_vertex(uint vid [[vertex_id]]) {
     return float4(vid == 1 ? 3.0 : -1.0, vid == 2 ? 3.0 : -1.0, 0.0, 1.0);
 }
 
-fragment float4 sky_fragment(float4 at [[position]], constant Frame& f [[buffer(3)]]) {
+fragment float4 sky_fragment(float4 at [[position]], constant Frame& f [[buffer(3)]],
+                             const device uint* air [[buffer(27)]], const device AirRay* rays [[buffer(30)]]) {
     if (f.view == 2) { return float4(0.0, 0.0, 0.0, 1.0); }
-    if (f.back.w > 0.5) { return float4(f.back.rgb, 0.0); }
     float2 ndc = float2(at.x / f.origin.w * 2.0 - 1.0, 1.0 - at.y / f.origin_rest.w * 2.0);
     float3 dir = f.forward.xyz + f.right.xyz * (ndc.x * f.right.w) + f.up.xyz * (ndc.y * f.up.w);
-    return float4(sky_color(normalize(dir), f.ambient.rgb), 0.0);
+    float3 light = f.back.w > 0.5 ? f.back.rgb : sky_behind(air, normalize(dir), f.ambient.rgb);
+    if (f.view != 0) { return float4(light, 0.0); }
+    return float4(seen_through_air(light, air, rays, at.xy, INFINITY), 0.0);
 }
 
 static float3 clean(float3 c) {
@@ -1310,10 +1317,11 @@ static uint2 inside(int2 p, texture2d_array<float> t) {
 }
 
 // What is brighter than the bloom threshold, blurred sideways.
-fragment float4 bright_fragment(float4 at [[position]], texture2d_array<float> hdr [[texture(4)]], constant Frame& f [[buffer(3)]]) {
+fragment float4 bright_fragment(float4 at [[position]], texture2d_array<float> hdr [[texture(4)]], constant Frame& f [[buffer(3)]],
+                                const device float4* eye [[buffer(27)]]) {
     float3 sum = float3(0.0);
     for (int k = 0; k < 5; k++) {
-        float3 c = clean(hdr.read(inside(int2(at.xy) + int2(k - 2, 0), hdr), 0).rgb) * f.fx.x;
+        float3 c = clean(hdr.read(inside(int2(at.xy) + int2(k - 2, 0), hdr), 0).rgb) * (f.fx.x * eye[0].x);
         float energy = max(dot(c, float3(0.2126, 0.7152, 0.0722)), max(c.r, max(c.g, c.b)));
         if (energy > f.fx.y && energy > 1e-6) { sum += c * ((energy - f.fx.y) / energy) * BLUR[k]; }
     }
@@ -1325,11 +1333,12 @@ static float3 aces(float3 x) {
 }
 
 fragment float4 finish_fragment(float4 at [[position]], texture2d_array<float> hdr [[texture(4)]],
-                                texture2d_array<float> bright [[texture(5)]], constant Frame& f [[buffer(3)]]) {
+                                texture2d_array<float> bright [[texture(5)]], constant Frame& f [[buffer(3)]],
+                                const device float4* eye [[buffer(27)]]) {
     float3 c = clean(hdr.read(inside(int2(at.xy), hdr), 0).rgb);
     if (f.view == 2) { return float4(c, 1.0); }
     if (f.flags.y > 0.5) {
-        c *= f.fx.x;
+        c *= f.fx.x * eye[0].x;
         if (f.fx.z > 0.0) {
             for (int k = 0; k < 5; k++) { c += bright.read(inside(int2(at.xy) + int2(0, k - 2), bright), 0).rgb * BLUR[k] * f.fx.z; }
         }

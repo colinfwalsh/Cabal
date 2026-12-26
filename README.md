@@ -73,7 +73,7 @@ build/cabal_cli describe --category physics            # methods with their para
 | Command | What it does |
 | --- | --- |
 | `mcp`, `serve` | the agent servers, on stdio or with `--http PORT` |
-| `test [PATH]` | runs `*.test.json` play tests; exit code 1 if one fails or none are found. A test also fails when a rule reports a problem, unless `expect_problems` names it |
+| `test [PATH]` | runs `*.test.json` play tests; exit code 1 if one fails or none are found. A test also fails when a rule reports a problem, unless `expect_problems` names it. With `picture` it asks whether a sunbeam is visible or the picture too dark |
 | `play GAME.json` | plays a game in a window, on a Mac with macOS 26 and Metal 4; see [below](#play) |
 | `run GAME.json` | runs a game without a window |
 | `replay RECORDING.json` | replays a session and checks the hashes of the world and of physics after every `sim.step` and `sim.expect` |

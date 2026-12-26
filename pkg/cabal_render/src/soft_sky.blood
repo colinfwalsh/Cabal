@@ -1,0 +1,608 @@
+namespace cabal_render
+
+// The sky. The colours of the sky and of the sun follow from the height of the sun and from what the air holds, after
+// Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (2020), with its numbers for
+// the Earth. For each picture small tables are worked out:
+//   1. what a ray to the edge of the air loses, by height above the ground and by height of its direction,
+//   2. the light that was scattered more than once, by height above the ground and by height of the sun,
+//   3. what one sees in each direction, by its height and by its angle to the sun's side.
+// Table 3 keeps apart what air, what dust and what everything after the first scattering adds. The first two change
+// quickly near the sun, but by a formula, so a few directions are enough.
+//
+// Only + - * / and square roots, so that the tables have the same bits everywhere.
+
+/// The air above a scene. The brightest directional light is the sun: its direction says how high the sun stands, its
+/// strongest channel times its intensity how bright it is above the air. Its colour comes from the sky.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SoftSky {
+    /// How far one sees along the ground, in km: 150 after a cold front, 60 on a clear day, 10 when it is hazy.
+    pub visibility_km: f64 = 60.0
+    /// How much air there is. It scatters blue light more than red. 1 is the Earth's.
+    pub air: f64 = 1.0
+    /// How much ozone there is. It takes yellow light away and so keeps the sky blue after sunset. 1 is the Earth's.
+    pub ozone: f64 = 1.0
+    /// Colour of the land beyond the scene.
+    pub ground: RgbColor = RgbColor { r: 0.3, g: 0.3, b: 0.3 }
+}
+
+/// Least and most of `SoftSky.visibility_km`. Below that the few scatterings that are followed don't suffice.
+pub const LEAST_VISIBILITY_KM: f64 = 5.0
+pub const MOST_VISIBILITY_KM: f64 = 250.0
+
+/// Most of `SoftSky.air` and `SoftSky.ozone`.
+pub const MAX_SKY_AMOUNT: f64 = 5.0
+
+priv fn check_sky(sky: SoftSky) fails { SoftRenderError } {
+    if sky_problem(sky) is .Some(problem) { fail SoftRenderError.InvalidOptions { detail: "sky.$problem" } }
+}
+
+/// What is wrong with this sky: a sentence that begins with the name of the field.
+pub fn sky_problem(sky: SoftSky) -> Option<str> {
+    if !(sky.visibility_km >= LEAST_VISIBILITY_KM && sky.visibility_km <= MOST_VISIBILITY_KM) {
+        return .Some("visibility_km is ${sky.visibility_km}; it must be from $LEAST_VISIBILITY_KM to $MOST_VISIBILITY_KM. Thicker air near the ground is haze, which has its own density")
+    }
+    if !(sky.air >= 0.0 && sky.air <= MAX_SKY_AMOUNT) {
+        return .Some("air is ${sky.air}; it must be from 0 to $MAX_SKY_AMOUNT, and 1 is the Earth's")
+    }
+    if !(sky.ozone >= 0.0 && sky.ozone <= MAX_SKY_AMOUNT) {
+        return .Some("ozone is ${sky.ozone}; it must be from 0 to $MAX_SKY_AMOUNT, and 1 is the Earth's")
+    }
+    for c in [sky.ground.r, sky.ground.g, sky.ground.b] {
+        if !(c >= 0.0 && c <= 1.0) { return .Some("ground has a channel of ${c}; each must be from 0 to 1") }
+    }
+    .None
+}
+
+/// Distance of the ground and of the edge of the air from the middle of the Earth, in metres.
+priv const EARTH: f64 = 6360000.0
+priv const EDGE_OF_AIR: f64 = 6460000.0
+
+/// Height above the ground at which every scene lies.
+priv const SCENE_HEIGHT: f64 = 200.0
+
+/// Heights above this one are left out of the tables: there is almost nothing up there.
+priv const HIGH_AIR: f64 = 60000.0
+
+/// Share of the light scattered by dust that goes on as if nothing had happened. Dust scatters mostly ahead, and the
+/// tables take light after the second scattering to go everywhere alike. 0.4 fits a slow reckoning best: see the test
+/// "the sky is as bright as single paths of light make it".
+priv const GOES_AHEAD: f64 = 0.4
+
+/// How much of the light scattered by dust goes ahead: the `forward` of `scattered_onward`.
+priv const SKY_FORWARD: f64 = 0.8
+
+priv const LOSS_HEIGHTS: u64 = 12
+priv const LOSS_UPS: u64 = 24
+priv const LOSS_STEPS: u64 = 16
+priv const MANY_HEIGHTS: u64 = 8
+priv const MANY_SUNS: u64 = 6
+priv const MANY_RAYS: u64 = 12
+priv const MANY_STEPS: u64 = 8
+priv const VIEW_ABOVE: u64 = 32
+priv const VIEW_BELOW: u64 = 12
+priv const VIEW_SIDES: u64 = 3
+priv const VIEW_STEPS: u64 = 16
+
+/// The sun seen from places in a picture's sky stands higher or lower by up to this much, as a difference of heights
+/// of unit vectors: the Earth is round.
+priv const SUN_SPREAD: f64 = 0.18
+
+/// What the air above a scene does to light, in shares per metre at the ground, for red, green and blue.
+@derive(Copy)
+priv struct AirAbove {
+    air: simd<f64, 4>
+    /// Scattered by dust, without what goes on ahead.
+    dust: f64
+    /// Scattered by dust, all of it.
+    all_dust: f64
+    /// Lost to dust.
+    dust_takes: f64
+    /// Lost to ozone where there is most of it.
+    ozone: simd<f64, 4>
+    ground: simd<f64, 4>
+}
+
+/// The same at one height.
+@derive(Copy)
+priv struct AirAt {
+    takes: simd<f64, 4>
+    air: simd<f64, 4>
+    dust: f64
+}
+
+/// The sky as a picture asks for it.
+priv struct PlacedSky {
+    /// Otherwise the light around is `ambient`, brighter above than below.
+    on: bool
+    ambient: RgbColor
+    /// Unit vector to the sun, and its share along the ground.
+    sun: Vec3r
+    side: Vec3r
+    /// Height of the lowest direction in which one sees sky and not land.
+    horizon: f64
+    /// Light by direction, three for each: from air, from dust, and from everything after the first scattering.
+    seen: Vec<simd<f64, 4>>
+    /// Light on a surface by its normal: see `sky_on`.
+    on_surfaces: Vec<simd<f64, 4>>
+    /// Brightness of the disc of the sun.
+    disc: RgbColor
+}
+
+/// Light around a scene that has no sky.
+priv fn plain_sky(ambient: RgbColor) -> PlacedSky {
+    PlacedSky { on: false, ambient, sun: Vec3r {}, side: Vec3r {}, horizon: 0.0, seen: [], on_surfaces: [], disc: RgbColor {} }
+}
+
+@inline(always)
+priv fn wide(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always)
+priv fn color_of_lanes(c: simd<f64, 4>) -> RgbColor {
+    RgbColor { r: std.simd.f64x4.lane(c, 0), g: std.simd.f64x4.lane(c, 1), b: std.simd.f64x4.lane(c, 2) }
+}
+
+priv fn air_above(sky: SoftSky) -> AirAbove {
+    let air = std.simd.f64x4.from_array([5.802e-6, 13.558e-6, 33.1e-6, 0.0]) * wide(sky.air)
+    // One sees as far as 2 % of the light gets through. What air doesn't take of that, dust does.
+    let lost = std.f64.max(3.912 / (sky.visibility_km * 1000.0) - 13.558e-6 * sky.air, 0.0)
+    let scattered = lost * (3.996 / 8.396)
+    AirAbove {
+        air
+        dust: scattered * (1.0 - GOES_AHEAD)
+        all_dust: scattered
+        dust_takes: lost - scattered
+        ozone: std.simd.f64x4.from_array([0.650e-6, 1.881e-6, 0.085e-6, 0.0]) * wide(sky.ozone)
+        ground: std.simd.f64x4.from_array([sky.ground.r, sky.ground.g, sky.ground.b, 0.0])
+    }
+}
+
+/// `dust`: how much of what the dust scatters counts as scattered.
+@inline(always)
+priv fn sky_air_at(a: AirAbove, height: f64, dust: f64) -> AirAt {
+    let h = std.f64.max(height, 0.0)
+    let thinner = faded_wide(std.simd.f64x4.from_array([h * 0.000125, h * 0.0008333333333333334, 0.0, 0.0]))
+    let air = a.air * wide(std.simd.f64x4.lane(thinner, 0))
+    let share = std.simd.f64x4.lane(thinner, 1)
+    let ozone = std.f64.max(1.0 - (h - 25000.0).abs() / 15000.0, 0.0)
+    AirAt { takes: air + wide((dust + a.dust_takes) * share) + a.ozone * wide(ozone), air, dust: dust * share }
+}
+
+/// Height of the lowest direction that doesn't end at the ground, `height` above it.
+@inline(always)
+priv fn lowest_from(height: f64) -> f64 {
+    let q = EARTH / (EARTH + height)
+    -std.f64.sqrt(1.0 - q * q)
+}
+
+/// Distance from `r` above the middle of the Earth, in a direction of the height `up`, to a ball of radius `ball`
+/// around that middle: its near side when `near`, otherwise its far one.
+@inline(always)
+priv fn way_to_ball(r: f64, up: f64, ball: f64, near: bool) -> f64 {
+    let along = r * up
+    let root = std.f64.sqrt(std.f64.max(along * along - r * r + ball * ball, 0.0))
+    if near { -along - root } else { root - along }
+}
+
+/// Share of the air and of the dust on the ground that there is `height` above it, and the height itself.
+@inline(always)
+priv fn thinner_at(height: f64) -> (f64, f64, f64) {
+    let h = std.f64.max(height, 0.0)
+    let f = faded_wide(std.simd.f64x4.from_array([h * 0.000125, h * 0.0008333333333333334, 0.0, 0.0]))
+    (std.simd.f64x4.lane(f, 0), std.simd.f64x4.lane(f, 1), h)
+}
+
+/// Mean of `e` to the power of `-h` over a stretch on which it goes evenly from `from` to `to`, `rise` later in `h`.
+@inline(always)
+priv fn mean_share(from: f64, to: f64, rise: f64) -> f64 {
+    if rise.abs() < 0.01 { return 0.5 * (from + to) }
+    (from - to) / rise
+}
+
+/// How much a ray out of the air loses: as `x` in `e` to the power of `-x`.
+priv fn lost_outward(a: AirAbove, height: f64, up: f64, dust: f64) -> simd<f64, 4> {
+    let r = EARTH + height
+    let end = way_to_ball(r, up, EDGE_OF_AIR, false)
+    // The steps are short where the air is thickest: where the ray is lowest.
+    let lowest = if up < 0.0 { -r * up } else { 0.0 }
+    let (by_air, by_dust, by_ozone) = (0.0f64, 0.0f64, 0.0f64)
+    let bottom = thinner_at(std.f64.sqrt(r * r + 2.0 * r * up * lowest + lowest * lowest) - EARTH)
+    for part in 0..2u64 {
+        let way = if part == 0u64 { lowest } else { end - lowest }
+        if !(way > 0.0) { continue }
+        let before = 0.0
+        let (air, thin, h) = bottom
+        for k in 0..LOSS_STEPS {
+            let share = (k + 1u64).to_f64() / LOSS_STEPS.to_f64()
+            let after = way * share * share
+            let t = if part == 0u64 { lowest - after } else { lowest + after }
+            let (next_air, next_thin, next_h) = thinner_at(std.f64.sqrt(r * r + 2.0 * r * up * t + t * t) - EARTH)
+            let long = after - before
+            by_air += long * mean_share(air, next_air, (next_h - h) * 0.000125)
+            by_dust += long * mean_share(thin, next_thin, (next_h - h) * 0.0008333333333333334)
+            by_ozone += long * std.f64.max(1.0 - (0.5 * (h + next_h) - 25000.0).abs() / 15000.0, 0.0)
+            before = after
+            air = next_air
+            thin = next_thin
+            h = next_h
+        }
+    }
+    a.air * wide(by_air) + wide((dust + a.dust_takes) * by_dust) + a.ozone * wide(by_ozone)
+}
+
+/// Table 1.
+priv fn table_of_losses(a: AirAbove) -> Vec<simd<f64, 4>> {
+    let out: Vec<simd<f64, 4>> = Vec.with_capacity(LOSS_HEIGHTS * LOSS_UPS)
+    for i in 0..LOSS_HEIGHTS {
+        let u = i.to_f64() / (LOSS_HEIGHTS - 1u64).to_f64()
+        let height = HIGH_AIR * u * u
+        let low = lowest_from(height)
+        for j in 0..LOSS_UPS {
+            let w = j.to_f64() / (LOSS_UPS - 1u64).to_f64()
+            out.push(lost_outward(a, height, low + (1.0 - low) * w * w, a.dust))
+        }
+    }
+    out
+}
+
+/// Share of sunlight that arrives `height` above the ground when the sun stands at `up`.
+@inline(always)
+priv fn sunlight_at(losses: Vec<simd<f64, 4>>, height: f64, up: f64) -> simd<f64, 4> {
+    let h = std.f64.clamp(height, 0.0, HIGH_AIR)
+    let low = lowest_from(h)
+    if up <= low { return wide(0.0) }
+    let u = std.f64.sqrt(h * (1.0 / HIGH_AIR)) * (LOSS_HEIGHTS - 1u64).to_f64()
+    let i = std.num.min(u.to_u64(), LOSS_HEIGHTS - 2u64)
+    let w = std.f64.sqrt((up - low) / (1.0 - low)) * (LOSS_UPS - 1u64).to_f64()
+    let j = std.num.min(w.to_u64(), LOSS_UPS - 2u64)
+    let (fu, fw) = (wide(u - i.to_f64()), wide(w - j.to_f64()))
+    let k = i * LOSS_UPS + j
+    let a = losses[k] + (losses[k + 1u64] - losses[k]) * fw
+    let b = losses[k + LOSS_UPS] + (losses[k + LOSS_UPS + 1u64] - losses[k + LOSS_UPS]) * fw
+    faded_wide(a + (b - a) * fu)
+}
+
+/// Height of the sun for column `j` of table 2.
+@inline(always)
+priv fn sun_of_column(sun_up: f64, j: u64) -> f64 {
+    std.f64.clamp(sun_up + SUN_SPREAD * (2.0 * j.to_f64() / (MANY_SUNS - 1u64).to_f64() - 1.0), -1.0, 1.0)
+}
+
+/// Table 2: at each height, light that was scattered at least once, as the mean over all directions. It sums up as if
+/// all further scatterings happened under the same conditions.
+priv fn table_of_many(a: AirAbove, losses: Vec<simd<f64, 4>>, sun_up: f64) -> Vec<simd<f64, 4>> {
+    let out: Vec<simd<f64, 4>> = Vec.with_capacity(MANY_HEIGHTS * MANY_SUNS)
+    let one = wide(1.0)
+    let each = wide(1.0 / MANY_RAYS.to_f64())
+    for i in 0..MANY_HEIGHTS {
+        let u = i.to_f64() / (MANY_HEIGHTS - 1u64).to_f64()
+        let height = HIGH_AIR * u * u
+        let r = EARTH + height
+        let low = lowest_from(height)
+        let once: Vec<simd<f64, 4>> = Vec.filled(MANY_SUNS, wide(0.0))
+        // Share of the light scattered here that is scattered again on its way.
+        let again = wide(0.0)
+        for q in 0..MANY_RAYS {
+            let up = (2.0 * q.to_f64() + 1.0) / MANY_RAYS.to_f64() - 1.0
+            // The golden angle spreads the directions evenly.
+            let turn = 0.38196601125010515 * q.to_f64()
+            let (_, cos) = part_of_turn(turn - turn.to_u64().to_f64())
+            let ahead = std.f64.sqrt(1.0 - up * up) * cos
+            let lands = up < low
+            let end = if lands { way_to_ball(r, up, EARTH, true) } else { way_to_ball(r, up, EDGE_OF_AIR, false) }
+            let left = one
+            let before = 0.0
+            for k in 0..MANY_STEPS {
+                let share = (k + 1u64).to_f64() / MANY_STEPS.to_f64()
+                let after = end * share * share
+                let t = 0.5 * (before + after)
+                let there = std.f64.sqrt(r * r + 2.0 * r * up * t + t * t)
+                let here = sky_air_at(a, there - EARTH, a.dust)
+                let kept = faded_wide(here.takes * wide(after - before))
+                let sent = left * (one - kept) * (here.air + wide(here.dust)) / here.takes
+                again = again + sent * each
+                for j in 0..MANY_SUNS {
+                    let s = sun_of_column(sun_up, j)
+                    let toward = up * s + ahead * std.f64.sqrt(1.0 - s * s)
+                    once[j] = once[j] + sent * sunlight_at(losses, there - EARTH, (r * s + t * toward) / there) * each * wide(0.25)
+                }
+                left = left * kept
+                before = after
+            }
+            if !lands { continue }
+            for j in 0..MANY_SUNS {
+                let s = sun_of_column(sun_up, j)
+                let on_ground = (r * s + end * (up * s + ahead * std.f64.sqrt(1.0 - s * s))) / EARTH
+                if on_ground > 0.0 { once[j] = once[j] + left * a.ground * sunlight_at(losses, 0.0, on_ground) * each * wide(on_ground) }
+            }
+        }
+        for j in 0..MANY_SUNS { out.push(once[j] / (one - again)) }
+    }
+    out
+}
+
+@inline(always)
+priv fn light_of_many(many: Vec<simd<f64, 4>>, sun_up: f64, height: f64, up: f64) -> simd<f64, 4> {
+    let u = std.f64.sqrt(std.f64.clamp(height * (1.0 / HIGH_AIR), 0.0, 1.0)) * (MANY_HEIGHTS - 1u64).to_f64()
+    let i = std.num.min(u.to_u64(), MANY_HEIGHTS - 2u64)
+    let w = std.f64.clamp(((up - sun_up) * (1.0 / SUN_SPREAD) + 1.0) * 0.5, 0.0, 1.0) * (MANY_SUNS - 1u64).to_f64()
+    let j = std.num.min(w.to_u64(), MANY_SUNS - 2u64)
+    let (fu, fw) = (wide(u - i.to_f64()), wide(w - j.to_f64()))
+    let k = i * MANY_SUNS + j
+    let a = many[k] + (many[k + 1u64] - many[k]) * fw
+    let b = many[k + MANY_SUNS] + (many[k + MANY_SUNS + 1u64] - many[k + MANY_SUNS]) * fw
+    a + (b - a) * fu
+}
+
+/// Adds to `out` what one sees from a scene in a direction of the height `up` whose angle to the sun has the cosine
+/// `toward`: light from air, from dust and from everything after the first scattering. `level` is the light of the
+/// sky on level ground.
+priv fn look_into_sky(
+    a: AirAbove,
+    losses: Vec<simd<f64, 4>>,
+    many: Vec<simd<f64, 4>>,
+    sun_up: f64,
+    up: f64,
+    toward: f64,
+    lands: bool,
+    level: simd<f64, 4>,
+    mut out: Vec<simd<f64, 4>>,
+) {
+    let one = wide(1.0)
+    let r = EARTH + SCENE_HEIGHT
+    let end = if lands { way_to_ball(r, up, EARTH, true) } else { way_to_ball(r, up, EDGE_OF_AIR, false) }
+    let (air, dust, rest) = (wide(0.0), wide(0.0), wide(0.0))
+    let left = one
+    let before = 0.0
+    for k in 0..VIEW_STEPS {
+        let share = (k + 1u64).to_f64() / VIEW_STEPS.to_f64()
+        let after = end * share * share
+        let t = 0.5 * (before + after)
+        let there = std.f64.sqrt(r * r + 2.0 * r * up * t + t * t)
+        let height = there - EARTH
+        let sun_there = (r * sun_up + t * toward) / there
+        let here = sky_air_at(a, height, a.dust)
+        let kept = faded_wide(here.takes * wide(after - before))
+        let met = left * (one - kept) / here.takes
+        let sunlit = met * sunlight_at(losses, height, sun_there) * wide(0.25)
+        air = air + sunlit * here.air
+        dust = dust + sunlit * wide(here.dust / (1.0 - GOES_AHEAD))
+        rest = rest + met * (here.air + wide(here.dust)) * light_of_many(many, sun_up, height, sun_there)
+        left = left * kept
+        before = after
+    }
+    if lands {
+        let on_ground = (r * sun_up + end * toward) / EARTH
+        let sun = if on_ground > 0.0 { sunlight_at(losses, 0.0, on_ground) * wide(on_ground) } else { wide(0.0) }
+        rest = rest + left * a.ground * (sun + level)
+    }
+    out.push(air)
+    out.push(dust)
+    out.push(rest)
+}
+
+/// Height of the direction for row `i` of table 3: first those above the horizon, then those below it, each dense
+/// near it.
+priv fn height_of_row(horizon: f64, i: u64) -> f64 {
+    if i < VIEW_ABOVE {
+        let t = i.to_f64() / (VIEW_ABOVE - 1u64).to_f64()
+        return horizon + (1.0 - horizon) * t * t
+    }
+    let t = (i - VIEW_ABOVE).to_f64() / (VIEW_BELOW - 1u64).to_f64()
+    horizon - (1.0 + horizon) * t * t
+}
+
+/// Puts a sky with its sun above a scene. `sunlight` is how bright the sun is above the air.
+priv fn sky_with_sun(sky: SoftSky, sun: Vec3r, sunlight: f64, ambient: RgbColor) -> PlacedSky {
+    let a = air_above(sky)
+    let losses = table_of_losses(a)
+    let many = table_of_many(a, losses, sun.y)
+    let along = std.f64.sqrt(sun.x * sun.x + sun.z * sun.z)
+    let side = if along > 1.0e-9 { Vec3r.new(sun.x / along, 0.0, sun.z / along) } else { Vec3r.new(1.0, 0.0, 0.0) }
+    let out = PlacedSky { on: true, ambient, sun, side, horizon: lowest_from(SCENE_HEIGHT), seen: [], on_surfaces: [], disc: RgbColor {} }
+    let level = wide(0.0)
+    for i in 0..VIEW_ABOVE + VIEW_BELOW {
+        if i == VIEW_ABOVE { level = light_on_level_ground(out) }
+        let up = height_of_row(out.horizon, i)
+        let flat = std.f64.sqrt(std.f64.max(1.0 - up * up, 0.0))
+        for j in 0..VIEW_SIDES {
+            let toward = up * sun.y + flat * along * (1.0 - 2.0 * j.to_f64() / (VIEW_SIDES - 1u64).to_f64())
+            look_into_sky(a, losses, many, sun.y, up, toward, i >= VIEW_ABOVE, level, mut out.seen)
+        }
+    }
+    let bright = wide(sunlight)
+    for i in 0..out.seen.len() { out.seen[i] = out.seen[i] * bright }
+    out.on_surfaces = sky_on_surfaces(out)
+    out.disc = scale_color(sun_through_air(a, sun.y), sunlight * DISC_OF_SUN)
+    out
+}
+
+/// Half the angle under which one sees the sun, and how much brighter than a white wall in its light it is drawn. In
+/// truth that would be 46,000 times, which nothing here could show: the glow of so bright a disc would fill the picture.
+priv const SUN_ANGLE: f64 = 0.00465
+priv const DISC_OF_SUN: f64 = 30.0
+
+/// Share of sunlight that arrives at a scene. It fades while the disc of the sun sets.
+priv fn sun_through_air(a: AirAbove, sun_up: f64) -> RgbColor {
+    let low = lowest_from(SCENE_HEIGHT)
+    let part = std.f64.clamp((sun_up - low) / (2.0 * SUN_ANGLE) + 0.5, 0.0, 1.0)
+    if part <= 0.0 { return RgbColor {} }
+    // Light that dust scatters just ahead still comes from near the sun, but not from the sun.
+    let lost = lost_outward(a, SCENE_HEIGHT, std.f64.max(sun_up, low), a.all_dust)
+    color_of_lanes(faded_wide(lost) * wide(part * part * (3.0 - 2.0 * part)))
+}
+
+/// Light from direction `dir`, a unit vector, of a sky that is `on`.
+@inline(always)
+priv fn light_of_sky(sky: PlacedSky, dir: Vec3r) -> simd<f64, 4> {
+    let above = dir.y >= sky.horizon
+    let rows = if above { VIEW_ABOVE } else { VIEW_BELOW }
+    let part = if above { (dir.y - sky.horizon) / (1.0 - sky.horizon) } else { (sky.horizon - dir.y) / (1.0 + sky.horizon) }
+    let u = std.f64.sqrt(std.f64.min(part, 1.0)) * (rows - 1u64).to_f64()
+    let i = std.num.min(u.to_u64(), rows - 2u64)
+    let flat = std.f64.sqrt(dir.x * dir.x + dir.z * dir.z)
+    let toward_side = if flat > 1.0e-9 { (dir.x * sky.side.x + dir.z * sky.side.z) / flat } else { 0.0 }
+    let w = std.f64.clamp((1.0 - toward_side) * 0.5, 0.0, 1.0) * (VIEW_SIDES - 1u64).to_f64()
+    let j = std.num.min(w.to_u64(), VIEW_SIDES - 2u64)
+    let k = 3u64 * (((if above { 0u64 } else { VIEW_ABOVE }) + i) * VIEW_SIDES + j)
+    let (fu, fw) = (u - i.to_f64(), w - j.to_f64())
+    let shares: [f64; 4] = [(1.0 - fu) * (1.0 - fw), (1.0 - fu) * fw, fu * (1.0 - fw), fu * fw]
+    let c = dir.dot(sky.sun)
+    let by_air = wide(0.75 * (1.0 + c * c))
+    let by_dust = wide(scattered_onward(SKY_FORWARD, c))
+    let sum = wide(0.0)
+    for n in 0..4u64 {
+        let at = k + 3u64 * (n % 2u64 + n / 2u64 * VIEW_SIDES)
+        sum = sum + (sky.seen[at] * by_air + sky.seen[at + 1u64] * by_dust + sky.seen[at + 2u64]) * wide(shares[n])
+    }
+    sum
+}
+
+/// Which of these lights is the sun under a sky: the brightest directional one, by its strongest channel times its
+/// intensity, and the first of equals. `.None` if none of them shines.
+pub fn sun_among(lights: Vec<SoftLight>) -> Option<u64> {
+    let sun: Option<u64> = .None
+    let sunlight = 0.0
+    for i in 0..lights.len() {
+        let light: view SoftLight = lights[i]
+        let bright = peak(light.color) * light.intensity
+        if light.kind != SoftLightKind.Directional || !(bright > sunlight) || !(bright < std.f64.INFINITY) || !(light.direction.length_sq() > 0.0) { continue }
+        sun = .Some(i)
+        sunlight = bright
+    }
+    sun
+}
+
+/// The unit vector toward a sun that stands `height_deg` above the horizon. `compass_deg` is where: 0 is -z, 90 is +x,
+/// 180 is +z and 270 is -x. What is `.None` stays as it is in `now`, the unit vector toward the sun until now. The same
+/// bits everywhere: no angle is taken out of `now`.
+pub fn toward_sun(now: Vec3r, height_deg: Option<f64>, compass_deg: Option<f64>) -> Vec3r {
+    let level = std.f64.sqrt(now.x * now.x + now.z * now.z)
+    let (along, up) = if height_deg is .Some(h) { turned_by(h / 360.0) } else { (level, now.y) }
+    let (ahead, aside) = if compass_deg is .Some(c) {
+        turned_by(c / 360.0)
+    } else if level > 0.0001 {
+        (-now.z / level, now.x / level)
+    } else {
+        (1.0f64, 0.0f64)
+    }
+    Vec3r { x: along * aside, y: up, z: -along * ahead }.normalize()
+}
+
+/// How high a sun in the direction of `toward` stands and where, to a hundredth of a degree, as [[toward_sun]] takes
+/// them. A sun straight above or below stands at 0 of the compass.
+pub fn sun_angles(toward: Vec3r) -> (f64, f64) {
+    let along = std.f64.sqrt(toward.x * toward.x + toward.z * toward.z)
+    let height = in_hundredths(std.f64.atan2(toward.y, along))
+    if height.abs() > 89.99 { return (height, 0.0) }
+    let compass = in_hundredths(std.f64.atan2(toward.x, -toward.z))
+    (height, if compass < 0.0 { compass + 360.0 } else { compass })
+}
+
+/// An angle in degrees, rounded to a hundredth, so that the last bits of `atan2`, which differ between systems, are gone.
+priv fn in_hundredths(angle: f64) -> f64 { std.f64.round(angle * 18000.0 / std.f64.PI) / 100.0 + 0.0 }
+
+/// The sky of a scene, and which of its lights is the sun, with the colour in which it arrives: the brightest light that
+/// comes from far away. Without one it is night.
+priv fn sky_over(scene: SoftScene) -> (PlacedSky, Option<(u64, RgbColor)>) {
+    let .Some(sky) = scene.sky else { return (plain_sky(scene.ambient), .None) }
+    let sun = sun_among(scene.lights)
+    let sunlight = if sun is .Some(i) { peak(scene.lights[i].color) * scene.lights[i].intensity } else { 0.0 }
+    let to_sun = if sun is .Some(i) { scene.lights[i].direction.normalize().scale(-1.0) } else { Vec3r.new(0.0, -1.0, 0.0) }
+    let placed = sky_with_sun(sky, to_sun, sunlight, scene.ambient)
+    if sun is .Some(i) { return (placed, .Some((i, scale_color(sun_through_air(air_above(sky), to_sun.y), sunlight)))) }
+    (move placed, .None)
+}
+
+/// Light that arrives from direction `dir`, a unit vector, when nothing is in the way.
+@inline(always)
+priv fn sky_ahead(sky: PlacedSky, dir: Vec3r) -> RgbColor {
+    if sky.on { color_of_lanes(light_of_sky(sky, dir)) } else { scale_color(sky.ambient, surroundings(dir.y, 0.0)) }
+}
+
+/// What one sees where a scene ends, in the direction of unit vector `dir`: the sky, and the sun in it.
+priv fn sky_behind(sky: PlacedSky, dir: Vec3r) -> RgbColor {
+    if !sky.on { return sky_color(dir, sky.ambient) }
+    let c = color_of_lanes(light_of_sky(sky, dir))
+    // Square of the angle to the middle of the sun: from the chord, which keeps its digits.
+    let off = dir.sub(sky.sun).length_sq() / (SUN_ANGLE * SUN_ANGLE)
+    if off > 1.2 { return c }
+    add_color(c, scale_color(sky.disc, std.f64.clamp((1.2 - off) * 2.5, 0.0, 1.0)))
+}
+
+/// Directions over which light of the sky is added up: rows of equal solid angle, and a ring in each.
+priv const SKY_ROWS: u64 = 48
+priv const SKY_RING: u64 = 32
+
+/// Light of the sky on level ground.
+priv fn light_on_level_ground(sky: PlacedSky) -> simd<f64, 4> {
+    let sum = wide(0.0)
+    let weights = 0.0
+    for i in SKY_ROWS / 2u64..SKY_ROWS {
+        let up = (2.0 * i.to_f64() + 1.0) / SKY_ROWS.to_f64() - 1.0
+        for j in 0..SKY_RING { sum = sum + light_of_sky(sky, sky_direction(up, j)) * wide(up) }
+        weights += up * SKY_RING.to_f64()
+    }
+    sum * wide(1.0 / weights)
+}
+
+priv fn sky_direction(up: f64, j: u64) -> Vec3r {
+    let (sin, cos) = part_of_turn((j.to_f64() + 0.5) / SKY_RING.to_f64())
+    let flat = std.f64.sqrt(1.0 - up * up)
+    Vec3r.new(flat * cos, up, flat * sin)
+}
+
+/// The first nine spherical harmonics of the sky's light. In a frame with one axis up and one on the sun's side, the
+/// sky looks the same left and right of it, and three of the nine are zero.
+priv fn sky_on_surfaces(sky: PlacedSky) -> Vec<simd<f64, 4>> {
+    let out: Vec<simd<f64, 4>> = Vec.filled(6, wide(0.0))
+    for i in 0..SKY_ROWS {
+        let up = (2.0 * i.to_f64() + 1.0) / SKY_ROWS.to_f64() - 1.0
+        for j in 0..SKY_RING {
+            let dir = sky_direction(up, j)
+            let light = light_of_sky(sky, dir)
+            let x = dir.dot(sky.side)
+            let numbers = harmonics(x, up)
+            for k in 0..6u64 { out[k] = out[k] + light * wide(numbers[k]) }
+        }
+    }
+    let each = 1.0 / (SKY_ROWS * SKY_RING).to_f64()
+    // The squares of the harmonics below have these means over the sphere.
+    let means: [f64; 6] = [1.0, 0.3333333333333333, 0.3333333333333333, 0.06666666666666667, 0.8, 0.26666666666666666]
+    for k in 0..6u64 { out[k] = out[k] * wide(each / means[k]) }
+    out
+}
+
+/// 1, x, y, xy, 3y² - 1 and x² - z² of a unit vector.
+@inline(always)
+priv fn harmonics(x: f64, y: f64) -> [f64; 6] { [1.0, x, y, x * y, 3.0 * y * y - 1.0, 2.0 * x * x + y * y - 1.0] }
+
+/// The sky blurred around a direction: `first` and `second` say how much of the coarse and of the finer differences
+/// remain.
+@inline(always)
+priv fn blurred_sky(sky: PlacedSky, dir: Vec3r, first: f64, second: f64) -> RgbColor {
+    let h = harmonics(dir.x * sky.side.x + dir.z * sky.side.z, dir.y)
+    let s: view Vec<simd<f64, 4>> = sky.on_surfaces
+    let sum = s[0u64] + (s[1u64] * wide(h[1u64]) + s[2u64] * wide(h[2u64])) * wide(first) + (s[3u64] * wide(h[3u64]) + s[4u64] * wide(h[4u64]) + s[5u64] * wide(h[5u64])) * wide(second)
+    color_of_lanes(std.simd.f64x4.max(sum, wide(0.0)))
+}
+
+/// Light of the sky on a surface with the unit normal `normal` when nothing hides any of it, for a sky that is `on`:
+/// the mean over the half in front of the surface, weighted by the cosine.
+@inline(always)
+priv fn sky_on(sky: PlacedSky, normal: Vec3r) -> RgbColor { blurred_sky(sky, normal, 0.6666666666666666, 0.25) }
+
+/// The sky as a surface of this roughness mirrors it, around the direction `ahead`, a unit vector.
+@inline(always)
+priv fn sky_mirrored(sky: PlacedSky, ahead: Vec3r, roughness: f64) -> RgbColor {
+    // A surface mirrors the coarse differences of its surroundings longest: those of degree l as e to the power of
+    // -(l * roughness²)², after Ramamoorthi and Hanrahan, "A Signal-Processing Framework for Inverse Rendering" (2001).
+    let slope = roughness * roughness
+    let first = faded(slope * slope)
+    let square = first * first
+    let second = square * square
+    let c = blurred_sky(sky, ahead, first, second)
+    // All finer ones together.
+    let fine = second * second * second
+    if fine < 0.02 { return c }
+    no_less_than_dark(add_color(c, scale_color(add_color(sky_ahead(sky, ahead), scale_color(blurred_sky(sky, ahead, 1.0, 1.0), -1.0)), fine)))
+}

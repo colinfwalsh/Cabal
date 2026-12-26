@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 174 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 176 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -70,7 +70,7 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays three sessions and compares 539 answers with stored ones: one through every subsystem, the course of the demo and one with textures. `scripts/check.sh same` does so with 1 and with 8 threads. Then `scripts/check_saves.py` saves a collapse in the middle, loads it into another engine and compares how both go on. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays four sessions and compares 578 answers with stored ones: one through every subsystem, the course of the demo, one with textures and one with sky and haze. `scripts/check.sh same` does so with 1 and with 8 threads. Then `scripts/check_saves.py` saves a collapse in the middle, loads it into another engine and compares how both go on. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
 The last 27 answers are about textures and materials. The 34 before them are the course of [load_bearing](../examples/load_bearing/README.md), played by two engines at the same time. The 83 before them are about the interface. The 21 before those are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
@@ -171,6 +171,8 @@ Walls hold back the light of the sky, and surfaces light each other. Everything 
 3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
 
 What broke lately throws chips and hangs in the air as dust. The engine remembers small records of it (`break_records.blood`), and `soft_chips.blood` and `soft_dust.blood` calculate every place from those and the tick: see [the spec](specs/effects-and-weather.md).
+
+A game can have a sky (`soft_sky.blood`), haze with sunbeams (`soft_air.blood`, `sun_map.blood`, `air_grid.blood`) and an eye that gets used to the light (`soft_eye.blood`); [the same spec](specs/effects-and-weather.md#the-air-of-a-game) describes them. The air is state of the game. What an eye has seen isn't: it belongs to whoever asks for the picture.
 
 Nothing in this is random, and all tables have a greatest size, so that a GPU can do the same. `SoftRenderOptions.indirect = .Open` gives the earlier light, which passes through walls: it is for quick drafts, and it is what the GPU renderer draws.
 

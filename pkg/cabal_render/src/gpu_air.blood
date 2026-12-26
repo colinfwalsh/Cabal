@@ -1,0 +1,212 @@
+namespace cabal_render
+
+// Air, sky and exposure in a frame of the GPU: what the shaders of `cabal_metal.AIR_SHADERS` get to see.
+//
+// Haze is found along rays through the corners of squares of pixels, as in the software renderer (`air_grid.blood`),
+// and laid over each surface by its own shader. The eye counts the brightness of a picture in three small steps and
+// answers what it came to, so that whoever looks can hand it to the next picture.
+//
+// There is no light here that bounced off walls, and nothing shades the light of the sky within the air: a room
+// through whose door one sees the sky has air as bright as outside. The software renderer knows better.
+
+/// Slot of the numbers of air and sky. In the passes after the scene the eye has it.
+priv const AT_AIR: u32 = 27
+/// Slot of the light in the air along each ray.
+priv const AT_AIR_RAYS: u32 = 30
+/// Slots of the eye: its settings, or what it came to where the picture is finished; the counts of all rows together;
+/// those of each row; and the place for the answer.
+priv const AT_EYE: u32 = 27
+priv const AT_EYE_BINS: u32 = 28
+priv const AT_EYE_COUNTS: u32 = 29
+priv const AT_EYE_ANSWER: u32 = 30
+
+/// Words of `AirHead`, `AirBox`, `AirRay` and `EyeHead` in the shaders.
+priv const AIR_HEAD_WORDS: u64 = 76
+priv const AIR_BOX_WORDS: u64 = 16
+priv const AIR_RAY_WORDS: u64 = 164
+priv const EYE_HEAD_WORDS: u64 = 8
+
+/// Halvings with which the shader looks for the edge of a shadow in the air.
+priv const AIR_HALVINGS: u64 = 3
+/// Metres of depth for which one look at a shadow map is enough, and the most looks for an eighth of a step.
+priv const AIR_LOOK: f64 = 0.3
+priv const AIR_LOOKS: u64 = 2
+
+/// The limits and lengths above as constants of the C family, for the text of a driver's shaders.
+pub fn air_limits() -> str {
+    let out = ""
+    let counts: [(str, u64)] = [
+        ("AIR_STEPS", AIR_STEPS), ("AIR_HALVINGS", AIR_HALVINGS), ("AIR_LOOKS", AIR_LOOKS), ("MAX_AIR_BOXES", MAX_AIR_BOXES)
+        ("MAX_AIR_SUNS", MAX_AIR_SUNS), ("MAX_AIR_LAMPS", MAX_AIR_LAMPS), ("SHADE_LAYERS", SHADE_LAYERS)
+        ("VIEW_ABOVE", VIEW_ABOVE), ("VIEW_BELOW", VIEW_BELOW), ("VIEW_SIDES", VIEW_SIDES), ("EYE_BINS", EYE_BINS)
+    ]
+    // Some are lengths of lists, which must be plain numbers.
+    for c in counts { out = "${out}#define ${c.0} ${c.1}u\n" }
+    let numbers: [(str, f64)] = [
+        ("AIR_NEAR", AIR_NEAR), ("AIR_GROWS", std.f64.ln(AIR_GROWTH) / std.f64.ln(2.0)), ("AIR_LOOK", AIR_LOOK), ("AIR_END", AIR_END)
+        ("DUST_HOLDS", DUST_HOLDS), ("SKY_FORWARD", SKY_FORWARD), ("SUN_ANGLE", SUN_ANGLE)
+        ("EYE_LOWEST", EYE_LOWEST.to_f64()), ("EYE_LEAVES_OUT", EYE_LEAVES_OUT.to_f64()), ("EYE_REST", EYE_REST)
+    ]
+    for n in numbers { out = "${out}constant float ${n.0} = ${n.1};\n" }
+    out
+}
+
+/// Bytes of one row of what lies in a slot of this file.
+priv fn air_row_bytes(slot: u32) -> u64 {
+    if slot == AT_AIR { AIR_HEAD_WORDS * 4 } else { AIR_RAY_WORDS * 4 }
+}
+
+/// The lights of a scene with the sun in the colour in which it arrives, and the sky that it makes. A sun that has set
+/// stays in the list without light, so that a warning about another light names its place.
+priv fn lights_under_sky(scene: SoftScene) -> (PlacedSky, Vec<SoftLight>) {
+    let (sky, sun) = sky_over(scene)
+    let lights = scene.lights.clone()
+    if sun is .Some((which, color)) {
+        lights[which].color = color
+        lights[which].intensity = 1.0
+        if !(peak(color) > 0.0) { lights[which].cast_shadows = false }
+    }
+    (move sky, move lights)
+}
+
+/// The shadow of the dust in the air, for the light in row `sun.0`.
+priv fn shade_of_dust(air: PlacedAir, scene: SoftScene, inside: [RgbColor], camera: CameraFrame, sun: Option<(u64, Vec3r)>) -> DustShade {
+    let .Some((_, toward)) = sun else { return no_dust_shade() }
+    if !air.on || scene.puffs.is_empty() { return no_dust_shade() }
+    let balls: Vec<DustBall> = []
+    for i in 0..scene.puffs.len() {
+        let p: view SoftPuff = scene.puffs[i]
+        if !is_usable_puff(p) { continue }
+        balls_of_puff(camera.origin, p, i, inside_color(inside, p.material), mut balls)
+    }
+    let out: Vec<AirBall> = Vec.with_capacity(balls.len())
+    for b in balls { out.push(AirBall { center: b.center, radius: b.radius, thick: b.thick, color: sent_on(b.color, air.forward) }) }
+    if out.is_empty() { return no_dust_shade() }
+    dust_shade(out, toward)
+}
+
+priv fn push_floats(mut out: Vec<u32>, numbers: [f64]) { for x in numbers { out.push(bits(x)) } }
+
+priv fn push_four(mut out: Vec<u32>, v: simd<f64, 4>) { push_floats(mut out, std.simd.f64x4.to_array(v)) }
+
+/// The words that the shaders read: `AirHead`, then the sky by direction, the boxes, and the shadow of the dust.
+priv fn air_words(air: PlacedAir, sky: PlacedSky, shade: DustShade, sun: Option<(u64, Vec3r)>, grid: AirGrid) -> Vec<u32> {
+    let sky_row = AIR_HEAD_WORDS
+    let box_row = sky_row + sky.seen.len() * 4
+    let shade_row = box_row + air.boxes.len() * AIR_BOX_WORDS
+    let shaded_by: u32 = if shade.on && sun is .Some((row, _)) { row.to_u32() } else { NO_ROW }
+    let out: Vec<u32> = Vec.with_capacity(shade_row + shade.crossed.len())
+    for n in [
+        grid.wide + 1, grid.high + 1, grid.side, air.boxes.len()
+        if air.on { 1u64 } else { 0u64 }, if sky.on { 1u64 } else { 0u64 }
+    ] { out.push(n.to_u32()) }
+    out.push(shaded_by)
+    out.push(0)
+    for n in [box_row, sky_row, shade_row, shade.wide, shade.high, 0u64, 0u64, 0u64] { out.push(n.to_u32()) }
+    push_floats(mut out, [air.density, air.base, air.thins_over, air.per_thins_over])
+    push_floats(mut out, [air.color.r, air.color.g, air.color.b, air.forward])
+    push_floats(mut out, [shade.right.x, shade.right.y, shade.right.z, shade.x0])
+    push_floats(mut out, [shade.up.x, shade.up.y, shade.up.z, shade.y0])
+    push_floats(mut out, [shade.toward.x, shade.toward.y, shade.toward.z, shade.top])
+    push_floats(mut out, [shade.per_square, shade.per_layer, 0.0, 0.0])
+    push_floats(mut out, [sky.sun.x, sky.sun.y, sky.sun.z, sky.horizon])
+    push_floats(mut out, [sky.side.x, sky.side.y, sky.side.z, 0.0])
+    push_floats(mut out, [sky.disc.r, sky.disc.g, sky.disc.b, 0.0])
+    for k in 0..6u64 { push_four(mut out, if k < sky.on_surfaces.len() { sky.on_surfaces[k] } else { std.simd.f64x4.splat(0.0) }) }
+    for v in sky.seen { push_four(mut out, v) }
+    for b in air.boxes {
+        push_floats(mut out, [b.low[0], b.low[1], b.low[2], b.density])
+        push_floats(mut out, [b.high[0], b.high[1], b.high[2], 0.0])
+        push_floats(mut out, [b.soft[0], b.soft[1], b.soft[2], 0.0])
+        push_floats(mut out, [b.per_soft[0], b.per_soft[1], b.per_soft[2], 0.0])
+    }
+    for x in shade.crossed { out.push(x.to_bits()) }
+    out
+}
+
+/// Puts air and sky into their slots, and adds the pass that lights the air if there is any. The shadow maps must be
+/// there already.
+priv fn add_air(mut list: FrameList, mut s: SceneSlots, scene: SoftScene, sky: PlacedSky, lights: [SoftLight], inside: [RgbColor], camera: CameraFrame, p: Projection, view: SoftViewMode) {
+    let air = if view == SoftViewMode.Shaded { place_air(scene.air, camera.origin) } else { no_air() }
+    let sun = dust_sun(lights, camera)
+    let shade = shade_of_dust(air, scene, inside, camera, sun)
+    let grid = new_air_grid(p.width, p.height)
+    s.buffers[AT_AIR.to_u64()] = list.constants("air", air_words(air, sky, shade, sun, grid))
+    if !air.on {
+        // The shaders of surfaces want something there, and don't look at it.
+        s.buffers[AT_AIR_RAYS.to_u64()] = list.constants("no light in air", Vec.filled(AIR_RAY_WORDS, 0u32))
+        return
+    }
+    // One through each corner of the squares.
+    let rays = (grid.wide + 1) * (grid.high + 1)
+    s.buffers[AT_AIR_RAYS.to_u64()] = list.buffer("light in air", rays * AIR_RAY_WORDS * 4)
+    let lighting = kernel(20, "light_air", [AT_FRAME, AT_LIGHTS, AT_VIEWS, AT_AIR], [AT_AIR_RAYS])
+    lighting.slots.push(PipelineSlot { slot: AT_SHADOW_MAPS, stages: STAGE_COMPUTE, texture: true })
+    let light = list.pipeline(move lighting)
+    list.passes.push(compute_pass(s, list, "light in air", light, rays))
+}
+
+/// A pass of one kernel with a thread for each of `rows`.
+priv fn compute_pass(s: SceneSlots, list: FrameList, name: str, pipeline: u64, rows: u64) -> FramePass {
+    let groups = (rows + BATCH_SIZE - 1) / BATCH_SIZE
+    FramePass {
+        name: name.clone(), kind: .Compute, uses: slots_used(s, list, [pipeline])
+        dispatches: [PassDispatch { pipeline, groups: GroupSize { x: groups.to_u32() } }]
+    }
+}
+
+// --- The eye ---
+
+/// The slot in which the last passes find what the eye multiplies light with.
+priv fn eye_slot() -> PipelineSlot { PipelineSlot { slot: AT_EYE, stages: STAGE_FRAGMENT, min_bytes: 16 } }
+
+priv fn eye_buffer(slot: u32, access: Access, min_bytes: u64) -> PipelineSlot {
+    PipelineSlot { slot, stages: STAGE_COMPUTE, access, min_bytes }
+}
+
+/// An `EyeHead` of the shaders.
+priv fn eye_words(eye: EyeConfig, before: Option<EyeWas>) -> Vec<u32> {
+    let was = before ?? EyeWas { eye: 1.0, sec: 0.0 }
+    let words: Vec<u32> = []
+    push_floats(mut words, [eye.makes_up, eye.least, eye.most, eye.to_dark_sec, eye.to_bright_sec, was.eye, was.sec])
+    words.push(if before.is_some() { 1u32 } else { 0u32 })
+    words
+}
+
+/// Adds the passes in which the eye looks at the light of the picture, the texture in `AT_HDR`, and puts what it came
+/// to into `AT_EYE`. Returns the buffer with the answer, or `NO_RESOURCE` for a picture whose exposure is fixed.
+///
+/// Without `options.eye_was` the eye has got used to this very picture.
+priv fn add_eye(mut list: FrameList, mut s: SceneSlots, options: SoftRenderOptions, p: Projection) -> u64 {
+    let looks = options.view == SoftViewMode.Shaded && options.post.enabled
+    let given: Option<EyeConfig> = if looks { options.post.eye } else { .None }
+    let .Some(eye) = given else {
+        s.buffers[AT_EYE.to_u64()] = list.constants("no eye", [bits(1.0), bits(1.0), 0u32, 0u32])
+        return NO_RESOURCE
+    }
+    s.buffers[AT_EYE.to_u64()] = list.constants("eye", eye_words(eye, options.eye_was))
+    s.buffers[AT_EYE_COUNTS.to_u64()] = list.buffer("light by row", p.height * EYE_BINS * 8)
+    s.buffers[AT_EYE_BINS.to_u64()] = list.buffer("light by brightness", EYE_BINS * 8)
+    let answer = list.answer("eye answer", 16)
+    s.buffers[AT_EYE_ANSWER.to_u64()] = answer
+
+    let row = EYE_BINS * 8
+    let counting = kernel(21, "count_light", [], [])
+    counting.slots.push(eye_buffer(AT_EYE_COUNTS, .Write, row))
+    counting.slots.push(PipelineSlot { slot: AT_HDR, stages: STAGE_COMPUTE, texture: true })
+    let adding = kernel(22, "add_light", [AT_FRAME], [])
+    adding.slots.push(eye_buffer(AT_EYE_COUNTS, .Read, row))
+    adding.slots.push(eye_buffer(AT_EYE_BINS, .Write, row))
+    let setting = kernel(23, "set_eye", [], [])
+    setting.slots.push(eye_buffer(AT_EYE, .Read, EYE_HEAD_WORDS * 4))
+    setting.slots.push(eye_buffer(AT_EYE_BINS, .Read, row))
+    setting.slots.push(eye_buffer(AT_EYE_ANSWER, .Write, 16))
+    let count = list.pipeline(move counting)
+    list.passes.push(compute_pass(s, list, "count light", count, p.height))
+    let add = list.pipeline(move adding)
+    list.passes.push(compute_pass(s, list, "add up light", add, EYE_BINS))
+    let set = list.pipeline(move setting)
+    list.passes.push(compute_pass(s, list, "eye", set, 1))
+    s.buffers[AT_EYE.to_u64()] = answer
+    answer
+}

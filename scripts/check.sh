@@ -10,7 +10,7 @@ set -euo pipefail
 # `same` checks that this machine computes the same game as every other one, bit for bit.
 #
 #   JOBS=4          test packages at once
-#   FUZZ_SECONDS=40 time for the fuzz step
+#   FUZZ_SECONDS=40 time for random calls; damaged files get half as much on top
 #   FUZZ_SEED=1     another seed covers other calls
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -75,7 +75,8 @@ shaders() { scripts/check_shaders.sh "$OUT/cabal_bench"; }
 # All but the first compare shaders with the software renderer, without a GPU.
 smoke() {
   need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench" &&
-    python3 scripts/check_texture_shader.py "$OUT/cabal_bench" && python3 scripts/check_skin_shader.py "$OUT/cabal_bench"
+    python3 scripts/check_texture_shader.py "$OUT/cabal_bench" && python3 scripts/check_skin_shader.py "$OUT/cabal_bench" &&
+    python3 scripts/check_air_shader.py "$OUT/cabal_bench"
 }
 
 # The number of threads must not change a bit, nor must saving and loading.
@@ -87,8 +88,10 @@ same() {
 }
 
 fuzz() {
-  need_cli && python3 scripts/fuzz_engine.py "$OUT/cabal_cli" --out "$OUT/fuzz" --workers "${JOBS:-4}" \
-    --seconds "${FUZZ_SECONDS:-40}" --seed "${FUZZ_SEED:-1}"
+  need_cli
+  local given=("$OUT/cabal_cli" --out "$OUT/fuzz" --workers "${JOBS:-4}" --seed "${FUZZ_SEED:-1}")
+  python3 scripts/fuzz_engine.py "${given[@]}" --seconds "${FUZZ_SECONDS:-40}"
+  python3 scripts/fuzz_files.py "${given[@]}" --seconds $((${FUZZ_SECONDS:-40} / 2))
 }
 
 for step in "${STEPS[@]}"; do
