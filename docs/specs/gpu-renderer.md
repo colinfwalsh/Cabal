@@ -98,10 +98,10 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 **What a ray of light finds at its end** is the next part, `follow_light` in `light_shaders.blood`: the light that leaves the place that it meets, how much of other light that place throws back, or the sky. It has the lamps with their shadows, glowing things, models with their normals, materials, voxels inside and outside of what they were built as, and the haze on the way. As in software, light goes by things with holes that cast no shadow, such as flat clouds, and a lamp's own glow doesn't count a second time. `gpu_ray_looks.blood` keeps what things look like in tables beside those of the trees, and sends what changed.
 
 - **Colours are means.** The shader takes the mean colour, roughness and glow of a material, where the software looks at the place in its picture or pattern, and at each voxel, no two of which are quite the same. A single ray can differ there; the sum of many should not.
-- **Checked without a GPU,** like the rays: `scripts/check_light_shader.py` follows about 211,000 rays through 28 scenes and compares them with the software's.
+- **Checked without a GPU,** like the rays: `scripts/check_light_shader.py` follows about 222,000 rays through 29 scenes and compares them with the software's.
   - *Where they end:* one ray ends elsewhere. 40 end at the right distance, but light would go on from a point more than a millimetre away, or pass over another thing.
-  - *Ray by ray,* in the 24 scenes without pictures and patterns: the light has to agree within 1 %, among voxels within 18 % because of their colours. 3 rays don't. What is thrown back differs for 27.
-  - *Together,* the light of each scene's rays agrees within 0.4 %, and within 2.5 % in a scene made of nothing but patterned coats. The check allows 3 %.
+  - *Ray by ray,* in the 25 scenes without pictures and patterns: the light has to agree within 1 %, among voxels within 18 % because of their colours. 3 rays don't. What is thrown back differs for 27.
+  - *Together,* the light of each scene's rays agrees within 0.4 %, and within 2 % in a scene made of nothing but patterned coats. The check allows 3 %.
   - 69 faults were put into the shader on purpose and 67 were found. The other two leave out a test that others seem to make unnecessary; no scene shows a difference.
 
 **How light goes on from there** is the third part, the kernels in `cell_shaders.blood`. Following every ray further would take too many rays, so ends that lie near each other on the same surface share a patch, a *cell*, of at most 4,096. Each cell sends 16 or 32 rays of its own, whose ends belong to cells again, and seven passes over these links let light bounce as often. What would come after that is estimated.
@@ -109,13 +109,25 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 - **The same bits every time.** Threads of a GPU come in any order, so a cell isn't founded by the first ray that gets there but by the one with the lowest number, in four rounds, one for each kind of place that a cell may take. The check runs every kernel with its threads forwards, backwards and shuffled and wants the same bits.
 - **Light doesn't leak.** Two ends share a cell only if a ray between them meets nothing, so the two sides of a thin wall never do. An end that gets no cell has the light that falls on it from lamps, but none that bounced before.
 - **The dust in the air** dims light between places too. For that a frame would send a tree of balls, one for each of its at most 256 puffs, as the software does. A tree of 600 balls takes the processor 0.13 ms. Frames without bounced light don't make it.
-- **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 28 scenes, about 895,000. They found about 12,500 cells.
-  - *Who shares a cell:* at most 31 rays of a scene are in another cell than in software.
-  - *The light in the cells* agrees within 0.02 % for each scene as a whole. The two scenes with patterns are 0.1 % and 0.5 % off, because the shader takes mean colours.
-  - *Everything together,* from the first ray to the last bounce, agrees within 0.3 %. The two scenes with patterns are 0.5 % and 4.0 % off.
+- **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 29 scenes, about 939,000. They found about 13,500 cells.
+  - *Who shares a cell:* at most 33 rays of a scene are in another cell than in software.
+  - *The light in the cells* agrees within 0.1 % for each scene as a whole. The scene of patterned coats is 1 % off, because the shader takes mean colours.
+  - *Everything together,* from the first ray to the last bounce, agrees within 0.5 %. The scene of patterned coats is 4.5 % off.
   - Too few places for cells do no harm: nothing is written outside of the tables.
   - 90 faults were put into the shader on purpose and 83 were found. Of the other seven, four change nothing that a picture could show, two matter only if two different places get the same 32-bit number, and one only in thicker dust than any scene has.
-- Missing: where the rays start and how pixels take the light from there. No picture uses any of this yet, and none of it has run on a GPU.
+
+**Where the rays start and how pixels get the light** is the fourth part, the kernels in `probe_shaders.blood`. It works like the software's: *probes* lie on what the picture shows, one in each tile, and up to eight further ones where a tile shows more than one surface, at most 1,024 in all. Where few rays of a probe find light, neighbours on the same surface share what they found. A pixel mixes the light of the probes around it that lie on its surface.
+
+- **The shaders look ahead with rays,** 69 for each tile, because they need the places before the picture is drawn. They see through glass and holes to what is behind.
+- **No ray for each pixel.** The software asks with a ray whether a pixel sees a probe, where a tile shows more than one surface. For two million pixels that is too much. Here 64 places of a tile ask, and a pixel goes by the four around it.
+- **So light can get through a thin wall where a gap is narrow,** less wide than about two of those places, which are 6 pixels apart in a picture of 1920 × 1080. In a picture of 960 × 540, where they are 3 pixels apart, 9 of 4,263 pixels are more than a tenth off around a row of boards with gaps of eleven pixels.
+- **Checked without a GPU:** `scripts/check_probe_shader.py` runs every kernel in the 29 scenes, with 26,680 tiles.
+  - *The places:* 31 of the tiles' probes and 191 of about 5,300 further ones lie elsewhere than in software. Most of these differences come from edges that a ray meets or passes by a hair.
+  - *The light that probes share* is the same for the same rays.
+  - *The pixels,* 85,052 of them: 25 are more than a tenth off, and the mean of each scene is within 0.1 %.
+  - *Everything together,* from the first ray to the pixel: the light of each scene agrees within 0.3 %, and that of a single pixel within 1 % in the mean. In the scene of patterned coats it is 2 % and 4 %.
+  - 62 faults were put into the shader on purpose and 55 were found. Of the other seven, two back each other up, so that leaving out one of them does no harm, and five make no difference in any scene.
+- **Missing:** the pictures don't use any of this yet, and none of it has run on a GPU. How long it takes isn't known. Mirrors and the light that the air throws back come after that.
 
 ## The player
 

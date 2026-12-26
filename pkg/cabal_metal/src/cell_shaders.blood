@@ -42,11 +42,17 @@ constant uint STILL_LOOKS = 0x80000000;
 constant uint HAS_NUMBER = 0x40000000;
 
 /// `tiles` probes of the grid with 32 rays each come first, then the others with 16. `slots` is a power of two. The
-/// anchor of the tables lies at these whole steps of 32 m.
+/// anchor of the tables lies at these whole steps of 32 m. The picture has `width` times `height` pixels and one tile for
+/// each `spacing` of them, `columns` times `rows`. A ray through it goes one metre `ahead`, and at the edges as far
+/// sideways as `right` and `up` are long. `right.w` is the size of a pixel one metre away, `ahead.w` how far away the
+/// picture begins.
 struct LightPlan {
     uint tiles, probes, rays, slots;
     uint cells;
     int anchor_x, anchor_y, anchor_z;
+    uint width, height, spacing, columns;
+    uint rows, spare0, spare1, spare2;
+    float4 right, up, ahead;
 };
 
 struct LightProbe {
@@ -67,6 +73,15 @@ struct LightRay {
     uint kind;
     packed_float3 face;
     uint cell;
+};
+
+/// A ray of a probe with all bounces: the light that it brings, that of the sky in its direction, and the share of it that
+/// the air lets through, or -1 where something hides the sky. Without a sky of its own it is the share of the light around.
+struct FoundRay {
+    packed_float3 light;
+    float left;
+    packed_float3 sky;
+    float t;
 };
 
 struct LightCell {
@@ -117,6 +132,14 @@ static CellPlace cell_place(float3 origin, float3 face, const device LightPlan& 
     }
     const uint2 key = uint2((uint(at.x) & 0xFFFF) | (uint(at.y) << 16), (uint(at.z) & 0xFFFF) | (facing << 16) | (uint(level + 8) << 19));
     return {key, side};
+}
+
+/// Which directions the rays of a cell take, by its place: 4 x 4 cells beside each other on a wall or a floor all take
+/// others. It doesn't depend on the other cells, or else the light of all of them would jump with each new one.
+static uint set_of_cell(uint2 key) {
+    const uint x = key.x & 15, y = (key.x >> 16) & 15, z = key.y & 15, facing = (key.y >> 16) & 7;
+    const uint3 way = facing < 2 ? uint3(y, z, x) : facing < 4 ? uint3(x, z, y) : uint3(x, y, z);
+    return (way.x % 4 + way.y % 4 * 4 + way.z * 7 + facing * 5) % RAY_SETS;
 }
 
 static uint mixed(uint a, uint b, uint times) {
@@ -287,7 +310,8 @@ kernel void send_probe_rays(uint t [[thread_position_in_grid]],
         const LightEnd e = follow_light(q.origin, q.face, q.skip, dir, w, l);
         const float left = left_onward(q.origin, dir, e.open ? AIR_END : e.t, l);
         ray.light = (e.open ? light_ahead(dir, l) : e.light) * left;
-        ray.albedo = e.albedo * left;
+        // A ray into the sky meets no surface. Instead it keeps what the air lets through.
+        ray.albedo = e.open ? float3(left) : e.albedo * left;
         ray.t = e.t;
         ray.kind = e.open ? END_SKY : e.has_end ? END_SURFACE : END_NONE;
         ray.origin = e.origin;
@@ -466,7 +490,8 @@ kernel void send_cell_rays(uint t [[thread_position_in_grid]],
     const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
     const LightSizes light_n = light_sizes;
     const LightWorld l = {light_n, item_looks, looks, triangle_looks, voxels, worn, built, lamps, lamp_nodes, air};
-    const float3 dir = way_of_light(n, i * (CELL_RAYS / sent), from.face);
+    const uint set = set_of_cell(cell_place(from.origin, from.face, p, light_sizes.shift.xyz).key);
+    const float3 dir = way_of_light(set, i * (CELL_RAYS / sent), from.face);
     const LightEnd e = follow_light(from.origin, from.face, from.skip, dir, w, l);
     const float left = left_onward(from.origin, dir, e.open ? AIR_END : e.t, l);
     CellLink link = {(e.open ? light_ahead(dir, l) : e.light) * left, NO_CELL, e.albedo * left, 0};
@@ -571,10 +596,26 @@ kernel void finish_cells(uint t [[thread_position_in_grid]],
 
 // Adds the light of the cells to that of the rays of the probes.
 kernel void light_rays(uint t [[thread_position_in_grid]],
+                       const device LightSizes& light_sizes [[buffer(10)]],
+                       const device uint* air [[buffer(19)]],
                        const device LightPlan& p [[buffer(20)]],
-                       device LightRay* rays [[buffer(22)]],
-                       const device float4* light [[buffer(28)]]) {
-    if (t >= p.rays || rays[t].cell == NO_CELL) { return; }
-    rays[t].light = float3(rays[t].light) + float3(rays[t].albedo) * light[min(rays[t].cell & ~HAS_NUMBER, p.cells - 1)].xyz;
+                       const device LightRay* rays [[buffer(22)]],
+                       device FoundRay* found [[buffer(27)]],
+                       const device float4* light [[buffer(28)]],
+                       const device LightProbe* probes [[buffer(30)]]) {
+    if (t >= p.rays) { return; }
+    const uint of_grid = p.tiles * CELL_RAYS;
+    const uint n = t < of_grid ? t / CELL_RAYS : p.tiles + (t - of_grid) / FEW_RAYS;
+    FoundRay out = {rays[t].light, -1.0f, float3(0.0f), rays[t].t};
+    if (rays[t].cell != NO_CELL) {
+        out.light = float3(out.light) + float3(rays[t].albedo) * light[min(rays[t].cell & ~HAS_NUMBER, p.cells - 1)].xyz;
+    }
+    if (rays[t].kind == END_SKY) { out.left = float3(rays[t].albedo).x; }
+    if (n < p.probes && probes[n].is_used != 0) {
+        const float3 dir = way_of_light(probes[n].set, t < of_grid ? t % CELL_RAYS : (t - of_grid) % FEW_RAYS * 2, probes[n].normal);
+        const device AirHead& h = *(const device AirHead*)air;
+        out.sky = h.has_sky != 0 ? light_of_sky(air, dir) : float3(surroundings(dir.y, 0.0f));
+    }
+    found[t] = out;
 }
 """

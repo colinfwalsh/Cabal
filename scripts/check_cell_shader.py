@@ -22,7 +22,8 @@ import sys
 
 from check_ray_shader import compare
 
-MAIN = r"""
+# Also for `check_probe_shader.py`.
+KERNELS = r"""
 /// A dispatch: `threads` calls of a kernel in one of three orders.
 static uint order_of_threads = 0;
 template <class F> static void dispatch(uint threads, F call) {
@@ -48,6 +49,7 @@ struct Kernels {
     std::vector<LightCell> cells;
     std::vector<CellLink> links;
     std::vector<float4> light;
+    std::vector<FoundRay> found;
 
     /// Rows behind the end of each buffer that no kernel may touch.
     static constexpr uint FENCE = 64;
@@ -62,7 +64,7 @@ struct Kernels {
         return true;
     }
     bool are_whole() const {
-        return is_whole(rays) && is_whole(prints) && is_whole(founders) && is_whole(users) && is_whole(sums) && is_whole(cells) && is_whole(links) && is_whole(light);
+        return is_whole(rays) && is_whole(prints) && is_whole(founders) && is_whole(users) && is_whole(sums) && is_whole(cells) && is_whole(links) && is_whole(light) && is_whole(found);
     }
 
     Kernels(const RayWorld& world, const LightWorld& lights, const std::vector<float4>& plan, const std::vector<float4>& probe_rows)
@@ -70,6 +72,7 @@ struct Kernels {
         probes.resize(p.probes);
         __builtin_memcpy((void*)probes.data(), probe_rows.data(), probes.size() * sizeof(LightProbe));
         make(rays, p.rays);
+        make(found, p.rays);
         make_cells(p.cells, p.slots);
     }
     void make_cells(uint most, uint slots) {
@@ -121,13 +124,14 @@ struct Kernels {
         }
         dispatch(blocks_of(p.cells), [&](uint t) { add_steps(t, p, light.data(), sums.data()); });
         dispatch(p.cells, [&](uint t) { finish_cells(t, p, light.data(), sums.data()); });
-        dispatch(p.rays, [&](uint t) { light_rays(t, p, rays.data(), light.data()); });
+        dispatch(p.rays, [&](uint t) { light_rays(t, l.n, l.air, p, rays.data(), found.data(), light.data(), probes.data()); });
     }
     std::vector<float4> first_light;
 
     /// All that a pass after these could read.
     std::vector<uint> answer() const {
         std::vector<uint> out((const uint*)rays.data(), (const uint*)(rays.data() + p.rays));
+        out.insert(out.end(), (const uint*)found.data(), (const uint*)(found.data() + p.rays));
         out.push_back(sums[0]);
         for (uint n = 0; n < min(sums[0], p.cells); n++) {
             out.push_back(users[n]);
@@ -137,6 +141,9 @@ struct Kernels {
     }
 };
 
+"""
+
+MAIN = KERNELS + r"""
 struct CellAnswer { uint founder, users; packed_float3 start, light; };
 
 static bool are_near(float3 a, float3 b, float most) { return length(a - b) <= most; }
@@ -265,7 +272,7 @@ static int run(int count, char** args) {
             other_first += c.sums[0] > c.p.cells;
             c.bounce();
             is_whole = is_whole && c.are_whole();
-            for (uint k = 0; k < p.rays; k++) { is_whole = is_whole && all_of(c.rays[k].light) >= 0 && all_of(c.rays[k].light) < 1e6; }
+            for (uint k = 0; k < p.rays; k++) { is_whole = is_whole && all_of(c.found[k].light) >= 0 && all_of(c.found[k].light) < 1e6; }
         }
 
         // The same light for the same cells.
@@ -307,7 +314,7 @@ static int run(int count, char** args) {
             for (uint k = 0; k < p.rays; k++) {
                 if (its[k].kind != END_SURFACE) { continue; }
                 sum[0] += all_of(its_lights[k].xyz);
-                sum[1] += all_of(c.rays[k].light);
+                sum[1] += all_of(c.found[k].light);
             }
         }
 
@@ -339,7 +346,7 @@ static int run(int count, char** args) {
                 const uint n = k < p.tiles * CELL_RAYS ? k / CELL_RAYS : p.tiles + (k - p.tiles * CELL_RAYS) / FEW_RAYS;
                 open[0] += its[k].kind == END_SKY;
                 open[1] += c.rays[k].kind == END_SKY;
-                if (c.rays[k].kind == END_SURFACE) { mine[n] += all_of(c.rays[k].light); }
+                if (c.rays[k].kind == END_SURFACE) { mine[n] += all_of(c.found[k].light); }
                 if (its[k].kind == END_SURFACE) { wanted[n] += all_of(its_lights[k].xyz); }
             }
             for (uint n = 0; n < p.probes; n++) {
