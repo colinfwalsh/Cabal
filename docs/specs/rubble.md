@@ -20,6 +20,7 @@
 7. **Two bodies can touch in four directions, with eight points in each.** With fewer, a piece in a shaft lost a foot in every other tick, sank in there and was lifted out again. That gave it energy, so it rocked for ever.
 8. **A tick has a budget for rubble.** It counts what costs time: voxels laid (2,048), and questions what is in a cell (8,000). What is left waits in the air, and a lot that finds no room goes behind the others. All of it is counted in the same order for any number of threads. With half as many questions the slowest ticks are cheaper still, but rubble hangs in the air for much longer.
 9. **People take a heap as ground.** They walk over what is low enough for a step (0.35 m unless `ai.set_ground` says otherwise) and around what is higher. Pieces from 0.2 m on count once they lie still, rubble once it has landed.
+10. **A heap rests under somebody who stands on it.** Their weight presses on a piece without waking it, as the weight of a box would. When they leave, the piece wakes once, because it may have been their weight that held it.
 
 ## Checks
 

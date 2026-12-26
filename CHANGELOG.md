@@ -177,6 +177,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - A figure that had fallen never got up while anything beside it kept moving.
 - Whoever turned on the spot woke everything that leaned on them, in every tick, and a heap beside a person never came to rest.
 - A person with a load on their head crept sideways by a few millimetres a second, and all that leaned on them never slept. Now they stand still under it, and it rests.
+- Somebody who stood on a loose thing kept it awake, and with it the heap that it lay in. Now their weight presses on it without waking it, so a heap comes to rest under a person, and what they stood on wakes when they leave. Saved games that contain what physics remembers also have `legs`, which says what each person on legs stands on. Of the 645 stored answers, one changed: a saved game with twelve people in it.
 - `check_determinism.py`, `smoke_test.py` and `fuzz_engine.py` could hang for ever on a busy Mac: script and engine each waited for the other to read. The input comes from a file now.
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
 - With `cabal play`, a model that was imported again kept its old shape in the window. Now the next picture shows it.

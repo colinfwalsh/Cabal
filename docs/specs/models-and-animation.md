@@ -38,7 +38,7 @@ This goes to `world.spawn`. The machine `person` has to be there first; it comes
 
 Most figures have their origin between the soles, a capsule has it in its middle. So the entity stands on the ground, and `offset` lifts the capsule by its radius and half its height. Without it the figure floats, and `animator.look` calls its feet `free`.
 
-`step_height` makes legs of the lower part of a capsule: it is held above the ground and goes over whatever is lower than that, up slopes of 50° and across rubble. It needs a capsule and `fixed_rotation`. The legs push and never pull, and what they stand on feels the weight.
+`step_height` makes legs of the lower part of a capsule: it is held above the ground and goes over whatever is lower than that, up slopes of 50° and across rubble. It needs a capsule and `fixed_rotation`. The legs push and never pull, and what they stand on feels the weight. A loose thing comes to rest under somebody who stands still, and wakes when they leave.
 
 Move it with a rule: `drive` takes `speed`, and `acceleration` and `turn_speed` make it start, stop and turn like somebody with a weight. The check `grounded` works with legs. Rays and touches meet the capsule only, not the legs, so a thing that lies on the floor and wants to be picked up needs a trigger that is high enough.
 
