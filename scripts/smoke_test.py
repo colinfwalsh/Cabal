@@ -35,8 +35,8 @@ def environment(**more):
     return {**{k: v for k, v in os.environ.items() if k != "CABAL_TOKEN"}, **more}
 
 
-def cabal(*args, stdin=""):
-    return subprocess.run([BINARY, *args], input=stdin, capture_output=True, text=True, timeout=60, env=environment())
+def cabal(*args, stdin="", timeout=60):
+    return subprocess.run([BINARY, *args], input=stdin, capture_output=True, text=True, timeout=timeout, env=environment())
 
 
 def tool_call(number, name, arguments):
@@ -60,7 +60,8 @@ class Commands(unittest.TestCase):
 
     def test_the_examples_pass_their_tests(self):
         for folder in (EXAMPLE, RUIN, MILL, LOAD_BEARING, WALKER):
-            done = cabal("test", "--project", folder)
+            # Load-bearing takes about 25 seconds. The limit is for a game that hangs, not for a busy computer.
+            done = cabal("test", "--project", folder, timeout=240)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_a_folder_without_tests_fails(self):

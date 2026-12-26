@@ -1,0 +1,241 @@
+namespace cabal_render
+
+// Light that scatters in the eye.
+//
+// Nothing is so clear that light goes straight through it, neither a lens nor an eye: a small share of what comes from
+// a lamp arrives beside the lamp. In a bright room nobody sees that. In a dark one a soft glow lies around every lamp
+// and every hole through which the day comes in, and it tells how bright they are where the screen is long at its end.
+//
+// The share is the same for all light (`EyeConfig.glare`), so nothing jumps when light rises above a threshold, and a
+// picture gets neither brighter nor darker as a whole. How far it scatters is counted in the height of the picture, not
+// in pixels, and each doubling of the distance gets as much of the light as the one before it: the glow falls off with
+// the square of the distance, as in an eye.
+//
+// It is found in small pictures. The first has one pixel for each square of `GLARE_SIDE` pixels, and each of the next
+// has half as many along both sides. Then they are laid over one another, the smallest first. What a picture costs is
+// to read it once and to write it once.
+
+/// Pixels of the picture along each side of a pixel of the first level. `SHOW_ROWS` is a multiple of it.
+priv const GLARE_SIDE: u64 = 4
+/// The least and the most that light scatters, in heights of the picture, as powers of 2.
+priv const GLARE_FROM: f64 = -7.0
+priv const GLARE_TO: f64 = -2.0
+/// The most that an eye may scatter.
+pub const MAX_GLARE: f64 = 0.5
+
+/// One of the small pictures: three numbers for each pixel, row by row.
+priv struct GlareLevel {
+    wide: u64
+    high: u64
+    light: Vec<f64>
+}
+
+/// What scattered light adds to a picture.
+priv struct Glare {
+    /// How much of the light arrives where it should.
+    keeps: f64
+    /// The rest, already with its share. Without pixels nothing scatters.
+    level: GlareLevel
+}
+
+priv fn no_glare() -> Glare { Glare { keeps: 1.0, level: GlareLevel { wide: 0, high: 0, light: [] } } }
+
+/// The share of the light that each level spreads, for a picture of this height. Together they are at most `share`:
+/// what would scatter by less than the first level can show stays where it is.
+priv fn glare_shares(height: u64, share: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if height == 0u64 || !(share > 0.0) { return out }
+    // Half a doubling below the side of a pixel of the first level.
+    let from = log_of(GLARE_SIDE.to_f64() / height.to_f64()) / 0.6931471805599453 - 0.5
+    while from < GLARE_TO {
+        out.push(share * greater(lesser(from + 1.0, GLARE_TO) - greater(from, GLARE_FROM), 0.0) / (GLARE_TO - GLARE_FROM))
+        from += 1.0
+    }
+    out
+}
+
+/// The rows of the first level that show the rows `first..end` of the picture. `first` is a multiple of `GLARE_SIDE`.
+@overflow(wrap)
+priv fn gather_glare(all: LightRows, w: u64, first: u64, end: u64) -> Vec<f64> {
+    let wide = tiles_along(w, GLARE_SIDE)
+    let rows = tiles_along(end - first, GLARE_SIDE)
+    // One number more than there are, for what a store writes behind the last pixel.
+    let sums: Vec<f64> = Vec.filled(rows * wide * 3u64 + 1u64, 0.0)
+    for y in first..end {
+        let hdr: [f64] = all.parts[y / all.rows].view_of()
+        add_row(hdr[y % all.rows * w * 3u64..(y % all.rows + 1u64) * w * 3u64], mut sums, (y - first) / GLARE_SIDE * wide * 3u64)
+    }
+    for y in 0..rows {
+        let high = std.num.min((y + 1u64) * GLARE_SIDE, end - first) - y * GLARE_SIDE
+        for x in 0..wide {
+            let share = 1.0 / (high * (std.num.min((x + 1u64) * GLARE_SIDE, w) - x * GLARE_SIDE)).to_f64()
+            for ch in 0u64..3u64 { sums[(y * wide + x) * 3u64 + ch] *= share }
+        }
+    }
+    sums.truncate(rows * wide * 3u64)
+    sums
+}
+
+/// Adds a row of light to a row of the first level that begins at `to`. What is no number counts as dark.
+@inline(never)
+@overflow(wrap)
+priv fn add_row(light: [f64], mut sums: Vec<f64>, to: u64) {
+    let w = light.len() / 3u64
+    let (zero, most) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(BRIGHTEST))
+    // A pixel and the red of the next, which is not taken along.
+    let colors = std.simd.boolx4.from_array([true, true, true, false])
+    let x = 0u64
+    let at = to
+    while x < w {
+        let sum = zero
+        // The last pixel of the row has nothing behind it that a load could read.
+        let end = std.num.min(x + GLARE_SIDE, w)
+        while x + 1u64 < end || (x < end && end < w) {
+            let v = std.simd.f64x4.load_slice(light, 3u64 * x)
+            sum += std.simd.f64x4.select(v > zero, std.simd.f64x4.select(v < most, v, most), zero)
+            x += 1u64
+        }
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(sums, at) + std.simd.f64x4.select(colors, sum, zero), mut sums, at)
+        if x < end {
+            for ch in 0u64..3u64 {
+                let v = light[3u64 * x + ch]
+                sums[at + ch] += if v > 0.0 { lesser(v, BRIGHTEST) } else { 0.0 }
+            }
+            x += 1u64
+        }
+        at += 3u64
+    }
+}
+
+/// The scattered light of a picture of `height` rows, from its first level.
+priv fn spread_glare(move first: GlareLevel, height: u64, share: f64) -> Glare {
+    let shares = glare_shares(height, share)
+    if shares.is_empty() || first.light.is_empty() { return no_glare() }
+    let keeps = 1.0f64
+    for s in shares { keeps -= s }
+    let levels: Vec<GlareLevel> = [move first]
+    for k in 1..shares.len() { levels.push(shrunk(levels[k - 1u64])) }
+    let last = shares.len() - 1u64
+    let sum = std.mem.replace(mut levels[last], GlareLevel { wide: 0, high: 0, light: [] })
+    for i in 0..sum.light.len() { sum.light[i] *= shares[last] }
+    for back in 0..last {
+        let k = last - 1u64 - back
+        let finer = std.mem.replace(mut levels[k], GlareLevel { wide: 0, high: 0, light: [] })
+        lay_over(sum, mut finer, shares[k])
+        sum = move finer
+    }
+    Glare { keeps, level: move sum }
+}
+
+/// A level with half as many pixels along both sides. Each looks at four by four, the inner ones three times as much,
+/// so that the glow of a lamp doesn't jump when the lamp moves on by a pixel.
+@overflow(wrap)
+priv fn shrunk(from: GlareLevel) -> GlareLevel {
+    let (wide, high) = (tiles_along(from.wide, 2), tiles_along(from.high, 2))
+    let out: Vec<f64> = Vec.with_capacity(wide * high * 3u64)
+    let stride = from.wide * 3u64
+    let row: Vec<f64> = Vec.filled(stride, 0.0)
+    for y in 0..high {
+        let inner = 2u64 * y
+        let below = std.num.min(inner + 1u64, from.high - 1u64)
+        let far = std.num.min(inner + 2u64, from.high - 1u64)
+        blend_rows(from.light, [inner.saturating_sub(1u64) * stride, inner * stride, below * stride, far * stride], [0.125, 0.375, 0.375, 0.125], mut row)
+        for x in 0..wide {
+            let i = 2u64 * x
+            let (a, b) = (i.saturating_sub(1u64) * 3u64, i * 3u64)
+            let (c, d) = (std.num.min(i + 1u64, from.wide - 1u64) * 3u64, std.num.min(i + 2u64, from.wide - 1u64) * 3u64)
+            for ch in 0u64..3u64 { out.push((row[a + ch] + row[d + ch]) * 0.125 + (row[b + ch] + row[c + ch]) * 0.375) }
+        }
+    }
+    GlareLevel { wide, high, light: out }
+}
+
+/// Four rows added up. They begin at `from`, and each has its weight.
+@inline(never)
+@overflow(wrap)
+priv fn blend_rows(light: [f64], from: [u64; 4], weights: [f64; 4], mut row: Vec<f64>) {
+    let (a, b, c, d) = (from[0], from[1], from[2], from[3])
+    let (wa, wb) = (std.simd.f64x4.splat(weights[0]), std.simd.f64x4.splat(weights[1]))
+    let (wc, wd) = (std.simd.f64x4.splat(weights[2]), std.simd.f64x4.splat(weights[3]))
+    let fours = row.len() / 4u64
+    // Four at a time, with the sums of the loop below.
+    for k in 0..fours {
+        let i = 4u64 * k
+        let upper = std.simd.f64x4.load_slice(light, a + i) * wa + std.simd.f64x4.load_slice(light, b + i) * wb
+        let lower = std.simd.f64x4.load_slice(light, c + i) * wc + std.simd.f64x4.load_slice(light, d + i) * wd
+        std.simd.f64x4.store_slice(upper + lower, mut row, i)
+    }
+    for i in 4u64 * fours..row.len() {
+        row[i] = (light[a + i] * weights[0] + light[b + i] * weights[1]) + (light[c + i] * weights[2] + light[d + i] * weights[3])
+    }
+}
+
+/// The four pixels of a level of `count` that pixel `i` of the next finer one looks at, from the nearest to the farthest,
+/// for `SPREAD_WEIGHTS`.
+@overflow(wrap)
+priv fn four_around(i: u64, count: u64) -> [u64; 4] {
+    let near = i / 2u64
+    let last = count - 1u64
+    if i % 2u64 == 0u64 {
+        [near, near.saturating_sub(1u64), std.num.min(near + 1u64, last), near.saturating_sub(2u64)]
+    } else {
+        [near, std.num.min(near + 1u64, last), near.saturating_sub(1u64), std.num.min(near + 2u64, last)]
+    }
+}
+
+/// Halfway between two pixels lies a quarter of one, and each is blurred over its neighbours by 1, 2, 1: a glow that is
+/// only as wide as a pixel would change its shape with the place of the lamp in it.
+priv const SPREAD_WEIGHTS: [f64; 4] = [0.4375, 0.3125, 0.1875, 0.0625]
+
+/// Lays a level over the next finer one, of which `share` stays.
+@overflow(wrap)
+priv fn lay_over(coarse: GlareLevel, mut fine: GlareLevel, share: f64) {
+    let stride = coarse.wide * 3u64
+    let row: Vec<f64> = Vec.filled(stride, 0.0)
+    let weights = SPREAD_WEIGHTS
+    for y in 0..fine.high {
+        let from = four_around(y, coarse.high)
+        blend_rows(coarse.light, [from[0] * stride, from[1] * stride, from[2] * stride, from[3] * stride], weights, mut row)
+        for x in 0..fine.wide {
+            let near = four_around(x, coarse.wide)
+            let at = (y * fine.wide + x) * 3u64
+            for ch in 0u64..3u64 {
+                let glow = (row[3u64 * near[0] + ch] * weights[0] + row[3u64 * near[1] + ch] * weights[1])
+                    + (row[3u64 * near[2] + ch] * weights[2] + row[3u64 * near[3] + ch] * weights[3])
+                fine.light[at + ch] = fine.light[at + ch] * share + glow
+            }
+        }
+    }
+}
+
+/// Scatters the light of row `y` of the picture, which begins at `start` in `light` and has already been multiplied
+/// with `exposure`. `row` is room for one row of the first level with a pixel more at each end. `light` has one number
+/// more than its rows.
+@inline(never)
+@overflow(wrap)
+priv fn add_scattered(g: Glare, y: u64, width: u64, exposure: f64, mut light: Vec<f64>, start: u64, mut row: Vec<f64>) {
+    let stride = g.level.wide * 3u64
+    // The middle of the row, in eighths of a pixel of the first level, from the middle of the one above.
+    let near = std.num.min(y / GLARE_SIDE, g.level.high - 1u64)
+    let place = 2u64 * (y % GLARE_SIDE) + 1u64
+    let next = if place < 4u64 { near.saturating_sub(1u64) } else { std.num.min(near + 1u64, g.level.high - 1u64) }
+    let other = (if place < 4u64 { 4u64 - place } else { place - 4u64 }).to_f64() * 0.125
+    for i in 0..stride { row[3u64 + i] = (g.level.light[near * stride + i] * (1.0 - other) + g.level.light[next * stride + i] * other) * exposure }
+    for ch in 0u64..3u64 {
+        row[ch] = row[3u64 + ch]
+        row[stride + 3u64 + ch] = row[stride + ch]
+    }
+    let keeps = std.simd.f64x4.splat(g.keeps)
+    let colors = std.simd.boolx4.from_array([true, true, true, false])
+    let (far, close) = (std.simd.f64x4.splat(0.375), std.simd.f64x4.splat(0.125))
+    for i in 0..g.level.wide {
+        let (a, b) = (std.simd.f64x4.load_slice(row, 3u64 * i), std.simd.f64x4.load_slice(row, 3u64 * i + 3u64))
+        let c = std.simd.f64x4.load_slice(row, 3u64 * i + 6u64)
+        let at = start + 3u64 * GLARE_SIDE * i
+        let glow = [b + (a - b) * far, b + (a - b) * close, b + (c - b) * close, b + (c - b) * far]
+        for k in 0..std.num.min(GLARE_SIDE, width - GLARE_SIDE * i) {
+            let v = std.simd.f64x4.load_slice(light, at + 3u64 * k)
+            std.simd.f64x4.store_slice(std.simd.f64x4.select(colors, v * keeps + glow[k], v), mut light, at + 3u64 * k)
+        }
+    }
+}
