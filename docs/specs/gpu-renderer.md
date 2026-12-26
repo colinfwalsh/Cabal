@@ -107,10 +107,14 @@ Not measured: a level larger than the mill, the search for the right volume amon
 - The time from a key to its picture on a display.
 - An hour of drawing without growing memory. Without drawing it doesn't grow.
 
-Two hitches are known:
+### What happens before a game begins
 
-- **The first picture** of `orb_run` takes a third of a second, nearly all of it for painting the patterns of its five materials on one thread, up to 50 ms each. In a window the game began that much late.
-- **The first dust.** In the first of five collapses one picture took 103 ms, 98 of them for sending it. The others had no such picture. A likely cause is that the pipelines for dust are made when the first dust appears, and that macOS keeps them afterwards. They should be made before the game begins.
+What takes long belongs into the first picture, because the clock of the game starts once that has been sent:
+
+- **Patterns of materials** are painted in blocks of 32 rows by the `Painter`, on several threads and with the same bits for any number of them. `orb_run` has five such materials. On one thread they took 340 of the 395 ms until its first picture; now that is there after 100 ms.
+- **The pipelines for dust** are in the first frame of a window that shows voxels. The driver makes a pipeline when a frame first lists it. Before, that was when the first wall fell, and once a picture took 103 ms there, 98 of them for sending it. In the five collapses since, no picture took more than 31 ms to send, and that one was the 311th, long after the first dust. That is no proof, because macOS keeps pipelines that it has made once.
+
+Pipelines for glass and for materials with holes are still made when the first such thing appears.
 
 ## Shadows
 
@@ -154,7 +158,7 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 | A machine without a GPU, or a program built without the headers of Metal 4, answers with a clear error | the second is tested, with `-DCABAL_NO_METAL4`. The first is written for Linux and not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
 
-**The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. In games it didn't appear: in 48 runs on 2026-12-25, at 60 and 120 pictures a second and as fast as possible, the tenths of the standing mill's runs were all between 1.69 and 1.75 ms. That is more than the 0.7 to 0.8 ms above, which are of a view inside.
+**The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. In games it didn't appear: in 71 runs on 2026-12-25, at 60 and 120 pictures a second and as fast as possible, the tenths of the standing mill's runs were all between 1.68 and 1.75 ms. That is more than the 0.7 to 0.8 ms above, which are of a view inside.
 
 **The run that was stopped:** on 2026-12-24 the test with 100,000 instances didn't end within 20 seconds. It had been built without `--release`, where the processor needs 1.7 s for each copy of a picture; the same test without a GPU runs out of time too. The system log has no GPU error from that time. The test is now three, one for each number of instances, and each prints how long it waited, calculated and drew, and gives up by itself.
 
@@ -173,7 +177,7 @@ Games on a hidden screen at 1920 × 1080, with other programs running (load 5 to
 | The mill, 120 pictures a second | 5 | 1.7 and 1.7 | 0.3 and 1.0 | none |
 | The mill coming down, 60 a second | 5 | 3.5 and 3.9 | 4.6 and 9.0 | 4 of 2,996 |
 
-The same runs an hour earlier, at a load of up to 39, had the same times on the GPU and single pictures of up to 298 ms on the processor. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms.
+At a load of 12 to 14 the times on the GPU were the same, but the processor's weren't: in two of five collapses the simulation got so little of it that the slowest hundredth took 55 and 72 ms and the game fell up to 0.65 s behind. The other three stayed below 14 ms. All five ended with the same hash, so the work was the same. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms.
 
 Two things stopped these runs. The first picture of voxels was 3.5% off: when haze was added, its settings got the slot in a frame's list where the voxels' triangles were noted, so buildings were drawn with the settings of the haze as corners. The triangles have no slot any more, and a test without a GPU looks at every draw of a frame. Later the test of dust drew two sizes in one program and met the fault of macOS that the next paragraph describes. It is two tests now.
 

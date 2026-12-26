@@ -101,12 +101,12 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a 
 
 | Goal | Result |
 | --- | --- |
-| The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | not measured |
-| The mill coming down: 99% of the pictures within 16.7 ms | not measured. The slowest tick of the simulation alone takes 14 ms with one thread and 5 ms with 8. In `cabal play --no-gpu` on a computer whose other programs kept every core busy, single ticks took 54 and 166 ms, and the game fell behind for up to 0.4 s |
-| From a key to the picture in at most 3 pictures | not measured |
-| First picture of the mill in under 1 s | not measured. Loading and the processor's part take 64 to 150 ms, without the GPU's pipelines |
+| The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | nearly, on a hidden screen. The GPU takes 1.7 ms. On the processor 2 of 3,598 pictures took longer at a load of 5 to 9, and 15 of 3,600 at 12 to 14 |
+| The mill coming down: 99% of the pictures within 16.7 ms | yes on a hidden screen, as long as the computer isn't busy with something else: 9 ms on the processor and 3.9 ms on the GPU, which work at the same time. At a load of 12 to 14 on 14 cores that held in three of five runs; in the other two the processor needed 55 and 72 ms, and the game fell behind for up to 0.65 s |
+| From a key to the picture in at most 3 pictures | not measured, because no picture has got to a display |
+| First picture of the mill in under 1 s | yes: 73 to 146 ms on a hidden screen, 184 to 194 ms in a window |
 | Memory doesn't grow in 60 minutes of play | holds without drawing: the mill 67 to 72 MB, `orb_run` 59 to 61 MB. With drawing not measured |
-| Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not measured |
+| Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not in 71 runs of 10 seconds or less |
 
 Measured on an M4 Max without the GPU, 900 ticks with the charges in the west from tick 1, 30, 60 or 90, the middle of five runs each, at a load of 45 to 7; at most 3 of the 900 ticks took more than 16.7 ms. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
 
