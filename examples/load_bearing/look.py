@@ -72,7 +72,7 @@ AIR = {
     "haze": {"density": 0.0012, "base": 0, "thins_over": 60, "forward": 0.6},
     "sun": {"height_deg": 13, "compass_deg": 312},
 }
-EYE = {"makes_up": 0.8, "least": 0.1, "most": 12, "to_dark_sec": 1.5, "to_bright_sec": 0.4}
+EYE = {"makes_up": 0.8, "least": 0.1, "most": 24, "to_dark_sec": 1.5, "to_bright_sec": 0.4, "glare": 0.15}
 PICTURE = {"bloom_threshold": 0.85, "bloom_intensity": 0.35, "vignette_strength": 0.18, "eye": EYE}
 
 

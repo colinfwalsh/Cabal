@@ -28,7 +28,7 @@ The game was made and tested without a window: with the inputs that the keys set
 | --- | --- | --- |
 | 1 It is built | press Start | the mill rises around its yard in 20 seconds, wall by wall, and the clock in its tower starts and shows the time of the scene |
 | 2 First light | go in, strike the wall | the door shuts, it is nearly dark, and three or four blows open a hole that the sun falls through |
-| 3 Weight | strike a rack near its top | five racks with crates topple like dominoes, the lamps on their chains go on, the shutters fall and the door opens |
+| 3 Weight | strike a rack near its top | five racks with crates topple like dominoes, the lamps go on row by row and swing on their chains, the shutters fall and the door opens |
 | 4 Load-bearing | hold L, then set off charges on the board | colours show how much of its strength each part uses: green up to 10 %, yellow, orange above 20 %, red above 40 %. The board has the same colours. A green post changes nothing, the orange one takes the corner of the mill with it, a red one the mill |
 | 5 Back | press R | the game goes back to before the last charge and plays your input again. The hash of the collapse is the same, and lines show where everything was the first time |
 | 6 Another way | press R, choose another post | another collapse, another hash, and a line of text that says what fell |
@@ -57,11 +57,11 @@ If the mill falls with the steel in it, the end says that instead.
 - **163 crates,** five racks and nine lamps on chains stand in the hall. Up to about 600 more can fall in a heap beside them before a tick with one thread takes more than 4 ms: with 600 the slowest takes 3.9 ms, and 1,000 take 4.7 ms (median) to 5.3 ms (slowest). Release build, 14-core Apple silicon Mac, best of 15 runs, with a load of 22 to 52 from other programs.
 - **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 1.1 ms, but 22 % of its ticks take more than 4 ms, 1.1 % more than 12 ms and the slowest 13.9 ms (same computer, best of 3 runs, with a load of 3 to 5). The slow ones come 4 to 7 seconds after the charge, while the mill comes down. With four threads the slowest takes 11.0 ms, and with eight 10.6 ms. `scripts/check_demo.py` prints the numbers for your computer.
 - **Everything one sees is made here.** `make_look.py` draws the bricks, boards, gravel, plaster, trees, clouds and hills from formulas and seeded generators, and every run gives the same bytes. Nothing was downloaded, and no image generator was used.
-- **What is still poor:** dust is made of round blobs, lamps have no glow, and the hammer floats without hands. The windows of the upper floors are plain holes. A tree is a picture on a card: seen from right behind the yard's wall it looks flat.
+- **What is still poor:** dust is made of round blobs, and the hammer floats without hands. In the dark hall one sees the shape of the hole too clearly through the thickest dust. The windows of the upper floors are plain holes. A tree is a picture on a card: seen from right behind the yard's wall it looks flat.
 
 | File | What it is |
 | --- | --- |
-| `load_bearing.game.json` | the game: 584 entities and 280 rules. The mill is in it as a recipe, not as voxels |
+| `load_bearing.game.json` | the game: 584 entities and 290 rules. The mill is in it as a recipe, not as voxels |
 | `build.py` | builds the game through the API and saves it. The mill's walls, floors and tower come from [examples/mill](../mill/README.md), by import; its posts, its corner and its steel are its own |
 | `look.py` | what the game looks like, as data: its materials, the hour, the air, and what stands around the yard |
 | `make_look.py` | draws `textures/` and `models/`. A change of a picture needs `build.py` afterwards, because the game knows its pictures by their hash |

@@ -277,20 +277,20 @@ def clocks():
 # ------------------------------------------------------------------------------------------- shots 2 and 3: the inside
 
 # Iron plates in front of the windows of the ground floor. `loose` says how far each of them is on its way down.
-HANGS, FALLS, FALLING, LIES = range(4)
+IN_FRONT = 10 + 0.05 + 0.006  # As near to the wall as they can hang without touching it, or daylight gets in behind them.
 SHUTTERS = []
 for n in range(5):
     along = -10 + 1.2 + 0.8 + 4 * n
-    for side, x, z, size in (("south", along, -10.09, (1.9, 2.8, 0.1)), ("north", -along, 10.09, (1.9, 2.8, 0.1)),
-                             ("west", -10.09, along, (0.1, 2.8, 1.9)), ("east", 10.09, -along, (0.1, 2.8, 1.9))):
+    for side, x, z, size in (("south", along, -IN_FRONT, (1.9, 2.8, 0.1)), ("north", -along, IN_FRONT, (1.9, 2.8, 0.1)),
+                             ("west", -IN_FRONT, along, (0.1, 2.8, 1.9)), ("east", IN_FRONT, -along, (0.1, 2.8, 1.9))):
         if (side, n) != ("south", 2) and (side not in ("south", "east") or n < 3):  # The door, and the entry for carts.
             SHUTTERS.append(block(f"Shutter {side} {n + 1}", (x, 2.35, z), size, tag=f"shutter {side}", solid=True, shown=False,
-                                  mesh_asset="shutter" if x > -10.05 and x < 10.05 else "shutter_across", material_slug="painted iron", data={"loose": HANGS}))
+                                  mesh_asset="shutter" if x > -10.05 and x < 10.05 else "shutter_across", material_slug="painted iron", data={"loose": False}))
 # The entry has gates of the same iron.
 for n, along in enumerate((4.8, 8.3), 1):
-    for side, x, z, size in (("south", along, -10.09, (3.45, 3.6, 0.1)), ("east", 10.09, -along, (0.1, 3.6, 3.45))):
+    for side, x, z, size in (("south", along, -IN_FRONT, (3.45, 3.6, 0.1)), ("east", IN_FRONT, -along, (0.1, 3.6, 3.45))):
         SHUTTERS.append(block(f"Gate {side} {n}", (x, 1.9, z), size, tag=f"shutter {side}", solid=True, shown=False,
-                              mesh_asset="gate" if side == "south" else "gate_across", material_slug="painted iron", data={"loose": HANGS}))
+                              mesh_asset="gate" if side == "south" else "gate_across", material_slug="painted iron", data={"loose": False}))
 PUSHES = {"south": at(0, 0, -20), "north": at(0, 0, 20), "west": at(-20, 0, 0), "east": at(20, 0, 0)}
 
 DOOR = block("Door", (2.7, 1.55, -9.3), (2.6, 3.1, 0.12), tag="door", solid=True, mesh_asset="door")
@@ -330,6 +330,12 @@ def crates():
 LINK = 0.22
 LINKS = 5
 LAMPS = [(x, z) for x in (-4.2, 0, 4.2) for z in (-4.2, 0, 4.2)]
+# They go on row by row, from the door to the back, and each takes a moment to get bright: an eye that is used to the dark
+# can follow.
+ROWS = sorted({z for _, z in LAMPS})
+BRIGHT, ROW_TICKS, WARM_TICKS = 1.0, 30, 40
+# The racks hit the floor, and the building shakes: what each row of lamps gets of it, in N·s.
+JOLTS = [(2, 0, -3), (-3, 0, 1), (1, 0, 3)]
 
 
 def lamps():
@@ -350,7 +356,7 @@ def lamps():
                 "mesh_renderer": {"mesh_asset": "cylinder", "bounds_half_extents": at(0.025, LINK / 2, 0.025), "color": DARK}}})
             joints.append((above, link, at(0, end, 0), at(0, LINK / 2, 0)))
             above, end = link, -LINK / 2
-        lamp = block(f"Lamp {n}", (x, round(top - LINK * LINKS - 0.12, 3), z), (0.4, 0.24, 0.4), tag="lamp", mass=4,
+        lamp = block(f"Lamp {n}", (x, round(top - LINK * LINKS - 0.12, 3), z), (0.4, 0.24, 0.4), tag="lamp", mass=4, data={"row": ROWS.index(z)},
                      mesh_asset="lamp", cast_shadows=False)  # A lamp that casts shadows shades itself.
         lamp["components"]["rigid_body"]["angular_damping"] = 0.5
         lamp["components"]["light"] = {"kind": "point", "color": colour(1, 0.86, 0.66), "intensity": 0, "range": 8}
@@ -439,7 +445,8 @@ HAMMER = [
     {"name": "Arm", "parent": "Eye", "components": {"transform": {"position": at(0.42, -0.62, -0.75)}}},
     block("Handle", (0, 0.2, 0), (0.026, 0.56, 0.026), tag="hammer", parent="Arm", shown=False, mesh_asset="hammer_handle", cast_shadows=False),
     block("Head", (0, 0.45, 0), (0.06, 0.07, 0.16), tag="hammer", parent="Arm", shown=False, mesh_asset="hammer_head", cast_shadows=False),
-    {"name": "Head lamp", "parent": "Eye", "components": {"transform": {"position": at(0, 0.15, 0)},
+    # Faint and from the side, so that the wall shows its plaster and bricks to an eye that has got used to the dark.
+    {"name": "Head lamp", "parent": "Eye", "components": {"transform": {"position": at(-0.9, 0.5, 0.2)},
      "light": {"kind": "point", "color": colour(0.75, 0.85, 1), "intensity": 0, "range": 9}}},
 ]
 
@@ -482,7 +489,7 @@ STAGES = {
     "end": ("", "", ""),
 }
 STORY = {"name": "Story", "data": {
-    "state": "menu", "shot": "", "goal": "", "hint": "", "charges": 0, "last": "-", "pause": 0, "rest": 0, "quiet": 0, "dusk": 0,
+    "state": "menu", "shot": "", "goal": "", "hint": "", "charges": 0, "last": "-", "pause": 0, "rest": 0, "quiet": 0, "dusk": 0, "lamps": 0, "push": 0,
     "open": "no", "steel": "no", "sink": 0, "down": False, "corner": "-", "swing": 0,
     "first": "-", "second": "-", "third": "-", "first_post": "-", "first_did": "", "third_post": "another post", "third_did": "?", "verdict": "", "title": "", "text": ""}}
 
@@ -587,7 +594,7 @@ def rules(voxels, ground_floor):
         rule("the hammer strikes", "tick", [add_data("swing", -1)], when=[data("swing", ">", 0)]),
         rule("the hammer goes away", "tick", [put("tag:hammer", "mesh_renderer", visible=False)],
              when=[data("swing", "==", 0), data("state", "!=", "dark"), data("state", "!=", "racks"), {"check": "input", "name": "strike", "op": "==", "value": 0}]),
-        rule("inside", "tick", [*go("dark"), {"action": "play_clip", "target": "name:Door", "clip": "door shuts"}, put("name:Head lamp", "light", intensity=0.5)],
+        rule("inside", "tick", [*go("dark"), {"action": "play_clip", "target": "name:Door", "clip": "door shuts"}, put("name:Head lamp", "light", intensity=0.05)],
              when=[state("enter"), {"check": "near", "of": "name:Player", "at": at(0, 0.9, 0), "within": 8}]),
         rule("swing", pressed("strike"), [{"action": "play_clip", "target": "name:Arm", "clip": "swing"}, put("tag:hammer", "mesh_renderer", visible=True), set_data("swing", 40)], when=[data("state", "!=", "menu")], cooldown_ticks=20),
         rule("strike the mill", pressed("strike"), [{"action": "explode", "radius": 0.6, "power": 1200, "aimed": True}],
@@ -596,24 +603,33 @@ def rules(voxels, ground_floor):
                aim={"of": "name:Eye", "within": 3, "to": f"tag:{tag}"}, cooldown_ticks=20)
           for tag, strength in BLOWS.items()),
         *(rule(f"strike: {side} shutter", pressed("strike"), [{"action": "impulse", "target": "other", "impulse": at(0, 0, -200), "aimed": True}],
-               aim={"of": "name:Eye", "within": 3, "to": f"tag:shutter {side}"}, cooldown_ticks=20, when=[data("loose", "==", LIES, of="other")]) for side in PUSHES),
+               aim={"of": "name:Eye", "within": 3, "to": f"tag:shutter {side}"}, cooldown_ticks=20, when=[data("loose", "==", True, of="other")]) for side in PUSHES),
         *(rule(f"iron: {side}", pressed("strike"), [set_data("hint", "The shutters are iron. Strike the bricks between them")],
                aim={"of": "name:Eye", "within": 3, "to": f"tag:shutter {side}"}, when=[state("dark")]) for side in PUSHES),
-        rule("light falls in", "tick", [*go("racks"), set_data("dusk", 420), put("name:Head lamp", "light", intensity=0.2)],
+        rule("light falls in", "tick", [*go("racks"), set_data("dusk", 420), put("name:Head lamp", "light", intensity=0.02)],
              when=[state("dark"), {"check": "voxels", "of": "name:Mill", "op": "<=", "value": voxels - LIGHT}]),
         # Shot 3. For seven seconds there is only the light from the hole.
         rule("dusk", "tick", [add_data("dusk", -1)], when=[data("dusk", ">", 0)]),
         rule("the end of dusk", "tick", [{"action": "raise", "topic": "lamps"}, put("name:Head lamp", "light", intensity=0)], when=[data("dusk", "==", 1)]),
-        rule("the lamps go on", topic("lamps"), [put("self", "light", intensity=2.2), put("self", "mesh_renderer", mesh_asset="lamp_lit")], each="tag:lamp"),
+        rule("the lamps go on", topic("lamps"), [set_data("lamps", len(ROWS) * ROW_TICKS)]),
+        rule("row by row", "tick", [add_data("lamps", -1)], when=[data("lamps", ">", 0)]),
+        # A rule with `each` looks for its things on every tick, so here and below a cheap one says when it is time.
+        *(rule(f"time for row {row + 1}", "tick", [{"action": "raise", "topic": f"row {row + 1}"}],
+               when=[data("lamps", "==", (len(ROWS) - row) * ROW_TICKS - 1)]) for row in range(len(ROWS))),
+        *(rule(f"lamps of row {row + 1}", topic(f"row {row + 1}"), [put("self", "mesh_renderer", mesh_asset="lamp_lit"), {"action": "play_clip", "target": "self", "clip": "lamp"}],
+               each="tag:lamp", when=[of_self("row", row)]) for row in range(len(ROWS))),
         rule("toppled", "tick", [*go("out"), {"action": "raise", "topic": "shutters"}], when=[state("racks"), {"check": "position", "of": "tag:rack top", "axis": "y", "op": "<", "value": 1.3}]),
+        *(rule(f"lamps swing: row {row + 1}", topic("out"), [{"action": "impulse", "target": "self", "impulse": at(*jolt)}], each="tag:lamp",
+               when=[of_self("row", row)]) for row, jolt in enumerate(JOLTS)),
         rule("the door opens", topic("out"), [{"action": "play_clip", "target": "name:Door", "clip": "door opens"}]),
         *(rule(f"the shutters fall: {side}", topic("shutters"),
-               [put("self", "rigid_body", mass=40, friction=0.6), set_data("loose", FALLS, "self")],
-               each=f"tag:shutter {side}") for side in PUSHES),
+               [put("self", "rigid_body", mass=40, friction=0.6)], each=f"tag:shutter {side}") for side in PUSHES),
         # Two ticks later, because a body can only be pushed once physics has it.
-        *(rule(f"a push for each: {side}", "tick", [{"action": "impulse", "target": "self", "impulse": push, "at": at(0, 1.2, 0)}, set_data("loose", LIES, "self")],
-               each=f"tag:shutter {side}", when=[of_self("loose", FALLING)]) for side, push in PUSHES.items()),
-        *(rule(f"soon a push: {side}", "tick", [set_data("loose", FALLING, "self")], each=f"tag:shutter {side}", when=[of_self("loose", FALLS)]) for side in PUSHES),
+        rule("soon a push", topic("shutters"), [set_data("push", 2)]),
+        rule("now a push", "tick", [{"action": "raise", "topic": "push"}], when=[data("push", "==", 1)]),
+        rule("the push comes", "tick", [add_data("push", -1)], when=[data("push", ">", 0)]),
+        *(rule(f"a push for each: {side}", topic("push"), [{"action": "impulse", "target": "self", "impulse": push, "at": at(0, 1.2, 0)}, set_data("loose", True, "self")],
+               each=f"tag:shutter {side}") for side, push in PUSHES.items()),
         rule("charges at the columns", topic("out"), [put("self", "mesh_renderer", visible=True)], each="tag:charge"),
         rule("outside", "tick", go("loads"), when=[state("out"), {"check": "near", "of": "name:Player", "at": at(0, 0.9, 0), "within": 30, "negate": True}]),
         # Shot 4: the loads.
@@ -684,7 +700,8 @@ def rules(voxels, ground_floor):
         rule("the hooks let go", "tick", [put("self", "rigid_body", is_kinematic=False)], each="tag:hook", when=[data("sink", "==", 1)]),
         rule("the door lets go", "tick", [put("self", "rigid_body", is_kinematic=False, mass=80)], each="tag:door", when=[data("sink", "==", 1)]),
         rule("the dials let go", "tick", [put("self", "rigid_body", is_kinematic=False, mass=150)], each="tag:clock", when=[data("sink", "==", 1)]),
-        rule("the lamps go out", "tick", [put("self", "light", intensity=0), put("self", "mesh_renderer", mesh_asset="lamp")], each="tag:lamp", when=[data("sink", "==", 1)]),
+        rule("the power fails", "tick", [{"action": "raise", "topic": "no power"}], when=[data("sink", "==", 1)]),
+        rule("the lamps go out", topic("no power"), [put("self", "light", intensity=0), put("self", "mesh_renderer", mesh_asset="lamp")], each="tag:lamp"),
         *(rule(f"it gives way: {name}", "tick", [*go(then), *board(False), set_data("open", "no")], when=[state(name), data("sink", ">", 0)])
           for name, then in (("fire", "falling"), ("other", "toppling"), ("more", "toppling"))),
         # This comes before the hash, which moves the story on.
@@ -968,6 +985,8 @@ def main(binary):
     clips += [
         clip("door shuts", 0.8, named("Door", "position.x", [(0, 2.7), (0.8, 0)]), autoplay=False),
         clip("door opens", 1.2, named("Door", "position.x", [(0, 0), (1.2, 2.7)]), autoplay=False),
+        # A clip drives whoever plays it, so all nine lamps share this one.
+        clip("lamp", WARM_TICKS / 60, named("Lamp 1", "light.intensity", [(0, 0), (WARM_TICKS / 60, BRIGHT)]), autoplay=False),
         clip("wider", 1.5, named("Eye", "camera.fov", [(0, FAR), (1.5, NEAR)]), autoplay=False),
         clip("swing", 0.33, named("Arm", "rotation.pitch", [(0, 0), (0.1, -63), (0.33, 0)]), autoplay=False),
     ]
