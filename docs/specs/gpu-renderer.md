@@ -109,10 +109,10 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 - **The same bits every time.** Threads of a GPU come in any order, so a cell isn't founded by the first ray that gets there but by the one with the lowest number, in four rounds, one for each kind of place that a cell may take. The check runs every kernel with its threads forwards, backwards and shuffled and wants the same bits.
 - **Light doesn't leak.** Two ends share a cell only if a ray between them meets nothing, so the two sides of a thin wall never do. An end that gets no cell has the light that falls on it from lamps, but none that bounced before.
 - **The dust in the air** dims light between places too. For that a frame would send its balls of dust as a tree, which takes the processor 0.13 ms for 600 balls and 0.63 ms for the most that there can be, 2,048. Frames without bounced light don't make it.
-- **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 28 scenes, about 911,000. They found about 13,000 cells.
+- **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 28 scenes, about 895,000. They found about 12,500 cells.
   - *Who shares a cell:* at most 31 rays of a scene are in another cell than in software.
-  - *The light in the cells* agrees within 0.02 % for each scene as a whole. The two scenes with patterns are 0.1 % and 0.6 % off, because the shader takes mean colours.
-  - *Everything together,* from the first ray to the last bounce, agrees within 0.3 %. The two scenes with patterns are 0.5 % and 4.1 % off.
+  - *The light in the cells* agrees within 0.02 % for each scene as a whole. The two scenes with patterns are 0.1 % and 0.5 % off, because the shader takes mean colours.
+  - *Everything together,* from the first ray to the last bounce, agrees within 0.3 %. The two scenes with patterns are 0.5 % and 4.0 % off.
   - Too few places for cells do no harm: nothing is written outside of the tables.
   - 90 faults were put into the shader on purpose and 83 were found. Of the other seven, four change nothing that a picture could show, two matter only if two different places get the same 32-bit number, and one only in thicker dust than any scene has.
 - Missing: where the rays start and how pixels take the light from there. No picture uses any of this yet, and none of it has run on a GPU.
