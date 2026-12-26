@@ -46,7 +46,8 @@ def test(name, environment, *flags):
 
 
 def play(name, game, *options, environment=None, times=1):
-    line = ["play", f"examples/{game}/{game}.game.json", *options]
+    folder, _, file = game.rpartition("/")
+    line = ["play", f"{file}.game.json", "--project", f"examples/{folder or file}", *options]
     return [{"name": name, "play": line, "environment": environment or {}}] * times
 
 
@@ -87,6 +88,16 @@ def runs(stage):
             *play("mill, 60 a second", "mill", "--hidden", "--pace", "60", *full, times=6),
             *play("mill, 120 a second", "mill", "--hidden", "--pace", "120", *full, times=5),
             *play("mill comes down, 60 a second", "mill", "--hidden", "--pace", "60", *full, *down, times=5),
+            # Figures, haze and textures, first as small as possible.
+            *[run for name, game, more in (
+                ("walker", "walker", ["--press", "jump@60"]),
+                ("first light", "mill/first_light", ["--press", "hammer@30"]),
+                ("load_bearing", "load_bearing", ["--press", "enter@30"]),
+                ("textured mill", "mill/mill_textured", down),
+            ) for run in [
+                *play(f"tiny {name}, checked by Metal", game, "--hidden", *tiny, "--ticks", "120", *more, environment=RESIZING),
+                *play(f"{name}, 60 a second", game, "--hidden", "--pace", "60", *full, *more, times=2),
+            ]],
         ]
     small = ["--behind", "--width", "960", "--height", "540", "--ticks", "600"]
     return [
@@ -176,11 +187,15 @@ def one(run, number, pretend):
             environment["CABAL_GPU"] = "1"
         environment["CABAL_PICTURES"] = OUT
     else:
-        command = [CLI, *run["play"], "--volume", "0", "--bench", os.path.relpath(bench, ROOT)]
+        # A game writes only below its project folder.
+        project = os.path.join(ROOT, run["play"][run["play"].index("--project") + 1])
+        written = os.path.join(project, "gpu_run_bench.json")
+        command = [CLI, *run["play"], "--volume", "0", "--bench", os.path.basename(written)]
         if pretend:
             command = [part for part in command if part not in ("--hidden", "--behind")] + ["--no-gpu"]
-        if os.path.exists(bench):
-            os.remove(bench)
+        for old in (bench, written):
+            if os.path.exists(old):
+                os.remove(old)
     reports = set(glob.glob(REPORTS))
     start = datetime.datetime.now()
     before = time.monotonic()
@@ -197,9 +212,10 @@ def one(run, number, pretend):
     print(f"  ok, {took:.1f} s", flush=True)
     if "test" in run:
         for line in text.splitlines():
-            if " ms" in line:
+            if " ms" in line or " % different" in line:
                 print("    " + line.strip()[:230])
         return None
+    shutil.move(written, bench)
     return json.load(open(bench))
 
 
