@@ -187,7 +187,7 @@ Two things that look alike stay beside it: the mesh of one level (`navmesh.blood
 Walls hold back the light of the sky, and surfaces light each other. Everything for that is built anew for each picture, so an edit shows at once and no picture depends on the one before:
 
 1. **Probes** (`soft_light.blood`) lie on the surfaces in the picture, in a grid, with more of them at edges. Each looks around with 32 rays, 16 at edges. In pictures of up to 320 × 240 pixels, half of them do where a quarter or more find the sky. Where few rays found light, so that chance decides, probes near each other on the same surface share what they found.
-2. **Cells** are pieces of surface about a metre wide where those rays end. They look around too, and a few rounds of adding up give the light after several bounces.
+2. **Cells** are pieces of surface about a metre wide where those rays end. They look around too, and a few rounds of adding up give the light after several bounces. Where the rays of a probe or a cell go depends on its own place only, so that a thing that comes into view doesn't change the light of all the others.
 3. **Mirror rays** (`soft_mirror.blood`) leave the shiny surfaces and read lamps and cells where they end.
 
 What broke lately throws chips and hangs in the air as dust. The engine remembers small records of it (`break_records.blood`), and `soft_chips.blood` and `soft_dust.blood` calculate every place from those and the tick: see [the spec](specs/effects-and-weather.md).
