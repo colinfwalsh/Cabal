@@ -17,8 +17,11 @@ struct LookTier {
 @derive(Eq)
 pub struct GroundPicture {
     pub ground: Ground
+    /// 1 divided by the side of a cell.
+    per_cell: f64
     tiers: Vec<PatchTier>
     looks: Vec<LookTier>
+    sun: GroundSun
 }
 
 /// How the ground looks around a place.
@@ -28,13 +31,16 @@ pub struct GroundLook {
     pub normal: P3
     /// How much of each of the four layers lies there. Together they are 1.
     pub shares: simd<f32, 4>
+    /// From 0 to 1, mostly near the middle: whether the place is darker or lighter than others. It changes over some
+    /// metres to tens of metres, so that ground of one material isn't the same everywhere.
+    pub tone: f32
 }
 
-pub fn GroundPicture.none() -> GroundPicture { GroundPicture { ground: Ground.none(), tiers: [], looks: [] } }
+pub fn GroundPicture.none() -> GroundPicture { GroundPicture { ground: Ground.none(), per_cell: 1.0, tiers: [], looks: [], sun: GroundSun.none() } }
 
 pub fn GroundPicture.is_none(p: GroundPicture) -> bool { p.ground.is_none() }
 
-/// Brings the picture up to date with the ground, and says whether anything was to do.
+/// Brings the picture up to date with the ground, and says whether anything was to do. New ground has no sun yet.
 pub fn GroundPicture.update(mut p: GroundPicture, g: Ground) -> bool {
     if p.ground.print == g.print { return false }
     p = GroundPicture.of(g)
@@ -49,7 +55,7 @@ pub fn GroundPicture.of(g: Ground) -> GroundPicture {
         let next = coarser_look(looks[looks.len() - 1])
         looks.push(move next)
     }
-    GroundPicture { ground: g.for_pictures(), tiers: move tiers, looks: move looks }
+    GroundPicture { ground: g.for_pictures(), per_cell: 1.0 / g.grid.cell, tiers: move tiers, looks: move looks, sun: GroundSun.none() }
 }
 
 /// A normal with the length 1 that points up.
@@ -63,8 +69,55 @@ priv fn packed_normal(x: f64, z: f64) -> u32 {
 @inline(always)
 priv fn normal_parts(n: u32) -> (i32, i32) { ((n << 16).cast_signed() >> 16, n.cast_signed() >> 16) }
 
+/// The four shares of a point add up to this in the darkest places, and to `TONE_RANGE` more in the lightest. So the
+/// tone needs no room of its own and is mixed with the shares.
+priv const LEAST_SHARES: f64 = 150.0
+priv const TONE_RANGE: f64 = 105.0
+/// Metres from one lighter place to the next, for the slowest of the waves.
+priv const TONE_LENGTH: f64 = 26.0
+
+/// The tone at every few corners.
+priv struct Tones {
+    /// Cells from one value to the next.
+    step: u64
+    cols: u64
+    values: Vec<f64>
+}
+
+priv fn tones_of(g: Ground) -> Tones {
+    let step = std.f64.clamp(3.0 / g.grid.cell, 1.0, 16.0).to_u64()
+    let (cols, rows) = (g.grid.cols / step + 2, g.grid.rows / step + 2)
+    let values: Vec<f64> = Vec.with_capacity(cols * rows)
+    for r in 0..rows {
+        for c in 0..cols {
+            let (x, z) = (g.grid.x_of(c * step) / TONE_LENGTH, g.grid.z_of(r * step) / TONE_LENGTH)
+            values.push(std.f64.clamp(0.5 + octave_noise(g.recipe.seed ^ 0x5EED_70E5, WaveKind.hills, 3, 0.7, x, z), 0.0, 1.0))
+        }
+    }
+    Tones { step, cols, values: move values }
+}
+
+@inline(always)
+priv fn Tones.at(t: Tones, col: u64, row: u64) -> f64 {
+    let at = row / t.step * t.cols + col / t.step
+    let (u, v) = ((col % t.step).to_f64() / t.step.to_f64(), (row % t.step).to_f64() / t.step.to_f64())
+    let top = t.values[at] + (t.values[at + 1] - t.values[at]) * u
+    top + (t.values[at + t.cols] + (t.values[at + t.cols + 1] - t.values[at + t.cols]) * u - top) * v
+}
+
+/// Four shares that add up to 255, made smaller to say how light the place is.
+@inline(always)
+priv fn toned(blend: u32, tone: f64) -> u32 {
+    let part = ((LEAST_SHARES + TONE_RANGE * tone) * (65536.0 / 255.0)).to_u64()
+    let wide = blend.to_u64()
+    let even = (wide & 0xff_00ff) * part + 0x8000_8000
+    let odd = (wide >> 8 & 0xff_00ff) * part + 0x8000_8000
+    ((even >> 16 & 0xff) | (even >> 32 & 0xff) << 16 | (odd >> 16 & 0xff) << 8 | (odd >> 32 & 0xff) << 24).to_u32()
+}
+
 /// The normal at a corner follows from its neighbours, so that light runs evenly over the triangles.
 priv fn first_look(g: Ground) -> LookTier {
+    let tones = tones_of(g)
     let (cols, rows) = (g.grid.cols + 1, g.grid.rows + 1)
     let points: Vec<u32> = Vec.with_capacity(cols * rows * 2)
     for r in 0..rows {
@@ -76,7 +129,7 @@ priv fn first_look(g: Ground) -> LookTier {
             let z = (g.corner(c, above) - g.corner(c, below)) * down
             let length = 1.0 / std.f64.sqrt(x * x + z * z + 1.0)
             points.push(packed_normal(x * length, z * length))
-            points.push(g.blends[r * cols + c])
+            points.push(toned(g.blends[r * cols + c], tones.at(c, r)))
         }
     }
     LookTier { cols, rows, points: move points }
@@ -108,48 +161,83 @@ priv fn coarser_look(t: LookTier) -> LookTier {
     LookTier { cols, rows, points: move points }
 }
 
-/// The point between four others: the normal's parts along x and z, two numbers that mean nothing, and the shares in 255ths.
+/// The point between four others: the normal's parts along x and z, and the shares, of which only the
+/// proportions count.
 @inline(always)
 @overflow(wrap)
-priv fn LookTier.read(t: LookTier, col: f64, row: f64, level: u64) -> simd<f32, 8> {
-    let scale = 1.0 / (1u64 << level.to_u32()).to_f64()
-    let c = std.f64.clamp(col * scale, 0.0, (t.cols - 1).to_f64())
-    let r = std.f64.clamp(row * scale, 0.0, (t.rows - 1).to_f64())
+priv fn LookTier.read(t: LookTier, c: f64, r: f64) -> (f32, f32, simd<f32, 4>) {
+    let c = std.f64.clamp(c, 0.0, (t.cols - 1).to_f64())
+    let r = std.f64.clamp(r, 0.0, (t.rows - 1).to_f64())
     let (c0, r0) = (std.num.min(c.to_u64(), t.cols.saturating_sub(2)), std.num.min(r.to_u64(), t.rows.saturating_sub(2)))
     let at = (r0 * t.cols + c0) * 2
-    let across = std.simd.f32x8.splat((c - c0.to_f64()).to_f32())
-    let line = t.cols * 2
-    let (a, b) = (point_lanes(t.points, at), point_lanes(t.points, at + line))
-    let top = a + (point_lanes(t.points, at + 2) - a) * across
-    let low = b + (point_lanes(t.points, at + line + 2) - b) * across
-    top + (low - top) * std.simd.f32x8.splat((r - r0.to_f64()).to_f32())
+    let below = at + t.cols * 2
+    let (u, v) = ((c - c0.to_f64()).to_f32(), (r - r0.to_f64()).to_f32())
+    let four: [u32] = t.points.view_of()
+    let (ax, az) = normal_parts(four[at])
+    let (bx, bz) = normal_parts(four[at + 2])
+    let (cx, cz) = normal_parts(four[below])
+    let (dx, dz) = normal_parts(four[below + 2])
+    let x = mix_four(ax.to_f32(), bx.to_f32(), cx.to_f32(), dx.to_f32(), u, v)
+    let z = mix_four(az.to_f32(), bz.to_f32(), cz.to_f32(), dz.to_f32(), u, v)
+    // Two shares at once in one number. The weights add up to 2^24, so neither runs over into the other.
+    let (right, down) = ((u * 4096.0f32).to_u64(), (v * 4096.0f32).to_u64())
+    let weights = [(4096 - right) * (4096 - down), right * (4096 - down), (4096 - right) * down, right * down]
+    let (even, odd) = (0u64, 0u64)
+    for (k, s) in [(0u64, four[at + 1]), (1, four[at + 3]), (2, four[below + 1]), (3, four[below + 3])] {
+        let wide = s.to_u64()
+        even += ((wide & 0xff) | (wide & 0xff_0000) << 16) * weights[k]
+        odd += ((wide >> 8 & 0xff) | (wide >> 24) << 32) * weights[k]
+    }
+    // Back to 255ths.
+    let part = std.simd.f32x4.splat(1.0f32 / 16777216.0f32)
+    (x, z, std.simd.f32x4.from_array([(even & 0xffff_ffff).to_f32(), (odd & 0xffff_ffff).to_f32(), (even >> 32).to_f32(), (odd >> 32).to_f32()]) * part)
 }
 
 @inline(always)
-priv fn point_lanes(points: [u32], at: u64) -> simd<f32, 8> {
-    let (n, s) = (points[at], points[at + 1])
-    let (x, z) = normal_parts(n)
-    std.simd.f32x8.from_array([
-        x.to_f32(), z.to_f32(), 0.0, 0.0, (s & 255).to_f32(), (s >> 8 & 255).to_f32(), (s >> 16 & 255).to_f32(), (s >> 24).to_f32()
-    ])
+priv fn mix_four(a: f32, b: f32, c: f32, d: f32, u: f32, v: f32) -> f32 {
+    let top = a + (b - a) * u
+    top + (c + (d - c) * u - top) * v
 }
 
 /// How the ground looks to someone for whom a sample is `width` metres wide.
 pub fn GroundPicture.look(p: GroundPicture, x: f64, z: f64, width: f64) -> GroundLook {
-    let c = (x - p.ground.grid.low_x) / p.ground.grid.cell
-    let r = (z - p.ground.grid.low_z) / p.ground.grid.cell
-    let wide = width / p.ground.grid.cell
+    let c = (x - p.ground.grid.low_x) * p.per_cell
+    let r = (z - p.ground.grid.low_z) * p.per_cell
+    let wide = width * p.per_cell
     let level: u64 = 0
     let last = p.looks.len() - 1
     while wide >= 2.0 && level < last {
         wide *= 0.5
+        c *= 0.5
+        r *= 0.5
         level += 1
     }
-    let sum = p.looks[level].read(c, r, level)
-    if wide > 1.0 && level < last { sum = sum + (p.looks[level + 1].read(c, r, level + 1) - sum) * std.simd.f32x8.splat((wide - 1.0).to_f32()) }
-    let s = sum.to_array()
-    let (nx, nz) = (s[0].to_f64() / 32767.0, s[1].to_f64() / 32767.0)
+    let (x, z, shares) = p.looks[level].read(c, r)
+    if wide > 1.0 && level < last {
+        let (far_x, far_z, far_shares) = p.looks[level + 1].read(0.5 * c, 0.5 * r)
+        let part = (wide - 1.0).to_f32()
+        x += (far_x - x) * part
+        z += (far_z - z) * part
+        shares = shares + (far_shares - shares) * std.simd.f32x4.splat(part)
+    }
+    let (nx, nz) = (x.to_f64() / 32767.0, z.to_f64() / 32767.0)
     let normal = P3 { x: nx, y: std.f64.sqrt(std.f64.max(1.0 - nx * nx - nz * nz, 1e-6)), z: nz }
-    let all = 1.0f32 / std.f32.max(s[4] + s[5] + s[6] + s[7], 1.0f32)
-    GroundLook { normal, shares: std.simd.f32x4.from_array([s[4] * all, s[5] * all, s[6] * all, s[7] * all]) }
+    let sum = std.f32.max(std.simd.f32x4.reduce_add(shares), 1.0f32)
+    let tone = std.f32.clamp((sum - LEAST_SHARES.to_f32()) * (1.0 / TONE_RANGE).to_f32(), 0.0f32, 1.0f32)
+    GroundLook { normal, shares: shares * std.simd.f32x4.splat(1.0f32 / sum), tone }
 }
+
+/// The lowest and the highest height, 0 and 0 without ground.
+pub fn GroundPicture.range(p: GroundPicture) -> (f64, f64) {
+    if p.tiers.is_empty() { return (0.0f64, 0.0f64) }
+    let t: view PatchTier = p.tiers[p.tiers.len() - 1]
+    let (low, high) = (t.low[0], t.high[0])
+    for i in 1..t.low.len() {
+        low = std.f32.min(low, t.low[i])
+        high = std.f32.max(high, t.high[i])
+    }
+    (low.to_f64(), high.to_f64())
+}
+
+/// Whether a cell has ground: no hole, and not beside the table.
+pub fn GroundPicture.has_cell(p: GroundPicture, col: u64, row: u64) -> bool { p.ground.has_cell(col.to_i64(), row.to_i64()) }
