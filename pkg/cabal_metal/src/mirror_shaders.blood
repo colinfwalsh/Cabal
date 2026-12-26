@@ -1,0 +1,165 @@
+namespace cabal_metal
+
+// Reflections that show the things around a surface, in plain compute, on top of `light_shaders.blood` and
+// `cell_shaders.blood`. The software does the same in `soft_mirror.blood` of `pkg/cabal_render`: change both or neither.
+//
+// `scripts/check_mirror_shader.py` runs this text on the processor and compares it with the software.
+
+priv const MIRROR_SHADERS: str = """
+
+// Mirrors.
+
+constant uint MIRROR_STEPS = 3;
+constant uint MIRROR_DIRECTIONS = 16;
+/// Rougher surfaces than this mirror no shapes.
+constant float ROUGHEST_MIRROR = 0.6f;
+
+/// A surface that a mirror shows, just above it, and how much of the light around it comes back along the ray.
+struct MirrorStep { float3 origin; uint skip; float3 face; bool is_there; float3 share; };
+
+/// What one mirror ray found: light, without that of the cells at its steps. `weight` is 0 if it could not leave.
+struct MirrorFound { float3 light; float weight; MirrorStep steps[MIRROR_STEPS]; };
+
+static float peak_of(float3 c) { return max(c.x, max(c.y, c.z)); }
+
+static float smooth_step(float low, float high, float x) {
+    const float t = clamp((x - low) / (high - low), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/// How much of a surface's mirrored light comes from mirror rays.
+static float traced_part(const thread Lobes& s) {
+    if (s.roughness >= ROUGHEST_MIRROR) { return 0.0f; }
+    const float mirrored = peak_of(s.mirror_total);
+    const float share = mirrored / (mirrored + peak_of(s.scatter_total) + 1.0e-9f);
+    return smooth_step(0.08f, 0.2f, share * (1.0f - smooth_step(0.5f * ROUGHEST_MIRROR, ROUGHEST_MIRROR, s.roughness)));
+}
+
+/// How far rays leave the exact direction, and how much blocks share: 0 for a mirror, 1 for rougher ones.
+static float mirror_spread(float roughness) { return smooth_step(0.05f, 0.15f, roughness); }
+
+/// A direction for mirrored light. `weight` is 0 if there is none.
+static float3 mirror_direction(const thread Lobes& s, float u1, float u2, thread float3& weight) {
+    weight = float3(0.0f);
+    float3 across, up;
+    sides_of(s.normal, across, up);
+    const float a = s.roughness * s.roughness;
+    const float3 v = normalize(float3(dot(s.to_viewer, across), dot(s.to_viewer, up), s.nv));
+    // One of the small facets that the viewer sees.
+    const float3 w = normalize(float3(v.x * a, v.y * a, v.z));
+    const float turn = 6.283185307179586f * u1;
+    const float z = (1.0f - u2) * (1.0f + w.z) - w.z;
+    const float r = sqrt(clamp(1.0f - z * z, 0.0f, 1.0f));
+    const float3 h = normalize(float3((r * cos(turn) + w.x) * a, (r * sin(turn) + w.y) * a, max(z + w.z, 1.0e-12f)));
+    const float vh = max(dot(v, h), 0.0f);
+    const float3 to = h * (2.0f * vh) - v;
+    if (!(to.z > 0.0f)) { return s.normal; }
+    const float off = 1.0f - min(vh, 1.0f);
+    const float f = off * off * off * off * off;
+    const float gv = sqrt(s.a2 + (1.0f - s.a2) * v.z * v.z);
+    const float gl = sqrt(s.a2 + (1.0f - s.a2) * to.z * to.z);
+    weight = mix(s.steep, s.grazing, f) * (to.z * (v.z + gv) / (to.z * gv + v.z * gl));
+    return normalize(across * to.x + up * to.y + s.normal * to.z);
+}
+
+/// Half the angle between the directions beside `dir` in which the sixteen rays leave a surface.
+static float direction_width(const thread Lobes& s, float3 dir) {
+    const float nh = dot(normalize(s.to_viewer + dir), s.normal);
+    const float d = 1.0f + (s.a2 - 1.0f) * nh * nh;
+    const float facing = s.nv + sqrt(s.a2 + (1.0f - s.a2) * s.nv * s.nv);
+    const float angle = mirror_spread(s.roughness) * (6.283185307179586f * d * d * facing) / (float(MIRROR_DIRECTIONS) * s.a2);
+    return min(sqrt(angle / 3.141592653589793f), 0.5f);
+}
+
+/// How far the normal of a surface turns within a metre, in radians.
+static float bend_of(const thread RayMet& hit, float3 position, const thread RayWorld& w, const thread LightWorld& l) {
+    const uint index = min(hit.item, w.n.items - 1);
+    const device RayItem& m = w.items[index];
+    const uint kind = m.kind & KINDS;
+    if (kind == KIND_VOLUME || kind == KIND_BOX || kind == KIND_PLANE || kind == KIND_QUAD) { return 0.0f; }
+    // The rows lead into the item's own space. These lead out of it.
+    const float3 x = m.x.xyz, y = m.y.xyz, z = m.z.xyz;
+    const float3 a = cross(y, z), b = cross(z, x), c = cross(x, y);
+    const float whole = dot(x, a);
+    if (!(abs(whole) > 0.0f)) { return 0.0f; }
+    if (kind == KIND_MESH) {
+        const device TriangleLook& t = l.triangles[min(l.items[min(index, l.n.items - 1)].first + hit.a, l.n.triangles - 1)];
+        const device RayTriangle& c3 = w.triangles[min(hit.row, w.n.triangles - 1)];
+        const float3 u = float3(c3.u), v = float3(c3.v);
+        const float3 edges[3] = {u, v - u, -v};
+        float3 normals[3];
+        for (uint k = 0; k < 3; k++) {
+            const float3 n = normal_outside(m, unpacked_normal(t.normals[k]));
+            normals[k] = dot(n, n) > 1.0e-30f ? normalize(n) : float3(0.0f);
+        }
+        float most = 0.0f;
+        for (uint k = 0; k < 3; k++) {
+            const float3 edge = (a * edges[k].x + b * edges[k].y + c * edges[k].z) / whole;
+            most = max(most, length(normals[(k + 1) % 3] - normals[k]) / (length(edge) + 1.0e-9f));
+        }
+        return most;
+    }
+    // The normal a small step to the side and a small step up.
+    const float metres = 3.0e-3f * sqrt(max(dot(a, a), max(dot(b, b), dot(c, c)))) / abs(whole);
+    const float3 p = float3(dot(x, position) + m.x.w, dot(y, position) + m.y.w, dot(z, position) + m.z.w);
+    const float3 here = normalize(normal_outside(m, shape_normal(kind, m.shaft, p)));
+    float3 across, up;
+    sides_of(here, across, up);
+    const float3 one = p + float3(dot(x, across), dot(y, across), dot(z, across)) * metres;
+    const float3 other = p + float3(dot(x, up), dot(y, up), dot(z, up)) * metres;
+    const float turn = max(length(cross(normalize(normal_outside(m, shape_normal(kind, m.shaft, one))), here)),
+                           length(cross(normalize(normal_outside(m, shape_normal(kind, m.shaft, other))), here)));
+    return turn / metres;
+}
+
+/// Sends a ray from the surface `s` into one of sixteen directions. The eye is `metres` away, and the ray grows by
+/// `growth` with each metre from there on.
+static MirrorFound follow_mirror(const thread SurfaceMet& s, float3 to_viewer, float metres, uint direction, float growth,
+                                 const thread RayWorld& w, const thread LightWorld& l) {
+    MirrorFound found;
+    found.light = float3(0.0f);
+    found.weight = 0.0f;
+    for (uint k = 0; k < MIRROR_STEPS; k++) { found.steps[k] = {float3(0.0f), NO_ITEM, float3(0.0f), false, float3(0.0f)}; }
+    const Lobes own = lobes(s.normal, to_viewer, s.base, s.metallic, s.roughness);
+    const float u1 = (float(direction) + 0.5f) / float(MIRROR_DIRECTIONS);
+    const float u2 = (float(direction * 7 % MIRROR_DIRECTIONS) + 0.5f) / float(MIRROR_DIRECTIONS);
+    float3 weight;
+    float3 dir = mirror_direction(own, u1, u2 * mirror_spread(s.roughness), weight);
+    if (!(peak_of(weight) > 0.0f && dot(s.face, dir) > 0.0f)) { return found; }
+    found.weight = peak_of(weight) / peak_of(own.mirror_total);
+    float3 from = s.origin;
+    uint skip = s.skip;
+    float3 through = float3(1.0f);
+    float wide = growth * metres;
+    growth += direction_width(own, dir);
+    for (uint step = 0; step < MIRROR_STEPS; step++) {
+        const RayMet hit = walk_world<false>(from, dir, NOWHERE, skip, 0, w);
+        if (hit.item == NO_ITEM) {
+            found.light += through * light_ahead(dir, l);
+            break;
+        }
+        const SurfaceMet there = surface_met(from, dir, hit, w, l);
+        if (hit.from_behind && !there.two_sided) { break; }
+        wide += growth * hit.t;
+        // The normal turns by `turn` within the width of the ray, and the direction to the viewer by `growth`. That
+        // blurs a highlight as a rougher surface would.
+        const float turn = min(wide * bend_of(hit, from + dir * hit.t, w, l), 1.0f);
+        const float width = turn + 0.5f * growth;
+        const float r2 = there.roughness * there.roughness;
+        const Lobes seen = lobes(there.normal, -dir, there.base, there.metallic, min(sqrt(sqrt(r2 * r2 + 2.0f * width * width)), 1.0f));
+        found.light += through * (there.emissive + light_of_lamps<true>(there, seen, w, l));
+        through *= there.ao;
+        const float3 mirrored = normalize(there.normal * (2.0f * seen.nv) + dir);
+        const bool goes_on = step + 1 < MIRROR_STEPS && traced_part(seen) > 0.5f && dot(there.face, mirrored) > 0.0f;
+        const float3 share = goes_on ? seen.scatter_total : seen.scatter_total + seen.mirror_total;
+        found.steps[step] = {there.origin, there.skip, there.face, true, through * share};
+        if (!goes_on) { break; }
+        through *= seen.mirror_total;
+        growth += 2.0f * turn + 0.5f * r2;
+        from = there.origin;
+        skip = there.skip;
+        dir = mirrored;
+    }
+    return found;
+}
+"""
