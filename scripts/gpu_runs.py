@@ -63,6 +63,7 @@ def runs(stage):
             test("a small picture of voxels", LAYERS),
             # Before any game in which something breaks.
             test("a small picture of dust", LAYERS),
+            test("a larger picture of dust", LAYERS),
         ]
     if stage == "sizes":
         return [test(f"{n} things that stay", {}, "--release") for n in ("a thousand", "ten thousand", "a hundred thousand")]
