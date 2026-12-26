@@ -316,7 +316,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And a piece that is crushed doesn't crumble: it cracks in two, which lose a few voxels at the edges of the crack and stand on each other.
 - `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
 - All people who find their way in a game are of one size, and what moves, such as a lift, is no ground for them. Somebody who stands still in a narrow door blocks it.
-- A crowd is slow at a door: about three people a second leave through one of 2.4 m.
+- A crowd is slow at a door: three to four people a second leave through one of 2.4 m.
 - Dust flows through walls, and chips stop only at those that stood still when something broke: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.

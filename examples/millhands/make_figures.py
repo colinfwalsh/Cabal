@@ -24,13 +24,24 @@ turn, times, back, rotate, angles, wave, between = w.turn, w.times, w.back, w.ro
 PLACE, ANKLE = w.PLACE, w.ANKLE_Y
 
 
+SIDE = {"l": 1, "r": -1}
+
+
 # --- Arms and legs that get to a place ---
+
+def shoulder(pose, side):
+    """Where an upper arm begins. "shrug" in a pose is how many metres the shoulders are drawn up, and a third of that ahead."""
+    up = pose.get("shrug", 0)
+    return add(PLACE[f"upper_arm_{side}"], (-0.15 * up * SIDE[side], up, up / 3))
+
 
 def placed(hips_at, pose):
     """Where every joint is, and how it is turned."""
     out = {"root": ((0, 0, 0), (0, 0, 0, 1))}
     for name, parent, at in w.JOINTS[1:]:
         up, turned = out[parent]
+        if name.startswith("upper_arm"):
+            at = shoulder(pose, name[-1])
         here = hips_at if name == "hips" else add(up, rotate(turned, sub(at, PLACE[parent])))
         out[name] = here, times(turned, pose.get(name, (0, 0, 0, 1)))
     return out
@@ -46,7 +57,7 @@ def reach(pose, hips_at, side, wrist, elbow, hand=None):
     upper, fore, end = (PLACE[f"{n}_{side}"] for n in ("upper_arm", "forearm", "hand"))
     joints = placed(hips_at, pose)
     chest_at, chest = joints["chest"]
-    top = add(chest_at, rotate(chest, sub(upper, PLACE["chest"])))
+    top = add(chest_at, rotate(chest, sub(shoulder(pose, side), PLACE["chest"])))
     first, second = sub(fore, upper), sub(end, fore)
     a, b = math.sqrt(dot(first, first)), math.sqrt(dot(second, second))
     way = sub(wrist, top)
@@ -95,7 +106,6 @@ def back_bent(pose, forward, yaw=0, roll=0, head=0.0):
     pose["head"] = angles(-head * 0.55, -yaw * 0.4)
 
 
-SIDE = {"l": 1, "r": -1}
 FEET = (0.105, 0.03), (-0.105, -0.03)
 
 
@@ -254,24 +264,147 @@ def sweep(t):
 
 
 def startle(t):
-    """Ducks, with the arms in front of the head. Meant for the spine up, once."""
-    k = between([(0, 0), (0.22, 1), (0.6, 1), (1, 0.35)], t)
-    hips_at, pose = idle(0)
-    pose["spine"], pose["chest"] = angles(12 * k), angles(10 * k)
-    pose["neck"], pose["head"] = angles(10 * k), angles(14 * k - 8 * (1 - k))
+    """The noise goes through the whole body: down into the knees, the shoulders up to the ears, the hands before the chest.
+    Then the head comes out again."""
+    k = between([(0, 0), (0.16, 1), (0.45, 0.92), (1, 0.12)], t)
+    out = between([(0, 0), (0.45, 0), (1, 1)], t)  # How far the head is out again.
+    pose = {"shrug": 0.075 * k}
+    hips_at = (0, 0.918 - 0.15 * k, -0.07 * k)
+    back_bent(pose, 26 * k)
+    pose["neck"], pose["head"] = angles(20 * k * (1 - out)), angles(-16 * k * (1 - out) - 12 * out)  # Drawn in like a tortoise.
+    stand(pose, hips_at, (0.12, 0.10 * k + 0.03), (-0.12, -0.12 * k - 0.03), 12 * k)
     for side, s in SIDE.items():
-        reach(pose, hips_at, side, (s * (0.27 - 0.11 * k), 1.02 + 0.44 * k, 0.12 + 0.20 * k), (0.9 * s, -0.8, 0))
+        reach(pose, hips_at, side, (s * (0.25 - 0.13 * k), 0.96 + 0.14 * k, 0.04 + 0.22 * k), (0.35 * s, -1, -0.5))
+        pose[f"hand_{side}"] = angles(-20 * k)
     return hips_at, pose
 
 
 def look(t):
-    """Looks up at what has happened, the hands half raised."""
+    """Looks at what has happened, one hand on the breast, the shoulders not quite down again."""
     hips_at, pose = idle(0)
-    pose["spine"], pose["chest"] = angles(-4), angles(-5 + wave(t, 2))
-    pose["neck"], pose["head"] = angles(-9), angles(-13, 9 * wave(t))
+    pose["shrug"] = 0.022
+    pose["spine"], pose["chest"] = angles(-3), angles(-4 + wave(t, 2))
+    pose["neck"], pose["head"] = angles(-3, 4 * wave(t)), angles(-5, 8 * wave(t))
+    reach(pose, hips_at, "r", (-0.065, 1.245 + 0.005 * wave(t, 2), 0.165), (-0.7, -1, 0), w.aim(FINGERS["r"], (0.85, 0.5, 0.05), (0, 0, -1)))
+    reach(pose, hips_at, "l", (0.27, 0.93, 0.08), (0.6, -0.5, -1))
+    return hips_at, pose
+
+
+def peer(t):
+    """The same without a hand: leans to one side to see past something, and to the other."""
+    hips_at, pose = idle(0)
+    side = between([(0, 0), (0.2, 1), (0.45, 1), (0.65, -0.7), (0.88, -0.7), (1, 0)], t)
+    pose["shrug"] = 0.03
+    pose["spine"], pose["chest"] = angles(5, 0, -7 * side), angles(4, 0, -7 * side)
+    pose["neck"], pose["head"] = angles(4, 0, 3 * side), angles(-9, 4 * side, 5 * side)
+    for which, s in SIDE.items():
+        reach(pose, hips_at, which, (s * 0.26 + 0.04 * side, 0.94, 0.14), (0.6 * s, -0.5, -1))
+    return hips_at, pose
+
+
+def heed(t):
+    """Meant for the neck up: the head goes up to where the horn hangs, to one side of it and to the other."""
+    hips_at, pose = idle(0)
+    pose["neck"], pose["head"] = angles(-14, 5 * wave(t)), angles(-15, 11 * wave(t), 3 * wave(t))
+    return hips_at, pose
+
+
+def glance(t):
+    """Meant for the neck up, once: a look over the shoulder while the legs go on."""
+    hips_at, pose = idle(0)
+    k = between([(0, 0), (0.25, 1), (0.7, 1), (1, 0)], t)
+    pose["neck"], pose["head"] = angles(-4 * k, 36 * k), angles(-6 * k, 48 * k)
+    return hips_at, pose
+
+
+TRIP_SECONDS, HELP_SECONDS = 1.1, 1.7
+APART = 1.12  # Metres between somebody on their knees and somebody who helps them up. Their right hands meet in the middle.
+
+
+def on_knees(k, hand=0.0, breath=0.0, low=0.0):
+    """From standing (0) to one knee (1). `hand` is how far the right hand is held out, `low` how near the left one is to the floor."""
+    pose = {"shrug": 0.02 * k}
+    hips_at = (0, 0.918 - 0.40 * k, -0.02 * k)
+    back_bent(pose, (30 + 3 * breath) * k * (1 - 0.6 * hand) + 42 * low, 0, 0, 16 * k + 24 * hand * k + 24 * low)
+    for side, x, z, heel in (("l", 0.11, 0.03 - 0.40 * k, 78 * k), ("r", -0.12, -0.03 + 0.30 * k, 0)):
+        _, y, back_by = rotate(turn((1, 0, 0), heel), (0, ANKLE, -w.BALL_Z))
+        w.leg(pose, hips_at, pose["hips"], side, (x, y, z + w.BALL_Z + back_by), heel, -0.6 * heel)
+    rest = (0.25 - 0.09 * k, 0.95 - 0.36 * k, 0.05 + 0.09 * k)  # On the thigh.
+    reach(pose, hips_at, "l", tuple(a + (b - a) * low for a, b in zip(rest, (0.24, 0.12, 0.52))), (1, 0, -0.6))
+    knee = (-0.25 + 0.10 * k, 0.95 - 0.36 * k, 0.05 + 0.26 * k)
+    reach(pose, hips_at, "r", tuple(a + (b - a) * hand for a, b in zip(knee, (0, 0.92 + 0.14 * (1 - k), APART / 2 - 0.05))), (-0.8, -0.6, -0.3))
+    return hips_at, pose
+
+
+def trip(t):
+    """Down on one knee and one hand, fast, and back up from the hand."""
+    return on_knees(between([(0, 0), (0.42, 1), (1, 1)], t), low=between([(0, 0), (0.45, 1), (0.6, 1), (1, 0)], t))
+
+
+def knees(t):
+    """Stays there and gets some breath."""
+    return on_knees(1, breath=wave(t))
+
+
+def helped(t):
+    """The right hand goes out, is taken, and up it goes."""
+    return on_knees(between([(0, 1), (0.42, 1), (0.92, 0), (1, 0)], t), between([(0, 0), (0.26, 1), (0.84, 1), (1, 0)], t))
+
+
+def help_up(t):
+    """The other one of the two: bends down, takes the hand, and leans back to pull."""
+    k = between([(0, 0), (0.26, 1), (0.42, 1), (0.9, 0), (1, 0)], t)
+    hand = between([(0, 0), (0.26, 1), (0.84, 1), (1, 0)], t)
+    up = between([(0, 1), (0.42, 1), (0.92, 0), (1, 0)], t)
+    pose = {}
+    hips_at = (0, 0.916 - 0.11 * k, -0.10 * k)
+    back_bent(pose, 38 * k, 0, 0, 10 * k)
+    stand(pose, hips_at, (0.12, 0.14 * k + 0.03), (-0.12, -0.16 * k - 0.03), 10 * k)
+    there = (0, 0.92 + 0.14 * (1 - up), APART / 2 - 0.05)
+    reach(pose, hips_at, "r", tuple(a + (b - a) * hand for a, b in zip((-0.25, 0.95, 0.05), there)), (-0.8, -0.6, -0.3))
+    reach(pose, hips_at, "l", tuple(a + (b - a) * hand for a, b in zip((0.25, 0.95, 0.05), (0.13, there[1] + 0.05, there[2] + 0.02))), (0.8, -0.6, -0.3))
+    return hips_at, pose
+
+
+def turn_away(t):
+    """Not here: one hand stops, the other arm shows to the left, again and again."""
+    pose = {}
+    k = 0.5 - 0.5 * math.cos(2 * math.pi * t)
+    hips_at = (0.02, 0.905, 0)
+    back_bent(pose, 6, 16 * k, 0, 4)
+    pose["head"] = angles(0, 14 - 20 * k)
+    stand(pose, hips_at, (0.15, 0.08), (-0.13, -0.08))
+    reach(pose, hips_at, "l", (0.36 + 0.40 * k, 1.36 + 0.10 * k, 0.36 - 0.22 * k), (0.6, -1, -0.3))
+    pose["hand_l"] = angles(0, 0, 10 * k)
+    reach(pose, hips_at, "r", (-0.20, 1.36, 0.46), (-0.7, -1, 0))
+    pose["hand_r"] = angles(-60)
+    return hips_at, pose
+
+
+def pant(t):
+    """Out of breath, the hands on the knees, and the head comes up to look."""
+    pose = {}
+    breath = wave(t, 3)
+    up = between([(0, 0), (0.35, 0), (0.5, 1), (0.8, 1), (1, 0)], t)
+    hips_at = (0, 0.835, -0.15)
+    back_bent(pose, 50 - 6 * up + 3 * breath, 0, 0, 22 + 26 * up)
+    stand(pose, hips_at, (0.15, 0.02), (-0.15, 0.0))
     for side, s in SIDE.items():
-        reach(pose, hips_at, side, (s * 0.24, 1.19 + 0.02 * wave(t + 0.2 * s, 2), 0.30), (0.9 * s, -1, -0.2))
-        pose[f"hand_{side}"] = angles(-55)
+        reach(pose, hips_at, side, (s * 0.15, 0.60, 0.13), (0.9 * s, 0.2, -0.5))
+        pose[f"hand_{side}"] = angles(20)
+    return hips_at, pose
+
+
+def point(t):
+    """Look there: one arm out, and the head goes from the others to it."""
+    pose = {}
+    k = between([(0, 0), (0.12, 1), (0.62, 1), (0.78, 0), (1, 0)], t)
+    hips_at = (0.028, 0.917, 0)
+    back_bent(pose, 2 * k, 10 * k, 1.5)
+    pose["head"] = angles(-10 * k, 26 * (1 - k) - 4)
+    stand(pose, hips_at, *FEET)
+    reach(pose, hips_at, "r", (-0.26 + 0.10 * k, 0.95 + 0.62 * k, 0.05 + 0.50 * k), (-0.8, -1, -0.2))
+    reach(pose, hips_at, "l", (0.215, 1.00, 0.02), (1, -0.1, -0.7))
     return hips_at, pose
 
 
@@ -334,8 +467,12 @@ CLIPS = [
     ("lever", LEVER_SECONDS, lever, True, None), ("winch", WINCH_SECONDS, winch, True, None),
     ("unwind", WINCH_SECONDS, unwind, True, None),
     ("stoop", STOOP_SECONDS, stoop, False, None), ("lean", STOOP_SECONDS, lean, False, None), ("rise", 1.5, rise, False, None),
-    ("sweep", SWEEP_SECONDS, sweep, True, "spine"), ("startle", 0.7, startle, False, "spine"), ("look", 3.0, look, True, "spine"),
+    ("startle", 0.8, startle, False, None), ("trip", TRIP_SECONDS, trip, False, None), ("knees", 1.6, knees, True, None),
+    ("helped", HELP_SECONDS, helped, False, None), ("help", HELP_SECONDS, help_up, False, None),
+    ("turn away", 1.1, turn_away, True, None), ("pant", 4.4, pant, True, None), ("point", 4.6, point, True, None),
+    ("sweep", SWEEP_SECONDS, sweep, True, "spine"), ("look", 3.0, look, True, "spine"), ("peer", 3.6, peer, True, "spine"),
     ("carry", 0.5, carry, True, "spine"), ("beckon", 1.1, beckon, True, "spine"),
+    ("heed", 2.6, heed, True, "neck"), ("glance", 1.1, glance, False, "neck"),
 ]
 
 
@@ -410,6 +547,9 @@ def thin_clip(out, size, name, seconds, movement, again, first):
 
     if first is None:
         track("hips", "translation", out.floats("VEC3", [scale(poses[k][0], size) for k in spots]))
+    if any(poses[k][1].get("shrug") for k in spots):
+        for side in SIDE:
+            track(f"upper_arm_{side}", "translation", out.floats("VEC3", [scale(sub(shoulder(poses[k][1], side), PLACE["chest"]), size) for k in spots]))
     for joint in joints:
         turns = [poses[k][1][joint] for k in spots]
         if first is None and all(apart(q, (0, 0, 0, 1)) < 0.05 for q in turns):
@@ -443,30 +583,52 @@ def legs_share(hips, shin):
     """What a skirt or an apron follows at some height: the hips by `hips`, and of the rest the leg that is nearer."""
     def follows(x):
         left = 0.5 + 0.5 * math.sin(math.pi / 2 * max(-1, min(1, x * 1.15)))
-        out = {"hips": hips, "thigh_l": (1 - hips) * left * (1 - shin), "thigh_r": (1 - hips) * (1 - left) * (1 - shin)}
-        out["shin_l" if left >= 0.5 else "shin_r"] = (1 - hips) * shin * abs(2 * left - 1)
-        rest = 1 - sum(out.values())
-        out["hips"] += rest
+        out = {"thigh_l": (1 - hips) * left * (1 - shin), "thigh_r": (1 - hips) * (1 - left) * (1 - shin),
+               "shin_l": (1 - hips) * left * shin, "shin_r": (1 - hips) * (1 - left) * shin}
+        if hips:  # A corner can follow four joints. Whoever is near the hips has no use for the shins.
+            assert not shin
+            out["hips"] = hips
         return {j: s for j, s in out.items() if s > 0.004}
     return follows
 
 
 # Height, half the width and the depth of a skirt, and how far it follows the hips and the shins.
 SKIRT = [(1.03, 0.148, 0.106, 0.9, 0), (0.95, 0.170, 0.128, 0.85, 0), (0.86, 0.188, 0.148, 0.6, 0), (0.74, 0.200, 0.165, 0.36, 0),
-         (0.60, 0.212, 0.182, 0.2, 0), (0.46, 0.226, 0.200, 0.14, 0.15)]
+         (0.60, 0.212, 0.182, 0.12, 0), (0.46, 0.226, 0.200, 0, 0.3)]
 
 
 def skirt(b, material, hem=0.23, wide=1.0):
     """From the waist to the hem, closed below, so that nobody sees that it is hollow."""
-    rows = [*SKIRT, (hem + 0.08, 0.240, 0.216, 0.12, 0.3), (hem, 0.246, 0.222, 0.12, 0.4)]
+    rows = [*SKIRT, (0.36, 0.236, 0.212, 0, 0.6), (hem, 0.246, 0.222, 0, 0.7)]
     rings = [ring_around(b, y, x * (1 + (wide - 1) * (1.03 - y)), z * (1 + (wide - 1) * (1.03 - y)), 0, legs_share(hips, shin)) for y, x, z, hips, shin in rows]
     for above, below in zip(rings, rings[1:]):
         for i in range(16):
             j = (i + 1) % 16
             b.triangles[material] += [(above + i, below + i, above + j), (above + j, below + i, below + j)]
     b.points.append((0, hem + 0.12, 0))
-    b.follows.append({"hips": 0.4, "thigh_l": 0.3, "thigh_r": 0.3})
+    b.follows.append({"thigh_l": 0.2, "thigh_r": 0.2, "shin_l": 0.3, "shin_r": 0.3})
     b.triangles[material] += [(rings[-1] + i, len(b.points) - 1, rings[-1] + (i + 1) % 16) for i in range(16)]
+
+
+def shoulder_of(b, side, material):
+    """A round shoulder and the slope from the neck to it, so that no gap opens when an arm goes up or ahead."""
+    s, arm = SIDE[side], f"upper_arm_{side}"
+    at = PLACE[arm]
+    first = len(b.points)
+    b.ball(add(at, (-0.010 * s, -0.006, 0)), (0.064, 0.066, 0.064), arm, material, 6)
+    for i in range(first, len(b.points)):
+        b.follows[i] = w.shared("chest", arm, 0.55)
+    b.tube([(at_, (0, 0, deep), (-0.35 * high, -s * high, 0), who, material) for at_, high, deep, who in [
+        ((0.035 * s, 1.468, -0.006), 0.030, 0.046, {"chest": 1}), ((0.085 * s, 1.440, -0.006), 0.036, 0.056, w.shared("chest", arm, 0.15)),
+        ((0.130 * s, 1.415, -0.004), 0.040, 0.058, w.shared("chest", arm, 0.35)), ((0.172 * s, 1.395, 0), 0.044, 0.056, w.shared("chest", arm, 0.55))]])
+
+
+def thumb(b, side, material):
+    """Lies beside the palm, on the side that is ahead when the arms hang."""
+    hand = f"hand_{side}"
+    along = unit(sub(PLACE[hand], PLACE[f"forearm_{side}"]))
+    at = add(PLACE[hand], (0, 0, 0.026))
+    b.tube(w.limb(at, add(at, add(scale(along, 0.075), (0, 0, 0.022))), [(0, 0.012, {hand: 1}, material), (0.5, 0.013, {hand: 1}, material), (0.9, 0.010, {hand: 1}, material), (1.05, 0.004, {hand: 1}, material)]))
 
 
 def stocking(b, side, material):
@@ -485,7 +647,7 @@ def apron(b, material, girth, over_skirt=False, hem=0.42, bib=True):
     if over_skirt:
         rows = [(*row[:-1], 3 * math.pi / 8) for row in rows[:-1]] + [(y, x + 0.012, z + 0.012, legs_share(hips, shin), 3 * math.pi / 8) for y, x, z, hips, shin in SKIRT]
     else:
-        rows += [(0.88, 0.172, 0.126, legs_share(0.75, 0), 1.35), (0.74, 0.180, 0.142, legs_share(0.4, 0), 1.3), (0.58, 0.186, 0.152, legs_share(0.22, 0), 1.25), (hem, 0.192, 0.160, legs_share(0.16, 0.2), 1.2)]
+        rows += [(0.88, 0.172, 0.126, legs_share(0.75, 0), 1.35), (0.74, 0.180, 0.142, legs_share(0.4, 0), 1.3), (0.58, 0.186, 0.152, legs_share(0.22, 0), 1.25), (hem, 0.192, 0.160, legs_share(0, 0.25), 1.2)]
     outer, inner, corners = [], [], 7 if over_skirt else 9
     for y, x, z, follows, reach_round in rows:
         g = 1 + (girth - 1) * max(0, 1 - abs(y - 1.05) / 0.4)
@@ -518,6 +680,7 @@ def person(skin, hair, shirt, trousers, girth=1.0, sleeves=False, vest=None, hat
         return numbers.get(name)
 
     m_skin, m_hair = coloured("skin", SKINS[skin], 0.55), coloured("hair", HAIRS[hair], 0.75)
+    m_mouth = coloured("mouth", tuple(round(part * share, 4) for part, share in zip(SKINS[skin], (0.62, 0.34, 0.36))), 0.6)
     m_shirt, m_legs, m_shoes = coloured("shirt", shirt, 0.88), coloured("trousers", trousers if dress is None else dress, 0.92), coloured("shoes", shoes, 0.55)
     m_vest, m_hat, m_dress = coloured("vest", vest, 0.85), coloured("hat", hat[1] if hat else None, 0.9), coloured("dress", dress, 0.92)
     m_apron, m_shawl = coloured("apron", apron_of, 0.9), coloured("shawl", shawl, 0.92)
@@ -540,6 +703,7 @@ def person(skin, hair, shirt, trousers, girth=1.0, sleeves=False, vest=None, hat
     b.ball((0, 1.655, 0.108), (0.013, 0.022, 0.016), "head", m_skin, 4)
     for x in (-0.03, 0.03):
         b.ball((x, 1.685, 0.094), (0.009, 0.011, 0.012), "head", m_hair, 4)
+    b.ball((0, 1.617, 0.097), (0.021, 0.0045, 0.009), "head", m_mouth, 4)
     for x in (-0.077, 0.077):
         b.ball((x, 1.665, 0.01), (0.012, 0.026, 0.017), "head", m_skin, 4)
     if head != "bald":
@@ -560,13 +724,14 @@ def person(skin, hair, shirt, trousers, girth=1.0, sleeves=False, vest=None, hat
         b.ball((0, 1.742, 0.090), (0.066, 0.009, 0.046), "head", m_hat, 4)
     if kind == "scarf":
         b.ball((0, 1.700, -0.016), (0.092, 0.104, 0.100), "head", m_hat, 8)
-        b.ball((0, 1.612, -0.072), (0.050, 0.040, 0.036), "head", m_hat, 5)
-        b.ball((0, 1.565, 0.040), (0.060, 0.030, 0.050), "head", m_hat, 5)
+        b.ball((0, 1.612, -0.082), (0.058, 0.050, 0.040), "head", m_hat, 5)
     if kind == "bowler":
         b.ball((0, 1.765, -0.004), (0.090, 0.070, 0.098), "head", m_hat, 6)
         b.ball((0, 1.738, -0.002), (0.122, 0.009, 0.134), "head", m_hat, 4)
     for side in ("l", "r"):
         w.arm(b, side, m_shirt, m_skin, 0.5, m_shirt if sleeves else None)
+        shoulder_of(b, side, m_shirt)
+        thumb(b, side, m_skin)
         if dress is None:
             w.trouser_leg(b, side, m_legs, m_shoes, 1.0 + (girth - 1) * 0.5)
         else:

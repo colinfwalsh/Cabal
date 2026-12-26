@@ -211,9 +211,35 @@ def lamp(n, x, z):
     bulb = block(name, (x, PLANKS - CORD, z), (0.13, 0.16, 0.13), mass=2, mesh="cylinder", color=colour(1, 0.86, 0.62), tag="lamp", **unseen)
     bulb["components"]["mesh_renderer"]["material_slug"] = "lamp glass"
     bulb["components"]["rigid_body"]["angular_damping"] = 0.4
-    bulb["components"]["light"] = {"kind": "point", "intensity": 3.4, "range": 9, "color": colour(1.0, 0.80, 0.54)}
+    bulb["components"]["light"] = {"kind": "point", "intensity": BRIGHT, "range": 9, "color": colour(1.0, 0.80, 0.54)}
     return [bulb, block(f"{name} shade", (0, 0.13, 0), (0.42, 0.05, 0.42), mesh="cylinder", parent=name, color=GREEN, **unseen),
             block(f"{name} cord", (0, (CORD + 0.15) / 2, 0), (0.02, CORD - 0.15, 0.02), mesh="cylinder", parent=name, color=DARK, **unseen)]
+
+
+# Two horns, one over the aisle and one over the side door. Beside each hangs a lamp of red glass with two beams that turn
+# while it sounds and until everybody is out, so that the horn is seen as well as heard.
+HORNS = {"hall": (0.0, 3.8, -4.4), "door": (10.55, 4.35, SIDE_DOOR - 1.55)}
+RED, BEAM = colour(1.0, 0.03, 0.01), 180
+BEAMS = {"kind": "spot", "intensity": 0, "range": 17, "color": RED, "spot_angle_deg": 40}
+BRIGHT, DIM = 3.4, 1.1  # The lamps on the cords, at work and while the horn's lamps turn: these hang on the same wire.
+# Seconds for one turn. More than three flashes in a second over a quarter of what somebody looks at are dangerous for people
+# with photosensitive epilepsy. In the film of this scene it was 3.5 with a turn in 1.3 s, and it is 2 with this one.
+ROUND = 4.0
+
+
+def horn(name, x, y, z):
+    """Hangs from (x, y, z)."""
+    name, unseen = f"Horn {name}", {"cast_shadows": False}
+    glass = block(f"{name} glass", (0, -0.27, 0), (0.24, 0.26, 0.24), mesh="cylinder", parent=name, tag="horn glass", **unseen)
+    glass["components"]["mesh_renderer"]["material_slug"] = "horn glass"
+    return [thing(name, (x, y, z), tag="horn"),
+            block(f"{name} plate", (0, -0.07, 0), (0.34, 0.14, 0.34), mesh="cylinder", parent=name, color=IRON, **unseen), glass,
+            block(f"{name} foot", (0, -0.415, 0), (0.28, 0.03, 0.28), mesh="cylinder", parent=name, color=IRON, **unseen),
+            # The trumpet lies along x: a throat, and a mouth that is wider.
+            *(block(f"{name} trumpet {k}", (dx, -0.13, 0), (wide, long, wide), mesh="cylinder", parent=name, rotation=turned(90, "z"), color=BRASS, **unseen)
+              for k, (dx, wide, long) in enumerate(((0.27, 0.09, 0.22), (0.42, 0.15, 0.10), (0.50, 0.23, 0.08), (0.555, 0.32, 0.04)))),
+            thing(f"{name} turn", (0, -0.27, 0), parent=name),
+            *(thing(f"{name} beam {k}", (0, 0, 0), parent=f"{name} turn", tag="horn beam", rotation=shining(side, -0.16, 0), light=BEAMS) for k, side in enumerate((1, -1)))]
 
 
 # ------------------------------------------------------------------------------------------------- what they work with
@@ -380,8 +406,12 @@ def broom(n, x, z):
 
 # ---------------------------------------------------------------------------------------------------------- the people
 
-# They meet beyond the gate, 17 m from the walls. The charges are locked while anybody is nearer than that.
-OUTSIDE = [(-5, -28), (1, -29.5), (7, -28), (28, 0.5), (29, 6.5)]
+# They make for the nearest of these places beyond the two gates. Whoever is through a gate goes on to a place of their own,
+# spread over the yard on that side. The charges are locked while anybody is nearer than DANGER.
+OUTSIDE = [(-3.8, -25.6), (0, -26.4), (3.8, -25.6), (25.4, 0.6), (25.8, 6.4)]
+THROUGH = 21.3  # The gates are in the walls at 20 m.
+YARDS = {"east": ((23.0, -9.0), (32.5, 15.0)), "south": ((-13.0, -35.5), (13.0, -23.2))}
+APART = 1.75  # Metres between two of these places.
 DANGER = 17.5
 GROUND = {"min": at(-19.5, -1, -37), "max": at(34, 3.4, 19.5)}
 WALK = 1.25
@@ -390,10 +420,19 @@ STEP, CLIMB = 0.35, 1.2
 # Racks and crates are in a group of their own. Whoever has tried so many times to get out from among them isn't held by them any more.
 EVERYTHING, LOOSE, TRIES = 0xFFFFFFFF, 2, 3
 BESIDE = 0.85  # How near they come to what they take: half a rack, half a person, and one cell of the ground.
-IN_REACH = 1.5  # From the feet to a place that they stand before. The upper shelf is 1.1 m high: 1.37 m at the most.
-PACES = (1.5, 1.9, 2.4)  # Metres in a second, for the slow, the usual and the quick.
-LATE = (75, 40, 14)  # Ticks until they have understood what the horn means.
-FRIGHT = (22, 13, 6)
+# From the feet to a place that is in reach: 1.1 m along the floor at the most, to the low shelf as to the other places.
+IN_REACH = {"rack_a": 1.2, "rack_b": 1.5, "cart_a": 1.5, "cart_b": 1.5}
+ROUND_TRIP = ("cart_a", "rack_a", "cart_b", "rack_b", "rack_a", "cart_a", "rack_b", "cart_b")  # Where the eight legs of a carrier end.
+# Metres in a second for four kinds of people when they have to get out: from a trot to a run.
+PACES = (2.0, 2.4, 2.8, 3.2)
+OFTEN = (0, 1, 1, 2, 2, 3)  # The paces, as often as there are such people.
+FRIGHT = (14, 10, 7, 4)  # Ticks from a blow until they start.
+LATE = ((55, 95), (35, 75), (22, 50), (12, 30))  # From and to how many ticks after the horn they go. Each has a number of their own.
+AFTERWARDS = ("pant", "pant", "point", "hand", "up", "listen", "listen", "-")  # What they do outside.
+# Two hear the horn last, over the noise of their winch. They run to the door that they know, whatever has happened there.
+# If they have to turn round, one falls on the way out, beyond the side door, and the other comes back to help.
+FALLS, HELPS, FALLS_AT = "Winder 1b", "Winder 1a", 13.2
+LAST = {"hears": 390, "late": 500, "pace": 2, "back": -1, "knows": True}
 
 TALKS = [(-7.7, 1.2), (0.2, -0.6), (7.7, -6.6)]
 SWEEPS = [
@@ -407,13 +446,33 @@ SWEEPS = [
 FOREMAN = (1.9, -8.6)
 
 
+def habits(rng):
+    """How quick somebody is, when they hear the horn and when they go, when they look back while they run (never, if that is
+    negative), and what they do when they are out."""
+    pace = rng.choice(OFTEN)
+    late = rng.randint(*LATE[pace])
+    return {"pace": pace, "hears": rng.randint(3, 16), "late": late, "back": rng.choice((-1, 30, 50, 75, 110)), "after": rng.choice(AFTERWARDS)}
+
+
+def spread(rng, low, high, count):
+    """So many places in a rectangle, none nearer than APART to another."""
+    places = []
+    for _ in range(20_000):
+        one = tuple(round(rng.uniform(a, b), 2) for a, b in zip(low, high))
+        if all(math.dist(one, other) >= APART for other in places):
+            places.append(one)
+            if len(places) == count:
+                return places
+    sys.exit(f"no room for {count} people between {low} and {high}")
+
+
 def person(rng, name, figure, x, z, facing, job, **data):
     """`facing` is the direction in which somebody looks at the start, as (x, z)."""
     pose = data.pop("pose", "-")
     shade = rng.uniform(0.86, 1.12)
     return thing(name, (x, 0, z), tag="person", rotation=turned(round(math.degrees(math.atan2(-facing[0], -facing[1])), 2)),
                  data={"job": job, "mode": "work", "pose": pose, "pose_at_work": pose, "upper": "-", "doing": "-", "wait": 0, "then": "-",
-                       "pace": rng.choice((0, 1, 1, 2)), **data},
+                       "head": "-", "phase": "-", "clock": 0, "knows": False, **habits(rng), **data},
                  collider={"shape": {"Capsule": {"radius": 0.25, "half_height": 0.65}}, "offset": at(0, 0.9, 0)},
                  rigid_body={"mass": 70, "fixed_rotation": True, "friction": 0.6, "step_height": STEP},
                  mesh_renderer={"mesh_asset": figure, "bounds_half_extents": at(0.6, 1, 0.6), "color": colour(*(round(shade * part, 3) for part in (1, 1, 1)))},
@@ -491,20 +550,29 @@ def people(rng):
                    look=(x, 1.5, z), says=("talk", "explain")[(n + k) % 2])
 
     posted("Foreman", *FOREMAN, (-0.35, 0.94), "watch", "clerk", "listen", look=(0, 1, -2))
-    crowd[-1]["data"]["pace"] = 2
+    crowd[-1]["data"]["pace"] = 3
     assert len(crowd) == 40, len(crowd)
+    for k, one in enumerate(crowd):
+        one["data"]["dares"] = ("look", "peer")[k % 2]  # How they look to where the noise came from: a hand on the breast or over the eyes.
+        if one["name"] in (FALLS, HELPS):
+            one["data"].update(LAST)
+    for side, (low, high) in YARDS.items():
+        for one, (x, z) in zip(crowd, spread(rng, low, high, len(crowd))):
+            markers.append(thing(f"{one['name']} {side}", (x, 0, z)))
+            one["data"][side] = entity(f"{one['name']} {side}")
     return markers, crowd, crates, brooms
 
 
 def loose_crates(rng):
-    """What stands on the upper shelves, and nobody carries."""
+    """What stands on the upper shelves, and nobody carries. In the middle of each top shelf there is always one."""
     out = []
     for rack in range(len(RACKS)):
         for shelf in (2, 3):
             for column in range(3):
-                if rng.random() < 0.72:
+                top = (shelf, column) == (3, 1)
+                if rng.random() < 0.72 or top:
                     x, y, z = in_rack(rack, shelf, column)
-                    out.append(crate(rng, f"Old crate {len(out) + 1}", (x + rng.uniform(-0.06, 0.06), y, z)))
+                    out.append(crate(rng, f"Top crate {rack + 1}" if top else f"Old crate {len(out) + 1}", (x + rng.uniform(-0.06, 0.06), y, z)))
     return out
 
 
@@ -525,7 +593,8 @@ def own(key, value, op="=="):
     return {"check": "data", "of": "self", "key": key, "op": op, "value": value}
 
 
-POSES = ["talk", "explain", "listen", "lever", "winch", "unwind", "stoop", "lean"]
+POSES = ["talk", "explain", "listen", "lever", "winch", "unwind", "stoop", "lean", "turn away", "pant", "point"]
+UPPER = ["sweep", "beckon", "look", "peer"]
 TOGETHER = [{"talk", "explain", "listen"}, {"winch", "unwind"}]  # From one to another without standing up straight.
 MACHINE = {
     "name": "millhand", "start": "ground", "step_sound": 3,
@@ -535,12 +604,18 @@ MACHINE = {
         {"name": "air", "clip": "fall"},
         {"name": "down", "limp": True},
         {"name": "up", "clip": "rise", "once": True},
+        # The rules put them into these. Each leads on by itself, only `knees` waits for somebody.
+        {"name": "flinch", "clip": "startle", "once": True},
+        {"name": "trip", "clip": "trip", "once": True}, {"name": "knees", "clip": "knees"},
+        {"name": "helped", "clip": "helped", "once": True}, {"name": "help", "clip": "help", "once": True},
         *({"name": pose, "clip": pose, **({"once": True} if pose in ("stoop", "lean") else {})} for pose in POSES)],
     "transitions": [
         # `hit` is how much faster a blow would make somebody, in m/s.
         {"to": "down", "when": [{"check": "hit", "op": ">", "value": 2}]},
         {"from": "down", "to": "up", "seconds": 0.7},
         {"from": "up", "to": "ground", "seconds": 0.3},
+        {"from": "trip", "to": "knees", "seconds": 0.15},
+        *({"from": name, "to": "ground", "seconds": 0.3} for name in ("flinch", "helped", "help")),
         {"from": "ground", "to": "air", "when": [{"check": "grounded", "negate": True}], "seconds": 0.15},
         {"from": "air", "to": "ground", "when": [{"check": "grounded"}], "seconds": 0.15},
         *({"from": one, "to": other, "when": [own("pose", other)], "seconds": 0.12 if "unwind" in group else 0.45}
@@ -549,17 +624,20 @@ MACHINE = {
         *({"from": pose, "to": "ground", "when": [own("pose", pose, "!=")], "seconds": 0.3} for pose in POSES)],
     # From the spine up they do something of their own while the legs walk. The hands find a crate by themselves.
     "layers": [{"name": "upper", "joints": ["spine"], "start": "free",
-                "states": [{"name": "free"}, {"name": "carry", "clip": "carry"}, {"name": "sweep", "clip": "sweep"},
-                           {"name": "startle", "clip": "startle", "once": True}, {"name": "look", "clip": "look"}, {"name": "beckon", "clip": "beckon"}],
+                "states": [{"name": "free"}, *({"name": name, "clip": name} for name in ("carry", *UPPER))],
                 "transitions": [
-                    *({"from": state, "to": "startle", "when": [own("upper", "startle")], "seconds": 0.1} for state in ("free", "sweep")),
-                    {"from": "startle", "to": "look", "seconds": 0.4},
-                    {"from": "look", "to": "free", "when": [own("upper", "startle", "!=")], "seconds": 0.5},
                     {"from": "free", "to": "carry", "when": [{"check": "holding"}, own("upper", "-")], "seconds": 0.3},
                     {"from": "carry", "to": "free", "when": [{"check": "holding", "negate": True}], "seconds": 0.3},
-                    *(part for state in ("sweep", "beckon") for part in (
+                    *(part for state in UPPER for part in (
                         {"from": "free", "to": state, "when": [own("upper", state)], "seconds": 0.35},
-                        {"from": state, "to": "free", "when": [own("upper", state, "!=")], "seconds": 0.35}))]}],
+                        {"from": state, "to": "free", "when": [own("upper", state, "!=")], "seconds": 0.12 if state == "sweep" else 0.35}))]},
+               # The head does something of its own even while the hands carry and the legs run.
+               {"name": "head", "joints": ["neck"], "start": "free",
+                "states": [{"name": "free"}, {"name": "heed", "clip": "heed"}, {"name": "glance", "clip": "glance", "once": True}],
+                "transitions": [
+                    {"from": "free", "to": "heed", "when": [own("head", "heed")], "seconds": 0.25},
+                    {"from": "heed", "to": "free", "when": [own("head", "heed", "!=")], "seconds": 0.4},
+                    {"from": "glance", "to": "free", "seconds": 0.15}]}],
     "markers": [
         *({"clip": name, "at": round(figures.STOOPED * figures.STOOP_SECONDS, 3), "raise": "hands"} for name in ("stoop", "lean")),
         *({"clip": name, "at": round(0.96 * figures.STOOP_SECONDS, 3), "raise": "lifted"} for name in ("stoop", "lean")),
@@ -644,11 +722,11 @@ def carrying():
         # Whoever has lost the crate goes back for it, and whoever has one already brings it away.
         out.append(rule(f"carry {k}: go", topic("now"), [go(f"my:t{k}", WALK, "there", BESIDE)], when=now("go", "work", mine, leg, holds(not fetches))))
         out.append(rule(f"carry {k}: otherwise", topic("now"), [add("leg", 1 if fetches else -1), *later(1, "go")], when=now("go", "work", mine, leg, holds(fetches))))
-        spot = ("cart_a", "rack_a", "cart_b", "rack_b", "rack_a", "cart_a", "rack_b", "cart_b")[k]
+        spot = ROUND_TRIP[k]
         out.append(rule(f"carry {k}: there", topic("there"), keep(pose="stoop" if spot == "rack_a" else "lean", doing=spot), when=[AT_WORK, mine, leg]))
         reach = {"to": f"my:t{k}", "within": 1.6, "seconds": 0.35}
         out.append(rule(f"carry {k}: hands", topic("hands"), [{"action": "take" if fetches else "let_go", **reach}],
-                        when=[AT_WORK, mine, leg, holds(not fetches), {"check": "near", "of": "self", "to": f"my:t{k}", "within": IN_REACH}]))
+                        when=[AT_WORK, mine, leg, holds(not fetches), {"check": "near", "of": "self", "to": f"my:t{k}", "within": IN_REACH[spot]}]))
         done = [holds()] if fetches else []
         out.append(rule(f"carry {k}: done", topic("lifted"), [*([] if fetches else [{"action": "let_go"}]), *keep(leg=(k + 1) % 8, pose="-", doing="-"), *later(1, "go")],
                         when=[AT_WORK, mine, leg, own("doing", "-", "!="), *done]))
@@ -691,7 +769,7 @@ def working(engine):
         # Whoever has no way there tries again, because heaps are cleared and doors open.
         rule("no way to work", topic("no_way"), [*LONG_STEPS, *later(150, "resume")], when=[AT_WORK, own("job", "sweep", "!=")]),
         rule("up again", topic("risen"), [*keep(pose="-", doing="-"), *LONG_STEPS, *later(25, "resume")], when=[AT_WORK]),
-        rule("up again, to the door", topic("risen"), [*LONG_STEPS, *later(5, "run")], when=[own("mode", "leave")]),
+        *(rule(f"up again, to the door, {mode}", topic("risen"), [*LONG_STEPS, *keep(mode="leave", pose="-", doing="-", upper="-"), *later(5, "run")], when=[own("mode", mode)]) for mode in ("leave", "door", "guide", "fallen", "help")),
         rule("on firm ground", {"event": "every", "ticks": 20}, [put("self", "rigid_body", step_height=STEP), put("self", "collider", mask=EVERYTHING), *keep(climbs=False, stuck=0)], each=ALL,
              when=[own("climbs", True), STANDS, {"check": "has_way", "of": "self", "to": "tag:outside", "within": 3.6},
                    {"check": "position", "of": "self", "axis": "y", "op": "<", "value": 0.1}]),
@@ -709,14 +787,29 @@ def working(engine):
     return out
 
 
+ON_THEIR_FEET = [{"check": "animating", "of": "self", "name": name, "negate": True} for name in ("down", "up", "air")]
+STOP = [{"action": "stop_going"}, *keep(pose="-", doing="-", upper="-", head="-", behavior_tree="resting")]
+FLINCH = {"action": "set_state", "state": "flinch", "seconds": 0.07}
+
+
+def phase(name, *more):
+    return [own("phase", name), *more]
+
+
+def due(key):
+    """`clock` counts the ticks of a phase, and `key` in the data of everybody says how many it is for them."""
+    return {"check": "data", "of": "self", "key": "clock", "op": "==", "value_of": key}
+
+
 def fright():
-    """Whoever is near when a wall is struck stops, looks there, steps back, and after a while goes on."""
-    stop = [{"action": "stop_going"}, *keep(pose="-", doing="-", upper="startle", behavior_tree="resting")]
+    """Whoever is near when a wall is struck ducks, turns to it, steps back, and after a while goes on."""
     return [
         *(rule(f"a blow nearby, pace {pace}", topic("struck"), [*keep(mode="fright"), *later(FRIGHT[pace], "startle")], each=ALL,
-               when=[AT_WORK, own("pace", pace), {"check": "near", "of": "self", "to": PLAYER, "within": 6}]) for pace in range(3)),
-        rule("another blow", topic("struck"), later(170, "calm"), each=ALL, when=[own("mode", "fright"), own("then", "calm")]),
-        rule("startle", topic("now"), [*stop, *later(75, "enough")], when=now("startle", "fright")),
+               when=[AT_WORK, own("pace", pace), {"check": "near", "of": "self", "to": PLAYER, "within": 6}]) for pace in range(len(PACES))),
+        rule("another blow", topic("struck"), later(5, "startle"), each=ALL, when=[own("mode", "fright"), own("then", "calm")]),
+        rule("duck", topic("now"), [FLINCH], when=now("startle", "fright", *ON_THEIR_FEET)),
+        rule("startle", topic("now"), [*STOP, *later(42, "dare")], when=now("startle", "fright")),
+        *(rule(f"dare to look, {how}", topic("now"), [*keep(upper=how), *later(80, "enough")], when=now("dare", "fright", own("dares", how))) for how in ("look", "peer")),
         rule("step back", "tick", [{"action": "move_away", "to": PLAYER, "speed": 0.8, "acceleration": 4}], each=ALL,
              when=[own("mode", "fright"), own("then", "enough"), STANDS, {"check": "near", "of": "self", "to": PLAYER, "within": 5}]),
         rule("look there", "tick", [look_at(PLAYER, 300)], each=ALL, when=[own("mode", "fright"), own("then", "startle", "!=")]),
@@ -725,35 +818,109 @@ def fright():
     ]
 
 
-def leaving():
-    out = [
-        rule("the horn", pressed("horn"), [{"action": "play_sound", "clip": "horn", "at": at(0, 5, -10.5), "volume": 8, "max_distance": 120},
+def sounding():
+    """The horn: it is heard, its lamps turn, and the side door opens. The lamps turn until everybody is out."""
+    beams = [put("tag:horn beam", "light", intensity=BEAM), put("tag:horn glass", "mesh_renderer", material_slug="horn glass lit"),
+             put("tag:lamp", "light", intensity=DIM), put("tag:lamp", "mesh_renderer", material_slug="lamp glass dim")]
+    dark = [put("tag:horn beam", "light", intensity=0), put("tag:horn glass", "mesh_renderer", material_slug="horn glass"),
+            put("tag:lamp", "light", intensity=BRIGHT), put("tag:lamp", "mesh_renderer", material_slug="lamp glass")]
+    return [
+        rule("the horn", pressed("horn"), [{"action": "play_sound", "clip": "horn", "at": at(0, 5, -10.5), "volume": 8, "max_distance": 120}, *beams,
+                                           *({"action": "play_clip", "target": f"name:Horn {name} turn", "clip": f"horn {name} turns"} for name in HORNS),
                                            {"action": "play_clip", "target": "name:Side door", "clip": "side door opens"},
                                            {"action": "play_sound", "clip": "door", "at": at(10, 2, SIDE_DOOR), "volume": 4, "max_distance": 40},
                                            {"action": "raise", "topic": "horn"}, *keep("name:Story", state="horn")], when=[story("state", "work")]),
-        *(rule(f"heard, pace {pace}", topic("horn"), [*keep(mode="leave"), *later(LATE[pace], "leave")], each=ALL, when=[own("pace", pace), own("job", "watch", "!=")]) for pace in range(3)),
-        rule("this way", topic("horn"), [*keep(mode="leave", pose="-", upper="beckon"), *later(400, "leave")], each=ALL, when=[own("job", "watch")]),
+        *(rule(f"the horn is quiet, {why}", topic(why), [*dark, *({"action": "stop_clip", "target": f"name:Horn {name} turn"} for name in HORNS)]) for why in ("empty", "clear")),
+    ]
+
+
+def leaving():
+    gone = {"east": ("x", ">", THROUGH), "south": ("z", "<", -THROUGH)}
+    out = [
+        rule("a clock for everybody", "tick", [add("clock", 1)], each=ALL, when=[own("phase", "-", "!=")]),
+        # They look up to the horn first, then those whose hands are free turn to it, and each understands it in their own time.
+        rule("the horn reaches them", topic("horn"), keep(mode="leave", then="-", wait=0, phase="hears", clock=0), each=ALL, when=[own("job", "watch", "!=")]),
+        rule("look up", "tick", keep(head="heed"), each=ALL, when=phase("hears", due("hears"))),
+        rule("stop working", "tick", [{"action": "stop_going"}, *keep(pose="-", doing="-", behavior_tree="resting")], each=ALL,
+             when=phase("hears", due("hears"), own("job", "sweep", "!="), holds(False))),
+        rule("turn to the horn", "tick", [look_at("name:Horn hall", 200)], each=ALL, when=phase("hears", own("head", "heed"), holds(False), STANDS)),
+        rule("it dawns on them", "tick", [*keep(phase="-"), *later(1, "leave")], each=ALL, when=phase("hears", due("late"))),
         # Whoever stands with a crate where it belongs or where it has just been puts it there, everybody else down in front of
         # them. In front of a rack that would be under its lowest shelf, and the crate would lift the rack. A broom just falls.
         # On an even leg it is in their hands because they have just taken it: what `t0` fetched stood at `t5`, `t2` at `t7`…
         *(rule(f"put it there {k}: {place}", topic("now"), [{"action": "let_go", "to": f"my:t{place}", "within": 1.6, "seconds": 0.35}, *keep(doing="put")],
-               when=now("leave", "leave", own("job", "carry"), own("leg", k), own("doing", "put", "!="), holds(), {"check": "near", "of": "self", "to": f"my:t{place}", "within": IN_REACH}))
+               when=now("leave", "leave", own("job", "carry"), own("leg", k), own("doing", "put", "!="), holds(), {"check": "near", "of": "self", "to": f"my:t{place}", "within": IN_REACH[ROUND_TRIP[place]]}))
           for k in range(8) for place in ((k, (k + 4) % 8) if k % 2 else ((k + 5) % 8,))),
         rule("put it down", topic("now"), [{"action": "let_go", "to": "self", "at": at(0, CRATE / 2 + 0.01, -0.62)}],
              when=now("leave", "leave", own("job", "carry"), own("doing", "put", "!="), holds())),
         rule("drop it", topic("now"), [{"action": "let_go"}], when=now("leave", "leave", own("job", "sweep"))),
-        rule("leave", topic("now"), [{"action": "stop_going"}, *keep(pose="-", doing="-", upper="-", behavior_tree="resting"), *later(26, "run")], when=now("leave", "leave")),
-        *(rule(f"run, pace {pace}", topic("now"), [go("tag:outside", speed, "safe", 3.6)], when=now("run", "leave", own("pace", pace))) for pace, speed in enumerate(PACES)),
+        *(rule(f"leave with {what}", topic("now"), [*STOP, *later(ticks, "run")], when=now("leave", "leave", holds(yes))) for what, yes, ticks in (("full hands", True, 26), ("free hands", False, 4))),
+        *(rule(f"run, pace {pace}", topic("now"), [go("tag:outside", speed, "safe", 3.6), *keep(phase="runs", clock=0)], when=now("run", "leave", own("pace", pace), own("knows", False))) for pace, speed in enumerate(PACES)),
+        rule("look over the shoulder", "tick", [{"action": "set_state", "layer": "head", "state": "glance", "seconds": 0.12}], each=ALL, when=phase("runs", due("back"), STANDS)),
         rule("no way out", topic("no_way"), [*LONG_STEPS, *later(20, "run")], when=[own("mode", "leave")]),
-        rule("safe", topic("safe"), [*keep(mode="out", doing="mill"), *later(60, "wait")], when=[own("mode", "leave")]),
-        rule("look back", "tick", [look_at("name:Story", 200)], each=ALL, when=[own("doing", "mill")]),
-        rule("wait", topic("now"), keep(doing="-", pose="listen"), when=now("wait", "out", own("pace", 1))),
-        rule("just wait", topic("now"), keep(doing="-"), when=now("wait", "out", own("pace", 1, "!="))),
+        # Outside, everybody has a place of their own on either side.
+        *(rule(f"through the gate, {side}", "tick", [*keep(mode="out", phase="-", then="-", wait=0), go(f"my:{side}", PACES[1], "out here", 0.5)], each=ALL,
+               when=[own("mode", "leave"), {"check": "position", "of": "self", "axis": axis, "op": op, "value": value}]) for side, (axis, op, value) in gone.items()),
+        *(rule(f"turn round, {topic_}", topic(topic_), [*keep(doing="mill"), *later(55, "wait")], when=[own("mode", "out")]) for topic_ in ("out here", "no_way")),
+        rule("look at the mill", "tick", [look_at("name:Story", 200)], each=ALL, when=[own("doing", "mill")]),
+        *(rule(f"wait: {pose}", topic("now"), keep(doing="-", pose=pose), when=now("wait", "out", own("after", pose))) for pose in ("pant", "point", "listen", "-")),
+        rule("wait: a hand on the breast", topic("now"), keep(doing="-", upper="look"), when=now("wait", "out", own("after", "hand"))),
+        rule("wait: look up at it", topic("now"), keep(doing="-", head="heed"), when=now("wait", "out", own("after", "up"))),
         # Those who come back begin where they stopped.
         rule("all clear", pressed("clear"), [{"action": "raise", "topic": "clear"}, *keep("name:Story", state="work")], when=[story("state", "work", "!=")]),
-        *(rule(f"come back, pace {pace}", topic("clear"), [{"action": "stop_going"}, *keep(mode="work", pose="-", doing="-", upper="-"), *later(LATE[pace], "resume")], each=ALL, when=[own("pace", pace)]) for pace in range(3)),
+        *(rule(f"come back, pace {pace}", topic("clear"), [*STOP, *keep(mode="work", phase="-"), *later(LATE[pace][0], "resume")], each=ALL, when=[own("pace", pace)]) for pace in range(len(PACES))),
     ]
     return out
+
+
+def blocked():
+    """What the porch does to those who are on their way to it when it comes down, and what the foreman does before and after."""
+    close = [{"check": "near", "of": "self", "to": "name:Main door", "within": 6}, {"check": "position", "of": "self", "axis": "z", "op": ">", "value": -9.8}]
+    at_the_door = own("mode", "door")
+    return [
+        rule("run to the door they know", topic("now"), [go("name:The door they know", PACES[2], "at the door", 1.3), *keep(phase="runs", clock=0)], when=now("run", "leave", own("knows", True))),
+        *(rule(f"at the door they know, {what}", topic("at the door"), [*STOP, *keep(knows=False, **mode), *later(ticks, then)], when=[own("mode", "leave"), story("door", what)])
+          for what, mode, ticks, then in (("open", {}, 1, "run"), ("blocked", {"mode": "door", "phase": "-"}, 20, "stare"))),
+        rule("no way to the door they know", topic("no_way"), keep(knows=False), when=[own("mode", "leave")]),
+        rule("the door comes down", topic("crash"), [*STOP, *keep(mode="door", phase="-"), *later(12, "startle")], each=ALL, when=[own("mode", "leave"), *close]),
+        rule("duck at the door", topic("now"), [FLINCH, *later(45, "stare")], when=now("startle", "door", *ON_THEIR_FEET)),
+        rule("no way there", "tick", [look_at("name:Main door", 300)], each=ALL, when=[at_the_door]),
+        rule("a hand on the breast", topic("now"), [*keep(upper="look"), *later(50, "turn round")], when=now("stare", "door")),
+        rule("turn round", topic("now"), [*STOP, *keep(mode="leave"), *later(4, "run")], when=now("turn round", "door")),
+        # The foreman stands by the door and shows the way out, then away from it, and goes when nearly everybody has gone.
+        rule("this way", topic("horn"), [*keep(mode="guide", pose="-", upper="beckon", phase="guides", clock=0)], each=ALL, when=[own("job", "watch")]),
+        rule("not this way", topic("crash"), [FLINCH, *keep(upper="-"), *later(50, "stand")], each=ALL, when=[own("mode", "guide")]),
+        rule("before the door", topic("now"), [go("name:Before the door", 1.6, "posted", 0.3)], when=now("stand", "guide")),
+        rule("turn to the hall", topic("posted"), [*keep(doing="hall"), *later(30, "show")], when=[own("mode", "guide")]),
+        rule("face the hall", "tick", [look_at("name:Story", 240)], each=ALL, when=[own("doing", "hall")]),
+        rule("show the other way", topic("now"), keep(pose="turn away"), when=now("show", "guide")),
+        *(rule(f"the last one goes, {why}", {"event": "every", "ticks": 10}, [*STOP, *keep(mode="leave", phase="-"), *later(12, "run")], each=ALL, when=[own("mode", "guide"), check])
+          for why, check in (("all are out", story("inside", 1, "<=")), ("it takes too long", own("clock", 1500, ">")))),
+    ]
+
+
+def helping():
+    """One falls on the way out, and one comes back and helps them up. Nobody waits for ever: after six seconds whoever fell
+    gets up alone."""
+    mine = {"check": "near", "of": "self", "to": "my:friend", "within": 2.5}
+    fallen, helper = own("mode", "fallen"), own("mode", "help")
+    back = [*keep(mode="leave", phase="-"), *later(3, "run")]
+    return [
+        rule("trip", "tick", [{"action": "stop_going"}, {"action": "set_state", "state": "trip", "seconds": 0.06}, *keep(mode="fallen", falls=False, phase="-"), *later(360, "alone"),
+                              {"action": "raise", "topic": "fell"}], each=f"name:{FALLS}",
+             when=[own("mode", "leave"), own("falls", True), STANDS, {"check": "position", "of": "self", "axis": "x", "op": ">", "value": FALLS_AT}]),
+        *(rule(f"come back to help, {mode}", topic("fell"), [{"action": "stop_going"}, *keep(mode="help", phase="-", pose="-", doing="-"), *later(14, "go there")], each=f"name:{HELPS}",
+               when=[own("mode", mode), {"check": "position", "of": "self", "axis": "x", "op": ">", "value": 6}]) for mode in ("leave", "out")),
+        rule("back to them", topic("now"), [go("my:friend", 2.6, "with them", figures.APART)], when=now("go there", "help")),
+        rule("bend down", topic("with them"), [{"action": "stop_going"}, *keep(doing="friend"), *later(16, "a hand")], when=[helper]),
+        rule("look at each other", "tick", [look_at("my:friend", 300)], each=f"name:{HELPS}", when=[own("doing", "friend")]),
+        rule("look up at them", "tick", [look_at("my:friend", 140)], each=f"name:{FALLS}", when=[fallen, mine]),
+        rule("a hand", topic("now"), [{"action": "set_state", "state": "help", "seconds": 0.1}, {"action": "set_state", "target": "my:friend", "state": "helped", "seconds": 0.1},
+                                      *keep("my:friend", wait=round(figures.HELP_SECONDS * 60) + 6, then="up"), *later(round(figures.HELP_SECONDS * 60) + 12, "up")], when=now("a hand", "help")),
+        rule("up alone", topic("now"), [{"action": "set_state", "state": "helped", "seconds": 0.1}, *later(round(figures.HELP_SECONDS * 60) + 6, "up")], when=now("alone", "fallen")),
+        *(rule(f"on, {mode}", topic("now"), [*keep(doing="-"), *back], when=now("up", mode)) for mode in ("fallen", "help")),
+        rule("no way to them", topic("no_way"), [*keep(doing="-"), *back], when=[helper]),
+    ]
 
 
 REFUSED = {"action": "play_sound", "target": PLAYER, "clip": "press", "pitch": 0.6}
@@ -766,16 +933,17 @@ def lock():
     near = [{"check": "position", "of": "self", "axis": axis, "op": op, "value": side * DANGER} for axis in "xz" for op, side in ((">", -1), ("<", 1))]
     often = {"event": "every", "ticks": 10}
     return [
-        rule("count anew", often, keep("name:Story", inside=0, near=0)),
+        rule("count anew", often, keep("name:Story", inside=0, near=0, you="")),
         rule("count who is inside", often, [add("inside", 1, "name:Story")], each=ALL, when=inside),
         rule("count who is near", often, [add("near", 1, "name:Story")], each=ALL, when=near),
         rule("all are out", "tick", [*keep("name:Story", state="empty"), {"action": "raise", "topic": "empty"}], when=[story("state", "horn"), story("inside", 0), {"check": "tick", "op": ">", "value": 20}]),
         rule("it is locked", often, keep("name:Story", lock="locked"), when=[story("near", 0, ">")]),
+        rule("it is you", often, keep("name:Story", you="You are too near yourself."), when=[story("near", 0), {"check": "touching", "of": "name:Danger", "to": PLAYER}]),
         *(rule(f"it is locked: {whom}", "tick", keep("name:Story", lock="locked"), when=[story("lock", "open"), {"check": "touching", "of": "name:Danger", "to": whom}]) for whom in (ALL, PLAYER)),
         rule("it is open", often, keep("name:Story", lock="open"), when=NOBODY_NEAR),
         rule("fire", pressed("fire"), [{"action": "set_data", "target": "tag:charge", "key": "lit", "value": True}, *keep("name:Story", said="The charges are lit")], when=NOBODY_NEAR),
-        rule("not now", pressed("fire"), [REFUSED, *keep("name:Story", said="Locked: somebody is too near")], when=[story("near", 0, ">")]),
-        rule("not with you here", pressed("fire"), [REFUSED, *keep("name:Story", said="Locked: you are too near yourself")], when=[story("near", 0), {"check": "touching", "of": "name:Danger", "to": PLAYER}]),
+        rule("not now", pressed("fire"), [REFUSED, *keep("name:Story", said="Not yet")], when=[story("near", 0, ">")]),
+        rule("not with you here", pressed("fire"), [REFUSED, *keep("name:Story", said="Not yet")], when=[story("near", 0), {"check": "touching", "of": "name:Danger", "to": PLAYER}]),
         rule("burn", "tick", [add("fuse", -1)], each="tag:charge", when=[own("lit", True), *NOBODY_NEAR]),
         rule("bang", "tick", [{"action": "explode", "radius": 3, "power": 9000}, {"action": "despawn"}], each="tag:charge", when=[own("lit", True), own("fuse", 0, "<="), *NOBODY_NEAR]),
     ]
@@ -800,7 +968,7 @@ def playing():
         *(rule(f"the lamps swing, {way}", topic("struck"), [{"action": "impulse", "impulse": push}], each="tag:lamp", when=[{"check": "near", "of": "self", "to": PLAYER, "within": near}])
           for way, near, push in (("near", 8, at(0.9, 0, 0.5)), ("far", 20, at(0.5, 0, -0.35)))),
         # The posts of the porch break, but not while anybody is below it.
-        rule("rubble", pressed("rubble"), [{"action": "explode", "radius": 0.6, "power": 1200, "pieces": True, "at": at(x, y, z)} for x, z in POSTS for y in (0.6, 1.6, 2.6)],
+        rule("rubble", pressed("rubble"), [{"action": "explode", "radius": 0.6, "power": 1200, "pieces": True, "at": at(x, y, z)} for x, z in POSTS for y in (0.6, 1.6, 2.6)] + [*keep("name:Story", door="blocked"), {"action": "raise", "topic": "crash"}],
              when=NOBODY_BELOW, once=True),
         rule("no rubble", pressed("rubble"), keep("name:Story", said="Somebody is below the porch"), when=[{**one, "negate": False} for one in NOBODY_BELOW[:1]]),
     ]
@@ -814,16 +982,19 @@ CAST = [
     thing("Arm", (0.42, -0.62, -0.75), parent="Eye"),
     block("Handle", (0, 0.2, 0), (0.026, 0.56, 0.026), parent="Arm", tag="hammer", color=PALE, cast_shadows=False),
     block("Head", (0, 0.48, 0), (0.06, 0.07, 0.16), parent="Arm", tag="hammer", color=IRON, cast_shadows=False),
-    thing("Story", data={"state": "work", "inside": 40, "near": 40, "lock": "locked", "said": ""}),
+    thing("Story", data={"state": "work", "inside": 40, "near": 40, "lock": "locked", "door": "open", "you": "", "said": ""}),
     # Whatever touches it is near the walls. It is as high as the tower.
     thing("Danger", (0, 12, 0), collider={"shape": {"Box": {"half_extents": at(DANGER, 13, DANGER)}}, "is_trigger": True}),
     thing("Below the porch", (0, 1.6, -11.1), collider={"shape": {"Box": {"half_extents": at(2.6, 1.5, 1.6)}}, "is_trigger": True}),
+    thing("Main door", (0, 1.2, -10.4)),
+    thing("Before the door", (1.1, 0, -7.6)),
+    thing("The door they know", (-0.8, 0, -8.0)),
     *(thing(f"Outside {n}", (x, 0, z), tag="outside") for n, (x, z) in enumerate(OUTSIDE, 1)),
 ]
 INTERFACE = [
     element("Board", kind="panel", x=24, y=24, arrange="column", gap=4, background="panel", padding=16, radius=12),
     element("Inside", "Board", kind="text", size=34, bold=True, text="People in the mill: {Story.inside}"),
-    element("Lock", "Board", kind="text", size=26, color="muted", text="Charges {Story.lock}. People near: {Story.near}. {Story.said}"),
+    element("Lock", "Board", kind="text", size=26, color="muted", text="Charges {Story.lock}. People near: {Story.near}. {Story.you} {Story.said}"),
     element("Keys", kind="text", size=26, anchor="bottom", y=-24, background="panel", padding=12, radius=12,
             text="W A S D walk · mouse looks and strikes · H horn · R the porch falls · F fire · C all clear"),
 ]
@@ -841,6 +1012,7 @@ def clips(ids):
     """The iron that moves with the hands, with the same curves as the figures have."""
     out = [clip("side door opens", 1.6, (ids["Side door"], "position.z", [(0, CLOSED), (0.3, CLOSED + 0.12), (1.55, OPEN), (1.6, OPEN)]), autoplay=False),
            clip("swing", 0.33, (ids["Arm"], "rotation.pitch", [(0, 0), (0.1, -63), (0.33, 0)]), autoplay=False),
+           *(clip(f"horn {name} turns", ROUND, (ids[f"Horn {name} turn"], "rotation.yaw", [(0, 0), (ROUND, 360)]), autoplay=False, looping=True) for name in HORNS),
            clip("shaft", 2.4, (ids["Shaft"], "rotation.roll", [(0, 0), (2.4, 360)]), looping=True)]
     lever, ram, seconds = [], [], figures.LEVER_SECONDS
     away, pulled = figures.LEVER["away"], figures.LEVER["pulled"]
@@ -866,6 +1038,9 @@ def main(binary):
         call("project.import_mesh", path=f"figures/{name}.glb")
     call("animator.set_machine", machine=MACHINE)
     call("material.set", name="lamp glass", color={"r": 1, "g": 0.86, "b": 0.62}, glow={"r": 6, "g": 4.4, "b": 2.6})
+    call("material.set", name="lamp glass dim", color={"r": 1, "g": 0.80, "b": 0.5}, glow={"r": 2, "g": 1.2, "b": 0.5})
+    call("material.set", name="horn glass", color={"r": 0.30, "g": 0.03, "b": 0.02}, roughness=0.2)
+    call("material.set", name="horn glass lit", color={"r": 1, "g": 0.2, "b": 0.1}, glow={"r": 6, "g": 0.12, "b": 0.04})
     call("render.set_air", **AIR)
     call("render.set_post_fx", config=PICTURE)
     for name, seconds in script("make_sounds", "make_sounds.py").main(os.path.join(HERE, "sounds")).items():
@@ -883,7 +1058,7 @@ def main(binary):
         call("world.set_component", entity_id=engine.ids[f"Rack {n}"], component="collider", value={"group": LOOSE})
     markers, crowd, crates, brooms = people(rng)
     fields = [{**field, "data": {**field.get("data", {}), "sound_material": "soil"}} for field in mill.FIELDS]
-    things = [SUN, *fields, *DOOR, *(part for n, (x, z) in enumerate(LAMPS, 1) for part in lamp(n, x, z)), *CHARGES, *(part for n, (x, z) in enumerate(CARTS, 1) for part in cart(n, x, z)), *crates, *loose_crates(rng),
+    things = [SUN, *fields, *DOOR, *(part for n, (x, z) in enumerate(LAMPS, 1) for part in lamp(n, x, z)), *(part for name, place in HORNS.items() for part in horn(name, *place)), *CHARGES, *(part for n, (x, z) in enumerate(CARTS, 1) for part in cart(n, x, z)), *crates, *loose_crates(rng),
               *(part for n, x in enumerate(LEVERS, 1) for part in press(n, x)), *shaft(),
               *(part for n, (x, z) in enumerate(HATCHES, 1) for part in winch(n, x, z)), *brooms, *markers, *crowd, *CAST, *INTERFACE]
     for one in things:
@@ -896,13 +1071,16 @@ def main(binary):
     for n in range(1, len(TALKS) + 1):
         for one, other in ("ab", "bc", "ca"):
             call("world.set_data", entity_id=engine.ids[f"Talker {n}{one}"], key="next", value=engine.ids[f"Talker {n}{other}"])
+    for one, other in ((FALLS, HELPS), (HELPS, FALLS)):
+        call("world.set_data", entity_id=engine.ids[one], key="friend", value=engine.ids[other])
+    call("world.set_data", entity_id=engine.ids[FALLS], key="falls", value=True)
     for one in clips(engine.ids):
         call("media.add_clip", clip=one)
     for tree in trees():
         call("ai.register_bt", tree=tree)
     call("ai.set_ground", **GROUND)
     call("sim.set_controls", controls=[{"input": name, "control": control, "value": value} for name, control, value in CONTROLS])
-    rules = [*playing(), *working(engine), *fright(), *leaving(), *lock()]
+    rules = [*playing(), *working(engine), *fright(), *sounding(), *leaving(), *blocked(), *helping(), *lock()]
     for one in rules:
         call("logic.add_rule", rule=one)
     with open(GAME, "w") as file:
