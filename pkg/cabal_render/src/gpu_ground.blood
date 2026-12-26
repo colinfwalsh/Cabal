@@ -1,0 +1,435 @@
+namespace cabal_render
+
+// The ground for a GPU. Its heights, normals, shares of materials and the shade of its hills stay in one lasting table,
+// and only the rows that differ are sent. Each frame gets a short list of the patches that a view can see, 8 bytes for
+// each; `ground_shaders.blood` in `cabal_metal` puts their corners where [[GroundPicture.drawn_height]] says, and looks
+// at the ground like `soft_ground.blood`: change both or neither.
+
+/// What a view draws, two words for each: `GroundPiece` in the shaders. Between the kernels and the draws nothing else
+/// uses the slot.
+priv const AT_GROUND_PIECES: u32 = 16
+/// The numbers of a frame: `GroundHead` in the shaders. Dust and the interface use this slot and the next one in passes
+/// of their own.
+priv const AT_GROUND_HEAD: u32 = 28
+priv const AT_GROUND_TABLE: u32 = 29
+
+priv const GROUND_HEAD_WORDS: u64 = 176
+priv const GROUND_PIECE_WORDS: u64 = 2
+/// Words that are compared and sent together.
+priv const GROUND_ROW_WORDS: u64 = 64
+/// Room for every ground that a recipe can describe.
+priv const MAX_GROUND_ROWS: u64 = 400_000
+/// Tables of normals and shares, each with half the points of the one before.
+priv const GROUND_LOOKS: u64 = 16
+/// Pixels that the sides of the smallest triangles have.
+pub const GPU_GROUND_QUAD_PX: f64 = 8.0
+/// Walls of holes in a picture. Each is drawn in every view.
+pub const MAX_GPU_GROUND_WALLS: u64 = 65_536
+priv const PATCH_CORNERS: u64 = PATCH_TRIANGLES * 3
+/// The number that the picture of numbers gets where the ground is: no entity has it.
+priv const GROUND_ID: u32 = 0x7fff_ffff
+
+priv struct GpuGround {
+    /// The print of the ground in the table, 0 for none.
+    print: u64 = 0
+    outline: cabal_ground.GroundOutline
+    /// The sun whose shade is in the table, and the height above which there is none.
+    sun: Option<(cabal_ground.P3, f64)> = .None
+    table: GpuTable
+    corners: GpuTable
+    /// Where in the table each part begins.
+    looks: Vec<[u32; 4]> = []
+    lines_from: u64 = 0
+    holes_from: u64 = 0
+    /// Two words for each wall of a hole.
+    walls: Vec<u32> = []
+    has_holes: bool = false
+    walls_left_out: u64 = 0
+    layers: Vec<GpuGroundLayer> = []
+    /// The light of the frame that is this sun.
+    sun_light: u32 = NO_ROW
+}
+
+priv struct GpuGroundLayer {
+    tint: [u32; 4]
+    repeat_m: f64
+    surface: u32
+    recipe: u32
+    metallic: u32
+}
+
+priv fn new_gpu_ground() -> GpuGround {
+    GpuGround { outline: cabal_ground.GroundOutline.none(), table: ground_table(), corners: ground_corners() }
+}
+
+priv fn ground_table() -> GpuTable { new_table("ground", GROUND_ROW_WORDS, 0, MAX_GROUND_ROWS) }
+
+/// The corners of a patch's triangles, the front seen from above.
+priv fn ground_corners() -> GpuTable {
+    let t = new_table("ground corners", PATCH_CORNERS, 1, 1)
+    let side = cabal_ground.PATCH_QUADS.to_u32()
+    let out: Vec<u32> = Vec.with_capacity(PATCH_CORNERS)
+    for j in 0..side {
+        for i in 0..side {
+            let k = j * (side + 1) + i
+            for c in [k, k + side + 1, k + 1, k + side + 2, k + 1, k + side + 1] { out.push(c) }
+        }
+    }
+    set_row(mut t, 0, out)
+    t
+}
+
+/// Brings the table up to date with the ground of the library. `repaint` says that materials have changed.
+priv fn show_gpu_ground(mut g: GpuGround, mut numbers: GpuNumbers, mut assets: GpuAssets, library: MeshLibrary, repaint: bool) {
+    let p: view cabal_ground.GroundPicture = library.ground
+    if p.is_none() {
+        if g.print == 0 { return }
+        send_again(mut g.table, mut numbers)
+        send_again(mut g.corners, mut numbers)
+        g = new_gpu_ground()
+        return
+    }
+    let is_other = g.print != p.ground.print
+    if is_other || repaint { g.layers = ground_layers(mut assets, mut numbers, library) }
+    let sun = p.sun_known()
+    if !is_other && sun == g.sun { return }
+    // Another size is another table.
+    if p.outline.grid != g.outline.grid || g.print == 0 {
+        send_again(mut g.table, mut numbers)
+        g.table = ground_table()
+        arrange_ground(mut g, mut numbers, p)
+    }
+    if is_other {
+        g.outline = p.outline.clone()
+        g.print = p.ground.print
+        write_ground(mut g, p)
+    }
+    if sun != g.sun || is_other {
+        g.sun = sun
+        write_floats(mut g.table, g.lines_from, p.sun_lines().view_of())
+    }
+}
+
+priv fn whole_rows(words: u64) -> u64 { (words + GROUND_ROW_WORDS - 1) / GROUND_ROW_WORDS * GROUND_ROW_WORDS }
+
+/// Decides where each part of the table begins: rows of their own, so that a change of one doesn't send another.
+priv fn arrange_ground(mut g: GpuGround, mut numbers: GpuNumbers, p: cabal_ground.GroundPicture) {
+    let next = whole_rows(p.ground.heights.len())
+    g.looks.clear()
+    for level in 0..std.num.min(p.look_levels(), GROUND_LOOKS) {
+        let (cols, rows) = p.look_size(level)
+        g.looks.push([next.to_u32(), cols.to_u32(), rows.to_u32(), 0])
+        next += whole_rows(cols * rows * 2)
+    }
+    g.lines_from = next
+    next += whole_rows(p.ground.heights.len())
+    g.holes_from = next
+    next += whole_rows((p.outline.grid.cols * p.outline.grid.rows + 31) / 32)
+    let _ = reserve_rows(mut g.table, mut numbers, next / GROUND_ROW_WORDS)
+}
+
+/// Writes words from the beginning of a row on.
+priv fn write_part(mut t: GpuTable, from: u64, words: [u32]) {
+    let first = from / GROUND_ROW_WORDS
+    for k in 0..words.len() / GROUND_ROW_WORDS { set_row(mut t, first + k, words[k * GROUND_ROW_WORDS..(k + 1) * GROUND_ROW_WORDS]) }
+    let done = words.len() / GROUND_ROW_WORDS * GROUND_ROW_WORDS
+    if done == words.len() { return }
+    let rest: Vec<u32> = Vec.with_capacity(GROUND_ROW_WORDS)
+    for k in done..words.len() { rest.push(words[k]) }
+    while rest.len() < GROUND_ROW_WORDS { rest.push(0) }
+    set_row(mut t, first + done / GROUND_ROW_WORDS, rest)
+}
+
+priv fn write_floats(mut t: GpuTable, from: u64, numbers: [f32]) {
+    let words: Vec<u32> = Vec.with_capacity(numbers.len())
+    for x in numbers { words.push(x.to_bits()) }
+    write_part(mut t, from, words)
+}
+
+priv fn write_ground(mut g: GpuGround, p: cabal_ground.GroundPicture) {
+    write_floats(mut g.table, 0, p.ground.heights)
+    for level in 0..g.looks.len() { write_part(mut g.table, g.looks[level][0].to_u64(), p.look_points(level).view_of()) }
+    g.walls.clear()
+    g.walls_left_out = 0
+    g.has_holes = p.ground.recipe.changes.any { c => c.hole.is_some() }
+    if !g.has_holes { return }
+    let (cols, rows) = (p.outline.grid.cols, p.outline.grid.rows)
+    let open: Vec<u32> = Vec.filled((cols * rows + 31) / 32, 0u32)
+    for r in 0..rows {
+        for c in 0..cols {
+            if p.has_cell(c, r) { continue }
+            let k = r * cols + c
+            open[k / 32] = open[k / 32] | (1u32 << (k % 32).to_u32())
+            // Walls look into the hole, towards the side with the number.
+            for (stands, side) in [
+                (c > 0 && p.has_cell(c.saturating_sub(1), r), 1u32), (c + 1 < cols && p.has_cell(c + 1, r), 0)
+                (r > 0 && p.has_cell(c, r.saturating_sub(1)), 5), (r + 1 < rows && p.has_cell(c, r + 1), 4)
+            ] {
+                if !stands { continue }
+                if g.walls.len() / GROUND_PIECE_WORDS == MAX_GPU_GROUND_WALLS {
+                    g.walls_left_out += 1
+                    continue
+                }
+                g.walls.push(c.to_u32() | (r.to_u32() << 16))
+                g.walls.push(GROUND_WALL | side)
+            }
+        }
+    }
+    write_part(mut g.table, g.holes_from, open)
+}
+
+priv fn ground_layers(mut assets: GpuAssets, mut numbers: GpuNumbers, library: MeshLibrary) -> Vec<GpuGroundLayer> {
+    let out: Vec<GpuGroundLayer> = []
+    for layer in library.ground.ground.recipe.layers {
+        let coat = ground_coat(library, mut assets.surfaces, layer.material)
+        let (surface, _, tint, metallic) = coat_words(mut assets, mut numbers, library, coat.coat, RgbColor.new(1.0, 1.0, 1.0))
+        let recipe = if coat.recipe != NO_SURFACE_SLOT { gpu_recipe_row(mut assets, mut numbers, layer.material) } else { NO_ROW }
+        // What a recipe shows is mirrored, so it repeats after twice its size.
+        let repeat_m = if coat.coat is .Some(c) { c.repeat_m } else { 2.0 * RECIPE_METERS }
+        out.push(GpuGroundLayer { tint, repeat_m, surface, recipe, metallic })
+    }
+    out
+}
+
+priv fn ground_complaints(g: GpuGround) -> Vec<str> {
+    if g.walls_left_out == 0 { return [] }
+    ["${g.walls_left_out} walls of holes in the ground are not drawn: a picture can have $MAX_GPU_GROUND_WALLS, one for each side of a cell"]
+}
+
+/// What the views of a frame see of the ground.
+priv struct GroundList {
+    words: Vec<u32> = []
+    /// For each view the first piece, how many of its patches have no hole, and how many have one.
+    views: Vec<[u64; 3]> = []
+    walls: u64 = 0
+    /// Between which distances the camera sees ground.
+    nearest: f64
+    farthest: f64
+    detail: cabal_ground.GroundDetail
+    /// Places in the list of the frame.
+    head: u64 = NO_RESOURCE
+    table: u64 = NO_RESOURCE
+    pieces: u64 = NO_RESOURCE
+    corners: u64 = NO_RESOURCE
+}
+
+/// Begins with the walls, which every view draws, and with what the camera sees. `.None` without ground.
+priv fn ground_before(g: GpuGround, views: [u32], camera: CameraFrame, p: Projection) -> Option<GroundList> {
+    if g.print == 0 { return .None }
+    let list = GroundList { nearest: std.f64.INFINITY, farthest: -std.f64.INFINITY, detail: g.outline.detail(GPU_GROUND_QUAD_PX * p.tan_y / p.half_h) }
+    for w in g.walls { list.words.push(w) }
+    list.walls = g.walls.len() / GROUND_PIECE_WORDS
+    for patch in list.add_view(g, views, 0, camera) {
+        // The box of the patch along the way that the camera looks.
+        let grid = g.outline.grid
+        let size = cabal_ground.PATCH_QUADS << patch.level
+        let (x0, x1) = (grid.x_of(patch.col.to_u64()), grid.x_of(std.num.min(patch.col.to_u64() + size, grid.cols)))
+        let (z0, z1) = (grid.z_of(patch.row.to_u64()), grid.z_of(std.num.min(patch.row.to_u64() + size, grid.rows)))
+        let (y0, y1) = (patch.low.to_f64(), patch.high.to_f64())
+        let middle = Vec3r.new((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5).sub(camera.origin).dot(camera.forward)
+        let half = std.f64.abs(camera.forward.x) * (x1 - x0) * 0.5 + std.f64.abs(camera.forward.y) * (y1 - y0) * 0.5 + std.f64.abs(camera.forward.z) * (z1 - z0) * 0.5
+        list.nearest = std.f64.min(list.nearest, middle - half)
+        list.farthest = std.f64.max(list.farthest, middle + half)
+    }
+    .Some(move list)
+}
+
+/// Adds the patches that a view sees, those with holes last.
+priv fn GroundList.add_view(mut list: GroundList, g: GpuGround, views: [u32], number: u64, camera: CameraFrame) -> Vec<cabal_ground.GroundPatch> {
+    let eye = point3(camera.origin)
+    let planes: Vec<cabal_ground.GroundPlane> = []
+    for k in 0..6u64 {
+        let from = number * VIEW_WORDS + 16 + k * 4
+        planes.push(plane_of_view(views[from..from + 4], camera.origin))
+    }
+    let found: Vec<cabal_ground.GroundPatch> = []
+    g.outline.patches(list.detail, eye, planes, mut found)
+    let first = list.words.len() / GROUND_PIECE_WORDS
+    let holed: u64 = 0
+    for with_holes in [false, true] {
+        for patch in found {
+            if (patch.has_hole && patch.level <= HOLE_LEVELS) != with_holes { continue }
+            if with_holes { holed += 1 }
+            list.words.push(patch.col | (patch.row << 16))
+            list.words.push(patch.level)
+        }
+    }
+    list.views.push([first, found.len() - holed, holed])
+    found
+}
+
+/// The triangles that a view is given.
+priv fn triangles_of_ground(l: GroundList, view: u64) -> u64 { (l.views[view][1] + l.views[view][2]) * PATCH_TRIANGLES + l.walls * 2 }
+
+/// A plane around what a view shows, for places in the world instead of places beside the camera.
+priv fn plane_of_view(words: [u32], eye: Vec3r) -> cabal_ground.GroundPlane {
+    let n = Vec3r.new(f32.from_bits(words[0]).to_f64(), f32.from_bits(words[1]).to_f64(), f32.from_bits(words[2]).to_f64())
+    cabal_ground.GroundPlane { normal: point3(n), offset: f32.from_bits(words[3]).to_f64() - n.dot(eye) }
+}
+
+/// Finds what the shadow maps see, and puts all of it into the frame.
+priv fn add_ground(mut l: GroundList, mut g: GpuGround, mut numbers: GpuNumbers, mut list: FrameList, views: [u32], camera: CameraFrame) {
+    for k in 1..views.len() / VIEW_WORDS { let _ = l.add_view(g, views, k, camera) }
+    // A buffer has at least one row.
+    if l.words.is_empty() { for _ in 0..GROUND_PIECE_WORDS { l.words.push(0) } }
+    l.table = add_table(mut g.table, mut numbers, mut list)
+    l.corners = add_table(mut g.corners, mut numbers, mut list)
+    l.pieces = list.constants("pieces of ground", l.words)
+    l.head = list.constants("ground of the frame", ground_head(g, l, camera))
+}
+
+/// Numbers that the shaders for the ground share with the software renderer.
+pub fn ground_limits() -> str {
+    let out: Vec<str> = []
+    for (name, value) in [("GROUND_WALL", GROUND_WALL), ("GROUND_PATCH", cabal_ground.PATCH_QUADS.to_u32()), ("GROUND_ID", GROUND_ID)] {
+        out.push("constant uint $name = ${value}u;\n")
+    }
+    let bare = bare_ground()
+    for (name, value) in [
+        ("GROUND_WALL_DEPTH", WALL_DEPTH), ("GROUND_LEAST_SHARE", LEAST_SHARE), ("GROUND_LAYER_BAND", LAYER_BAND)
+        ("GROUND_LEVEL", LEVEL_FROM), ("GROUND_STEEP", STEEP_FROM), ("GROUND_SOFT_EDGE", cabal_ground.SOFT_EDGE)
+        ("GROUND_LEAST_SHARES", cabal_ground.LEAST_SHARES), ("GROUND_TONE_RANGE", cabal_ground.TONE_RANGE)
+        ("GROUND_BARE_R", bare.color.r), ("GROUND_BARE_G", bare.color.g), ("GROUND_BARE_B", bare.color.b), ("GROUND_BARE_ROUGHNESS", bare.roughness)
+    ] { out.push("constant float $name = $value;\n") }
+    std.text.join(out, "")
+}
+
+/// `GroundHead` in the shaders.
+priv fn ground_head(g: GpuGround, l: GroundList, camera: CameraFrame) -> Vec<u32> {
+    let grid = g.outline.grid
+    let eye = camera.origin
+    let (height, rest) = halves(eye.y)
+    let (toward, top) = g.sun ?? (cabal_ground.P3 { x: 0.0, y: 1.0, z: 0.0 }, 0.0f64)
+    let out: Vec<u32> = [
+        bits(grid.low_x - eye.x), height, bits(grid.low_z - eye.z), rest
+        bits(grid.cell), bits(1.0 / grid.cell), bits(top - eye.y), 0
+        grid.cols.to_u32(), grid.rows.to_u32(), g.looks.len().to_u32(), g.layers.len().to_u32()
+        g.lines_from.to_u32(), if g.has_holes { g.holes_from.to_u32() } else { NO_ROW }, g.table.words.len().to_u32(), (l.words.len() / GROUND_PIECE_WORDS).to_u32()
+        bits(toward.x), bits(toward.y), bits(toward.z), 0
+        if g.sun.is_some() { g.sun_light } else { NO_ROW }, 0, 0, 0
+    ]
+    for k in 0..10u64 {
+        for x in [l.detail.starts[k], l.detail.ends[k], 0.0f64, 0.0] { out.push(bits(x)) }
+    }
+    for k in 0..GROUND_LOOKS {
+        let look: [u32; 4] = if k < g.looks.len() { g.looks[k] } else { [0, 1, 1, 0] }
+        for w in look { out.push(w) }
+    }
+    for layer in g.layers {
+        for w in layer.tint { out.push(w) }
+        for x in [eye.x, eye.y, eye.z] { out.push(bits(x - std.f64.floor(x / layer.repeat_m) * layer.repeat_m)) }
+        out.push(bits(layer.repeat_m))
+        for w in [layer.surface, layer.recipe, layer.metallic, 0u32] { out.push(w) }
+    }
+    while out.len() < GROUND_HEAD_WORDS { out.push(0) }
+    out
+}
+
+/// Tells whether the light number `row` of a frame is the sun whose shade the table has.
+priv fn find_ground_sun(mut g: GpuGround, lights: [(u64, Vec3r)]) {
+    g.sun_light = NO_ROW
+    let .Some((toward, _)) = g.sun else { return }
+    for (row, axis) in lights {
+        if axis.dot(vector3(toward)) > 1.0 - 1.0e-9 {
+            g.sun_light = row.to_u32()
+            return
+        }
+    }
+}
+
+@derive(Copy)
+priv struct GroundPipelines {
+    shadow: u64
+    shadow_holes: u64
+    surface: u64
+    surface_holes: u64
+    ids: u64
+    ids_holes: u64
+}
+
+priv fn ground_slots(stages: u32) -> Vec<PipelineSlot> {
+    [
+        PipelineSlot { slot: AT_GROUND_HEAD, stages, min_bytes: GROUND_HEAD_WORDS * 4 }
+        PipelineSlot { slot: AT_GROUND_TABLE, stages, min_bytes: 4 }
+    ]
+}
+
+/// The slots of a pipeline: what puts the corners into their places, and what its fragments read.
+priv fn ground_pipeline_slots(stages: u32, fragment: [u32], textures: [u32]) -> Vec<PipelineSlot> {
+    let out = ground_slots(stages)
+    out.push(PipelineSlot { slot: AT_GROUND_PIECES, stages: STAGE_VERTEX, min_bytes: GROUND_PIECE_WORDS * 4 })
+    out.append_move(slots_of(STAGE_VERTEX, [AT_VIEW], [], []))
+    out.append_move(slots_of(STAGE_FRAGMENT, fragment, [], textures))
+    out
+}
+
+priv fn add_ground_pipelines(mut list: FrameList, has_holes: bool, shadows: bool, ids: bool) -> GroundPipelines {
+    let both = STAGE_VERTEX | STAGE_FRAGMENT
+    let out = GroundPipelines { shadow: 0, shadow_holes: 0, surface: 0, surface_holes: 0, ids: 0, ids_holes: 0 }
+    let reads = [AT_FRAME, AT_MATERIALS, AT_LIGHTS, AT_VIEWS, AT_TEXELS, AT_TEXTURES, AT_SURFACES, AT_AIR, AT_AIR_RAYS]
+    let pictures = [AT_RECIPE_COLOR, AT_RECIPE_SURFACE, AT_SHADOW_MAPS]
+    out.surface = list.pipeline(FramePipeline {
+        name: "ground", id: 50, kind: .Draw, main: "ground_vertex", fragment: "ground_fragment"
+        slots: ground_pipeline_slots(both, reads, pictures), colors: [.Rgba16Float], depth: true, samples: SAMPLES
+    })
+    if has_holes {
+        out.surface_holes = list.pipeline(FramePipeline {
+            name: "ground with holes", id: 51, kind: .Draw, main: "ground_vertex", fragment: "torn_ground_fragment"
+            slots: ground_pipeline_slots(both, reads, pictures), colors: [.Rgba16Float], depth: true, samples: SAMPLES
+        })
+    }
+    if shadows {
+        out.shadow = list.pipeline(FramePipeline {
+            name: "ground shadow", id: 52, kind: .Draw, main: "ground_shadow_vertex"
+            slots: ground_pipeline_slots(STAGE_VERTEX, [], []), colors: [], depth: true, clamp_depth: true
+        })
+        if has_holes {
+            out.shadow_holes = list.pipeline(FramePipeline {
+                name: "ground shadow with holes", id: 53, kind: .Draw, main: "ground_vertex", fragment: "torn_ground_shadow_fragment"
+                slots: ground_pipeline_slots(both, [], []), colors: [], depth: true, clamp_depth: true
+            })
+        }
+    }
+    if ids {
+        out.ids = list.pipeline(FramePipeline {
+            name: "ground ids", id: 54, kind: .Draw, main: "ground_id_vertex", fragment: "id_fragment"
+            slots: ground_pipeline_slots(STAGE_VERTEX, [], []), colors: [.R32Uint, .R32Float], depth: true
+        })
+        if has_holes {
+            out.ids_holes = list.pipeline(FramePipeline {
+                name: "ground ids with holes", id: 55, kind: .Draw, main: "ground_vertex", fragment: "torn_ground_id_fragment"
+                slots: ground_pipeline_slots(both, [AT_FRAME], []), colors: [.R32Uint, .R32Float], depth: true
+            })
+        }
+    }
+    out
+}
+
+/// Adds the ground to a pass: at most three draws. `solid` and `torn` are the pipelines of patches without and with
+/// holes.
+priv fn draw_ground(l: GroundList, s: SceneSlots, list: FrameList, view: u64, solid: u64, torn: u64, cull: FaceCull, mut uses: Vec<PassUse>, mut draws: Vec<PassDraw>) {
+    let seen = l.views[view]
+    let used: Vec<u64> = []
+    if seen[1] > 0 {
+        used.push(solid)
+        draws.push(PassDraw { pipeline: solid, cull, depth: .Nearer, index: l.corners, count: PATCH_CORNERS.to_u32(), first_instance: seen[0].to_u32(), instances: seen[1].to_u32() })
+    }
+    if seen[2] > 0 {
+        used.push(torn)
+        draws.push(PassDraw { pipeline: torn, cull, depth: .Nearer, index: l.corners, count: PATCH_CORNERS.to_u32(), first_instance: (seen[0] + seen[1]).to_u32(), instances: seen[2].to_u32() })
+    }
+    if l.walls > 0 {
+        if seen[1] == 0 { used.push(solid) }
+        draws.push(PassDraw { pipeline: solid, cull, depth: .Nearer, count: 6, first_instance: 0, instances: l.walls.to_u32() })
+    }
+    // In other passes these slots have other things.
+    for u in slots_with(s, list, used, view, [(AT_GROUND_PIECES, l.pieces), (AT_GROUND_HEAD, l.head), (AT_GROUND_TABLE, l.table)]) {
+        let known = false
+        for k in 0..uses.len() {
+            if uses[k].slot != u.slot || uses[k].resource != u.resource || uses[k].from != u.from { continue }
+            uses[k].stages = uses[k].stages | u.stages
+            known = true
+        }
+        if !known { uses.push(u) }
+    }
+}

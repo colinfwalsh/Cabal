@@ -35,6 +35,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | `check_saves.py` | 16 moments of a collapse, 8 of an evacuation and 6 of a roll down hills: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 | `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
+| `check_ground_shader.py` | the same for the shaders of the ground: corners of patches, cracks between them, looks, shade and layers |
 | `fuzz_files.py` | damaged pictures, heights, models, figures with joints and clips, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.

@@ -78,7 +78,7 @@ smoke() {
   need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_unknown_fields.py "$OUT/cabal_cli" &&
     python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench" &&
     python3 scripts/check_texture_shader.py "$OUT/cabal_bench" && python3 scripts/check_skin_shader.py "$OUT/cabal_bench" &&
-    python3 scripts/check_air_shader.py "$OUT/cabal_bench"
+    python3 scripts/check_air_shader.py "$OUT/cabal_bench" && python3 scripts/check_ground_shader.py "$OUT/cabal_bench"
 }
 
 # The number of threads must not change a bit, nor must saving and loading.
