@@ -18,7 +18,7 @@
    - What is driven, and all that touches it, is never held. Otherwise a platform that rises by 5 mm a second would leave behind what lies on it.
 6. **A contact at one point rubs too.** Where edges are rough, a point stands for a round patch, and friction on it turns with two thirds of its radius. Without that a piece of 292 kg span on one voxel for over a minute.
 7. **Two bodies can touch in four directions, with eight points in each.** With fewer, a piece in a shaft lost a foot in every other tick, sank in there and was lifted out again. That gave it energy, so it rocked for ever.
-8. **A tick has a budget for rubble.** It counts what costs time: voxels laid (2,048), and columns of the world looked at (4,096). What is left waits in the air, and a lot that finds no room goes behind the others. All of it is counted in the same order for any number of threads.
+8. **A tick has a budget for rubble.** It counts what costs time: voxels laid (2,048), and questions what is in a cell (8,000). What is left waits in the air, and a lot that finds no room goes behind the others. All of it is counted in the same order for any number of threads. With half as many questions the slowest ticks are cheaper still, but rubble hangs in the air for much longer.
 9. **People take a heap as ground.** They walk over what is low enough for a step (0.35 m unless `ai.set_ground` says otherwise) and around what is higher. Pieces from 0.2 m on count once they lie still, rubble once it has landed.
 
 ## Checks
