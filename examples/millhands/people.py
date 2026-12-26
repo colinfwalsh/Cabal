@@ -22,6 +22,7 @@ and it reads what they do from the data of the entity "Shift", or hears it as a 
     near        how many are so near that nothing may be blown up. `NOBODY_NEAR` holds if there is nobody, nor the player
 """
 
+import copy
 import importlib.util
 import json
 import math
@@ -165,6 +166,7 @@ def horn(name, x, y, z):
 
 # Racks and crates are in a group of their own. Whoever has tried so many times to get out from among them isn't held by them any more.
 EVERYTHING, ANYBODY, LOOSE, TRIES = 0xFFFFFFFF, 1, 2, 3
+THEIRS = ("crate", "broom", "horn", "hoist", "theirs")  # The tags of what can wait in a cellar.
 CRATE = 0.35
 
 
@@ -213,6 +215,7 @@ RAM = 1.62  # How high the ram of a press hangs.
 PRESSERS = ["smith", "hand", "clerk", "packer", "stoker", "carter"]
 WINDERS = [("carter", "clerk"), ("packer", "spinner"), ("smith", "stoker")]
 SWEEPERS = ["weaver", "hand", "stoker", "spinner", "packer", "carter"]
+FOREMAN = "clerk"
 
 
 def press(n, x, lever_z, shaft_y, shaft_z):
@@ -238,6 +241,20 @@ def press(n, x, lever_z, shaft_y, shaft_z):
         block(f"{name} wheel", (0.62, 1.55, deep), (0.56, 0.1, 0.56), parent=name, mesh="cylinder", rotation=turned(90, "z"), color=IRON),
         *(between(f"{name} belt {side}", (0.62, 1.55, deep + side * 0.28), (0.62, shaft_y, shaft_z - lever_z + side * 0.2), 0.03, parent=name, color=WOOD) for side in (-1, 1)),
     ]
+
+
+def pull(x, z, ahead):
+    """The lever that sounds the horn, made to measure for the foreman, who stands at (x, z). `ahead` is where it is from there."""
+    name, y, z_ = "Horn lever", *figures.LEVER["pivot"][1:]
+    return [
+        station(f"{name} place", x, z, ahead),
+        thing(f"{name} reach", parent=f"{name} place", scale=SIZES[FOREMAN]),
+        block(f"{name} foot", (0, 0.1, z_), (0.24, 0.2, 0.3), parent=f"{name} reach", color=IRON),
+        # What a game aims at, as wide and as high as the lever swings.
+        thing(f"{name} box", (0, 0.65, z_), parent=f"{name} reach", tag="horn lever", collider={"shape": {"Box": {"half_extents": at(0.15, 0.65, 0.25)}}}),
+        thing(name, (0, y, z_), parent=f"{name} reach", rotation=turned(-figures.LEVER["away"], "x")),
+        block(f"{name} bar", (0, 0.42, 0), (0.05, 0.84, 0.035), parent=name, color=IRON),
+        block(f"{name} grip", (0, 0.93, 0), (0.06, 0.32, 0.06), parent=name, mesh="cylinder", color=RED)]
 
 
 def shaft(levers, y, z, long):
@@ -521,7 +538,12 @@ def door_blocked():
     return [*keep("name:Shift", door="blocked"), {"action": "raise", "topic": "crash"}]
 
 
-def carrying():
+def on_the_floor(shift, yes=True):
+    """Whoever stands on a rack that has come down has their feet near a place and their shoulders too far above it."""
+    return [{"check": "position", "of": "self", "axis": "y", "op": "<" if yes else ">=", "value": 0.4}] if shift.racks_tip else []
+
+
+def carrying(shift):
     """A round has eight legs: even ones fetch what is `t0`, `t2`… and odd ones bring it to `t1`, `t3`…"""
     mine = own("job", "carry")
     out = []
@@ -534,7 +556,7 @@ def carrying():
         out.append(rule(f"carry {k}: there", topic("there"), keep(pose="stoop" if spot == "rack_a" else "lean", doing=spot), when=[AT_WORK, mine, leg]))
         reach = {"to": f"my:t{k}", "within": 1.6, "seconds": 0.35}
         out.append(rule(f"carry {k}: hands", topic("hands"), [{"action": "take" if fetches else "let_go", **reach}],
-                        when=[AT_WORK, mine, leg, holds(not fetches), {"check": "near", "of": "self", "to": f"my:t{k}", "within": IN_REACH[spot]}]))
+                        when=[AT_WORK, mine, leg, holds(not fetches), {"check": "near", "of": "self", "to": f"my:t{k}", "within": IN_REACH[spot]}, *on_the_floor(shift)]))
         done = [holds()] if fetches else []
         out.append(rule(f"carry {k}: done", topic("lifted"), [*([] if fetches else [{"action": "let_go"}]), *keep(leg=(k + 1) % 8, pose="-", doing="-"), *later(1, "go")],
                         when=[AT_WORK, mine, leg, own("doing", "-", "!="), *done]))
@@ -548,7 +570,7 @@ def working(shift, ids):
         # Everybody counts down on their own.
         rule("time is up", "tick", [{"action": "raise", "topic": "now"}], each=ALL, when=[own("wait", 1)]),
         rule("wait a tick", "tick", [add("wait", -1)], each=ALL, when=[own("wait", 0, ">")]),
-        *carrying(),
+        *carrying(shift),
         # A figure that pulls or turns moves what it has in its hands: the clip of the iron starts when its own does.
         *(rule(f"pull {n}", topic("pull"), [{"action": "play_clip", "target": f"name:Lever {n}", "clip": f"lever {n}"}], when=[own("unit", n)]) for n in range(1, len(shift.levers) + 1)),
         *(rule(f"press {n}", topic("pressed"), [{"action": "play_sound", "clip": "press", "at": at(x, 0.95, shift.lever_z + figures.LEVER["pivot"][2] + 0.75), "volume": 0.5, "pitch": pitch, "max_distance": 40}],
@@ -581,9 +603,11 @@ def working(shift, ids):
         rule("no way to work", topic("no_way"), [*LONG_STEPS, *later(150, "resume")], when=[AT_WORK, own("job", "sweep", "!=")]),
         rule("up again", topic("risen"), [*keep(pose="-", doing="-"), *LONG_STEPS, *later(25, "resume")], when=[AT_WORK]),
         *(rule(f"up again, to the door, {mode}", topic("risen"), [*LONG_STEPS, *keep(mode="leave", pose="-", doing="-", upper="-"), *later(5, "run")], when=[own("mode", mode)]) for mode in ("leave", "door", "guide", "fallen", "help")),
-        rule("on firm ground", {"event": "every", "ticks": 20}, [put("self", "rigid_body", step_height=STEP), put("self", "collider", mask=EVERYTHING), *keep(climbs=False, stuck=0)], each=ALL,
-             when=[own("climbs", True), STANDS, {"check": "has_way", "of": "self", "to": "tag:outside", "within": AROUND},
-                   {"check": "position", "of": "self", "axis": "y", "op": "<", "value": 0.1}]),
+        # Not among racks that have tipped: one that holds somebody again who stands in it throws them down.
+        *(rule(f"on firm ground{side}", {"event": "every", "ticks": 20}, [put("self", "rigid_body", step_height=STEP), put("self", "collider", mask=EVERYTHING), *keep(climbs=False, stuck=0)], each=ALL,
+               when=[own("climbs", True), STANDS, {"check": "has_way", "of": "self", "to": "tag:outside", "within": AROUND},
+                     {"check": "position", "of": "self", "axis": "y", "op": "<", "value": 0.1}, *beside])
+          for side, beside in ([(f", {n}", [is_at(line)]) for n, line in enumerate(beside_the_racks(shift))] if shift.racks_tip else [("", [])])),
     ]
     # Whoever lies pinned or has tried often enough wriggles out: until firm ground, racks and crates don't hold them any more.
     out += [rule("pinned", {"event": "every", "ticks": 60}, [*keep(climbs=True), add("stuck", 1)], each=ALL, when=[{"check": "animating", "of": "self", "name": "down"}]),
@@ -641,6 +665,48 @@ def sounding(shift):
     ]
 
 
+def pulling(shift):
+    """The lever of the horn. The game raises "pull the horn lever" when the player pulls it, and the foreman does it if nobody
+    else has when it is late."""
+    event, late = shift.lever["late"]
+    down, there, theirs = {"action": "raise", "topic": "the horn lever is down"}, go("name:Horn lever place", WALK, "at the horn lever", 0.12), own("mode", "signal")
+    return [
+        rule("a hand on the horn lever", topic("pull the horn lever"), [{"action": "play_clip", "target": "name:Horn lever", "clip": "horn lever, by hand"}, down], when=[counted("state", "work")]),
+        rule("nobody pulls the horn lever", event, [*STOP, *keep(mode="signal", then="-", wait=0), there], each=ALL, when=[own("job", "watch"), own("mode", "signal", "!="), counted("state", "work"), *late]),
+        rule("at the horn lever", topic("at the horn lever"), [*keep(doing="signal"), *later(20, "signal")], when=[theirs]),
+        rule("look at the horn lever", "tick", [look_at("name:Horn lever")], each=ALL, when=[own("doing", "signal")]),
+        rule("take the horn lever", topic("now"), keep(pose="lever"), when=now("signal", "signal")),
+        rule("pull the horn lever", topic("pull"), [{"action": "play_clip", "target": "name:Horn lever", "clip": "horn lever"}], when=[theirs]),
+        rule("the horn lever is down", topic("pressed"), [down], when=[theirs]),
+        rule("up again, to the horn lever", topic("risen"), [*keep(pose="-", doing="-"), there], when=[theirs]),
+        rule("no way to the horn lever", topic("no_way"), [down], when=[theirs]),  # They call out, and somebody else does it.
+    ]
+
+
+def beside_the_racks(shift):
+    """Four lines around the place where racks lie once they have tipped. Whoever is past one of them is out of it."""
+    (left, right), (front, back) = ((min(line), max(line)) for line in zip(*shift.racks))
+    return ("x", "<", left - 1.6), ("x", ">", right + 1.6), ("z", "<", front - 0.7), ("z", ">", back + 2.6)
+
+
+def tipping(shift):
+    """A rack leans over slowly, so it would come to rest against whoever stands behind it. They go down, as after a hard
+    blow, and get up by themselves. Racks and crates that lie around can still hold somebody who has a way and runs: after
+    two seconds on the spot they climb with long steps, and after two more nothing loose holds them. Then from the beginning,
+    because whom a rack doesn't hold can't climb over it either."""
+    event, tips = shift.racks_tip
+    (left, right), (front, back) = ((min(line), max(line)) for line in zip(*shift.racks))
+    among = [is_at(line) for line in (("x", ">", left - 1.5), ("x", "<", right + 1.5), ("z", ">", front + 0.2), ("z", "<", back + 1.6))]
+    return [rule("a rack comes down on them", event, [{"action": "stop_going"}, {"action": "let_go"}, {"action": "set_state", "state": "down", "seconds": 0.1},
+                                                      put("self", "collider", mask=EVERYTHING - LOOSE), *keep(climbs=True)], each=ALL,
+                 when=[AT_WORK, *tips, *among, {"check": "animating", "of": "self", "name": "down", "negate": True}]),
+            rule("gets on", {"event": "every", "ticks": 20}, keep(wedged=0), each=ALL, when=[own("wedged", 0, ">"), {"check": "speed", "of": "self", "op": ">=", "value": 0.3}]),
+            rule("wedged", {"event": "every", "ticks": 20}, [add("wedged", 1)], each=ALL, when=phase("runs", STANDS, {"check": "speed", "of": "self", "op": "<", "value": 0.3})),
+            *(rule(name, {"event": "every", "ticks": 20}, [put("self", "collider", mask=mask), put("self", "rigid_body", step_height=CLIMB), *keep(climbs=False, wedged=wedged), *later(1, "run")], each=ALL,
+                   when=[own("wedged", count, "==")]) for name, count, mask, wedged in (("climbs over it", 6, EVERYTHING, 7), ("squeezes out", 13, EVERYTHING - LOOSE, 0))),
+            rule("nothing in the way", topic("out here"), [put("self", "collider", mask=EVERYTHING), put("self", "rigid_body", step_height=STEP)], when=[own("mode", "out")])]
+
+
 def leaving(shift):
     out = [
         rule("a clock for everybody", "tick", [add("clock", 1)], each=ALL, when=[own("phase", "-", "!=")]),
@@ -651,11 +717,12 @@ def leaving(shift):
              when=phase("hears", due("hears"), own("job", "sweep", "!="), holds(False))),
         rule("turn to the horn", "tick", [look_at(f"name:Horn {next(iter(shift.horns))}", 200)], each=ALL, when=phase("hears", own("head", "heed"), holds(False), STANDS)),
         rule("it dawns on them", "tick", [*keep(phase="-"), *later(1, "leave")], each=ALL, when=phase("hears", due("late"))),
+        *([rule("let it fall", topic("now"), [{"action": "let_go"}, *keep(doing="put")], when=now("leave", "leave", own("job", "carry"), holds(), *on_the_floor(shift, False)))] if shift.racks_tip else []),
         # Whoever stands with a crate where it belongs or where it has just been puts it there, everybody else down in front of
         # them. In front of a rack that would be under its lowest shelf, and the crate would lift the rack. A broom just falls.
         # On an even leg it is in their hands because they have just taken it: what `t0` fetched stood at `t5`, `t2` at `t7`…
         *(rule(f"put it there {k}: {place}", topic("now"), [{"action": "let_go", "to": f"my:t{place}", "within": 1.6, "seconds": 0.35}, *keep(doing="put")],
-               when=now("leave", "leave", own("job", "carry"), own("leg", k), own("doing", "put", "!="), holds(), {"check": "near", "of": "self", "to": f"my:t{place}", "within": IN_REACH[ROUND_TRIP[place]]}))
+               when=now("leave", "leave", own("job", "carry"), own("leg", k), own("doing", "put", "!="), holds(), {"check": "near", "of": "self", "to": f"my:t{place}", "within": IN_REACH[ROUND_TRIP[place]]}, *on_the_floor(shift)))
           for k in range(8) for place in ((k, (k + 4) % 8) if k % 2 else ((k + 5) % 8,))),
         rule("put it down", topic("now"), [{"action": "let_go", "to": "self", "at": at(0, CRATE / 2 + 0.01, -0.62)}],
              when=now("leave", "leave", own("job", "carry"), own("doing", "put", "!="), holds())),
@@ -770,17 +837,25 @@ class Shift:
                     where the foreman stands to `guide` them. Without it nobody runs to a blocked door
     zone_group      a collision group, such as 4, for the people and the player. The zone "Danger" then looks at nothing else. Without
                     it the zone also looks at every piece of a building that comes down in it, in every tick
+    lever           the lever that sounds the horn: `at` which place the foreman stands to pull it, and `ahead` of them is the lever.
+                    The player pulls it when the game raises "pull the horn lever". `late` is (an event, checks) for when the
+                    foreman does it, because nobody else has. `horn_on` is then the topic "the horn lever is down"
+    racks_stand     the game has these racks already, and what is on their two upper shelves
+    racks_tip       (an event, checks) for when the racks fall over towards +z: whoever is among them goes down and gets up again.
+                    Racks that lie there are in the way of the work: stand them up before you call everybody back in
+    cellar          so many metres below its place everything of theirs waits, until the game lifts all that has a tag of THEIRS.
+                    It needs a floor down there, and racks of the game's own have to wait there too
     falls           `who` falls on the way out `beyond` some line, and who `helps` them once they are past another one `near` it
     """
 
     def __init__(self, seed, outside, gates, horns, carts=(), racks=(), begin=None, waiting=False, levers=(), lever_z=0, shaft=(3.15, 0, 18), hatches=(), winch_z=0, talks=(), sweeps=(),
-                 foreman=None, heard_from=(0, 5, 0), horn_on=pressed("horn"), clear_on=pressed("clear"), with_horn=(), after_horn=(), middle=(0, 0, 0), walls=10, danger=17.5, door=None, falls=None, zone_group=None):
+                 foreman=None, heard_from=(0, 5, 0), horn_on=pressed("horn"), clear_on=pressed("clear"), with_horn=(), after_horn=(), middle=(0, 0, 0), walls=10, danger=17.5, door=None, falls=None, zone_group=None, lever=None, racks_stand=False, racks_tip=None, cellar=0):
         self.rng = random.Random(seed)
         self.outside, self.gates, self.horns, self.carts, self.racks, self.begin, self.waiting = outside, gates, horns, carts, racks, begin, waiting
         self.levers, self.lever_z, self.shaft, self.hatches, self.winch_z = levers, lever_z, shaft, hatches, winch_z
         self.talks, self.sweeps, self.foreman, self.heard_from, self.horn_on, self.clear_on = talks, sweeps, foreman, heard_from, horn_on, clear_on
         self.with_horn, self.after_horn, self.middle, self.walls, self.danger, self.door, self.falls = with_horn, after_horn, middle, walls, danger, door, falls
-        self.zone_group = zone_group
+        self.zone_group, self.lever, self.racks_stand, self.racks_tip, self.cellar = zone_group, lever, racks_stand, racks_tip, cellar
         self.markers, self.crowd, self.crates, self.brooms = [], [], [], []
         if len(racks) > 2 * len(carts):
             sys.exit(f"{len(racks)} racks need {(len(racks) + 1) // 2} carts, not {len(carts)}: a cart has the crates of two racks")
@@ -788,9 +863,11 @@ class Shift:
             if not any(beyond(gate, place) > AROUND for gate, _, _ in gates.values()):
                 sys.exit(f"outside {place}: must lie more than {AROUND} m beyond the line of a gate, or they are there before they are through")
         self.people()
+        for one in self.crowd if racks_tip else ():
+            one["data"]["wedged"] = 0
         for one in self.crowd if zone_group else ():
             one["components"]["collider"]["group"] = ANYBODY | zone_group
-        self.old_crates = self.loose_crates()
+        self.old_crates = [] if racks_stand else self.loose_crates()
 
     def on_cart(self, k):
         """The place of the k-th crate on the carts, twelve on each."""
@@ -871,7 +948,7 @@ class Shift:
 
         if self.foreman:
             (x, z), look = self.foreman["at"], self.foreman["look"]
-            posted("Foreman", x, z, self.foreman["ahead"], "watch", "clerk", "listen", look=(look[0], 1, look[1]))
+            posted("Foreman", x, z, self.foreman["ahead"], "watch", FOREMAN, "listen", look=(look[0], 1, look[1]))
             crowd[-1]["data"]["pace"] = 3
         for k, one in enumerate(crowd):
             one["data"]["dares"] = ("look", "peer")[k % 2]  # How they look to where the noise came from: a hand on the breast or over the eyes.
@@ -904,7 +981,16 @@ class Shift:
         out += [part for n, x in enumerate(self.levers, 1) for part in press(n, x, self.lever_z, *self.shaft[:2])]
         out += shaft(self.levers, *self.shaft) if self.levers else []
         out += [part for n, (x, z) in enumerate(self.hatches, 1) for part in winch(n, x, self.winch_z, z)]
-        return out + self.brooms + self.markers + self.crowd
+        out += pull(*self.lever["at"], self.lever["ahead"]) if self.lever else []
+        out += self.brooms
+        out += [part for name, place in self.horns.items() for part in horn(name, *place)] if self.cellar else []
+        out = copy.deepcopy(out)  # The shift's own crates and brooms stay where they are, or a second game built from it has them lower.
+        for one in out if self.cellar else ():
+            if "parent" not in one:
+                one["components"]["transform"]["position"]["y"] = round(one["components"]["transform"]["position"]["y"] - self.cellar, 4)
+                one.setdefault("tag", THEIRS[-1])
+                assert one["tag"] in THEIRS, f"nobody would lift {one['name']} out of the cellar"
+        return out + self.markers + self.crowd
 
     def ways(self):
         """What they and the rules find their ways with."""
@@ -930,6 +1016,10 @@ class Shift:
             ram.append((seconds * k / 32, RAM - 0.52 * (angle - away) / (pulled - away)))
         for n in range(1, len(self.levers) + 1):
             out.append(clip(f"lever {n}", seconds, (ids[f"Lever {n}"], "rotation.pitch", lever), (ids[f"Press {n} ram"], "position.y", ram), autoplay=False))
+        if self.lever:
+            by_hand = [(0, -away), (0.2, -pulled), (0.8, -pulled), (1.5, -away)]
+            out += [clip("horn lever", seconds, (ids["Horn lever"], "rotation.pitch", lever), autoplay=False),
+                    clip("horn lever, by hand", 1.5, (ids["Horn lever"], "rotation.pitch", by_hand), autoplay=False)]
         for n in range(1, len(self.hatches) + 1):
             for way, turn in (("up", 360), ("down", -360)):
                 out.append(clip(f"crank {n} {way}", figures.WINCH_SECONDS, (ids[f"Crank {n}"], "rotation.roll", [(0, 0), (figures.WINCH_SECONDS, turn)]), autoplay=False))
@@ -939,6 +1029,8 @@ class Shift:
         out = [*working(self, ids), *fright(), *sounding(self), *leaving(self)]
         out += blocked(self) if self.door else []
         out += helping(self) if self.falls else []
+        out += pulling(self) if self.lever else []
+        out += tipping(self) if self.racks_tip else []
         return out + counting(self)
 
     def prepare(self, call, folder):
@@ -957,7 +1049,7 @@ class Shift:
             call("audio.set_clip", name=name, path=f"sounds/{name}.wav", seconds=seconds)
 
     def stand_racks(self, engine):
-        for n, (x, z) in enumerate(self.racks, 1):
+        for n, (x, z) in enumerate(() if self.racks_stand else self.racks, 1):
             engine.volume(name=f"Rack {n}", tag="rack", size=RACK_SIZE, position=rounded(x - 1.2, self.middle[1], z - 0.25), grounded=False, recipe=RACK)
             engine.call("world.set_component", entity_id=engine.ids[f"Rack {n}"], component="rigid_body", value={"mass": 100, "friction": 0.6})
             engine.call("world.set_component", entity_id=engine.ids[f"Rack {n}"], component="collider", value={"group": LOOSE})
@@ -984,7 +1076,8 @@ class Shift:
     def build(self, engine):
         """Everything of theirs in one go, for a game that has nothing to put in between."""
         self.stand_racks(engine)
-        for one in [part for name, place in self.horns.items() for part in horn(name, *place)] + self.things() + self.ways():
+        horns = [] if self.cellar else [part for name, place in self.horns.items() for part in horn(name, *place)]
+        for one in horns + self.things() + self.ways():
             engine.spawn(settled(one, engine.ids))
         self.finish(engine)
         for one in self.rules(engine.ids):
