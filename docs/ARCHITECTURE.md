@@ -160,6 +160,8 @@ Equal versions share a mark, so ticks that change no voxel need no new one. `MAX
 
 The server listens on the loopback address only and wants a token on every request but `/health`. It refuses requests from web pages of other origins. [SECURITY.md](../SECURITY.md) has the details.
 
+**Trying things beside a running game.** A program that wants to know what would happen copies the game into an engine of its own: `scene.save` with `voxels`, `moments: false` and `quick: true`, then `scene.load` over there. `quick` doesn't look for the shortest text, and the answer is as exact. Calls to the running game are answered between two ticks, so whatever takes long belongs into the copy. When the program comes back, the game has gone on: `expect` in `tx.batch` names what must still be true, and `voxel_hash` stands for a whole building. [examples/load_bearing/agent.py](../examples/load_bearing/agent.py) works like this.
+
 ## Rendering
 
 `render.screenshot` uses a software renderer (`soft_render.blood`): tiles, a depth buffer, metal/roughness shading, traced shadows, directional, point and spot lights, light that bounces, mirrors, tone mapping and bloom. It is meant for agents and tests, not for playing: a 320 × 240 picture of 100 objects takes about 13 ms, and 4 ms with 8 threads.
