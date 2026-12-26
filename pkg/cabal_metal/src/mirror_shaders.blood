@@ -9,10 +9,7 @@ priv const MIRROR_SHADERS: str = """
 
 // Mirrors.
 
-constant uint MIRROR_STEPS = 3;
 constant uint MIRROR_DIRECTIONS = 16;
-/// Rougher surfaces than this mirror no shapes.
-constant float ROUGHEST_MIRROR = 0.6f;
 
 /// A surface that a mirror shows, just above it, and how much of the light around it comes back along the ray.
 struct MirrorStep { float3 origin; uint skip; float3 face; bool is_there; float3 share; };
@@ -20,19 +17,12 @@ struct MirrorStep { float3 origin; uint skip; float3 face; bool is_there; float3
 /// What one mirror ray found: light, without that of the cells at its steps. `weight` is 0 if it could not leave.
 struct MirrorFound { float3 light; float weight; MirrorStep steps[MIRROR_STEPS]; };
 
-static float peak_of(float3 c) { return max(c.x, max(c.y, c.z)); }
-
-static float smooth_step(float low, float high, float x) {
-    const float t = clamp((x - low) / (high - low), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-
-/// How much of a surface's mirrored light comes from mirror rays.
-static float traced_part(const thread Lobes& s) {
-    if (s.roughness >= ROUGHEST_MIRROR) { return 0.0f; }
-    const float mirrored = peak_of(s.mirror_total);
-    const float share = mirrored / (mirrored + peak_of(s.scatter_total) + 1.0e-9f);
-    return smooth_step(0.08f, 0.2f, share * (1.0f - smooth_step(0.5f * ROUGHEST_MIRROR, ROUGHEST_MIRROR, s.roughness)));
+static MirrorFound no_mirror() {
+    MirrorFound found;
+    found.light = float3(0.0f);
+    found.weight = 0.0f;
+    for (uint k = 0; k < MIRROR_STEPS; k++) { found.steps[k] = {float3(0.0f), NO_ITEM, float3(0.0f), false, float3(0.0f)}; }
+    return found;
 }
 
 /// How far rays leave the exact direction, and how much blocks share: 0 for a mirror, 1 for rougher ones.
@@ -116,10 +106,7 @@ static float bend_of(const thread RayMet& hit, float3 position, const thread Ray
 /// `growth` with each metre from there on.
 static MirrorFound follow_mirror(const thread SurfaceMet& s, float3 to_viewer, float metres, uint direction, float growth,
                                  const thread RayWorld& w, const thread LightWorld& l) {
-    MirrorFound found;
-    found.light = float3(0.0f);
-    found.weight = 0.0f;
-    for (uint k = 0; k < MIRROR_STEPS; k++) { found.steps[k] = {float3(0.0f), NO_ITEM, float3(0.0f), false, float3(0.0f)}; }
+    MirrorFound found = no_mirror();
     const Lobes own = lobes(s.normal, to_viewer, s.base, s.metallic, s.roughness);
     const float u1 = (float(direction) + 0.5f) / float(MIRROR_DIRECTIONS);
     const float u2 = (float(direction * 7 % MIRROR_DIRECTIONS) + 0.5f) / float(MIRROR_DIRECTIONS);
@@ -161,5 +148,532 @@ static MirrorFound follow_mirror(const thread SurfaceMet& s, float3 to_viewer, f
         dir = mirrored;
     }
     return found;
+}
+
+// Mirrors in a frame. The picture has blocks of `MirrorPlan.side` times as many pixels, and one ray for each of them that
+// shows a mirror. The software finds shiny blocks from the picture itself. Here the looks of the probes tell where some
+// may be, and the pixel in the middle of each block there decides.
+
+/// A block while its light is looked for: `ShownMirror` with what it takes to compare two of them. `roughness` is below 0
+/// if the block shows no mirror. `more` is the first of its further rays, `fine` that of its first pixel, or `NO_BLOCK`.
+struct MirrorBlock {
+    packed_float3 at;
+    float weight;
+    packed_float3 smooth;
+    uint fine;
+    packed_float3 normal;
+    float roughness;
+    packed_float3 light;
+    uint more;
+};
+
+/// What a block is, as `find_lonely` finds it.
+constant uint IS_ALONE = 1;
+constant uint IS_EDGE = 2;
+/// The cells of the square around one, and which of them it is.
+constant uint BESIDE = 9;
+constant uint ITSELF = 4;
+
+/// The number of the look at a place, counted from the left and from above.
+static uint look_number(uint2 at, const device LightPlan& p) {
+    const uint2 tile = at / LOOKS_ALONG, within = at % LOOKS_ALONG;
+    return (tile.y * p.columns + tile.x) * LOOKS_OF_TILE + within.y * LOOKS_ALONG + within.x;
+}
+
+/// Whether the look at this place, counted row by row, or one beside it shows something shiny.
+static bool is_near_mirror(uint n, const device uint* shiny, const device LightPlan& p) {
+    const uint along = p.columns * LOOKS_ALONG;
+    const uint2 at = uint2(n % along, n / along);
+    for (uint k = 0; k < 9; k++) {
+        // Before the first look there is none, and one less than 0 is a very large number.
+        const uint2 beside = uint2(at.x + k % 3 - 1, at.y + k / 3 - 1);
+        if (beside.x < along && beside.y < p.rows * LOOKS_ALONG && shiny[look_number(beside, p)] != 0) { return true; }
+    }
+    return false;
+}
+
+/// Where a block lies among all blocks of the picture. `list` has the places of the looks that have some.
+static uint2 place_of_block(uint n, const thread MirrorPlan& m, const device uint* list, const device LightPlan& p) {
+    const uint of_look = m.of_look * m.of_look, along = p.columns * LOOKS_ALONG;
+    const uint look = list[n / of_look], within = n % of_look;
+    return uint2(look % along, look / along) * m.of_look + uint2(within % m.of_look, within / m.of_look);
+}
+
+/// The first ray that the pixels of `edges` send.
+static uint first_fine(const thread MirrorPlan& m) { return m.blocks + m.alone * (m.most - 1); }
+
+/// Whether a block of so many pixels hides the edges of what a surface mirrors.
+static bool is_sharp(float roughness, uint side, const device LightPlan& p) { return roughness * roughness <= 0.5f * float(side) * p.right.w; }
+
+/// Three rows for a mirror ray: light, weight and the first surface in the first one, the further surfaces after it.
+static void keep_mirror(const thread MirrorFound& found, device LightRay* rays, uint first) {
+    for (uint k = 0; k < MIRROR_STEPS; k++) {
+        const MirrorStep s = found.steps[k];
+        const LightRay ray = {k == 0 ? found.light : float3(0.0f), k == 0 ? found.weight : 0.0f, s.share, s.skip,
+                              s.origin, s.is_there ? END_SURFACE : END_NONE, s.face, NO_CELL};
+        rays[first + k] = ray;
+    }
+}
+
+/// How much block `q` counts for block `a`, by how alike their surfaces are. `x` and `y` tell where it lies in the square
+/// of five by five blocks around `a`.
+static float likeness(const thread MirrorBlock& a, const thread MirrorBlock& q, uint x, uint y, float slack) {
+    // Normals may differ by a part of the angle that the surface spreads light over. One less their cosine is half the
+    // square of their distance, and that doesn't take two almost equal numbers from each other.
+    const float a2 = a.roughness * a.roughness * a.roughness * a.roughness;
+    const float3 apart = float3(q.normal) - float3(a.normal);
+    const float turn = 1.0f - 0.5f * dot(apart, apart) / (0.5f * a2 + 1.0e-9f);
+    // A block without a mirror has the roughness -1, which is like no other.
+    const float change = 1.0f - abs(q.roughness - a.roughness) / 0.1f;
+    const float off = 1.0f - abs(dot(float3(q.at) - float3(a.at), float3(a.smooth))) / slack;
+    if (!(turn > 0.0f && change > 0.0f && off > 0.0f)) { return 0.0f; }
+    // Half of the outermost blocks, so that each of the sixteen directions counts the same.
+    return turn * change * off * (x % 4 == 0 ? 0.5f : 1.0f) * (y % 4 == 0 ? 0.5f : 1.0f);
+}
+
+/// The sum of the shares of a ray's surfaces.
+static float3 share_of_steps(const device LightRay* rays, uint first) {
+    float3 sum = float3(0.0f);
+    for (uint k = 0; k < MIRROR_STEPS; k++) { sum += float3(rays[first + k].albedo); }
+    return sum;
+}
+
+/// Whether two rays found things of different brightness or colour.
+static bool differs(const device LightRay* rays, uint a, uint b) {
+    const float3 one = float3(rays[a].light), other = float3(rays[b].light);
+    if (peak_of(abs(one - other)) > 0.05f * (peak_of(one) + peak_of(other))) { return true; }
+    return peak_of(abs(share_of_steps(rays, a) - share_of_steps(rays, b))) > 0.05f;
+}
+
+// How many looks of each batch have blocks.
+kernel void count_mirrors(uint t [[thread_position_in_grid]],
+                          const device LightPlan& p [[buffer(20)]],
+                          device uint* sums [[buffer(29)]],
+                          const device uint* shiny [[buffer(30)]]) {
+    const uint looks = p.tiles * LOOKS_OF_TILE, first = t * COUNTED_AT_ONCE;
+    if (first >= looks) { return; }
+    uint found = 0;
+    for (uint k = first; k < min(first + COUNTED_AT_ONCE, looks); k++) { found += is_near_mirror(k, shiny, p) ? 1 : 0; }
+    sums[t + 1] = found;
+}
+
+// The number of the first of them in each batch, and how large blocks are: as small as the limit lets them be, and never
+// larger than what a look stands for. One thread does it.
+kernel void plan_mirrors(uint t [[thread_position_in_grid]],
+                         const device LightPlan& p [[buffer(20)]],
+                         device MirrorPlan& mirrors [[buffer(23)]],
+                         device uint* sums [[buffer(29)]]) {
+    if (t > 0) { return; }
+    const uint looks = p.tiles * LOOKS_OF_TILE;
+    uint before = 0;
+    for (uint k = 1; k <= (looks + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE; k++) {
+        const uint found = sums[k];
+        sums[k] = before;
+        before += found;
+    }
+    const uint step = max(p.spacing / LOOKS_ALONG, 1u);
+    uint side = 1;
+    while (side < step && (step % side != 0 || before * (step / side) * (step / side) > MIRROR_BLOCKS)) { side++; }
+    const uint of_look = step / side;
+    const uint blocks = min(before * of_look * of_look, min(rays_of_mirrors(p), rows_of_blocks(p)));
+    const MirrorPlan plan = {side, of_look, blocks, 1, 0, 0, 0, 0};
+    mirrors = plan;
+}
+
+// The first block of each look, and which looks have some.
+kernel void number_mirrors(uint t [[thread_position_in_grid]],
+                           const device LightPlan& p [[buffer(20)]],
+                           const device MirrorPlan& mirrors [[buffer(23)]],
+                           device uint* list [[buffer(24)]],
+                           device uint* first_blocks [[buffer(26)]],
+                           const device uint* sums [[buffer(29)]],
+                           const device uint* shiny [[buffer(30)]]) {
+    const uint looks = p.tiles * LOOKS_OF_TILE, first = t * COUNTED_AT_ONCE;
+    if (first >= looks) { return; }
+    const uint of_look = mirrors.of_look * mirrors.of_look;
+    uint number = sums[t + 1];
+    for (uint k = first; k < min(first + COUNTED_AT_ONCE, looks); k++) {
+        const bool has_some = is_near_mirror(k, shiny, p);
+        first_blocks[k] = has_some ? number * of_look : NO_BLOCK;
+        if (has_some) { list[number++] = k; }
+    }
+}
+
+// What the middle pixel of each block shows, and its first ray. The blocks take turns with the sixteen directions.
+kernel void place_mirrors(uint t [[thread_position_in_grid]],
+                          const device TraceSizes& ray_sizes [[buffer(0)]],
+                          const device RayNode* ray_nodes [[buffer(1)]],
+                          const device uint* ray_order [[buffer(2)]],
+                          const device RayItem* ray_items [[buffer(3)]],
+                          const device RayNode* mesh_nodes [[buffer(4)]],
+                          const device RayTriangle* triangles [[buffer(5)]],
+                          const device GridVolume* volumes [[buffer(6)]],
+                          const device uint* places [[buffer(7)]],
+                          const device uint* chunks [[buffer(8)]],
+                          const device uint2* bricks [[buffer(9)]],
+                          const device LightSizes& light_sizes [[buffer(10)]],
+                          const device ItemLook* item_looks [[buffer(11)]],
+                          const device MeanLook* looks [[buffer(12)]],
+                          const device TriangleLook* triangle_looks [[buffer(13)]],
+                          const device uint* voxels [[buffer(14)]],
+                          const device uint* worn [[buffer(15)]],
+                          const device uint* built [[buffer(16)]],
+                          const device RayLamp* lamps [[buffer(17)]],
+                          const device RayNode* lamp_nodes [[buffer(18)]],
+                          const device uint* air [[buffer(19)]],
+                          const device LightPlan& p [[buffer(20)]],
+                          device LightRay* rays [[buffer(22)]],
+                          const device MirrorPlan& mirrors [[buffer(23)]],
+                          const device uint* list [[buffer(24)]],
+                          device MirrorBlock* blocks [[buffer(25)]]) {
+    const MirrorPlan m = mirrors;
+    if (t >= m.blocks) { return; }
+    MirrorBlock block = {float3(0.0f), 0.0f, float3(0.0f), NO_BLOCK, float3(0.0f), -1.0f, float3(0.0f), NO_BLOCK};
+    MirrorFound found = no_mirror();
+    const uint2 place = place_of_block(t, m, list, p);
+    const uint2 pixel = place * m.side + m.side / 2;
+    if (pixel.x < p.width && pixel.y < p.height) {
+        const TraceSizes ray_n = ray_sizes;
+        const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+        const LightSizes light_n = light_sizes;
+        const LightWorld l = {light_n, item_looks, looks, triangle_looks, voxels, worn, built, lamps, lamp_nodes, air};
+        const float3 dir = way_ahead(pixel, p);
+        SurfaceMet s;
+        float3 at;
+        uint piece;
+        if (surface_ahead(dir, p, w, l, s, at, piece)) {
+            const float3 to_viewer = -normalize(dir);
+            if (traced_part(lobes(s.normal, to_viewer, s.base, s.metallic, s.roughness)) > 0.0f) {
+                block.at = at;
+                block.smooth = s.smooth;
+                block.normal = s.normal;
+                block.roughness = s.roughness;
+                found = follow_mirror(s, to_viewer, length(at - light_n.shift.xyz), place.x % 4 + 4 * (place.y % 4), p.right.w * float(m.side), w, l);
+            }
+        }
+    }
+    blocks[t] = block;
+    keep_mirror(found, rays, rays_of_probes(p) + t * MIRROR_STEPS);
+}
+
+// Which blocks need more rays: rough ones with too few others like them around them for all directions to count, and sharp
+// ones beside which something else is mirrored.
+kernel void find_lonely(uint t [[thread_position_in_grid]],
+                        const device LightPlan& p [[buffer(20)]],
+                        const device LightRay* rays [[buffer(22)]],
+                        const device MirrorPlan& mirrors [[buffer(23)]],
+                        const device uint* list [[buffer(24)]],
+                        const device MirrorBlock* blocks [[buffer(25)]],
+                        const device uint* first_blocks [[buffer(26)]],
+                        device uint* flags [[buffer(27)]]) {
+    const MirrorPlan m = mirrors;
+    if (t >= m.blocks) { return; }
+    flags[t] = 0;
+    const MirrorBlock own = blocks[t];
+    if (!(own.roughness >= 0.0f)) { return; }
+    const uint2 place = place_of_block(t, m, list, p);
+    const uint of_probes = rays_of_probes(p);
+    const bool is_rough = mirror_spread(own.roughness) > 0.0f, may_be_edge = m.side > 1 && is_sharp(own.roughness, m.side, p);
+    const float slack = plane_slack(float3(own.at), float3(p.shift));
+    float total = 0.0f;
+    bool is_edge = false;
+    for (uint k = 0; k < 25; k++) {
+        const uint x = k % 5, y = k / 5;
+        const bool is_beside = x > 0 && x < 4 && y > 0 && y < 4 && k != 12;
+        if (!is_rough && !(may_be_edge && is_beside)) { continue; }
+        const uint number = block_at(uint2(place.x + x - 2, place.y + y - 2), m, first_blocks, p);
+        if (number == NO_BLOCK) { continue; }
+        const MirrorBlock other = blocks[number];
+        if (!(other.roughness >= 0.0f)) { continue; }
+        if (is_rough) { total += likeness(own, other, x, y, slack); }
+        if (may_be_edge && is_beside && !is_edge) { is_edge = differs(rays, of_probes + t * MIRROR_STEPS, of_probes + number * MIRROR_STEPS); }
+    }
+    flags[t] = (is_rough && total < 0.7f * float(MIRROR_DIRECTIONS) ? IS_ALONE : 0) | (is_edge ? IS_EDGE : 0);
+}
+
+// How many of both each batch has.
+kernel void count_more(uint t [[thread_position_in_grid]],
+                       const device LightPlan& p [[buffer(20)]],
+                       const device MirrorPlan& mirrors [[buffer(23)]],
+                       const device uint* flags [[buffer(27)]],
+                       device uint* sums [[buffer(29)]]) {
+    const uint first = t * COUNTED_AT_ONCE;
+    if (first >= rows_of_blocks(p)) { return; }
+    uint alone = 0, edges = 0;
+    for (uint k = first; k < min(first + COUNTED_AT_ONCE, mirrors.blocks); k++) {
+        alone += (flags[k] & IS_ALONE) != 0 ? 1 : 0;
+        edges += (flags[k] & IS_EDGE) != 0 ? 1 : 0;
+    }
+    sums[2 * t] = alone;
+    sums[2 * t + 1] = edges;
+}
+
+// The numbers of the first ones of each batch, and how many rays there are for them. One thread does it.
+kernel void plan_more(uint t [[thread_position_in_grid]],
+                      const device LightPlan& p [[buffer(20)]],
+                      device MirrorPlan& mirrors [[buffer(23)]],
+                      device uint* sums [[buffer(29)]]) {
+    if (t > 0) { return; }
+    uint alone = 0, edges = 0;
+    for (uint k = 0; k < (rows_of_blocks(p) + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE; k++) {
+        const uint more_alone = sums[2 * k], more_edges = sums[2 * k + 1];
+        sums[2 * k] = alone;
+        sums[2 * k + 1] = edges;
+        alone += more_alone;
+        edges += more_edges;
+    }
+    const uint blocks = mirrors.blocks, rays = rays_of_mirrors(p);
+    uint most = MIRROR_DIRECTIONS;
+    while (most > 1 && blocks + alone * (most - 1) > rays) { most /= 2; }
+    const uint left = rays - min(blocks + alone * (most - 1), rays);
+    mirrors.most = most;
+    mirrors.alone = alone;
+    mirrors.edges = min(edges, left / (mirrors.side * mirrors.side));
+}
+
+// Tells these blocks which rays are theirs, and lists them: first those alone, then the edges.
+kernel void number_more(uint t [[thread_position_in_grid]],
+                        const device LightPlan& p [[buffer(20)]],
+                        const device MirrorPlan& mirrors [[buffer(23)]],
+                        device MirrorBlock* blocks [[buffer(25)]],
+                        const device uint* flags [[buffer(27)]],
+                        device uint* jobs [[buffer(28)]],
+                        const device uint* sums [[buffer(29)]]) {
+    const MirrorPlan m = mirrors;
+    const uint first = t * COUNTED_AT_ONCE;
+    if (first >= m.blocks) { return; }
+    uint alone = sums[2 * t], edge = sums[2 * t + 1];
+    for (uint k = first; k < min(first + COUNTED_AT_ONCE, m.blocks); k++) {
+        if ((flags[k] & IS_ALONE) != 0) {
+            jobs[alone] = k;
+            if (m.most > 1) { blocks[k].more = m.blocks + alone * (m.most - 1); }
+            alone++;
+        }
+        if ((flags[k] & IS_EDGE) != 0 && edge < m.edges) {
+            jobs[m.alone + edge] = k;
+            blocks[k].fine = first_fine(m) + edge * m.side * m.side;
+            edge++;
+        }
+    }
+}
+
+// The further rays of blocks that are alone, and one for each pixel of the edges.
+kernel void send_more_mirrors(uint t [[thread_position_in_grid]],
+                              const device TraceSizes& ray_sizes [[buffer(0)]],
+                              const device RayNode* ray_nodes [[buffer(1)]],
+                              const device uint* ray_order [[buffer(2)]],
+                              const device RayItem* ray_items [[buffer(3)]],
+                              const device RayNode* mesh_nodes [[buffer(4)]],
+                              const device RayTriangle* triangles [[buffer(5)]],
+                              const device GridVolume* volumes [[buffer(6)]],
+                              const device uint* places [[buffer(7)]],
+                              const device uint* chunks [[buffer(8)]],
+                              const device uint2* bricks [[buffer(9)]],
+                              const device LightSizes& light_sizes [[buffer(10)]],
+                              const device ItemLook* item_looks [[buffer(11)]],
+                              const device MeanLook* looks [[buffer(12)]],
+                              const device TriangleLook* triangle_looks [[buffer(13)]],
+                              const device uint* voxels [[buffer(14)]],
+                              const device uint* worn [[buffer(15)]],
+                              const device uint* built [[buffer(16)]],
+                              const device RayLamp* lamps [[buffer(17)]],
+                              const device RayNode* lamp_nodes [[buffer(18)]],
+                              const device uint* air [[buffer(19)]],
+                              const device LightPlan& p [[buffer(20)]],
+                              device LightRay* rays [[buffer(22)]],
+                              const device MirrorPlan& mirrors [[buffer(23)]],
+                              const device uint* list [[buffer(24)]],
+                              const device uint* jobs [[buffer(28)]]) {
+    const MirrorPlan m = mirrors;
+    if (t < m.blocks || t >= rays_of_mirrors(p)) { return; }
+    MirrorFound found = no_mirror();
+    const uint of_edges = first_fine(m), pixels = m.side * m.side;
+    if (t < of_edges + m.edges * pixels) {
+        const TraceSizes ray_n = ray_sizes;
+        const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+        const LightSizes light_n = light_sizes;
+        const LightWorld l = {light_n, item_looks, looks, triangle_looks, voxels, worn, built, lamps, lamp_nodes, air};
+        const bool is_fine = t >= of_edges;
+        const uint k = is_fine ? (t - of_edges) % pixels : (t - m.blocks) % (m.most - 1) + 1;
+        const uint job = is_fine ? m.alone + (t - of_edges) / pixels : (t - m.blocks) / (m.most - 1);
+        const uint2 place = place_of_block(jobs[job], m, list, p);
+        const uint2 pixel = place * m.side + (is_fine ? uint2(k % m.side, k / m.side) : uint2(m.side / 2, m.side / 2));
+        const float3 dir = way_ahead(pixel, p);
+        SurfaceMet s;
+        float3 at;
+        uint piece;
+        if (pixel.x < p.width && pixel.y < p.height && surface_ahead(dir, p, w, l, s, at, piece)) {
+            const float3 to_viewer = -normalize(dir);
+            // A pixel at an edge may show another surface than its block, and one ray is too few for a rough one.
+            const bool is_wanted = !is_fine || (is_sharp(s.roughness, m.side, p) && traced_part(lobes(s.normal, to_viewer, s.base, s.metallic, s.roughness)) > 0.0f);
+            const uint direction = is_fine ? 0 : (place.x % 4 + 4 * (place.y % 4) + k * (MIRROR_DIRECTIONS / m.most)) % MIRROR_DIRECTIONS;
+            if (is_wanted) { found = follow_mirror(s, to_viewer, length(at - light_n.shift.xyz), direction, p.right.w * float(is_fine ? 1 : m.side), w, l); }
+        }
+    }
+    // Rows that no ray needs still have those of the last picture.
+    keep_mirror(found, rays, rays_of_probes(p) + t * MIRROR_STEPS);
+}
+
+/// The key of the cell one step back (0), here (1) or one step on (2) along an axis.
+static uint2 moved_key(uint2 key, uint axis, uint step) {
+    if (axis == 1) { return uint2(key.x + ((step - 1) << 16), key.y); }
+    const uint word = axis == 0 ? key.x : key.y;
+    const uint moved = (word & 0xFFFF0000) | ((word + step - 1) & 0xFFFF);
+    return axis == 0 ? uint2(moved, key.y) : uint2(key.x, moved);
+}
+
+/// The two directions along the surface of a cell, as axes.
+static uint2 axes_along(uint2 key) {
+    const uint across = ((key.y >> 16) & 7) / 2;
+    return uint2(across == 0 ? 1 : 0, across == 2 ? 1 : 2);
+}
+
+// The cells around each one that a mirror shows, on the same surface. Mirrors show cells as they are, so without a mix of
+// neighbours one would see their edges.
+kernel void cells_beside(uint t [[thread_position_in_grid]],
+                         const device TraceSizes& ray_sizes [[buffer(0)]],
+                         const device RayNode* ray_nodes [[buffer(1)]],
+                         const device uint* ray_order [[buffer(2)]],
+                         const device RayItem* ray_items [[buffer(3)]],
+                         const device RayNode* mesh_nodes [[buffer(4)]],
+                         const device RayTriangle* triangles [[buffer(5)]],
+                         const device GridVolume* volumes [[buffer(6)]],
+                         const device uint* places [[buffer(7)]],
+                         const device uint* chunks [[buffer(8)]],
+                         const device uint2* bricks [[buffer(9)]],
+                         const device LightSizes& light_sizes [[buffer(10)]],
+                         const device LightPlan& p [[buffer(20)]],
+                         const device uint* prints [[buffer(23)]],
+                         const device uint* founders [[buffer(24)]],
+                         const device LightCell* cells [[buffer(25)]],
+                         device uint* beside [[buffer(26)]],
+                         const device uint* users [[buffer(27)]],
+                         const device uint* sums [[buffer(29)]]) {
+    const uint count = min(sums[0], p.cells);
+    if (t >= count || users[p.cells + t] == 0) { return; }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    const float3 shift = light_sizes.shift.xyz, origin = float3(cells[t].origin), face = float3(cells[t].face);
+    const CellPlace own = cell_place(origin, face, p, shift);
+    const uint2 axes = axes_along(own.key);
+    for (uint i = 0; i < BESIDE; i++) {
+        uint found = i == ITSELF ? t : NO_CELL;
+        const uint2 key = moved_key(moved_key(own.key, axes.x, i % 3), axes.y, i / 3);
+        const uint slot = i == ITSELF ? NO_SLOT : find_slot(key, prints, p.slots);
+        for (uint k = 0; k < CELL_VARIANTS && slot != NO_SLOT; k++) {
+            const uint word = founders[slot * CELL_VARIANTS + k];
+            const uint cell = word & ~HAS_NUMBER;
+            if (word == NO_CELL || cell >= count) { break; }
+            const float3 its_origin = cells[cell].origin, its_face = cells[cell].face;
+            if (all(key == cell_place(its_origin, its_face, p, shift).key) && shares_cell(origin, face, its_origin, its_face, own.side, w)) {
+                found = cell;
+                break;
+            }
+        }
+        beside[t * BESIDE + i] = found;
+    }
+}
+
+/// Where a point lies on the square that its cell covers, along the two axes, from 0 to 1.
+static float2 place_in_cell(float3 origin, float3 face, const thread CellPlace& place, const device LightPlan& p) {
+    float3 at = (origin + face * (0.1f * place.side)) / place.side;
+    if (place.side > 32.0f) {
+        // Larger cubes don't begin at each step of the anchor.
+        const float steps = min(place.side / 32.0f, 1048576.0f);
+        const uint mask = uint(steps) - 1;
+        at += float3(float(uint(p.anchor_x) & mask), float(uint(p.anchor_y) & mask), float(uint(p.anchor_z) & mask)) / steps;
+    }
+    at -= floor(at);
+    const uint2 axes = axes_along(place.key);
+    return float2(at[axes.x], at[axes.y]);
+}
+
+/// The light at a place in a cell, mixed from the four cells whose middles are nearest.
+static float3 light_between(const device float4* light, const device uint* beside, uint cell, float2 place, const device LightPlan& p) {
+    const float2 off = place - 0.5f, share = abs(off);
+    const uint column = off.x < 0.0f ? 0 : 2, row = off.y < 0.0f ? 0 : 2;
+    const uint near[4] = {ITSELF, 3 + column, row * 3 + 1, row * 3 + column};
+    const float shares[4] = {(1.0f - share.x) * (1.0f - share.y), share.x * (1.0f - share.y), (1.0f - share.x) * share.y, share.x * share.y};
+    float4 sum = float4(0.0f);
+    for (uint k = 0; k < 4; k++) {
+        const uint number = beside[cell * BESIDE + near[k]];
+        if (number < p.cells) { sum += float4(light[number].xyz, 1.0f) * shares[k]; }
+    }
+    return sum.xyz / max(sum.w, 1.0e-6f);
+}
+
+// All light that comes back along each mirror ray.
+kernel void light_mirrors(uint t [[thread_position_in_grid]],
+                          const device LightSizes& light_sizes [[buffer(10)]],
+                          const device LightPlan& p [[buffer(20)]],
+                          const device LightRay* rays [[buffer(22)]],
+                          const device uint* beside [[buffer(26)]],
+                          device MirrorRay* found [[buffer(27)]],
+                          const device float4* light [[buffer(28)]]) {
+    if (t >= rays_of_mirrors(p)) { return; }
+    const uint first = rays_of_probes(p) + t * MIRROR_STEPS;
+    float3 sum = float3(rays[first].light);
+    for (uint k = 0; k < MIRROR_STEPS; k++) {
+        const uint cell = rays[first + k].cell & ~HAS_NUMBER;
+        if (rays[first + k].cell == NO_CELL || cell >= p.cells) { continue; }
+        const float3 origin = rays[first + k].origin, face = rays[first + k].face;
+        const CellPlace place = cell_place(origin, face, p, light_sizes.shift.xyz);
+        sum += float3(rays[first + k].albedo) * light_between(light, beside, cell, place_in_cell(origin, face, place, p), p);
+    }
+    const MirrorRay out = {sum, rays[first].t};
+    found[t] = out;
+}
+
+// What the rays of each block found on average.
+kernel void mean_mirrors(uint t [[thread_position_in_grid]],
+                         const device LightPlan& p [[buffer(20)]],
+                         const device MirrorPlan& mirrors [[buffer(23)]],
+                         device MirrorBlock* blocks [[buffer(25)]],
+                         const device MirrorRay* found [[buffer(27)]]) {
+    if (t >= mirrors.blocks) { return; }
+    const uint more = blocks[t].more, further = more == NO_BLOCK ? 0 : mirrors.most - 1;
+    float4 sum = float4(float3(found[t].light), 1.0f) * found[t].weight;
+    for (uint k = 0; k < further; k++) { sum += float4(float3(found[more + k].light), 1.0f) * found[more + k].weight; }
+    blocks[t].light = sum.w > 0.0f ? sum.xyz / sum.w : float3(0.0f);
+    blocks[t].weight = sum.w / float(1 + further);
+}
+
+// Blocks share their light with those like them, and all that pixels ask goes into the buffer of `pack_light`.
+kernel void share_mirrors(uint t [[thread_position_in_grid]],
+                          const device LightPlan& p [[buffer(20)]],
+                          const device MirrorPlan& mirrors [[buffer(23)]],
+                          const device uint* list [[buffer(24)]],
+                          const device MirrorBlock* blocks [[buffer(25)]],
+                          const device uint* first_blocks [[buffer(26)]],
+                          const device MirrorRay* found [[buffer(27)]],
+                          device uint* table [[buffer(28)]]) {
+    const PackedLight at = packed_light(p);
+    const MirrorPlan m = mirrors;
+    if (t < sizeof(MirrorPlan) / 4) { table[at.mirrors + t] = ((const device uint*)&mirrors)[t]; }
+    if (t < p.tiles * LOOKS_OF_TILE) { table[at.first + t] = first_blocks[t]; }
+    if (t >= first_fine(m) && t < first_fine(m) + m.edges * m.side * m.side) {
+        const MirrorRay ray = found[t];
+        ((device MirrorRay*)(table + at.found))[t] = ray;
+    }
+    if (t >= m.blocks) { return; }
+    const MirrorBlock own = blocks[t];
+    float4 sum = float4(float3(own.light), 1.0f) * own.weight;
+    const float spread = own.roughness >= 0.0f ? mirror_spread(own.roughness) : 0.0f;
+    if (spread > 0.0f) {
+        const uint2 place = place_of_block(t, m, list, p);
+        const float slack = plane_slack(float3(own.at), float3(p.shift));
+        for (uint k = 0; k < 25; k++) {
+            if (k == 12) { continue; }
+            const uint number = block_at(uint2(place.x + k % 5 - 2, place.y + k / 5 - 2), m, first_blocks, p);
+            if (number == NO_BLOCK) { continue; }
+            const MirrorBlock other = blocks[number];
+            sum += float4(float3(other.light), 1.0f) * (other.weight * spread * likeness(own, other, k % 5, k / 5, slack));
+        }
+        sum = sum.w < 1.0e-6f ? float4(0.0f) : float4(sum.xyz / sum.w, 1.0f);
+    } else {
+        sum = float4(float3(own.light), own.weight);
+    }
+    const ShownMirror shown = {own.at, sum.w, own.smooth, own.fine, own.normal, sum.xyz};
+    ((device ShownMirror*)(table + at.blocks))[t] = shown;
 }
 """

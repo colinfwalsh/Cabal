@@ -35,7 +35,7 @@ static double all_of(float3 a) { return double(a.x) + a.y + a.z; }
 /// The buffers of the probes, and their passes.
 struct Finder : Kernels {
     std::vector<LightLook> seen;
-    std::vector<uint> asked, squares, extras, blocks, packed;
+    std::vector<uint> asked, shiny, squares, extras, blocks, packed;
     std::vector<ProbeLit> lit;
     std::vector<float4> loose;
 
@@ -48,6 +48,7 @@ struct Finder : Kernels {
         : Kernels(world, lights, plan, filled(rows, ulong(((const LightPlan*)plan.data())->probes) * sizeof(LightProbe) / sizeof(float4))) {
         make(seen, p.tiles * (LOOKS_OF_TILE + GRID_TRIES));
         make(asked, p.tiles * (EXTRAS_OF_TILE + 1));
+        make(shiny, p.tiles * LOOKS_OF_TILE);
         make(squares, (p.columns + 1) * (p.rows + 1));
         make(extras, p.tiles * EXTRAS_OF_TILE);
         make(blocks, blocks_of(p.tiles * EXTRAS_OF_TILE));
@@ -57,13 +58,13 @@ struct Finder : Kernels {
     }
     uint squares_of() const { return (p.columns + 1) * (p.rows + 1); }
     bool all_whole() const {
-        return are_whole() && is_whole(seen) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
+        return are_whole() && is_whole(seen) && is_whole(shiny) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
     }
 
     void look() {
         dispatch(p.tiles * (LOOKS_OF_TILE + GRID_TRIES), [&](uint t) {
             look_ahead(t, w.n, w.nodes, w.order, w.items, w.mesh_nodes, w.triangles, w.volumes, w.places, w.chunks, w.bricks, l.n, l.items, l.looks,
-                       l.triangles, l.voxels, l.worn, l.built, l.lamps, l.lamp_nodes, l.air, p, seen.data());
+                       l.triangles, l.voxels, l.worn, l.built, l.lamps, l.lamp_nodes, l.air, p, seen.data(), shiny.data());
         });
     }
     void cover() {

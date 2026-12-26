@@ -4,7 +4,7 @@
 
 ## Decisions
 
-1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. Mirrored objects are missing on the GPU so far. The light that walls hold back and bounced light [are there](#bounced-light-in-a-frame), but have not run on a GPU yet. The tests of pictures that have run compare with the software renderer's `IndirectLight.Open`, which has none of it.
+1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. The light that walls hold back, bounced light and mirrors [are there](#bounced-light-in-a-frame), but have not run on a GPU yet. The tests of pictures that have run compare with the software renderer's `IndirectLight.Open`, which has none of it.
 2. **A thin driver below, everything else in Blood.** What a frame does is flat data, a [list of passes](#a-frame-is-a-list), which Blood builds and checks. `cabal_metal` holds the driver, one Objective-C file that runs such a list with Metal 4, and the shaders. Blood allows native code only from a program's `main`, so the command line draws with the GPU and the engine and its servers never do.
 3. **The simulation never waits for the GPU and never reads from it.** Drawing can't change a result, so determinism is untouched.
 4. **`render.screenshot` always uses the software renderer.** It works on servers, and its pixels are the same everywhere. GPU pixels differ between devices, so they are compared with a tolerance and never hashed.
@@ -128,21 +128,34 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
   - *Everything together,* from the first ray to the pixel: the light of each scene agrees within 0.3 %, and that of a single pixel within 1 % in the mean. In the scene of patterned coats it is 2 % and 4 %.
   - 62 faults were put into the shader on purpose and 55 were found. Of the other seven, two back each other up, so that leaving out one of them does no harm, and five make no difference in any scene.
 
+**What shiny surfaces mirror** is the fifth part, the kernels in `mirror_shaders.blood`. It works like the software's: the picture is divided into blocks of one to a few pixels, and each block on a shiny surface sends a ray, up to three surfaces far, whose light comes from the cells. Up to 16 rays go from a block without neighbours like it, so that small rough things aren't speckled. Neighbours on the same surface share what they found, the more the rougher it is. Where a sharp mirror shows an edge, each pixel sends a ray of its own.
+
+- **Few enough rays.** At most 65,536 blocks and 98,304 rays. The blocks are as small as that allows, 1 pixel where little is shiny and 3 where most of a small picture is.
+- **A cell isn't seen as a square patch.** A mirror ray takes the light between the cells around the place it met.
+- **Checked without a GPU:** `scripts/check_mirror_shader.py` follows about 12,500 mirror rays through 32 scenes and compares them with the software's one by one. It also compares, for 500 pairs of blocks and of rays, whether they count as alike.
+- **Known differences from the software:**
+  - A picture or pattern on a thing has its mean look in a mirror, and such a thing is shiny or not as a whole.
+  - Mirror rays start without the bumps of a normal picture.
+  - The picture draws a ball as a mesh, while a ray meets a true ball. So reflections of round things lie a little elsewhere at their rims.
+- **Not in mirrors:** chips, dust and haze, as in software, and figures in a pose, which the software does show.
+
 ## Bounced light in a frame
 
-`GpuScene.frame` lists these kernels in 52 passes before the picture, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. **None of it has run on a GPU, and how long it takes isn't known.**
+`GpuScene.frame` lists these kernels in 65 passes before the picture, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. **None of it has run on a GPU, and how long it takes isn't known.**
 
 - **When a picture has it:** with `SoftRenderOptions.indirect = .Traced`, which is the default, with shadows, and after a call of `GpuScene.place_light`. Without it, surfaces have the light of the sky as if nothing stood in its way.
 - **`place_light` is a call of its own** because it needs the meshes, which belong to the engine. A window draws on while a long call holds the engine. Its light then finds things where they were placed last; the camera and the lamps are up to date.
 - **What it costs the processor:** nothing when only the camera or a lamp moved. When a thing moved, all of them are placed anew: 0.12 ms for the standing building of `load_bearing`, and 0.33 ms for its 721 things in the worst moment of the collapse. That grows with the number of things.
 - **Too much for the tables:** then the picture has the light of the sky and a warning that says which limit was reached.
 - **Only the first 32 lamps** give bounced light, like the direct light of a frame.
-- **Checked without a GPU:** `scripts/check_light_frame.py` takes the frame's own list for the 29 scenes at 960 × 540, as a driver would get it, and runs all its passes on the processor, with buffers of exactly the sizes in the list and garbage in what nobody wrote. The compiler's address sanitizer stops at the first byte beside a buffer.
+- **Checked without a GPU:** `scripts/check_light_frame.py` takes the frame's own list for the 32 scenes at 960 × 540, as a driver would get it, and runs all its passes on the processor, with buffers of exactly the sizes in the list and garbage in what nobody wrote. The compiler's address sanitizer stops at the first byte beside a buffer.
   - No pass reads or writes beside a buffer, and three orders of the threads give the same bits.
-  - The light at 85,000 pixels differs from the software's by 0.16 % for an average scene with plain surfaces and by 1 % in the worst. For patterned coats it is 4 %.
+  - The light at 93,000 pixels differs from the software's by 0.21 % for an average scene with plain surfaces and by 1 % in the worst. For patterned coats it is 4 %.
+  - What 38,000 pixels mirror differs by less than 2 % in the mean of each scene with plain surfaces, and by 3 to 4 % where the mirror or what it shows has a pattern. The same 1,646 of 1,651 blocks send a ray for each pixel. Of these pixels, 14,500 in all, 394 are more than a tenth off, all of them in the scene of balls and tubes.
   - The probes are where the software puts them, but for 59 of 5,311 further ones at edges.
   - 220 faults were put into the list on purpose, such as a pass that is missing or two buffers that change places, and 181 were found. Of the others, 28 start half of the threads, where a frame starts enough for full tables and these scenes don't fill them. The rest leave out late rounds that find nearly nothing, swap passes that don't touch each other, or shorten tables that are far from full.
-- **Missing:** mirrors, the light that the air throws back, and figures in a pose, which neither stop nor reflect bounced light.
+  - 73 faults were put into the passes for mirrors, and this check and `check_mirror_shader.py` found 69. Of the other four, two only send rays that nobody needs, one changes nothing in these scenes, and one leaves out a single tile.
+- **Missing:** the light that the air throws back, and figures in a pose, which neither stop nor reflect bounced light.
 
 ## The player
 

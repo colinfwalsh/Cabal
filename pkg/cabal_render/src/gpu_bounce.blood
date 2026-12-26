@@ -19,6 +19,7 @@ priv struct LightPlan {
     columns: u64
     rows: u64
     probes: u64
+    /// Those of the probes, and three rows for each ray of a mirror after them.
     rays: u64
     slots: u64
 }
@@ -52,6 +53,9 @@ priv const RAYS_OF_CELL: u64 = 32
 priv const CELL_SHARES: u64 = 4
 priv const LIGHT_BOUNCES: u64 = 7
 priv const COUNTED_AT_ONCE: u64 = 256
+/// `MIRROR_STEPS` and `BESIDE` of the shaders.
+priv const MIRROR_ROWS: u64 = 3
+priv const CELLS_BESIDE: u64 = 9
 
 /// What rays of light meet in the scene shown last.
 priv struct GpuBounce {
@@ -120,10 +124,15 @@ priv fn light_plan_of(p: Projection) -> LightPlan {
     LightPlan {
         spacing, columns, rows
         probes: columns * rows + MAX_EXTRA_LIGHT_PROBES
-        rays: columns * rows * PROBE_RAYS + MAX_EXTRA_LIGHT_PROBES * FEW_RAYS
+        rays: rays_of_probes(columns * rows) + MIRROR_ROWS * MAX_MIRROR_RAYS
         slots: CELL_SLOTS
     }
 }
+
+priv fn rays_of_probes(tiles: u64) -> u64 { tiles * PROBE_RAYS + MAX_EXTRA_LIGHT_PROBES * FEW_RAYS }
+
+/// How many passes `rows` make for kernels that count `COUNTED_AT_ONCE` of them.
+priv fn batches_of(rows: u64) -> u64 { (rows + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE }
 
 /// The slot in which the shaders of surfaces find light from other surfaces.
 priv fn bounced_slot() -> PipelineSlot { PipelineSlot { slot: AT_BOUNCED, stages: STAGE_FRAGMENT, min_bytes: LIGHT_PLAN_WORDS * 4 } }
@@ -250,28 +259,59 @@ priv fn add_light_passes(mut list: FrameList, mut b: GpuBounce, mut numbers: Gpu
     let probe_founders = light_rows(mut list, "founders of probes", extras_most + tiles, 1)
     let squares = light_rows(mut list, "squares of probes", corners, 1)
     let extras = light_rows(mut list, "extra probes", extras_most, 1)
-    let probe_sums = light_rows(mut list, "counts of probes", 1 + (extras_most + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE, 1)
-    k.add(mut list, "look_ahead", looks_most + 5 * tiles, 0, everything, [seen.written_at(23)])
+    let probe_sums = light_rows(mut list, "counts of probes", 1 + batches_of(extras_most), 1)
+    let shiny = light_rows(mut list, "shiny looks", looks_most, 1)
+    k.add(mut list, "look_ahead", looks_most + 5 * tiles, 0, everything, [seen.written_at(23), shiny.written_at(30)])
     k.add(mut list, "place_probes", plan.probes, 0, plain, [seen.read_at(23), probe_founders.written_at(24), probes.written_at(30)])
     k.add(mut list, "split_squares", corners, 0, walls, [squares.written_at(25), probes.read_at(30)])
     k.add(mut list, "cover_looks", looks_most, 0, walls, [seen.written_at(23), probe_founders.written_at(24), squares.read_at(25), probes.read_at(30)])
     k.add(mut list, "add_extras", looks_most, EXTRAS_PER_TILE, walls, [seen.written_at(23), probe_founders.written_at(24)])
-    k.add(mut list, "count_extras", (extras_most + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE, 0, plain, [probe_founders.read_at(24), probe_sums.written_at(29)])
+    k.add(mut list, "count_extras", batches_of(extras_most), 0, plain, [probe_founders.read_at(24), probe_sums.written_at(29)])
     k.add(mut list, "number_extras", extras_most, 0, plain, [seen.read_at(23), probe_founders.read_at(24), extras.written_at(26), probe_sums.read_at(29), probes.written_at(30)])
 
     // What their rays meet, gathered in cells that many rays share.
     let rays = light_rows(mut list, "light rays", plan.rays, LIGHT_RAY_WORDS)
     let prints = light_rows(mut list, "prints of cells", plan.slots, 1)
     let founders = light_rows(mut list, "founders of cells", plan.slots, CELL_SHARES)
-    let users = light_rows(mut list, "users of cells", MAX_LIGHT_CELLS, 1)
+    let users = light_rows(mut list, "users of cells", 2 * MAX_LIGHT_CELLS, 1)
     let cells = light_rows(mut list, "light cells", MAX_LIGHT_CELLS, LIGHT_CELL_WORDS)
-    let batches = (plan.rays + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE
+    let batches = batches_of(plan.rays)
     let sums = light_rows(mut list, "counts of cells", 1 + batches, 1)
     let links = light_rows(mut list, "links of cells", MAX_LIGHT_CELLS * RAYS_OF_CELL, CELL_LINK_WORDS)
-    let cell_batches = (MAX_LIGHT_CELLS + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE
+    let cell_batches = batches_of(MAX_LIGHT_CELLS)
     let light = light_rows(mut list, "light of cells", 5 * MAX_LIGHT_CELLS + 2 * cell_batches, 4)
-    k.add(mut list, "clear_cells", std.num.max(plan.slots, MAX_LIGHT_CELLS), 0, plain, [prints.written_at(23), founders.written_at(24), users.written_at(26)])
-    k.add(mut list, "send_probe_rays", plan.rays, 0, everything, [rays.written_at(22), probes.read_at(30)])
+    k.add(mut list, "clear_cells", std.num.max(plan.slots, 2 * MAX_LIGHT_CELLS), 0, plain, [prints.written_at(23), founders.written_at(24), users.written_at(26)])
+    let probe_rays = rays_of_probes(tiles)
+    k.add(mut list, "send_probe_rays", probe_rays, 0, everything, [rays.written_at(22), probes.read_at(30)])
+
+    // Rays of mirrors, whose ends share the cells with those of the probes.
+    let blocks_most = std.num.max(MAX_MIRROR_BLOCKS, looks_most)
+    let mirrors = light_rows(mut list, "plan of mirrors", 1, MIRROR_PLAN_WORDS)
+    let mirror_looks = light_rows(mut list, "looks at mirrors", looks_most, 1)
+    let first_blocks = light_rows(mut list, "first blocks of looks", looks_most, 1)
+    let blocks = light_rows(mut list, "blocks of mirrors", blocks_most, MIRROR_BLOCK_WORDS)
+    let flags = light_rows(mut list, "lonely blocks", blocks_most, 1)
+    let jobs = light_rows(mut list, "blocks with more rays", 2 * blocks_most, 1)
+    let look_sums = light_rows(mut list, "counts of shiny looks", 1 + batches_of(looks_most), 1)
+    let block_sums = light_rows(mut list, "counts of lonely blocks", batches_of(blocks_most), 2)
+    k.add(mut list, "count_mirrors", batches_of(looks_most), 0, plain, [look_sums.written_at(29), shiny.read_at(30)])
+    k.add(mut list, "plan_mirrors", 1, 0, plain, [mirrors.written_at(23), look_sums.written_at(29)])
+    k.add(mut list, "number_mirrors", batches_of(looks_most), 0, plain, [
+        mirrors.read_at(23), mirror_looks.written_at(24), first_blocks.written_at(26), look_sums.read_at(29), shiny.read_at(30)
+    ])
+    k.add(mut list, "place_mirrors", blocks_most, 0, everything, [rays.written_at(22), mirrors.read_at(23), mirror_looks.read_at(24), blocks.written_at(25)])
+    k.add(mut list, "find_lonely", blocks_most, 0, plain, [
+        rays.read_at(22), mirrors.read_at(23), mirror_looks.read_at(24), blocks.read_at(25), first_blocks.read_at(26), flags.written_at(27)
+    ])
+    k.add(mut list, "count_more", batches_of(blocks_most), 0, plain, [mirrors.read_at(23), flags.read_at(27), block_sums.written_at(29)])
+    k.add(mut list, "plan_more", 1, 0, plain, [mirrors.written_at(23), block_sums.written_at(29)])
+    k.add(mut list, "number_more", batches_of(blocks_most), 0, plain, [
+        mirrors.read_at(23), blocks.written_at(25), flags.read_at(27), jobs.written_at(28), block_sums.read_at(29)
+    ])
+    k.add(mut list, "send_more_mirrors", MAX_MIRROR_RAYS, 0, everything, [
+        rays.written_at(22), mirrors.read_at(23), mirror_looks.read_at(24), jobs.read_at(28)
+    ])
+
     k.add(mut list, "place_ends", plan.rays, 0, sized, [rays.written_at(22), prints.written_at(23), founders.written_at(24)])
     k.add(mut list, "share_cells", plan.rays, CELL_SHARES, walls, [rays.written_at(22), founders.written_at(24)])
     k.add(mut list, "count_founders", batches, 0, plain, [rays.read_at(22), sums.written_at(29)])
@@ -287,16 +327,29 @@ priv fn add_light_passes(mut list: FrameList, mut b: GpuBounce, mut numbers: Gpu
     k.add(mut list, "finish_cells", MAX_LIGHT_CELLS, 0, plain, [light.written_at(28), sums.read_at(29)])
 
     // And back to the probes and the pixels.
-    let found = light_rows(mut list, "light of rays", plan.rays, FOUND_RAY_WORDS)
+    let found = light_rows(mut list, "light of rays", probe_rays, FOUND_RAY_WORDS)
     let lit = light_rows(mut list, "light at probes", plan.probes, PROBE_LIT_WORDS)
     let loose = light_rows(mut list, "light between probes", 3 * tiles, 4)
-    let packed_rows = LIGHT_PLAN_WORDS + PROBE_LIT_WORDS * plan.probes + corners + extras_most + LIGHT_LOOK_WORDS * looks_most
+    let of_mirrors = MIRROR_PLAN_WORDS + looks_most + SHOWN_MIRROR_WORDS * blocks_most + MIRROR_RAY_WORDS * MAX_MIRROR_RAYS
+    let packed_rows = LIGHT_PLAN_WORDS + PROBE_LIT_WORDS * plan.probes + corners + extras_most + LIGHT_LOOK_WORDS * looks_most + of_mirrors
     let packed = LightNumbers { resource: list.buffer("light from surfaces", packed_rows * 4), row_bytes: LIGHT_PLAN_WORDS * 4 }
-    k.add(mut list, "light_rays", plan.rays, 0, sky, [rays.read_at(22), found.written_at(27), light.read_at(28), probes.read_at(30)])
+    k.add(mut list, "light_rays", probe_rays, 0, sky, [rays.read_at(22), found.written_at(27), light.read_at(28), probes.read_at(30)])
     k.add(mut list, "share_light", plan.probes, 0, sky, [lit.written_at(24), squares.read_at(25), found.read_at(27), loose.written_at(28), probes.read_at(30)])
     k.add(mut list, "spread_light", tiles, SPREAD_ROUNDS, plain, [lit.read_at(24), loose.written_at(28)])
     k.add(mut list, "finish_probes", tiles, 0, plain, [lit.written_at(24), loose.read_at(28)])
     let copies = std.num.max(std.num.max(looks_most, plan.probes), std.num.max(corners, LIGHT_PLAN_WORDS))
     k.add(mut list, "pack_light", copies, 0, plain, [seen.read_at(23), lit.read_at(24), squares.read_at(25), extras.read_at(26), packed.written_at(28)])
+
+    // And to the blocks of mirrors, whose rays show the cells themselves.
+    let beside = light_rows(mut list, "cells beside cells", CELLS_BESIDE * MAX_LIGHT_CELLS, 1)
+    let mirrored = light_rows(mut list, "light of mirror rays", MAX_MIRROR_RAYS, MIRROR_RAY_WORDS)
+    k.add(mut list, "cells_beside", MAX_LIGHT_CELLS, 0, walls, [
+        prints.read_at(23), founders.read_at(24), cells.read_at(25), beside.written_at(26), users.read_at(27), sums.read_at(29)
+    ])
+    k.add(mut list, "light_mirrors", MAX_MIRROR_RAYS, 0, sized, [rays.read_at(22), beside.read_at(26), mirrored.written_at(27), light.read_at(28)])
+    k.add(mut list, "mean_mirrors", blocks_most, 0, plain, [mirrors.read_at(23), blocks.written_at(25), mirrored.read_at(27)])
+    k.add(mut list, "share_mirrors", std.num.max(blocks_most, MAX_MIRROR_RAYS), 0, plain, [
+        mirrors.read_at(23), mirror_looks.read_at(24), blocks.read_at(25), first_blocks.read_at(26), mirrored.read_at(27), packed.written_at(28)
+    ])
     packed.resource
 }

@@ -28,6 +28,41 @@ constant long FEW_RAYS_HERE = 200;
 
 static bool are_near(float3 a, float3 b, float most) { return length(a - b) <= most; }
 
+/// How alike two blocks are and whether two rays differ, for many made-up ones.
+static bool same_pairs(Words& w) {
+    const uint all = w.next();
+    uint alike = 0, different = 0, off = 0, other = 0;
+    for (uint k = 0; k < all; k++) {
+        MirrorBlock a = {}, b = {};
+        a.normal = w.three();
+        a.smooth = w.three();
+        a.at = w.three();
+        a.roughness = w.number();
+        b.normal = w.three();
+        b.at = w.three();
+        b.roughness = w.number();
+        const uint x = w.next(), y = w.next();
+        const float its = w.number(), mine = likeness(a, b, x, y, plane_slack(float3(a.at), float3(0.0f)));
+        alike += its > 0.0f;
+        off += !(__builtin_fabs(mine - its) <= 2e-3f);
+        LightRay rays[2 * MIRROR_STEPS] = {};
+        for (uint n = 0; n < 2; n++) {
+            rays[n * MIRROR_STEPS].light = w.three();
+            for (uint s = 0; s < MIRROR_STEPS; s++) { rays[n * MIRROR_STEPS + s].albedo = w.three(); }
+        }
+        const bool differ = w.next() != 0;
+        different += differ;
+        other += differs(rays, 0, MIRROR_STEPS) != differ;
+    }
+    printf("%u pairs of blocks: %u are alike, %u of them more or less than they should. %u pairs of rays differ, %u are judged otherwise\n", all, alike, off, different, other);
+    MirrorBlock none = {};
+    none.roughness = -1.0f;
+    MirrorBlock some = {};
+    some.normal = some.smooth = float3(0.0f, 0.0f, 1.0f);
+    // At a limit 32 bits may round to the other side.
+    return off == 0 && other <= 1 && 5 * alike > all && 5 * alike < 4 * all && 5 * different > all && 5 * different < 4 * all && likeness(some, none, 2, 2, 1.0f) == 0.0f;
+}
+
 static int run(int count, char** args) {
     Words w(args[1]);
     const bool tells = count > 2;
@@ -113,6 +148,7 @@ static int run(int count, char** args) {
                is_plain ? std::to_string(light).c_str() : "-", is_plain ? std::to_string(share).c_str() : "-", 100 * more, 100 * more_share);
         scene++;
     }
+    good = same_pairs(w) && good;
     if (w.at != w.all.size()) { printf("the file is longer than it says\n"); return 1; }
     // Each number of steps must be among them, or a shader that never goes on would pass.
     return good && all_there[0] > 0 && all_there[1] > 0 && all_there[2] > 0 && all_there[3] > 0 && all_dead > 0 && all_plain > 0 ? 0 : 1;

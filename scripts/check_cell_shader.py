@@ -80,7 +80,7 @@ struct Kernels {
         p.slots = slots;
         make(prints, p.slots);
         make(founders, p.slots * CELL_VARIANTS);
-        make(users, p.cells);
+        make(users, 2 * p.cells);
         make(sums, 1 + blocks_of(p.rays));
         make(cells, p.cells);
         make(links, p.cells * CELL_RAYS);
@@ -89,7 +89,7 @@ struct Kernels {
     static uint blocks_of(uint rows) { return (rows + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE; }
 
     void clear() {
-        dispatch(max(p.slots, p.cells), [&](uint t) { clear_cells(t, p, prints.data(), founders.data(), users.data()); });
+        dispatch(max(p.slots, 2 * p.cells), [&](uint t) { clear_cells(t, p, prints.data(), founders.data(), users.data()); });
     }
     void send_probes() {
         dispatch(p.rays, [&](uint t) {
