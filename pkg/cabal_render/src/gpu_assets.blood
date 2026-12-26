@@ -17,6 +17,8 @@ pub const MAX_GPU_MATERIALS: u64 = 65_536
 priv const RECIPE_SIDE: u64 = 512
 priv const RECIPE_MIPS: u32 = 10
 priv const RECIPE_METERS: f64 = 2.0
+/// Rows of a baked material in one block of [[GpuScene.paint_blocks]].
+priv const PAINT_ROWS: u64 = 32
 
 /// Stands for "none" in a row of a table.
 priv const NO_ROW: u32 = 0xFFFF_FFFF
@@ -85,6 +87,8 @@ priv struct GpuAssets {
     /// Roughness and metallic: one word for each pixel.
     baked_surface: Vec<u32> = []
     baked: u64 = 0
+    /// Materials that have a layer after these, and whose pixels nobody has calculated yet.
+    unpainted: Vec<materials.RecipeId> = []
     /// Numbers of the textures that hold the baked materials, and how many layers they have.
     color_id: u64 = 0
     surface_id: u64 = 0
@@ -237,18 +241,60 @@ priv fn to_unorm16(v: f64) -> u32 {
     (std.f64.clamp(v, 0.0, 1.0) * 65535.0 + 0.5).to_u32()
 }
 
-/// Samples a recipe over a square of `RECIPE_METERS`.
-priv fn bake_recipe(mut a: GpuAssets, recipe: materials.RecipeId) {
+/// Some rows of a baked material, from [[GpuScene.paint_block]].
+pub struct MaterialPiece {
+    priv color: Vec<u32> = []
+    priv surface: Vec<u32> = []
+}
+
+pub fn MaterialPiece.none() -> MaterialPiece { MaterialPiece {} }
+
+/// Samples rows of a recipe, of which a layer has `RECIPE_SIDE` over a square of `RECIPE_METERS`.
+priv fn bake_rows(recipe: materials.RecipeId, first: u64) -> MaterialPiece {
     let step = RECIPE_METERS / RECIPE_SIDE.to_f64()
-    for y in 0..RECIPE_SIDE {
+    let texels = PAINT_ROWS * RECIPE_SIDE
+    let piece = MaterialPiece { color: Vec.with_capacity(2 * texels), surface: Vec.with_capacity(texels) }
+    for y in first..first + PAINT_ROWS {
         for x in 0..RECIPE_SIDE {
             let s = recipe_sample(recipe, (x.to_f64() + 0.5) * step, (y.to_f64() + 0.5) * step)
-            a.baked_color.push(to_unorm16(s.color.r) | to_unorm16(s.color.g) << 16)
-            a.baked_color.push(to_unorm16(s.color.b) | to_unorm16(s.ao) << 16)
-            a.baked_surface.push(to_unorm16(s.roughness) | to_unorm16(s.metallic) << 16)
+            piece.color.push(to_unorm16(s.color.r) | to_unorm16(s.color.g) << 16)
+            piece.color.push(to_unorm16(s.color.b) | to_unorm16(s.ao) << 16)
+            piece.surface.push(to_unorm16(s.roughness) | to_unorm16(s.metallic) << 16)
         }
     }
-    a.baked += 1
+    piece
+}
+
+/// How many blocks of materials `show` found that have to be painted before a frame: up to 50 ms of work for
+/// each material, once. Blocks don't depend on each other, so several threads can share them. A frame paints
+/// alone what nobody has painted by then.
+pub fn GpuScene.paint_blocks(g: GpuScene) -> u64 { g.assets.unpainted.len() * (RECIPE_SIDE / PAINT_ROWS) }
+
+/// Paints one block, counted from 0. One that isn't there is empty.
+pub fn GpuScene.paint_block(g: GpuScene, block: u64) -> MaterialPiece {
+    if block >= g.paint_blocks() { return MaterialPiece.none() }
+    let each = RECIPE_SIDE / PAINT_ROWS
+    bake_rows(g.assets.unpainted[block / each], block % each * PAINT_ROWS)
+}
+
+/// Every block, one after another.
+pub fn GpuScene.paint_alone(g: GpuScene) -> Vec<MaterialPiece> {
+    let pieces: Vec<MaterialPiece> = Vec.with_capacity(g.paint_blocks())
+    for k in 0..g.paint_blocks() { pieces.push(g.paint_block(k)) }
+    pieces
+}
+
+/// Takes all blocks in their order. If there are too few, too many or empty ones, it takes none and gives false.
+pub fn GpuScene.take_paint(mut g: GpuScene, move pieces: Vec<MaterialPiece>) -> bool {
+    let texels = PAINT_ROWS * RECIPE_SIDE
+    if pieces.len() != g.paint_blocks() || (pieces.any { p => p.surface.len() != texels }) { return false }
+    for p in pieces {
+        for word in p.color { g.assets.baked_color.push(word) }
+        for word in p.surface { g.assets.baked_surface.push(word) }
+    }
+    g.assets.baked += g.assets.unpainted.len()
+    g.assets.unpainted.clear()
+    true
 }
 
 /// The material row of a recipe, or `NO_ROW` when there is no such recipe.
@@ -259,9 +305,10 @@ priv fn gpu_recipe_row(mut a: GpuAssets, mut numbers: GpuNumbers, slug: str) -> 
         let k = a.recipe_rows.len()
         let made = a.surfaces.recipes[k]
         let layer = NO_ROW
-        if made.has_detail && a.detailed && a.baked < MAX_GPU_RECIPES {
-            layer = a.baked.to_u32()
-            bake_recipe(mut a, made.recipe)
+        let layers = a.baked + a.unpainted.len()
+        if made.has_detail && a.detailed && layers < MAX_GPU_RECIPES {
+            layer = layers.to_u32()
+            a.unpainted.push(made.recipe)
         }
         let row = a.material_rows.len() + k + a.coats.len()
         if reserve_rows(mut a.materials, mut numbers, row + 1) {

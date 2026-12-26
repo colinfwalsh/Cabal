@@ -138,7 +138,7 @@ A sky adds 4 to 5 %. An eye adds about 1.5 ms at 1280 × 720 with one thread. Wi
 
 ## On the GPU
 
-Everything below is written, planned and checked on the processor, and Apple's compiler accepts the shaders in CI. **On a GPU only the dust has run, in one picture of 64 × 64 pixels,** which is [close to the software's](gpu-renderer.md#checks).
+Everything below is written, planned and checked on the processor, and Apple's compiler accepts the shaders in CI. **On a GPU only the dust has run,** in small pictures that are [close to the software's](gpu-renderer.md#checks) and on a hidden screen. Sky, haze and the eye haven't.
 
 **The air** (`gpu_air.blood`, `air_shaders.blood`). One pass computes the light on 32 steps of a ray for each corner of a square of 8 × 8 pixels: the sun with its shadow maps, lamps, sky, boxes and the shadow of dust. The passes that draw surfaces and the background read it. Three more passes count the brightness of the picture and set the eye. Its past comes from the processor and its new state goes back there, so the window and a single picture follow the same rules as in software.
 

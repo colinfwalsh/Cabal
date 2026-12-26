@@ -1,6 +1,6 @@
 # Spec: characters and animation
 
-**Status:** done in the simulation and in the software renderers. The GPU's side is written and compared on the processor, but [it has never run on a GPU](gpu-renderer.md#figures). **Why:** without people and animals most games can't be made.
+**Status:** done in the simulation and in the software renderers. On a GPU [one figure was drawn](gpu-renderer.md#figures), as in software; many at once haven't been tried there. **Why:** without people and animals most games can't be made.
 
 Make a game? Go to [the chapter for you](#using-characters). [Walker](../../examples/walker/README.md) shows a person who climbs, waves, is hit, falls and gets up. Pictures on models are in [textures and materials](textures.md).
 

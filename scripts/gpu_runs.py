@@ -218,6 +218,10 @@ def table(results):
               f"{three('whole')} {above:>6}  {min(r['first_picture_ms'] for r in all_runs):.0f}")
         slow = max((r["parts"]["processor"] for r in all_runs), key=lambda x: x["worst"])
         print(f"{'':39}  the processor's worst: picture {slow['worst_picture']}")
+        if any(r["mode"] == "window" for r in all_runs):
+            drawn, unseen = (sum(r[key] for r in all_runs) for key in ("pictures", "unseen_pictures"))
+            print(f"{'':39}  on the display: {drawn - unseen} of {drawn} pictures"
+                  + (", other windows covered the rest" if unseen else ""))
         tenths = [x for r in all_runs for x in r["gpu_tenths"]]
         if tenths:
             print(f"{'':39}  tenths of the runs, GPU: {min(tenths):.2f} to {max(tenths):.2f}")
