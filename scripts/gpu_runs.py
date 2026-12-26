@@ -64,6 +64,8 @@ def runs(stage):
             # Before any game in which something breaks.
             test("a small picture of dust", LAYERS),
             test("a larger picture of dust", LAYERS),
+            test("a small picture of a figure", LAYERS),
+            test("a larger picture of a figure", LAYERS),
         ]
     if stage == "sizes":
         return [test(f"{n} things that stay", {}, "--release") for n in ("a thousand", "ten thousand", "a hundred thousand")]
@@ -214,6 +216,8 @@ def table(results):
         above = "-" if any(r["pace"] == "clock" for r in all_runs) else above
         print(f"{name:32}{len(all_runs):4} {min(gpu):7.2f} {statistics.median(gpu):7.2f}  {three('processor')}  "
               f"{three('whole')} {above:>6}  {min(r['first_picture_ms'] for r in all_runs):.0f}")
+        slow = max((r["parts"]["processor"] for r in all_runs), key=lambda x: x["worst"])
+        print(f"{'':39}  the processor's worst: picture {slow['worst_picture']}")
         tenths = [x for r in all_runs for x in r["gpu_tenths"]]
         if tenths:
             print(f"{'':39}  tenths of the runs, GPU: {min(tenths):.2f} to {max(tenths):.2f}")

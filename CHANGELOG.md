@@ -6,7 +6,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Added
 
-- **MCP server** with 18 tools, over stdio and HTTP (revision 2026-07-28): `cabal mcp`.
+- **MCP server** with 19 tools, over stdio and HTTP (revision 2026-07-28): `cabal mcp`.
 - **HTTP server** for several agents in one world, with a token and named agents: `--http PORT`.
 - **Game rules as data:** triggers, checks and actions, with inputs and events.
 - **`sim.expect`** runs the game until conditions hold and explains what didn't.
