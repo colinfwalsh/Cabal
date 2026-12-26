@@ -9,7 +9,8 @@ It plays one fixed session that uses physics, joints, rules, clips, navigation, 
 inverse kinematics, the renderer, buildings of voxels, pictures of them, sounds and interfaces. At the same time a second
 engine plays examples/load_bearing from the beginning to the end, as its play tests do, and a third one shows the mill
 with its textures, whole and broken. A fourth one shows the mill in haze, under several skies and as an eye sees it that
-gets used to the dark. Numbers are printed with all their digits, so equal text means equal bits. The stored answers in
+gets used to the dark. In a fifth one twelve people with legs leave a house, and rubble closes the door that they are
+walking to. Numbers are printed with all their digits, so equal text means equal bits. The stored answers in
 tests/determinism/golden.json must hold on every supported CPU and system.
 """
 import argparse
@@ -19,8 +20,12 @@ import json
 import os
 import math
 import random
-import subprocess
 import sys
+
+import evacuation
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from with_input import run_with_input  # noqa: E402
 
 HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 GOLDEN = os.path.join(HOME, "tests", "determinism", "golden.json")
@@ -478,20 +483,40 @@ def course_session():
             *(call for shot in shots for call in (shot, ("engine.status", {}))), story]
 
 
+def evacuation_session():
+    """The people of evacuation.py: on the way, rewound and on the way again, and all of them outside."""
+    def look(kind="shaded"):
+        return "render.screenshot", {"width": 240, "height": 136, "view": kind, "image": False,
+                                     "from": {"position": at(5, 5, -15), "target": at(0, 1.5, -5)}}
+
+    step, walkers, status = (lambda n: ("sim.step", {"ticks": n})), ("ai.list_walkers", {}), ("engine.status", {})
+    inside, outside = at(0, 0, -1), at(0, 0, -9)
+    way = ("ai.find_way", {"from": inside, "at": outside, "within": 1})
+    horn, blast = (("sim.set_input", {"name": name, "value": 1}) for name in ("horn", "blast"))
+    leave = [horn, step(70), walkers, status, step(evacuation.BLAST_AFTER - 70), way, blast, step(40), look(),
+             look("entity_id"), walkers, way, ("ai.ground", {}), status]
+    return evacuation.calls() + [
+        ("ai.ground", {}), ("sim.keep_states", {"every": 30}), step(30), status] + leave + [
+        ("sim.rewind", {"tick": 30}), status] + leave + [
+        ("scene.save", {"voxels": True}), step(200), way, walkers, status, step(1000), look("entity_id"), walkers, status,
+        ("sim.events", {"kinds": ["arrived", "no_way", "problem"], "limit": 100})]
+
+
 def play_all(binary, threads):
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        # The last two need the folder of the mill, where its textures are.
+        # Two of them need the folder of the mill, where its textures are, and the last one that of the figure.
         parts = [pool.submit(play, binary, threads, *what)
                  for what in ((session(),), (course_session(),), (surface_session(), ("--project", MILL)),
-                              (air_session(), ("--project", MILL)))]
+                              (air_session(), ("--project", MILL)),
+                              (evacuation_session(), ("--project", evacuation.WALKER)))]
         return [answer for part in parts for answer in part.result()]
 
 
 def play(binary, threads, calls, options=()):
     lines = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n"
                     for i, (m, p) in enumerate(calls))
-    done = subprocess.run([binary, "serve", *options, *(["--threads", str(threads)] if threads else [])], input=lines,
-                          capture_output=True, text=True, timeout=120)
+    done = run_with_input([binary, "serve", *options, *(["--threads", str(threads)] if threads else [])], lines,
+                          text=True, timeout=120)
     answers = [json.loads(line) for line in done.stdout.splitlines()]
     if len(answers) != len(calls):
         sys.exit(f"the engine answered {len(answers)} of {len(calls)} calls\n{done.stderr[-2000:]}")

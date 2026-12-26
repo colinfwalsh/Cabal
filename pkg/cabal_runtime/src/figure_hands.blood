@@ -1,0 +1,588 @@
+namespace cabal_runtime
+
+// Hands that hold things. `take` lets a figure lift something loose with both hands and carry it before its chest,
+// `hold` puts one hand on a thing that stays where it is, such as a lever, and `let_go` ends both. What the hands do is
+// in `AnimatorComp.hands`: every tick works out where each palm belongs, and whoever draws the figure bends its arms
+// to get there. What is carried has the component `follow`, and physics leaves it alone until it is let go.
+
+/// Hands of one figure that hold something at once.
+pub const MAX_HANDS: u64 = 8
+
+/// How far things and places are that somebody reaches without saying, from the middle of the shoulders.
+priv const REACH_METRES: f64 = 1.5
+/// How long lifting something takes, and putting it down.
+priv const TAKE_SECONDS: f64 = 0.4
+/// A hand needs this long to get to what it holds, and as long to go back to what the clip does.
+priv const HAND_SECONDS: f64 = 0.25
+/// No hand follows what it holds faster than this, in metres per second.
+priv const HAND_SPEED: f64 = 4.0
+/// A hand lets go of what is further from the shoulder than so many lengths of the arm.
+priv const TORN_AWAY: f64 = 2.0
+/// Something wider than that, in lengths of an arm, doesn't fit between two hands.
+priv const WIDEST: f64 = 1.6
+/// Where something is carried, seen from the shoulders, in lengths of an arm: so far below, and so far before them
+/// begins its near side.
+priv const CARRIED_BELOW: f64 = 0.5
+priv const CARRIED_BEFORE: f64 = 0.28
+/// How far beside a thing the palm lies, in lengths of an arm. The joint of a hand is in the middle of it.
+priv const HALF_HAND: f64 = 0.035
+/// Something that is lifted or put down goes over the edge of what it lies on: this much higher, half way.
+priv const OVER_EDGES: f64 = 0.08
+
+/// Metres for people to read.
+priv fn short(metres: f64) -> f64 { std.f64.floor(metres * 100.0 + 0.5) / 100.0 }
+
+/// How a figure holds a thing: where it is, seen from the joint that carries it, and which hands lie where on it.
+priv struct Grip {
+    joint: str
+    offset: cabal_core.Vec3Data
+    rotation: cabal_core.QuatData
+    hands: Vec<cabal_core.AnimatorHand>
+}
+
+/// Why somebody can't carry a thing.
+priv struct NoGrip { why: str }
+
+priv fn vec_of(p: cabal_anim.Vec3p) -> cabal_core.Vec3Data { cabal_core.Vec3Data.new(p.x, p.y, p.z) }
+priv fn quat_of(q: cabal_anim.Quatp) -> cabal_core.QuatData { cabal_core.QuatData.new(q.x, q.y, q.z, q.w) }
+priv fn quatp_of(q: cabal_core.QuatData) -> cabal_anim.Quatp { cabal_anim.Quatp.new(q.x, q.y, q.z, q.w) }
+
+/// Half the size of a body along its own axes, in metres. `.None` for one without an end.
+priv fn half_size(c: cabal_core.ColliderComp, scale: cabal_core.Vec3Data) -> Option<cabal_core.Vec3Data> {
+    let (x, y, z) = (scale.x.abs(), scale.y.abs(), scale.z.abs())
+    match c.shape {
+        .Box { half_extents: h } => .Some(cabal_core.Vec3Data.new(h.x.abs() * x, h.y.abs() * y, h.z.abs() * z)),
+        .Sphere { radius } => {
+            let r = radius.abs() * std.f64.max(x, std.f64.max(y, z))
+            .Some(cabal_core.Vec3Data.new(r, r, r))
+        },
+        .Capsule { radius, half_height } => {
+            let r = radius.abs() * std.f64.max(x, z)
+            .Some(cabal_core.Vec3Data.new(r, half_height.abs() * y + r, r))
+        },
+        .Plane { .. } => .None,
+    }
+}
+
+/// Whether somebody can lift it: a body that physics moves, in one piece, and nobody's limb or load.
+priv fn is_loose(engine: Engine, id: cabal_core.EntityId) -> bool {
+    let w: view cabal_core.World = engine.world
+    if !is_dynamic(w, id) || cabal_core.get_voxel_volume(w, id).is_some() { return false }
+    if cabal_core.get_animator(w, id).is_some() || cabal_core.get_follow(w, id).is_some() { return false }
+    let .Some(c) = cabal_core.get_collider(w, id) else { return false }
+    let raw = id.to_u64()
+    !c.is_trigger && !(c.shape is .Plane { .. }) && !engine.game.figures.fallen.any({ f => f.limbs.contains(raw) })
+}
+
+/// What a figure carries, if it does.
+priv fn load_of(engine: Engine, who: cabal_core.EntityId) -> Option<cabal_core.EntityId> {
+    for id in cabal_core.query_followers(engine.world) {
+        if cabal_core.get_follow(engine.world, id) is .Some(f) && f.carried == .Some(true) && f.entity == .Some(who) { return .Some(id) }
+    }
+    .None
+}
+
+/// The middle between the shoulders of a figure at rest, in the world. Without arms it is where the figure is.
+priv fn shoulders_of(engine: Engine, who: cabal_core.EntityId) -> cabal_core.Vec3Data {
+    let model: view cabal_anim.Model = figure_model(engine, mesh_of(engine.world, who))
+    let .Some(frame) = figure_place(engine, who) else { return place_of(engine.world, who) }
+    if model.arms.is_empty() { return frame.at }
+    let sum = cabal_anim.Vec3p {}
+    for arm in model.arms { sum = sum.add(arm.shoulder_at) }
+    frame.point(sum.scale(1.0 / model.arms.len().to_f64()))
+}
+
+/// Which way of the 24 with all sides straight comes closest to `q`: the directions of X, Y and Z.
+priv fn straight_axes(q: cabal_core.QuatData) -> [cabal_anim.Vec3p; 3] {
+    let units = [cabal_core.Vec3Data.new(1.0, 0.0, 0.0), cabal_core.Vec3Data.new(0.0, 1.0, 0.0), cabal_core.Vec3Data.new(0.0, 0.0, 1.0)]
+    let parts: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0u64..3 {
+        let v = q.rotate(units[i])
+        parts[i] = [v.x, v.y, v.z]
+    }
+    let out = [cabal_anim.Vec3p {}; 3]
+    let found = [false; 3]
+    let used = [false; 3]
+    // The two axes that are straightest already say how the third one goes.
+    for _ in 0u64..2 {
+        let (best, axis, along) = (-1.0f64, 0u64, 0u64)
+        for i in 0u64..3 {
+            for k in 0u64..3 {
+                if !found[i] && !used[k] && parts[i][k].abs() > best {
+                    best = parts[i][k].abs()
+                    axis = i
+                    along = k
+                }
+            }
+        }
+        let sign: f64 = if parts[axis][along] < 0.0 { -1.0 } else { 1.0 }
+        out[axis] = cabal_anim.Vec3p { x: if along == 0 { sign } else { 0.0f64 }, y: if along == 1 { sign } else { 0.0f64 }, z: if along == 2 { sign } else { 0.0f64 } }
+        found[axis] = true
+        used[along] = true
+    }
+    if !found[0] { out[0] = out[1].cross(out[2]) }
+    if !found[1] { out[1] = out[2].cross(out[0]) }
+    if !found[2] { out[2] = out[0].cross(out[1]) }
+    out
+}
+
+/// The last joint that carries both.
+priv fn common_joint(s: cabal_anim.Skeleton, one: u64, two: u64) -> Option<u64> {
+    let (a, b) = (one, two)
+    for _ in 0u64..2 * s.joints() {
+        if a == b { return .Some(a) }
+        // A parent always comes before its children.
+        if a > b {
+            if s.parents[a] == cabal_anim.NO_JOINT { return .None }
+            a = s.parents[a].to_u64()
+        } else {
+            if s.parents[b] == cabal_anim.NO_JOINT { return .None }
+            b = s.parents[b].to_u64()
+        }
+    }
+    .None
+}
+
+/// The outermost arms on both sides of a model, seen along `right`: left and right.
+priv fn arms_of_both_sides(m: cabal_anim.Model, right: cabal_anim.Vec3p) -> Option<(cabal_anim.Arm, cabal_anim.Arm)> {
+    if m.arms.len() < 2 { return .None }
+    let (l, r) = (m.arms[0], m.arms[0])
+    for arm in m.arms {
+        if arm.palm_at.dot(right) < l.palm_at.dot(right) { l = arm }
+        if arm.palm_at.dot(right) > r.palm_at.dot(right) { r = arm }
+    }
+    if l.hand == r.hand { .None } else { .Some((l, r)) }
+}
+
+/// How `who` carries `thing` before the chest: its sides straight, a hand on each side.
+priv fn grip_on(engine: Engine, who: cabal_core.EntityId, thing: cabal_core.EntityId) -> Grip fails { NoGrip } {
+    let model: view cabal_anim.Model = figure_model(engine, mesh_of(engine.world, who))
+    let turned = figure_turn(engine, who)
+    let (right, front) = (turned.conjugate().rotate(cabal_core.Vec3Data.new(1.0, 0.0, 0.0)), turned.conjugate().rotate(cabal_core.Vec3Data.new(0.0, 0.0, -1.0)))
+    let to_right = cabal_anim.Vec3p.new(right.x, right.y, right.z)
+    let ahead = cabal_anim.Vec3p.new(front.x, front.y, front.z)
+    let .Some((l, r)) = arms_of_both_sides(model, to_right) else {
+        fail NoGrip { why: "entity ${who.to_u64()} has no two arms: its mesh needs a joint for each hand, with `hand` or `wrist` in its name and two joints above it" }
+    }
+    let .Some(chest) = common_joint(model.skeleton, l.shoulder, r.shoulder) else { fail NoGrip { why: "the arms of entity ${who.to_u64()} don't belong to one body" } }
+    let .Some(frame) = figure_place(engine, who) else { fail NoGrip { why: "entity ${who.to_u64()} has no size" } }
+    let place = cabal_core.compute_world_transform(engine.world, thing)
+    let size: Option<cabal_core.Vec3Data> = if cabal_core.get_collider(engine.world, thing) is .Some(c) { half_size(c, place.scale) } else { .None }
+    let .Some(half) = size else { fail NoGrip { why: "entity ${thing.to_u64()} has no size" } }
+    // Everything from here on is in metres, along the axes of the model.
+    let axes = straight_axes(frame.turn.conjugate().mul(place.rotation.normalized()))
+    let halves = [half.x, half.y, half.z]
+    let (wide, deep, high) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0u64..3 {
+        wide += axes[i].dot(to_right).abs() * halves[i]
+        deep += axes[i].dot(ahead).abs() * halves[i]
+        high += axes[i].y.abs() * halves[i]
+    }
+    let metres = frame.size.y
+    let arm = 0.5 * (l.length + r.length) * metres
+    if !(wide < 0.5 * WIDEST * arm) {
+        fail NoGrip { why: "entity ${thing.to_u64()} is ${short(2.0 * wide)} m wide, and the arms of entity ${who.to_u64()} reach around ${short(WIDEST * arm)} m" }
+    }
+    let middle = l.shoulder_at.mix(r.shoulder_at, 0.5).scale(metres)
+        .add(ahead.scale(CARRIED_BEFORE * arm + deep)).add(cabal_anim.Vec3p { y: -CARRIED_BELOW * arm })
+    let turn = cabal_anim.turn_of_axes(axes[0], axes[1], axes[2])
+    let shift = cabal_core.Vec3Data.zero()
+    if cabal_core.get_collider(engine.world, thing) is .Some(c) { shift = c.offset.mul_elem(place.scale) }
+    let origin = middle.sub(turn.rotate(cabal_anim.Vec3p.new(shift.x, shift.y, shift.z)))
+    let rest = model.matrices(model.clips.len(), 0.0)
+    let (back, joint) = (rest[chest].inverse(), rest[chest].taken_apart())
+    let .Some(from_chest) = back else { fail NoGrip { why: "the joint ${model.skeleton.names[chest]} has no size" } }
+    let .Some(at_rest) = joint else { fail NoGrip { why: "the joint ${model.skeleton.names[chest]} has no size" } }
+    let hands: Vec<cabal_core.AnimatorHand> = []
+    for (hand, side) in [(l.hand, -1.0f64), (r.hand, 1.0f64)] {
+        // Low and at the rear: that is where one carries a crate without the elbows going up.
+        let palm = middle.add(to_right.scale(side * (wide + HALF_HAND * arm))).add(ahead.scale(-0.25 * deep)).add(cabal_anim.Vec3p { y: -0.3 * high })
+        hands.push(cabal_core.AnimatorHand { joint: model.skeleton.names[hand].clone(), to: thing, at: vec_of(turn.back().rotate(palm.sub(origin))) })
+    }
+    Grip {
+        joint: model.skeleton.names[chest].clone()
+        offset: vec_of(from_chest.point(origin.scale(1.0 / metres)))
+        rotation: quat_of(at_rest.turn.back().mul(turn))
+        hands
+    }
+}
+
+/// Whether somebody has hands to use now: a figure that stands on its own feet.
+priv fn hands_problem(engine: Engine, who: cabal_core.EntityId) -> Option<str> {
+    if cabal_core.get_animator(engine.world, who).is_none() || figure_model(engine, mesh_of(engine.world, who)).arms.is_empty() {
+        return .Some("entity ${who.to_u64()} has no hands. They come with an animator and a mesh whose joints are named for them, such as hand_l")
+    }
+    .None
+}
+
+/// `next` in place of what the same hands held before.
+priv fn put_hands(mut engine: Engine, who: cabal_core.EntityId, next: Vec<cabal_core.AnimatorHand>) {
+    let .Some(anim) = cabal_core.get_animator(engine.world, who) else { return }
+    for hand in next {
+        let kept: Vec<cabal_core.AnimatorHand> = []
+        let begun = hand.clone()
+        for old in anim.hands {
+            if old.joint != hand.joint {
+                kept.push(old.clone())
+            } else {
+                // It goes from one thing straight to the next.
+                begun.now = old.now
+                begun.share = old.share
+            }
+        }
+        if kept.len() < MAX_HANDS { kept.push(begun) }
+        anim.hands = kept
+    }
+    let _ = try cabal_core.set_animator(mut engine.world, who, move anim)
+}
+
+/// The nearest of `a.to` that is within reach of the shoulders. `loose` leaves out what nobody can lift.
+priv fn within_reach(
+    engine: Engine, a: GameAction, who: cabal_core.EntityId, me: Option<cabal_core.EntityId>, other: Option<cabal_core.EntityId>, loose: bool,
+) -> Option<cabal_core.EntityId> {
+    let from = shoulders_of(engine, who)
+    let best: Option<cabal_core.EntityId> = .None
+    let least = reach_of(a)
+    for id in select_entities(engine.world, a.to, me, other) {
+        if id == who || (loose && !is_loose(engine, id)) { continue }
+        let there = cabal_core.compute_world_transform(engine.world, id)
+        if !loose && a.at is .Some(at) { there.position = there.position.add(there.rotation.normalized().rotate(at)) }
+        let far = there.position.sub(from).length()
+        if far <= least && (best is .None || far < least) {
+            best = .Some(id)
+            least = far
+        }
+    }
+    best
+}
+
+priv fn reach_of(a: GameAction) -> f64 { if a.within >= 1.0e9 { REACH_METRES } else { a.within } }
+
+/// `take`: lifts the nearest thing of `to`. Nothing happens if none is within reach, or if somebody lies on the ground.
+fn take_up(mut engine: Engine, a: GameAction, who: cabal_core.EntityId, me: Option<cabal_core.EntityId>, other: Option<cabal_core.EntityId>) -> Option<str> {
+    if hands_problem(engine, who) is .Some(problem) { return .Some("take: $problem") }
+    if lies_down(engine, who.to_u64()) { return .None }
+    if load_of(engine, who) is .Some(load) {
+        return .Some("take: entity ${who.to_u64()} carries entity ${load.to_u64()} already. Ask with the check `holding`, and put it down with let_go")
+    }
+    let .Some(thing) = within_reach(engine, a, who, me, other, true) else { return .None }
+    let grip = match (try grip_on(engine, who, thing)) {
+        .Ok(grip) => grip,
+        .Err(no) => return .Some("take: ${no.why}"),
+    }
+    let .Some(body) = cabal_core.get_rigid_body(engine.world, thing) else { return .None }
+    let .Some(shape) = cabal_core.get_collider(engine.world, thing) else { return .None }
+    let place = cabal_core.compute_world_transform(engine.world, thing)
+    let of = change_ticks(a.seconds ?? TAKE_SECONDS, engine.fixed_dt)
+    let zero = cabal_core.Vec3Data.zero()
+    let held = cabal_core.FollowComp {
+        joint: grip.joint.clone(), entity: .Some(who), offset: grip.offset, rotation: grip.rotation, carried: .Some(true)
+        glide: if of == 0 { .None } else { .Some(cabal_core.FollowGlide { of, at: place.position, turned: place.rotation.normalized() }) }
+    }
+    let _ = try cabal_core.set_rigid_body(mut engine.world, thing, cabal_core.RigidBodyComp { is_kinematic: true, linear_vel: zero, angular_vel: zero, ..body })
+    let _ = try cabal_core.set_collider(mut engine.world, thing, cabal_core.ColliderComp { is_trigger: true, ..shape })
+    let _ = try cabal_core.set_follow(mut engine.world, thing, held)
+    put_hands(mut engine, who, grip.hands)
+    .None
+}
+
+/// `hold`: puts one hand on the nearest of `to`, or on the place `at` as seen from it.
+fn hold_on(mut engine: Engine, a: GameAction, who: cabal_core.EntityId, me: Option<cabal_core.EntityId>, other: Option<cabal_core.EntityId>) -> Option<str> {
+    if hands_problem(engine, who) is .Some(problem) { return .Some("hold: $problem") }
+    if lies_down(engine, who.to_u64()) { return .None }
+    let .Some(thing) = within_reach(engine, a, who, me, other, false) else { return .None }
+    let at = a.at ?? cabal_core.Vec3Data.zero()
+    let name = ""
+    {
+        let model: view cabal_anim.Model = figure_model(engine, mesh_of(engine.world, who))
+        if a.joint is .Some(joint) {
+            let .Some(i) = model.skeleton.find(joint) else { return .Some("hold: joint: ${no_joint(engine, who, joint)}") }
+            if model.skeleton.arm_of(i).is_none() { return .Some("hold: the joint $joint is no hand: it needs two joints above it, a forearm and an upper arm") }
+            name = joint.clone()
+        } else {
+            let .Some(frame) = figure_place(engine, who) else { return .None }
+            let place = cabal_core.compute_world_transform(engine.world, thing)
+            let goal = frame.way_back(place.position.add(place.rotation.normalized().rotate(at)).sub(frame.at))
+            let hands: Vec<cabal_core.AnimatorHand> = if cabal_core.get_animator(engine.world, who) is .Some(anim) { anim.hands } else { [] }
+            let least = std.f64.INFINITY
+            for arm in model.arms {
+                let its: view str = model.skeleton.names[arm.hand]
+                // A hand that holds something else stays there, unless there is no other.
+                let busy = hands.any({ h => h.joint == its && h.lets_go != .Some(true) && h.to != thing })
+                let far = goal.sub(arm.shoulder_at).length() + (if busy { 1.0e6 } else { 0.0 })
+                if far < least {
+                    least = far
+                    name = its.to_owned()
+                }
+            }
+        }
+    }
+    put_hands(mut engine, who, [cabal_core.AnimatorHand { joint: name, to: thing, at }])
+    .None
+}
+
+/// `let_go`: opens the hands, or the one that is `joint`. What somebody carries goes to its place first, or falls.
+fn let_hands_go(mut engine: Engine, a: GameAction, who: cabal_core.EntityId, me: Option<cabal_core.EntityId>, other: Option<cabal_core.EntityId>) -> Option<str> {
+    let .Some(anim) = cabal_core.get_animator(engine.world, who) else { return .None }
+    let load = load_of(engine, who)
+    let named = a.joint.clone() ?? ""
+    if load is .Some(thing) && (named.is_empty() || anim.hands.any({ h => h.joint == named && h.to == thing })) {
+        let to: Option<cabal_core.TransformComp> = .None
+        if !a.to.is_empty() {
+            let from = shoulders_of(engine, who)
+            let least = std.f64.INFINITY
+            for id in select_entities(engine.world, a.to, me, other) {
+                let there = cabal_core.compute_world_transform(engine.world, id)
+                if a.at is .Some(at) { there.position = there.position.add(there.rotation.normalized().rotate(at)) }
+                let far = there.position.sub(from).length()
+                if id != thing && far < least {
+                    least = far
+                    to = .Some(there)
+                }
+            }
+            if to.is_none() { return .Some("let_go: there is no ${a.to} to put entity ${thing.to_u64()} on") }
+        } else if a.at is .Some(at) {
+            to = .Some(cabal_core.TransformComp { position: at, rotation: straight_in_front(engine, who, thing), ..cabal_core.TransformComp.identity() })
+        }
+        let .Some(place) = to else {
+            drop_load(mut engine, who, thing)
+            return .None
+        }
+        let far = place.position.sub(shoulders_of(engine, who)).length()
+        if far > reach_of(a) {
+            return .Some("let_go: the place for entity ${thing.to_u64()} is ${short(far)} m from the shoulders of entity ${who.to_u64()}, and it reaches ${short(reach_of(a))} m. Go nearer first, or give `within`")
+        }
+        put_down(mut engine, thing, place, change_ticks(a.seconds ?? TAKE_SECONDS, engine.fixed_dt))
+        return .None
+    }
+    let open: Vec<cabal_core.AnimatorHand> = []
+    for hand in anim.hands { open.push(if named.is_empty() || hand.joint == named { opened(hand) } else { hand.clone() }) }
+    if open != anim.hands {
+        anim.hands = open
+        let _ = try cabal_core.set_animator(mut engine.world, who, move anim)
+    }
+    .None
+}
+
+priv fn opened(hand: cabal_core.AnimatorHand) -> cabal_core.AnimatorHand {
+    let out = hand.clone()
+    out.lets_go = .Some(true)
+    out
+}
+
+/// How something is turned that somebody carries and wants to put down as it is: straight, whatever the chest does.
+priv fn straight_in_front(engine: Engine, who: cabal_core.EntityId, thing: cabal_core.EntityId) -> cabal_core.QuatData {
+    let as_it_is = cabal_core.compute_world_transform(engine.world, thing).rotation.normalized()
+    let .Some(frame) = figure_place(engine, who) else { return as_it_is }
+    let axes = straight_axes(frame.turn.conjugate().mul(as_it_is))
+    frame.turn.mul(quat_of(cabal_anim.turn_of_axes(axes[0], axes[1], axes[2])))
+}
+
+/// Sends what is carried to its place in the world, from where it is now.
+priv fn put_down(mut engine: Engine, thing: cabal_core.EntityId, place: cabal_core.TransformComp, of: u32) {
+    let .Some(follow) = cabal_core.get_follow(engine.world, thing) else { return }
+    if follow.glide is .Some(g) && follow.entity is .Some(who) {
+        // It hasn't got to the chest yet, so it begins from where it is.
+        let now = cabal_core.compute_world_transform(engine.world, thing)
+        if g.out == .Some(true) { return }
+        if seen_from_joint(engine, who, follow.joint, now) is .Some((offset, rotation)) {
+            follow.offset = offset
+            follow.rotation = rotation
+        }
+    }
+    follow.glide = .Some(cabal_core.FollowGlide { of: std.num.max(of, 1), at: place.position, turned: place.rotation.normalized(), out: .Some(true) })
+    let _ = try cabal_core.set_follow(mut engine.world, thing, follow)
+}
+
+/// A place in the world as `follow` counts it from a joint.
+priv fn seen_from_joint(engine: Engine, who: cabal_core.EntityId, joint: str, place: cabal_core.TransformComp) -> Option<(cabal_core.Vec3Data, cabal_core.QuatData)> {
+    let i = figure_model(engine, mesh_of(engine.world, who)).skeleton.find(joint)?
+    let frame = figure_place(engine, who)?
+    let joints = joints_or_rest(engine, who)
+    let (back, parts) = (joints[i].inverse()?, joints[i].taken_apart()?)
+    let at = back.point(frame.way_back(place.position.sub(frame.at)))
+    .Some((vec_of(at), quat_of(parts.turn.back()).mul(frame.turn.conjugate()).mul(place.rotation.normalized())))
+}
+
+/// Gives a thing back to physics, at `place` or where it is, and opens the hands that held it.
+fn set_free(mut engine: Engine, thing: cabal_core.EntityId, place: Option<cabal_core.TransformComp>, velocity: cabal_core.Vec3Data) {
+    let .Some(follow) = cabal_core.get_follow(engine.world, thing) else { return }
+    let _ = try cabal_core.remove_follow(mut engine.world, thing)
+    if place is .Some(to) { put_in_world(mut engine, thing, to) }
+    if cabal_core.get_rigid_body(engine.world, thing) is .Some(body) {
+        let next = cabal_core.RigidBodyComp { is_kinematic: false, linear_vel: velocity, angular_vel: cabal_core.Vec3Data.zero(), ..body }
+        let _ = try cabal_core.set_rigid_body(mut engine.world, thing, next)
+    }
+    if cabal_core.get_collider(engine.world, thing) is .Some(shape) {
+        let _ = try cabal_core.set_collider(mut engine.world, thing, cabal_core.ColliderComp { is_trigger: false, ..shape })
+    }
+    let .Some(who) = follow.entity else { return }
+    let .Some(anim) = cabal_core.get_animator(engine.world, who) else { return }
+    let hands: Vec<cabal_core.AnimatorHand> = []
+    for hand in anim.hands { hands.push(if hand.to == thing { opened(hand) } else { hand.clone() }) }
+    if hands == anim.hands { return }
+    anim.hands = hands
+    let _ = try cabal_core.set_animator(mut engine.world, who, move anim)
+}
+
+/// Moves and turns an entity to a place in the world. It keeps its size.
+priv fn put_in_world(mut engine: Engine, id: cabal_core.EntityId, place: cabal_core.TransformComp) {
+    let now = cabal_core.get_transform(engine.world, id) ?? cabal_core.TransformComp.identity()
+    let local = place
+    if cabal_core.get_hierarchy(engine.world, id) is .Some(h) && h.parent is .Some(up) {
+        local = cabal_core.TransformComp.to_local(cabal_core.compute_world_transform(engine.world, up), place)
+    }
+    if !local.position.is_finite() || !local.rotation.is_finite() { return }
+    let _ = try cabal_core.set_transform(mut engine.world, id, cabal_core.TransformComp { position: local.position, rotation: local.rotation, ..now })
+}
+
+priv fn drop_load(mut engine: Engine, who: cabal_core.EntityId, thing: cabal_core.EntityId) {
+    let speed = real_velocity(engine, who)
+    set_free(mut engine, thing, .None, speed)
+}
+
+// --- A tick ---
+
+/// Whoever falls drops everything at once.
+fn empty_hands(mut engine: Engine, who: cabal_core.EntityId) {
+    if load_of(engine, who) is .Some(thing) { drop_load(mut engine, who, thing) }
+    let .Some(anim) = cabal_core.get_animator(engine.world, who) else { return }
+    if anim.hands.is_empty() { return }
+    anim.hands = []
+    let _ = try cabal_core.set_animator(mut engine.world, who, move anim)
+}
+
+/// Moves what is lifted or put down on by a tick. What has got to its place is let go.
+fn move_loads(mut engine: Engine) {
+    for id in cabal_core.query_followers(engine.world) {
+        let .Some(follow) = cabal_core.get_follow(engine.world, id) else { continue }
+        let .Some(g) = follow.glide else { continue }
+        let ticks = g.ticks.saturating_add(1)
+        if ticks >= g.of && g.out == .Some(true) {
+            set_free(mut engine, id, .Some(cabal_core.TransformComp { position: g.at, rotation: g.turned, ..cabal_core.TransformComp.identity() }), cabal_core.Vec3Data.zero())
+            continue
+        }
+        follow.glide = if ticks >= g.of { .None } else { .Some(cabal_core.FollowGlide { ticks, ..g }) }
+        let _ = try cabal_core.set_follow(mut engine.world, id, follow)
+    }
+}
+
+/// Where something is on its way between the joint, which is at `held` now, and its other end.
+fn on_its_way(g: cabal_core.FollowGlide, held: cabal_core.TransformComp) -> cabal_core.TransformComp {
+    let share = if g.of == 0 { 1.0 } else { soft(g.ticks.to_f64() / g.of.to_f64()) }
+    if g.out == .Some(true) { share = 1.0 - share }
+    let at = g.at.scale_by(1.0 - share).add(held.position.scale_by(share))
+    at.y += 4.0 * OVER_EDGES * share * (1.0 - share)
+    let turn = quatp_of(g.turned.normalized()).slerp(quatp_of(held.rotation.normalized()), share)
+    cabal_core.TransformComp { position: at, rotation: quat_of(turn), ..held }
+}
+
+/// Works out where the palms of `holders` belong, now that everything they hold is where it is in this tick.
+fn run_hands(mut engine: Engine, holders: Vec<cabal_core.EntityId>) {
+    for who in holders {
+        let .Some(anim) = cabal_core.get_animator(engine.world, who) else { continue }
+        if anim.hands.is_empty() { continue }
+        let next: Vec<cabal_core.AnimatorHand> = []
+        for hand in anim.hands {
+            if hand_later(engine, who, hand) is .Some(h) { next.push(h) }
+        }
+        if next == anim.hands { continue }
+        anim.hands = next
+        let _ = try cabal_core.set_animator(mut engine.world, who, move anim)
+    }
+}
+
+/// A hand a tick later, or `.None` when it has gone back to what the clip does.
+priv fn hand_later(engine: Engine, who: cabal_core.EntityId, hand: cabal_core.AnimatorHand) -> Option<cabal_core.AnimatorHand> {
+    let model: view cabal_anim.Model = figure_model(engine, mesh_of(engine.world, who))
+    let i = model.skeleton.find(hand.joint)?
+    let frame = figure_place(engine, who)?
+    let _ = model.skeleton.arm_of(i)?
+    let out = hand.clone()
+    let by = engine.fixed_dt / HAND_SECONDS
+    let goal = cabal_anim.Vec3p.new(hand.now.x, hand.now.y, hand.now.z)
+    if out.lets_go != .Some(true) {
+        if cabal_core.is_alive(engine.world, hand.to) {
+            let place = cabal_core.compute_world_transform(engine.world, hand.to)
+            goal = frame.way_back(place.position.add(place.rotation.normalized().rotate(hand.at)).sub(frame.at))
+            let is_load = cabal_core.get_follow(engine.world, hand.to) is .Some(f) && f.carried == .Some(true)
+            if !goal.is_finite() || !is_load && is_torn_away(model, i, goal) { out.lets_go = .Some(true) }
+        } else {
+            out.lets_go = .Some(true)
+        }
+    }
+    if out.lets_go == .Some(true) {
+        out.share = hand.share - by
+        return if out.share > 0.0 { .Some(out) } else { .None }
+    }
+    if hand.share > 0.0 {
+        let now = cabal_anim.Vec3p.new(hand.now.x, hand.now.y, hand.now.z)
+        let far = frame.way(goal.sub(now)).length()
+        let most = HAND_SPEED * engine.fixed_dt
+        if far > most { goal = now.mix(goal, most / far) }
+    }
+    out.now = vec_of(goal)
+    out.share = std.f64.min(hand.share + by, 1.0)
+    .Some(out)
+}
+
+priv fn is_torn_away(model: cabal_anim.Model, hand: u64, goal: cabal_anim.Vec3p) -> bool {
+    for arm in model.arms {
+        if arm.hand == hand { return goal.sub(arm.shoulder_at).length() > TORN_AWAY * arm.length }
+    }
+    false
+}
+
+// --- What others ask ---
+
+/// What is wrong with an action of hands that the notation can't say.
+fn hands_action_problem(a: GameAction) -> Option<str> {
+    if !(["take", "hold", "let_go"].any({ name => name == a.action })) { return .None }
+    if !(a.within > 0.0) { return .Some("within: give more than 0 metres, or nothing for $REACH_METRES") }
+    if a.at is .Some(at) && !(at.is_finite() && at.length() < 1.0e7) { return .Some("`at` must have finite numbers below 10,000 km") }
+    .None
+}
+
+/// Where the palms of a figure belong, for its pose.
+fn hand_goals(model: cabal_anim.Model, hands: Vec<cabal_core.AnimatorHand>) -> Vec<cabal_anim.HandGoal> {
+    let out: Vec<cabal_anim.HandGoal> = []
+    for h in hands {
+        if model.skeleton.find(h.joint) is .Some(hand) {
+            out.push(cabal_anim.HandGoal { hand, at: cabal_anim.Vec3p.new(h.now.x, h.now.y, h.now.z), share: soft(h.share) })
+        }
+    }
+    out
+}
+
+/// The check `holding`: any hand on one of `to`, or on anything.
+fn holding_answer(engine: Engine, c: GameCheck, id: cabal_core.EntityId, me: Option<cabal_core.EntityId>, other: Option<cabal_core.EntityId>) -> CheckAnswer {
+    let raw = id.to_u64()
+    let wanted: Vec<cabal_core.EntityId> = if c.to.is_empty() { [] } else { select_entities(engine.world, c.to, me, other) }
+    if cabal_core.get_animator(engine.world, id) is .Some(anim) {
+        for hand in anim.hands {
+            if hand.lets_go == .Some(true) || !cabal_core.is_alive(engine.world, hand.to) { continue }
+            if c.to.is_empty() || wanted.contains(hand.to) {
+                return CheckAnswer { holds: true, actual: "entity ${raw} holds entity ${hand.to.to_u64()}" }
+            }
+        }
+    }
+    CheckAnswer { holds: false, actual: "entity ${raw} holds ${if c.to.is_empty() { "nothing" } else { "no ${c.to}" }}" }
+}
+
+/// What is wrong with hands that somebody wrote into an animator.
+fn hands_written_wrong(engine: Engine, id: cabal_core.EntityId, anim: cabal_core.AnimatorComp) -> Option<str> {
+    if anim.hands.len() > MAX_HANDS { return .Some("animator.hands: a figure has at most $MAX_HANDS, not ${anim.hands.len()}") }
+    let model: view cabal_anim.Model = figure_model(engine, mesh_of(engine.world, id))
+    for i in 0..anim.hands.len() {
+        let h: view cabal_core.AnimatorHand = anim.hands[i]
+        if !cabal_core.is_alive(engine.world, h.to) { return .Some("animator.hands[$i].to: there is no entity ${h.to.to_u64()}") }
+        if !h.at.is_finite() || !h.now.is_finite() || !(h.share >= 0.0 && h.share <= 1.0) {
+            return .Some("animator.hands[$i]: `at` and `now` need finite numbers, and `share` one from 0 to 1. Leave out `now` and `share`, and the hand goes there by itself")
+        }
+        if anim.hands.view_of()[0..i].any({ other => other.joint == h.joint }) { return .Some("animator.hands[$i].joint: ${h.joint} holds something already") }
+        if model.skeleton.joints() == 0 { continue }
+        let .Some(joint) = model.skeleton.find(h.joint) else { return .Some("animator.hands[$i].joint: ${no_joint(engine, id, h.joint)}") }
+        if model.skeleton.arm_of(joint).is_none() { return .Some("animator.hands[$i].joint: ${h.joint} is no hand: it needs two joints above it, a forearm and an upper arm") }
+    }
+    .None
+}

@@ -30,7 +30,7 @@ MOST_MEMORY = 3e9  # Bytes.
 REWINDS = 100
 STARTS = ("menu", "enter", "racks", "fire", "fallen", "ready")  # Where random players begin.
 PLAYER_TICKS = 400
-AXES, KEYS = ("side", "ahead", "yaw", "pitch"), ("strike", "loads", "board", "back")
+AXES, KEYS = ("side", "ahead", "yaw", "pitch"), ("strike", "loads", "board", "back", "help")
 BUTTONS = ("Start", "Again", *(f"Fire {letter}{number}" for letter in "ABCD" for number in "1234"))
 LOWEST = -4  # Metres. The cellar's floor is at -2.6, and nobody should fall through it.
 
