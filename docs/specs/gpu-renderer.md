@@ -164,7 +164,20 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 
 `scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
 
-**The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%. **Haze and textures made from pictures have never run on a GPU.**
+**The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%. 
+
+Haze, a sky, the eye, textures and the interface ran on it for the first time that evening. The table says how far their pictures are from the software renderer's, and how much the thing itself changes the picture, so that a missing one would be noticed. For textures the software picture has one sample a pixel, for the others it is averaged from several.
+
+| | Size | Different | It makes |
+| --- | --- | --- | --- |
+| Haze with a sunbeam | 64 × 64, 320 × 180 | 0.32 %, 0.25 % | 9.7 %, 12.4 % |
+| Lamps in fog | 320 × 180 | 0.18 % | 14.4 % |
+| A building in the haze of the evening | 320 × 180 | 0.26 % | 9.8 % |
+| A sky and what mirrors it | 64 × 64, 320 × 180 | 0.47 %, 0.13 % | 19.1 %, 19.6 % |
+| An eye that gets used to the light | 64 × 64 | 0.31 % | 6.8 % |
+| Models with textures, glass and a grid with holes | 64 × 64 | 0.54 % | 19.1 % |
+| Voxels with textures | 64 × 64 | 1.24 % | 17.9 % |
+| The interface of `orb_run` | 64 × 64, 640 × 360 | no colour by more than 1 of 255 | |
 
 Games on a hidden screen at 1920 × 1080, with other programs running (load 5 to 9). The times of the GPU and the processor are the median and the slowest hundredth of the run in the middle:
 
@@ -176,6 +189,17 @@ Games on a hidden screen at 1920 × 1080, with other programs running (load 5 to
 | The mill, 60 pictures a second | 6 | 1.7 and 1.7 | 0.3 and 1.5 | 2 of 3,598 |
 | The mill, 120 pictures a second | 5 | 1.7 and 1.7 | 0.3 and 1.0 | none |
 | The mill coming down, 60 a second | 5 | 3.5 and 3.9 | 4.6 and 9.0 | 4 of 2,996 |
+
+Four more games followed at a load of 20 to 40, 60 pictures a second. That load says little about the processor, whose slowest hundredth was between 14 and 110 ms. The GPU hardly notices it; here are both runs of each game:
+
+| | GPU, ms: median | the slowest hundredth |
+| --- | --- | --- |
+| `walker`, a figure with skin and clips | 3.3 and 3.3 | 3.4 and 3.6 |
+| `load_bearing`, while the mill is built | 2.6 and 2.7 | 2.9 and 4.3 |
+| `mill_textured`, coming down | 3.6 and 4.1 | 5.0 and 5.0 |
+| `first_light`, a sunbeam in haze | 5.9 and 6.5 | 12.3 and 12.6 |
+
+Each game ended with the same hash as without the GPU. **Haze is the dearest effect** and takes more than the [demo](demo.md#what-it-may-cost) may spend on a whole picture.
 
 At a load of 12 to 14 the times on the GPU were the same, but the processor's weren't: in two of five collapses the simulation got so little of it that the slowest hundredth took 55 and 72 ms and the game fell up to 0.65 s behind. The other three stayed below 14 ms. All five ended with the same hash, so the work was the same. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms.
 
