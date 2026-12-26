@@ -134,7 +134,7 @@ A child with the component `follow`, such as `{"joint": "hand_l", "offset": {"x"
 - Five of Khronos's sample models (RiggedSimple, RiggedFigure, CesiumMan, BrainStem and SimpleSkin) were compared by eye with the moving pictures that come with them, at several moments of their clips.
 - Undo, `sim.rewind` and saved games in the middle of a change, a step and a fall go on with the same hash. Threads change nothing.
 - **A foot that stands** moves less than 3 cm per second, is at most 3 cm in the ground or above it, and no knee bends backwards: on level ground, stairs, a slope, loose stones, rubble, a raft that turns, after a jump, and in a minute of random keys. At the edge of a stone the distance counts by which the foot would have to be moved.
-  Over 21 minutes of random keys, 32 walks with 57,532 ticks of a standing foot, that held but for one tick, in which a leg at its full length pulled its foot 2 mm along. Straight up and down, 15 of these ticks were more than 3 cm off, the worst 15 cm in the ground at an edge. The hips can move fast on such ground: in 52 of 77,594 ticks above 4.5 m/s, once 11 m/s.
+  Over 43 minutes of random keys, 64 walks with 115,268 ticks of a standing foot, the fastest moved 0.2 cm per second, and 2 ticks had a foot 3.5 cm above the ground. Straight up and down, 34 of these ticks were more than 3 cm off, the worst 15 cm in the ground at an edge. The hips can move fast on such ground: in 97 of 155,177 ticks above 4.5 m/s, once 11 m/s.
 - `scripts/check_skin_shader.py` runs the shaders on the processor and compares them with the software renderer.
 - `scripts/fuzz_files.py` damages models with joints and clips. What is accepted walks, falls, is drawn, saved and loaded.
 
