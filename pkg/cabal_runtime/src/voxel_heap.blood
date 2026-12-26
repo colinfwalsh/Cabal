@@ -1,0 +1,756 @@
+namespace cabal_runtime
+
+// Where rubble ends up. What an engine takes out of a collapse because it is too small, too light or one too many
+// falls to the ground and lies there: voxels in a fixed volume that the engine makes and that grows.
+
+/// Side of a voxel of rubble in millimetres.
+const RUBBLE_MM: u32 = 100
+/// Half of that in metres.
+priv const RUBBLE_HALF: f64 = 0.05
+/// How much rubble a voxel of rubble holds, in the units of `rubble_units`.
+const RUBBLE_CELL: u64 = 40
+/// Voxels of rubble that one tick lays, and that one tick lets fall again.
+pub const MAX_VOXEL_RUBBLE_PER_TICK: u64 = 4096
+/// Columns that one tick looks at for that.
+priv const RUBBLE_LOOKS_AT_ONCE: u64 = 8192
+/// Columns that a lot of rubble looks at when it lands, beside two for each voxel. Each time it finds no room it may
+/// look at twice as many.
+priv const RUBBLE_LOOKS_OF_A_LOT: u64 = 64
+/// So many ticks pass until a lot that found no room tries again.
+priv const RUBBLE_WAITS: u64 = 8
+/// After so many tries a lot looks for room higher up.
+priv const RUBBLE_TRIES: u32 = 8
+/// Tag of the entities that hold rubble.
+pub const VOXEL_RUBBLE_TAG: str = "voxel_rubble"
+/// Chunks of such an entity along x, y and z.
+priv const HEAP_CHUNKS: [u32; 3] = [16, 4, 16]
+/// Lots of rubble that are in the air at once. Beyond that, more of a material goes with a lot that is there already.
+pub const MAX_VOXEL_RUBBLE_FALLING: u64 = 4096
+/// Every so many ticks a search that waits looks whether something has changed that rubble lies on.
+priv const RUBBLE_MARKS_EVERY: u64 = 4
+/// Bricks of rubble that one tick looks at for voxels that nothing holds.
+priv const RUBBLE_SEARCHED_AT_ONCE: u64 = 256
+/// Most units in a lot, or of a material in one of the lists: more than all volumes together can hold.
+priv const MAX_RUBBLE_UNITS: u64 = 1_000_000_000_000_000
+/// The latest tick, counted from now, in which rubble may land: it falls for 10 seconds at most.
+priv const MAX_RUBBLE_FALL_TICKS: u64 = 100_000
+/// How far from the origin rubble may be, in metres, and how fast, in metres per second.
+priv const MAX_RUBBLE_FAR: f64 = 1_000_000.0
+/// Newtons that a voxel of rubble bears if nothing holds it together. With 1000 the heaps rest two seconds later, and with
+/// 12000 more bits of rubble hold up what leans.
+priv const RUBBLE_BEARS: f64 = 4000.0
+/// How far down rubble looks for ground, in voxels.
+priv const RUBBLE_DEPTH: i32 = 2000
+/// The level of a column in which there is no ground.
+priv const NO_GROUND: i32 = -1_000_000_000
+/// How high a wall rubble can climb while it spreads, in voxels.
+priv const RUBBLE_CLIMB: i32 = 40
+/// How far rubble goes to the side, in voxels, if something is where it starts to fall.
+priv const RUBBLE_ASIDE: i32 = 8
+
+/// So many units are in a voxel with this side. Loose rubble takes 7/5 of the room of what it was, so 5 voxels of
+/// 100 mm become 7 of rubble, and whole numbers count it exactly.
+fn rubble_units(voxel_mm: u32) -> u64 {
+    let n = (voxel_mm / 50).to_u64()
+    7 * n * n * n
+}
+
+/// The mass of so many units. A cubic metre has 56000 of them. Rounded to a gram.
+fn kg_of_units(engine: Engine, material: u8, units: u64) -> f64 {
+    let list = cabal_voxel.materials(engine.voxels)
+    (units.to_f64() * list[material - 1].density_kg_m3.to_f64() / 56.0).round() / 1000.0
+}
+
+/// Is this a volume of rubble?
+fn is_loose_volume(engine: Engine, volume: u32) -> bool {
+    (try cabal_voxel.volume_spec(engine.voxels, volume)) is .Ok(spec) && spec.loose
+}
+
+/// What a voxel of this volume holds.
+fn units_of(engine: Engine, volume: u32) -> u64 {
+    let units = rubble_units(volume_mm(engine, volume))
+    if is_loose_volume(engine, volume) { units * 5 / 7 } else { units }
+}
+
+@derive(Copy, Eq, std.Json)
+struct RubbleAmount {
+    material: u8
+    units: u64
+}
+
+/// Rubble in the air.
+@derive(Copy, Eq, std.Json)
+struct FallingRubble {
+    material: u8
+    units: u64
+    /// Where it came off, or, as soon as `lands` is set, above the place where it lands.
+    at: cabal_core.Vec3Data
+    velocity: cabal_core.Vec3Data
+    /// The tick in which it lands.
+    lands: Option<u64> = .None
+    /// How often it found no room there.
+    tries: u32 = 0
+}
+
+/// How far the search for rubble that nothing holds any more has come.
+@derive(Copy, Eq, std.Json)
+struct RubbleSearch {
+    /// What rubble could lie on when it last began; see `PourGround.mark`.
+    mark_a: u64 = 0
+    mark_b: u64 = 0
+    /// It goes on in this volume of rubble, at this place. Without a volume it waits until something changes.
+    volume: Option<u32> = .None
+    next: u64 = 0
+}
+
+@derive(Eq, std.Json)
+struct RubbleState {
+    falling: Vec<FallingRubble> = []
+    /// Set as long as rubble lies in the world.
+    search: Option<RubbleSearch> = .None
+    /// Less than a voxel of each material, by its number.
+    crumbs: Vec<RubbleAmount> = []
+    /// What found no place in the world.
+    drifted: Vec<RubbleAmount> = []
+}
+
+/// What the hash of the game has to know of this. "" as long as there never was any rubble.
+fn RubbleState.hash_text(r: RubbleState) -> str {
+    if r == (RubbleState {}) { return "" }
+    let sum: u64 = stirred(r.falling.len())
+    for f in r.falling {
+        sum = stirred(sum ^ (f.material.to_u64() | f.tries.to_u64() << 8))
+        sum = stirred(sum ^ f.units)
+        sum = stirred(sum ^ (f.lands ?? std.u64.MAX))
+        for v in [f.at.x, f.at.y, f.at.z, f.velocity.x, f.velocity.y, f.velocity.z] { sum = stirred(sum ^ v.to_bits()) }
+    }
+    ";rubble:${sum}:${std.json.encode(r.search)}:${std.json.encode(r.crumbs)}:${std.json.encode(r.drifted)}"
+}
+
+fn RubbleState.to_file(r: RubbleState) -> Option<RubbleState> {
+    if r == (RubbleState {}) { .None } else { .Some(r.clone()) }
+}
+
+/// Takes rubble from a file whose volumes are loaded already.
+fn load_rubble(mut engine: Engine, file: Option<RubbleState>) fails { jsonrpc.RpcError } {
+    let .Some(given) = file else {
+        engine.game.rubble = RubbleState {}
+        return
+    }
+    if given.falling.len() > MAX_VOXEL_RUBBLE_FALLING {
+        fail limit_exceeded("voxel_rubble.falling has ${given.falling.len()} entries", MAX_VOXEL_RUBBLE_FALLING)
+    }
+    let count = cabal_voxel.materials(engine.voxels).len()
+    for i in 0u64..given.falling.len() {
+        let f = given.falling[i]
+        let place = "voxel_rubble.falling[$i]"
+        check_amount(count, place, f.material, f.units)?
+        for (name, v) in [("at", f.at), ("velocity", f.velocity)] {
+            for x in [v.x, v.y, v.z] {
+                if !(x.abs() <= MAX_RUBBLE_FAR) {
+                    fail invalid_scene("$place: $name holds $x; use numbers from -${MAX_RUBBLE_FAR} to ${MAX_RUBBLE_FAR}")
+                }
+            }
+        }
+        if f.lands is .Some(t) && t > engine.world.tick + MAX_RUBBLE_FALL_TICKS {
+            fail invalid_scene("$place: lands is $t; use a tick up to ${engine.world.tick + MAX_RUBBLE_FALL_TICKS}, or leave it out")
+        }
+        if f.tries > RUBBLE_TRIES {
+            fail invalid_scene("$place: tries is ${f.tries}; use at most ${RUBBLE_TRIES}")
+        }
+    }
+    for (name, list) in [("crumbs", given.crumbs.clone()), ("drifted", given.drifted.clone())] {
+        for i in 0u64..list.len() {
+            check_amount(count, "voxel_rubble.$name[$i]", list[i].material, list[i].units)?
+            if i > 0 && list[i].material <= list[i - 1].material {
+                fail invalid_scene("voxel_rubble.$name[$i]: material ${list[i].material} comes after ${list[i - 1].material}. List each material once, in rising order")
+            }
+        }
+    }
+    engine.game.rubble = given.clone()
+}
+
+priv fn check_amount(materials: u64, place: str, material: u8, units: u64) fails { jsonrpc.RpcError } {
+    if material == 0 || material.to_u64() > materials {
+        fail invalid_scene("$place: material is $material; use the number of one of the $materials materials in voxels.materials")
+    }
+    if units == 0 || units > MAX_RUBBLE_UNITS {
+        fail invalid_scene("$place: units is $units; use 1 to ${MAX_RUBBLE_UNITS}")
+    }
+}
+
+fn add_rubble(mut list: Vec<RubbleAmount>, material: u8, units: u64) {
+    if units == 0 { return }
+    let at: u64 = 0
+    while at < list.len() && list[at].material < material { at += 1 }
+    if at < list.len() && list[at].material == material {
+        list[at].units += units
+    } else {
+        let _ = try list.insert(at, RubbleAmount { material, units })
+    }
+}
+
+/// Lets something fall that is no longer in a volume.
+fn drop_rubble(mut engine: Engine, material: u8, units: u64, at: cabal_core.Vec3Data, velocity: cabal_core.Vec3Data) {
+    if !engine.game.collapse.on || units == 0 { return }
+    if engine.game.rubble.falling.len() >= MAX_VOXEL_RUBBLE_FALLING {
+        // No room for another lot, so it goes with the last one of its material.
+        for back in 1..engine.game.rubble.falling.len() + 1 {
+            let i = engine.game.rubble.falling.len() - back
+            if engine.game.rubble.falling[i].material == material {
+                engine.game.rubble.falling[i].units += units
+                return
+            }
+        }
+    }
+    engine.game.rubble.falling.push(FallingRubble { material, units, at, velocity })
+}
+
+/// A volume that takes rubble, with its low corner in voxels of the world.
+@derive(Copy)
+priv struct HeapTile {
+    entity: cabal_core.EntityId
+    volume: u32
+    x: i32
+    y: i32
+    z: i32
+    size_x: i32
+    size_y: i32
+    size_z: i32
+}
+
+priv fn HeapTile.has(t: HeapTile, x: i32, y: i32, z: i32) -> bool {
+    x >= t.x && y >= t.y && z >= t.z && x < t.x + t.size_x && y < t.y + t.size_y && z < t.z + t.size_z
+}
+
+priv struct Pour {
+    ground: cabal_physics.PourGround
+    /// Bodies over the columns that a lot looks at, as `PourGround.add_column` finds them.
+    over: Vec<u32> = []
+    tiles: Vec<HeapTile>
+    looks: u64
+    laid: u64
+    /// There is no room for another volume, so nobody has to ask again in this tick.
+    full: bool = false
+}
+
+@derive(Copy)
+priv struct PourColumn {
+    x: i32
+    z: i32
+    level: i32
+    opened: bool = false
+    /// The bodies over it are `Pour.over[first..end]`.
+    first: u64 = 0
+    end: u64 = 0
+}
+
+@inline
+priv fn cell_middle(x: i32, y: i32, z: i32) -> cabal_physics.Vec3f {
+    let side = RUBBLE_MM.to_f64() / 1000.0
+    cabal_physics.Vec3f { x: (x.to_f64() + 0.5) * side, y: (y.to_f64() + 0.5) * side, z: (z.to_f64() + 0.5) * side }
+}
+
+priv fn cell_of(v: f64) -> i32 {
+    std.num.max(std.num.min((v * 1000.0 / RUBBLE_MM.to_f64()).floor(), 1.0e8), -1.0e8).to_i32()
+}
+
+/// What rubble does in a tick: what is pushed gives way, what nothing holds any more falls, and what has come down lands.
+fn move_rubble(mut engine: Engine) {
+    if !engine.game.collapse.on { return }
+    // To look at all bodies costs time, so both share it, and a tick in which neither needs it goes without.
+    let ground: Option<cabal_physics.PourGround> = .None
+    engine.push_rubble(mut ground)
+    engine.search_rubble(mut ground)
+    engine.lay_rubble(mut ground)
+}
+
+priv fn Engine.see_ground(engine: Engine, mut ground: Option<cabal_physics.PourGround>) -> cabal_physics.PourGround {
+    match move std.mem.replace(mut ground, .None) {
+        .Some(g) => move g,
+        .None => engine.physics.pour_ground(engine.voxels),
+    }
+}
+
+/// Lets rubble give way that is pushed harder than `RUBBLE_BEARS` and that nothing holds together. Rubble is fixed, so
+/// one voxel of it between a post and a beam would carry a whole building otherwise.
+priv fn Engine.push_rubble(mut engine: Engine, mut seen: Option<cabal_physics.PourGround>) {
+    let tiles = heap_tiles(engine)
+    let heaps: Vec<u64> = []
+    for t in tiles { heaps.push(t.entity.to_u64()) }
+    let pushes = engine.physics.pushes_on_heaps(heaps, RUBBLE_BEARS * engine.fixed_dt)
+    if pushes.is_empty() { return }
+    let ground = engine.see_ground(mut seen)
+    for t in tiles {
+        let .Ok(view) = try cabal_voxel.view_volume(engine.voxels, t.volume) else { continue }
+        let taken: Vec<cabal_voxel.LaidVoxel> = []
+        let lots: Vec<((u64, u8), FallingRubble)> = []
+        for p in pushes {
+            if p.heap != t.entity.to_u64() || taken.len() >= MAX_VOXEL_RUBBLE_PER_TICK { continue }
+            let .Some((middle, to)) = ground.gives_way(engine.voxels, p) else { continue }
+            let (x, y, z) = (cell_of(middle.x), cell_of(middle.y), cell_of(middle.z))
+            if !t.has(x, y, z) { continue }
+            let gone = cabal_voxel.LaidVoxel { x: (x - t.x).to_u32(), y: (y - t.y).to_u32(), z: (z - t.z).to_u32(), material: 0 }
+            if taken.contains(gone) { continue }
+            taken.push(gone)
+            let material = view.material(engine.voxels, (x - t.x).to_i64(), (y - t.y).to_i64(), (z - t.z).to_i64())
+            add_to_lot(mut lots, material, cell_of(to.x), cell_of(to.y), cell_of(to.z))
+        }
+        engine.take_rubble(mut ground, t, view, taken, lots)
+    }
+    seen = .Some(move ground)
+}
+
+/// Takes voxels out of a heap, and lets lots fall that are as large.
+priv fn Engine.take_rubble(mut engine: Engine, mut ground: cabal_physics.PourGround, t: HeapTile, before: cabal_voxel.VolumeView, taken: Vec<cabal_voxel.LaidVoxel>, lots: Vec<((u64, u8), FallingRubble)>) {
+    if taken.is_empty() || (try cabal_voxel.lay_voxels(mut engine.voxels, t.volume, taken)) is .Err(_) { return }
+    engine.physics.has_lost(engine.voxels, t.entity.to_u64(), t.volume, before)
+    ground.renew(engine.voxels, t.entity.to_u64(), t.volume)
+    for (_, lot) in lots { drop_rubble(mut engine, lot.material, lot.units, lot.at, lot.velocity) }
+}
+
+/// Lets rubble fall again that nothing holds any more: a voxel of it needs another one below it, or something that is
+/// fixed or rests. And lets it slide where a step in the heap is higher than `LOOSE_STEP`. Each tick looks at a part of
+/// the heap, again and again until nothing that can hold rubble has changed for a whole round.
+priv fn Engine.search_rubble(mut engine: Engine, mut seen: Option<cabal_physics.PourGround>) {
+    let .Some(search) = engine.game.rubble.search else { return }
+    let volume: u32 = 0
+    if search.volume is .Some(v) {
+        volume = v
+    } else {
+        if engine.world.tick % RUBBLE_MARKS_EVERY != 0 { return }
+        let ground = engine.see_ground(mut seen)
+        let mark = ground.mark()
+        seen = .Some(move ground)
+        if mark[0] == search.mark_a && mark[1] == search.mark_b { return }
+        search = RubbleSearch { mark_a: mark[0], mark_b: mark[1] }
+    }
+    let tiles = heap_tiles(engine)
+    tiles.sort_by_key { t => t.volume }
+    if tiles.is_empty() {
+        engine.game.rubble.search = .None
+        return
+    }
+    let at: u64 = 0
+    while at < tiles.len() && tiles[at].volume < volume { at += 1 }
+    if at == tiles.len() {
+        engine.game.rubble.search = .Some(RubbleSearch { mark_a: search.mark_a, mark_b: search.mark_b })
+        return
+    }
+    let t = tiles[at]
+    if t.volume != volume { search.next = 0 }
+    let .Ok(edges) = try cabal_voxel.loose_edges(engine.voxels, t.volume, search.next, RUBBLE_SEARCHED_AT_ONCE) else { return }
+    if edges.next is .Some(next) {
+        search.volume = .Some(t.volume)
+        search.next = next
+    } else {
+        search.volume = if at + 1 < tiles.len() { .Some(tiles[at + 1].volume) } else { .None }
+        search.next = 0
+    }
+    engine.game.rubble.search = .Some(search)
+    if edges.undersides.is_empty() && edges.steep.is_empty() { return }
+    let ground = engine.see_ground(mut seen)
+    engine.let_go(mut ground, t, edges)
+    seen = .Some(move ground)
+}
+
+/// Takes the voxels out of the heap that have to fall.
+priv fn Engine.let_go(mut engine: Engine, mut ground: cabal_physics.PourGround, t: HeapTile, edges: cabal_voxel.LooseEdges) {
+    let .Ok(view) = try cabal_voxel.view_volume(engine.voxels, t.volume) else { return }
+    let taken: Vec<cabal_voxel.LaidVoxel> = []
+    // By the place of a square of 4 x 4 columns and the material, so that not every voxel falls by itself.
+    let lots: Vec<((u64, u8), FallingRubble)> = []
+    for low in edges.undersides {
+        let (x, y, z) = (low[0], low[1], low[2])
+        let (wx, wy, wz) = (t.x + x.to_i32(), t.y + y.to_i32(), t.z + z.to_i32())
+        if ground.cell(engine.voxels, cell_middle(wx, wy - 1, wz), RUBBLE_HALF) is .Held { continue }
+        for up in 0u32..t.size_y.to_u32() - y {
+            if taken.len() >= MAX_VOXEL_RUBBLE_PER_TICK || !view.is_filled(engine.voxels, x.to_i64(), (y + up).to_i64(), z.to_i64()) { break }
+            taken.push(cabal_voxel.LaidVoxel { x, y: y + up, z, material: 0 })
+            let material = view.material(engine.voxels, x.to_i64(), (y + up).to_i64(), z.to_i64())
+            add_to_lot(mut lots, material, wx, wy, wz)
+        }
+    }
+    for s in edges.steep {
+        let (wx, wy, wz) = (t.x + s.to_x.to_i32(), t.y + s.y.to_i32(), t.z + s.to_z.to_i32())
+        if taken.len() >= MAX_VOXEL_RUBBLE_PER_TICK || ground.cell(engine.voxels, cell_middle(wx, wy, wz), RUBBLE_HALF) is .Taken { continue }
+        // Where it would land has to be free as well, or it would only come back.
+        let .Some(level) = engine.level_from(ground, wx, wy, wz, 0) else { continue }
+        if level > wy - cabal_voxel.LOOSE_STEP.to_i32() + 1 || !(ground.cell(engine.voxels, cell_middle(wx, level, wz), RUBBLE_HALF) is .Free) { continue }
+        let gone = cabal_voxel.LaidVoxel { x: s.x, y: s.y, z: s.z, material: 0 }
+        if taken.contains(gone) { continue }
+        taken.push(gone)
+        add_to_lot(mut lots, view.material(engine.voxels, s.x.to_i64(), s.y.to_i64(), s.z.to_i64()), wx, wy, wz)
+    }
+    engine.take_rubble(mut ground, t, view, taken, lots)
+}
+
+priv fn add_to_lot(mut lots: Vec<((u64, u8), FallingRubble)>, material: u8, x: i32, y: i32, z: i32) {
+    let key = (column_key(x >> 2, z >> 2), material)
+    for back in 1..std.num.min(lots.len(), 32) + 1 {
+        let i = lots.len() - back
+        if lots[i].0 == key {
+            lots[i].1.units += RUBBLE_CELL
+            return
+        }
+    }
+    let p = cell_middle(x, y, z)
+    let at = cabal_core.Vec3Data { x: p.x, y: p.y, z: p.z }
+    lots.push((key, FallingRubble { material, units: RUBBLE_CELL, at, velocity: cabal_core.Vec3Data { x: 0.0, y: 0.0, z: 0.0 } }))
+}
+
+priv fn Engine.lay_rubble(mut engine: Engine, mut seen: Option<cabal_physics.PourGround>) {
+    if engine.game.rubble.falling.is_empty() { return }
+    let now = engine.world.tick
+    let due = false
+    for f in engine.game.rubble.falling {
+        if f.lands is .Some(t) { if t <= now { due = true } } else { due = true }
+    }
+    if !due { return }
+    let pour = Pour { ground: engine.see_ground(mut seen), tiles: heap_tiles(engine), looks: 0, laid: 0 }
+    let falling = std.mem.replace(mut engine.game.rubble.falling, [])
+    let stays: Vec<FallingRubble> = Vec.with_capacity(falling.len())
+    // Lots that found no room go behind all others, so that they hold nobody up.
+    let later: Vec<FallingRubble> = []
+    for f in falling {
+        let one = f
+        if one.lands is .None {
+            if !engine.find_landing(pour, mut one) {
+                add_rubble(mut engine.game.rubble.drifted, one.material, one.units)
+                continue
+            }
+        }
+        if (one.lands ?? now) > now || pour.laid >= MAX_VOXEL_RUBBLE_PER_TICK || pour.looks >= RUBBLE_LOOKS_AT_ONCE {
+            stays.push(one)
+            continue
+        }
+        let left = engine.pour_out(mut pour, one)
+        if left == 0 { continue }
+        if pour.laid >= MAX_VOXEL_RUBBLE_PER_TICK || pour.looks >= RUBBLE_LOOKS_AT_ONCE {
+            later.push(FallingRubble { units: left, ..one })
+            continue
+        }
+        if one.tries >= RUBBLE_TRIES { one.at.y += 1.0 }
+        later.push(FallingRubble { units: left, tries: std.num.min(one.tries + 1, RUBBLE_TRIES), lands: .Some(now + RUBBLE_WAITS), ..one })
+    }
+    for f in later { stays.push(f) }
+    // What came in while this ran has no place yet.
+    for f in engine.game.rubble.falling { stays.push(f) }
+    engine.game.rubble.falling = move stays
+}
+
+/// Where and when rubble lands that came off somewhere. False if there is nothing below.
+priv fn Engine.find_landing(engine: Engine, pour: Pour, mut f: FallingRubble) -> bool {
+    let y = cell_of(f.at.y)
+    let .Some(start) = engine.start_from(pour.ground, cell_of(f.at.x), y, cell_of(f.at.z)) else { return false }
+    if start.level == NO_GROUND { return false }
+    let g = std.num.max(engine.physics.config.gravity.length(), 0.1)
+    let drop = std.num.max(f.at.y - start.level.to_f64() * 0.1, 0.0)
+    let up = f.velocity.y
+    let seconds = std.num.max(std.num.min((up + (std.num.max(up * up + 2.0 * g * drop, 0.0)).sqrt()) / g, 10.0), 0.0)
+    let far = (f.velocity.x * f.velocity.x + f.velocity.z * f.velocity.z).sqrt() * seconds
+    let share = if far > 10.0 { 10.0 * seconds / far } else { seconds }
+    let to = cabal_core.Vec3Data { x: f.at.x + f.velocity.x * share, y: f.at.y, z: f.at.z + f.velocity.z * share }
+    if engine.start_from(pour.ground, cell_of(to.x), y, cell_of(to.z)) is .Some(_) { f.at = to }
+    f.lands = .Some(engine.world.tick + (seconds / engine.fixed_dt).ceil().to_u64())
+    true
+}
+
+/// The column in which rubble falls that starts in this cell. If something that holds rubble is there, it is the nearest
+/// one beside it, and if there is none, the rubble comes out on top. None if there is no way out.
+priv fn Engine.start_from(engine: Engine, ground: cabal_physics.PourGround, x: i32, y: i32, z: i32) -> Option<PourColumn> {
+    for ring in 0i32..RUBBLE_ASIDE + 1 {
+        let best: Option<(u64, i32, i32)> = .None
+        for dz in -ring..ring + 1 {
+            for dx in -ring..ring + 1 {
+                if std.num.max(dx.abs(), dz.abs()) != ring || ground.cell(engine.voxels, cell_middle(x + dx, y, z + dz), RUBBLE_HALF) is .Held { continue }
+                // Among equally near ones any will do, but not always the one on the same side.
+                let one = ((dx * dx + dz * dz).to_u64() << 32 | (stirred(column_key(x + dx, z + dz)) & 0xffff_ffff), x + dx, z + dz)
+                if best is .Some(b) && b.0 <= one.0 { continue }
+                best = .Some(one)
+            }
+        }
+        if best is .Some((_, bx, bz)) && engine.level_from(ground, bx, y, bz, RUBBLE_CLIMB) is .Some(level) {
+            return .Some(PourColumn { x: bx, z: bz, level })
+        }
+    }
+    match engine.level_from(ground, x, y, z, RUBBLE_DEPTH) {
+        .Some(level) => .Some(PourColumn { x, z, level }),
+        .None => .None,
+    }
+}
+
+/// The lowest cell of a column that rubble reaches from the cell at `y`: it falls down to what holds it, or it climbs up
+/// at most `climb` cells if that is in the cell. What moves doesn't count, so it may be in the cell that this returns.
+/// `NO_GROUND` if nothing is below, and none if the way up is too long.
+priv fn Engine.level_from(engine: Engine, ground: cabal_physics.PourGround, x: i32, y: i32, z: i32, climb: i32) -> Option<i32> {
+    let over: Vec<u32> = []
+    engine.level_in(ground, mut over, x, y, z, climb)
+}
+
+/// The same. Adds the bodies over the column to `over`.
+priv fn Engine.level_in(engine: Engine, ground: cabal_physics.PourGround, mut over: Vec<u32>, x: i32, y: i32, z: i32, climb: i32) -> Option<i32> {
+    let first = over.len()
+    let middle = cell_middle(x, y, z)
+    ground.add_column(middle.x, middle.z, RUBBLE_HALF, mut over)
+    if ground.cell_in(engine.voxels, over, first, over.len(), middle, RUBBLE_HALF) is .Held {
+        for up in 1i32..climb + 1 {
+            if !(ground.cell_in(engine.voxels, over, first, over.len(), cell_middle(x, y + up, z), RUBBLE_HALF) is .Held) { return .Some(y + up) }
+        }
+        return .None
+    }
+    let at = y - 1
+    while at >= y - RUBBLE_DEPTH {
+        let here = cell_middle(x, at, z)
+        if ground.cell_in(engine.voxels, over, first, over.len(), here, RUBBLE_HALF) is .Held { return .Some(at + 1) }
+        // Through empty air it falls at once.
+        let .Some(next) = ground.next_below(engine.voxels, over, first, here, RUBBLE_HALF) else { break }
+        at = std.num.min(at - 1, cell_of(next - RUBBLE_HALF))
+    }
+    .Some(NO_GROUND)
+}
+
+/// Lets rubble run down where it lands: always to the place that is lowest, where a step away from the middle counts
+/// as three quarters of a step up. So it makes a cone with the slope at which rubble stays. Returns what is left.
+priv fn Engine.pour_out(mut engine: Engine, mut pour: Pour, f: FallingRubble) -> u64 {
+    let units = f.units
+    for c in engine.game.rubble.crumbs { if c.material == f.material { units += c.units } }
+    engine.game.rubble.crumbs.retain { c => c.material != f.material }
+    let .Some(start) = engine.start_from(pour.ground, cell_of(f.at.x), cell_of(f.at.y), cell_of(f.at.z)) else {
+        add_rubble(mut engine.game.rubble.drifted, f.material, units)
+        return 0
+    }
+    let (x0, z0) = (start.x, start.z)
+    pour.over.clear()
+    let foot = cell_middle(x0, 0, z0)
+    pour.ground.add_column(foot.x, foot.z, RUBBLE_HALF, mut pour.over)
+    start.end = pour.over.len()
+    let columns: Vec<PourColumn> = [start]
+    let known: Map<u64, u32> = Map.new()
+    let _ = known.insert(column_key(x0, z0), 0u32)
+    let queue: Vec<(i64, u32)> = []
+    push_cost(mut queue, (pour_cost(x0, z0, x0, z0, start.level), 0u32))
+    let cells: Vec<(i32, i32, i32)> = []
+    let most = std.num.min(pour.looks + (RUBBLE_LOOKS_OF_A_LOT << f.tries) + 2 * (units / RUBBLE_CELL), RUBBLE_LOOKS_AT_ONCE)
+    while units >= RUBBLE_CELL && pour.laid < MAX_VOXEL_RUBBLE_PER_TICK && pour.looks < most {
+        let .Some((_, at)) = pop_cost(mut queue) else { break }
+        pour.looks += 1
+        let c = columns[at.to_u64()]
+        if c.level == NO_GROUND {
+            // It runs over an edge, and all that comes after it does so too.
+            add_rubble(mut engine.game.rubble.drifted, f.material, units)
+            units = 0
+            break
+        }
+        if pour.ground.cell_in(engine.voxels, pour.over, c.first, c.end, cell_middle(c.x, c.level, c.z), RUBBLE_HALF) is .Free {
+            cells.push((c.x, c.level, c.z))
+            units -= RUBBLE_CELL
+            pour.laid += 1
+            columns[at.to_u64()].level = c.level + 1
+            if !(pour.ground.cell_in(engine.voxels, pour.over, c.first, c.end, cell_middle(c.x, c.level + 1, c.z), RUBBLE_HALF) is .Held) {
+                push_cost(mut queue, (pour_cost(x0, z0, c.x, c.z, c.level + 1), at))
+            }
+        }
+        if !c.opened {
+            columns[at.to_u64()].opened = true
+            for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let (x, z) = (c.x + dx, c.z + dz)
+                let key = column_key(x, z)
+                if known.lookup(key) is .Some(_) { continue }
+                let next = columns.len().to_u32()
+                let _ = known.insert(key, next)
+                let first = pour.over.len()
+                let level = engine.level_in(pour.ground, mut pour.over, x, c.level, z, RUBBLE_CLIMB)
+                columns.push(PourColumn { x, z, level: level ?? c.level, first, end: pour.over.len() })
+                if level is .Some(l) { push_cost(mut queue, (pour_cost(x0, z0, x, z, l), next)) }
+            }
+        }
+    }
+    engine.lay_cells(mut pour, f.material, cells)
+    if units < RUBBLE_CELL {
+        add_rubble(mut engine.game.rubble.crumbs, f.material, units)
+        return 0
+    }
+    units
+}
+
+@inline
+priv fn column_key(x: i32, z: i32) -> u64 {
+    ((x.to_i64() + 0x4000_0000) << 32 | (z.to_i64() + 0x4000_0000)).to_u64()
+}
+
+priv fn pour_cost(x0: i32, z0: i32, x: i32, z: i32, level: i32) -> i64 {
+    let (dx, dz) = ((x - x0).to_f64(), (z - z0).to_f64())
+    let away = (750.0 * (dx * dx + dz * dz).sqrt()).round().to_i64()
+    1000 * level.to_i64() + away + (stirred(column_key(x, z)) % 900).to_i64()
+}
+
+priv fn push_cost(mut heap: Vec<(i64, u32)>, one: (i64, u32)) {
+    heap.push(one)
+    let i = heap.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if heap[up] <= heap[i] { break }
+        heap.swap(up, i)
+        i = up
+    }
+}
+
+priv fn pop_cost(mut heap: Vec<(i64, u32)>) -> Option<(i64, u32)> {
+    if heap.is_empty() { return .None }
+    let top = heap[0]
+    let last = heap.len() - 1
+    heap.swap(0, last)
+    let _ = try heap.pop()
+    let i: u64 = 0
+    loop {
+        let least = i
+        for k in [2 * i + 1, 2 * i + 2] {
+            if k < heap.len() && heap[k] < heap[least] { least = k }
+        }
+        if least == i { break }
+        heap.swap(least, i)
+        i = least
+    }
+    .Some(top)
+}
+
+/// The volumes that take rubble, by the number of their entity. One that somebody has moved off the grid, turned, scaled
+/// or let loose stays as it is.
+priv fn heap_tiles(engine: Engine) -> Vec<HeapTile> {
+    let tiles: Vec<HeapTile> = []
+    for id in cabal_core.list_voxel_volumes(engine.world) {
+        if volume_of(engine, id) is .Some(volume) && (try cabal_voxel.volume_spec(engine.voxels, volume)) is .Ok(spec) && spec.loose {
+            let placed = cabal_core.compute_world_transform(engine.world, id)
+            let at = placed.position
+            if spec.voxel_mm != RUBBLE_MM || !is_on_grid(placed) { continue }
+            if engine.physics.get_body(id.to_u64()) is .Some(b) && !(b.kind is .Static) { continue }
+            tiles.push(HeapTile {
+                entity: id, volume, x: (at.x * 10.0).round().to_i32(), y: (at.y * 10.0).round().to_i32(), z: (at.z * 10.0).round().to_i32()
+                size_x: (32 * spec.chunks_x).to_i32(), size_y: (32 * spec.chunks_y).to_i32(), size_z: (32 * spec.chunks_z).to_i32()
+            })
+        }
+    }
+    tiles
+}
+
+priv fn is_on_grid(t: cabal_core.TransformComp) -> bool {
+    let straight = t.rotation.x == 0.0 && t.rotation.y == 0.0 && t.rotation.z == 0.0
+    straight && t.scale.x == 1.0 && t.scale.y == 1.0 && t.scale.z == 1.0 && is_whole_cell(t.position.x) && is_whole_cell(t.position.y) && is_whole_cell(t.position.z)
+}
+
+priv fn is_whole_cell(x: f64) -> bool {
+    x.abs() <= MAX_RUBBLE_FAR && (x * 10.0 - (x * 10.0).round()).abs() < 0.001
+}
+
+priv fn Engine.lay_cells(mut engine: Engine, mut pour: Pour, material: u8, cells: Vec<(i32, i32, i32)>) {
+    let laid: Vec<Vec<cabal_voxel.LaidVoxel>> = []
+    for (x, y, z) in cells {
+        let found: Option<u64> = .None
+        for i in 0u64..pour.tiles.len() {
+            if pour.tiles[i].has(x, y, z) { found = .Some(i); break }
+        }
+        let at = match found {
+            .Some(i) => i,
+            .None => match engine.new_tile(mut pour, x, y, z) {
+                .Some(i) => i,
+                .None => {
+                    add_rubble(mut engine.game.rubble.drifted, material, RUBBLE_CELL)
+                    continue
+                },
+            },
+        }
+        while laid.len() <= at { laid.push([]) }
+        let t = pour.tiles[at]
+        laid[at].push(cabal_voxel.LaidVoxel { x: (x - t.x).to_u32(), y: (y - t.y).to_u32(), z: (z - t.z).to_u32(), material })
+    }
+    for i in 0u64..laid.len() {
+        if laid[i].is_empty() { continue }
+        let t = pour.tiles[i]
+        let .Ok(before) = try cabal_voxel.view_volume(engine.voxels, t.volume) else { continue }
+        if (try cabal_voxel.lay_voxels(mut engine.voxels, t.volume, laid[i])) is .Err(e) {
+            engine.note_problem(.Some(t.entity.to_u64()), "voxels: rubble is gone, because there is no room for it: ${e.message()}")
+            add_rubble(mut engine.game.rubble.drifted, material, RUBBLE_CELL * laid[i].len())
+        }
+        engine.physics.has_grown(engine.voxels, t.entity.to_u64(), t.volume, before)
+        if engine.game.rubble.search is .None { engine.game.rubble.search = .Some(RubbleSearch {}) }
+        pour.ground.renew(engine.voxels, t.entity.to_u64(), t.volume)
+    }
+}
+
+/// Makes an entity for rubble around a cell.
+priv fn Engine.new_tile(mut engine: Engine, mut pour: Pour, x: i32, y: i32, z: i32) -> Option<u64> {
+    if pour.full { return .None }
+    let spec = cabal_voxel.VolumeSpec { voxel_mm: RUBBLE_MM, chunks_x: HEAP_CHUNKS[0], chunks_y: HEAP_CHUNKS[1], chunks_z: HEAP_CHUNKS[2], grounded: true, loose: true }
+    let volume = match move (try cabal_voxel.add_volume(mut engine.voxels, spec)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            pour.full = true
+            engine.note_problem(.None, "voxels: rubble is gone, because there is no room for it: ${e.message()}")
+            return .None
+        },
+    }
+    let (size_x, size_y, size_z) = ((32 * spec.chunks_x).to_i32(), (32 * spec.chunks_y).to_i32(), (32 * spec.chunks_z).to_i32())
+    let t = HeapTile {
+        entity: cabal_core.spawn(mut engine.world, "Rubble"), volume
+        x: 32 * ((x - size_x / 2).to_f64() / 32.0).round().to_i32()
+        y: 32 * ((y - size_y / 4).to_f64() / 32.0).round().to_i32()
+        z: 32 * ((z - size_z / 2).to_f64() / 32.0).round().to_i32()
+        size_x, size_y, size_z
+    }
+    let transform = cabal_core.TransformComp.identity()
+    transform.position = cabal_core.Vec3Data { x: t.x.to_f64() / 10.0, y: t.y.to_f64() / 10.0, z: t.z.to_f64() / 10.0 }
+    // The entity is new and alive, so none of these is refused.
+    let _ = try cabal_core.set_name(mut engine.world, t.entity, cabal_core.NameComp { name: "Rubble", tag: VOXEL_RUBBLE_TAG })
+    let _ = try cabal_core.set_transform(mut engine.world, t.entity, transform)
+    let _ = try cabal_core.set_voxel_volume(mut engine.world, t.entity, cabal_core.VoxelVolumeComp { volume })
+    let _ = try cabal_core.set_rigid_body(mut engine.world, t.entity, fixed_voxels())
+    pour.ground.add_volume(engine.voxels, t.entity.to_u64(), volume, to_vec3f(transform.position))
+    pour.tiles.push(t)
+    .Some(pour.tiles.len() - 1)
+}
+
+/// Where the voxels of a material are, in units: a voxel with a side of 100 mm has 56.
+@derive(Copy, Eq)
+pub struct MatterCount {
+    pub material: u8
+    /// In volumes that are neither loose pieces nor rubble.
+    pub standing: u64 = 0
+    pub pieces: u64 = 0
+    pub rubble: u64 = 0
+    /// On its way to the ground, or less than a voxel of rubble.
+    pub falling: u64 = 0
+    /// Out of the world.
+    pub drifted: u64 = 0
+}
+
+pub fn MatterCount.total(m: MatterCount) -> u64 {
+    m.standing + m.pieces + m.rubble + m.falling + m.drifted
+}
+
+/// Counts all voxels of the game and what has become of those that broke off since the calculation of loads was
+/// switched on. Materials that nothing is made of are left out.
+pub fn count_matter(engine: Engine) -> Vec<MatterCount> {
+    let all: Vec<MatterCount> = []
+    for n in 1u32..256 { all.push(MatterCount { material: n.to_u8() }) }
+    for id in cabal_core.list_voxel_volumes(engine.world) {
+        let .Some(volume) = volume_of(engine, id) else { continue }
+        let name = cabal_core.get_name(engine.world, id) ?? cabal_core.NameComp {}
+        let units = units_of(engine, volume)
+        for c in volume_materials(engine, volume) {
+            let i = c.material.to_u64() - 1
+            if is_loose_volume(engine, volume) {
+                all[i].rubble += c.voxels * units
+            } else if name.tag == VOXEL_PIECE_TAG {
+                all[i].pieces += c.voxels * units
+            } else {
+                all[i].standing += c.voxels * units
+            }
+        }
+    }
+    for f in engine.game.rubble.falling { all[f.material.to_u64() - 1].falling += f.units }
+    for c in engine.game.rubble.crumbs { all[c.material.to_u64() - 1].falling += c.units }
+    for d in engine.game.rubble.drifted { all[d.material.to_u64() - 1].drifted += d.units }
+    all.retain { m => m.total() > 0 }
+    all
+}

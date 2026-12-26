@@ -1,0 +1,521 @@
+namespace cabal_physics
+
+// What rubble finds where it lands: things that stand or lie still, on which it can lie, and things that move, which it
+// must neither lie on nor lie in.
+//
+// Rubble lies in cubes that are aligned with the world. A cube is held if its middle is in something fixed or if
+// something that lies still reaches into it at all, and taken if something that moves reaches into it. So a new cube
+// never has to push a body out.
+//
+// Whether a body sleeps makes no difference. A heap sleeps and wakes as a whole, so rubble that needed a sleeping body
+// below it would fall whenever anything in the heap is disturbed, which disturbs the heap again.
+//
+// A body that lies still has to stand on something as well. Rubble is fixed, so it holds whatever leans on it, and if it
+// lay on a body that nothing else holds, the two would hold each other up in the air. So this follows what bears
+// what, from the fixed ground up: over the contacts, and through rubble down to what it lies on.
+//
+// For the same reason rubble has to give way. One voxel of it between a post and a beam would carry a whole building, and
+// real rubble has no strength of its own: it bears something only where it is held together from the sides. So
+// `gives_way` finds the voxels that go when a body pushes them.
+
+/// What is in a cube of the world, without the rubble that is still to come.
+@derive(Copy, Eq, Show)
+pub enum PourCell {
+    Free
+    /// Something that moves, or that a game moves, reaches into it.
+    Taken
+    /// Rubble can lie on it.
+    Held
+}
+
+/// All bodies as they are between two steps.
+pub struct PourGround {
+    bodies: Vec<PourBody> = []
+    /// Bodies by the square of the world they are over. Those in list `k` are `near[starts[k]..starts[k + 1]]`. Several
+    /// squares share a list.
+    starts: Vec<u32> = []
+    near: Vec<u32> = []
+    /// Those that are over too many squares.
+    wide: Vec<u32> = []
+    hangs: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct PourBody {
+    entity_id: u64
+    kind: PourKind
+    shape: Shape
+    view: cabal_voxel.VolumeView
+    /// Side of a voxel in metres, or 0.
+    size: f64
+    at: Vec3f
+    turn: Quatf
+    is_turned: bool
+    /// Rubble, which holds only as long as something is below it.
+    is_loose: bool
+    bounds: Aabb3f
+}
+
+@derive(Copy, Eq)
+priv enum PourKind {
+    Fixed
+    /// Lies still and stands on something.
+    Resting
+    Moving
+}
+
+/// A body lies still for rubble if no part of it is faster than this, in metres per second. That is half a millimetre a
+/// tick. A wall that leans before it falls is soon faster, and rubble that lay on it would tie it to the world.
+priv const POUR_STILL: f64 = 0.03
+/// A contact bears the upper body if its normal points up by at least this much. One that is steeper only leans.
+priv const POUR_BEARS: f64 = 0.2
+/// How far behind a contact with rubble its voxel is looked for, in metres, and how far to the sides.
+priv const POUR_BEHIND: f64 = 0.03
+priv const POUR_BESIDE: f64 = 0.02
+/// So many voxels the way through rubble down to what it lies on may be long.
+priv const POUR_DOWN: u64 = 4000
+
+/// Side of a square in metres.
+priv const POUR_SQUARE: f64 = 1.0
+priv const POUR_LISTS: u64 = 1024
+/// A body over more squares than this along x or z is looked at everywhere.
+priv const POUR_WIDE: i64 = 12
+/// Bodies count for squares up to this far from them, so that a cube finds all it reaches in the square of its middle.
+/// No cube may have a longer half side.
+priv const POUR_REACH: f64 = 0.1
+
+pub fn PhysicsWorld.pour_ground(pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld) -> PourGround {
+    let ground = PourGround { bodies: Vec.with_capacity(pw.bodies.len()) }
+    for i in 0..pw.bodies.len() {
+        let b = pw.bodies[i]
+        if b.is_trigger { continue }
+        let (view, size): (cabal_voxel.VolumeView, f64) = (cabal_voxel.VolumeView.none(), 0.0)
+        let is_turned = b.rotation != Quatf.IDENTITY
+        let is_loose = false
+        if b.shape is .Voxels { volume } {
+            let .Ok(seen) = try cabal_voxel.view_volume(voxels, volume) else { continue }
+            view = seen
+            size = voxel_size(seen)
+            is_loose = b.kind is .Static && !is_turned && (try cabal_voxel.volume_spec(voxels, volume)) is .Ok(spec) && spec.loose
+        }
+        let bounds = body_bounds(pw, b.entity_id, b.shape, b.position, b.rotation)
+        let kind: PourKind = if b.kind is .Static { .Fixed } else if lies_still(b, bounds) { .Resting } else { .Moving }
+        ground.bodies.push(PourBody {
+            entity_id: b.entity_id, kind, shape: b.shape, view, size, at: b.position, turn: b.rotation, is_turned, is_loose, bounds
+        })
+    }
+    ground.sort_into_squares()
+    ground.find_what_stands(pw, voxels)
+    ground
+}
+
+/// Bodies that lie still although nothing bears them: each counts as moving.
+pub fn PourGround.hanging(g: PourGround) -> Vec<u64> {
+    g.hangs.clone()
+}
+
+/// Sorts out what lies still but doesn't stand.
+priv fn PourGround.find_what_stands(mut g: PourGround, pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld) {
+    // What bears what, by the places in `bodies`.
+    let bears: Vec<(u32, u32)> = []
+    for r in pw.contacts { g.note_what_bears(pw, voxels, r, mut bears) }
+    for k in contacts_asleep(pw) { g.note_what_bears(pw, voxels, pw.sleeping_contacts[k], mut bears) }
+    for j in pw.joints {
+        if j.desc.body_b is .Some(other) && g.place_of(j.desc.body_a) is .Some(a) && g.place_of(other) is .Some(b) {
+            bears.push((a, b))
+            bears.push((b, a))
+        }
+    }
+    bears.sort()
+    let stands: Vec<bool> = Vec.with_capacity(g.bodies.len())
+    let next: Vec<u32> = []
+    for i in 0..g.bodies.len() {
+        let is_ground = g.bodies[i].kind is .Fixed && !g.bodies[i].is_loose
+        stands.push(is_ground)
+        if is_ground { next.push(i.to_u32()) }
+    }
+    while !next.is_empty() {
+        let Ok(low) = try next.pop() else { break }
+        let at = first_from(bears, low)
+        while at < bears.len() && bears[at].0 == low {
+            let up = bears[at].1
+            if !stands[up.to_u64()] && g.bodies[up.to_u64()].kind is .Resting {
+                stands[up.to_u64()] = true
+                next.push(up)
+            }
+            at += 1
+        }
+    }
+    for i in 0..g.bodies.len() {
+        if g.bodies[i].kind is .Resting && !stands[i] {
+            g.bodies[i].kind = .Moving
+            g.hangs.push(g.bodies[i].entity_id)
+        }
+    }
+}
+
+/// The place of a body in `bodies`, which are in the order of their numbers.
+priv fn PourGround.place_of(g: PourGround, entity_id: u64) -> Option<u32> {
+    let (lo, hi): (u64, u64) = (0, g.bodies.len())
+    while lo < hi {
+        let at = (lo + hi) / 2
+        if g.bodies[at].entity_id < entity_id { lo = at + 1 } else { hi = at }
+    }
+    if lo < g.bodies.len() && g.bodies[lo].entity_id == entity_id { .Some(lo.to_u32()) } else { .None }
+}
+
+/// Where in the sorted list the pairs of `low` begin.
+priv fn first_from(bears: Vec<(u32, u32)>, low: u32) -> u64 {
+    let (lo, hi): (u64, u64) = (0, bears.len())
+    while lo < hi {
+        let at = (lo + hi) / 2
+        if bears[at].0 < low { lo = at + 1 } else { hi = at }
+    }
+    lo
+}
+
+priv fn PourGround.note_what_bears(g: PourGround, pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, r: ContactRecord, mut bears: Vec<(u32, u32)>) {
+    let normal = r.normal.double()
+    if !r.touched || normal.y.abs() < POUR_BEARS { return }
+    let .Some(a) = g.place_of(r.entity_a) else { return }
+    let .Some(b) = g.place_of(r.entity_b) else { return }
+    let a_is_low = normal.y > 0.0
+    let (low, up) = if a_is_low { (a, b) } else { (b, a) }
+    if !(g.bodies[up.to_u64()].kind is .Resting) || g.bodies[low.to_u64()].kind is .Moving { return }
+    if !g.bodies[low.to_u64()].is_loose {
+        bears.push((low, up))
+        return
+    }
+    let (found, slot) = find_body_slot(pw, g.bodies[up.to_u64()].entity_id)
+    if !found { return }
+    let (center, _axes) = mass_frame(pw, slot)
+    let down = if a_is_low { normal.neg() } else { normal }
+    for k in 0..r.count.to_u64() {
+        let core = if a_is_low { r.points.at[k].core_b } else { r.points.at[k].core_a }
+        g.follow_down(voxels, low, center.add(core.double()).add(down.scale(POUR_BEHIND)), up, mut bears)
+    }
+}
+
+/// Notes what is below the rubble at a point as what bears `up`.
+priv fn PourGround.follow_down(g: PourGround, voxels: cabal_voxel.VoxelWorld, rubble: u32, point: Vec3f, up: u32, mut bears: Vec<(u32, u32)>) {
+    let heap = g.bodies[rubble.to_u64()]
+    let .Some(middle) = heap.rubble_at(voxels, point) else { return }
+    let half = 0.5 * heap.size
+    for _ in 0..POUR_DOWN {
+        middle.y -= heap.size
+        // Nearly always there is more of the same rubble.
+        let p = middle.sub(heap.at).scale(1.0 / heap.size)
+        if heap.view.is_filled(voxels, voxel_index(p.x), voxel_index(p.y), voxel_index(p.z)) { continue }
+        let goes_on = false
+        for i in g.over(middle) {
+            if !(g.bodies[i.to_u64()].meets(voxels, middle, half) is .Held) { continue }
+            if g.bodies[i.to_u64()].is_loose { goes_on = true } else if i != up { bears.push((i, up)) }
+        }
+        if !goes_on { return }
+    }
+}
+
+/// The middle of the voxel of rubble at a point on its surface, which may lie on the border between two.
+priv fn PourBody.rubble_at(heap: PourBody, voxels: cabal_voxel.VoxelWorld, point: Vec3f) -> Option<Vec3f> {
+    for i in 0u32..9 {
+        let d = Vec3f {
+            x: if i == 0 { 0.0 } else if i & 1 == 0 { -POUR_BESIDE } else { POUR_BESIDE }
+            y: if i == 0 { 0.0 } else if i & 2 == 0 { -POUR_BESIDE } else { POUR_BESIDE }
+            z: if i == 0 { 0.0 } else if i & 4 == 0 { -POUR_BESIDE } else { POUR_BESIDE }
+        }
+        let p = point.add(d).sub(heap.at).scale(1.0 / heap.size)
+        let (x, y, z) = (voxel_index(p.x), voxel_index(p.y), voxel_index(p.z))
+        if heap.view.is_filled(voxels, x, y, z) {
+            return .Some(heap.at.add(Vec3f { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 }.scale(heap.size)))
+        }
+    }
+    .None
+}
+
+/// A point at which a body pushes a heap.
+@derive(Copy)
+pub struct HeapPush {
+    pub heap: u64
+    /// Behind the surface of the heap.
+    point: Vec3f
+    /// Away from the body, with length 1.
+    push: Vec3f
+}
+
+/// The points at which bodies that are awake pushed these volumes of rubble by at least `least` newton seconds in the
+/// last step.
+pub fn PhysicsWorld.pushes_on_heaps(pw: PhysicsWorld, heaps: Vec<u64>, least: f64) -> Vec<HeapPush> {
+    let found: Vec<HeapPush> = []
+    for r in pw.contacts {
+        if !r.touched { continue }
+        let a_is_heap = heaps.contains(r.entity_a)
+        if !a_is_heap && !heaps.contains(r.entity_b) { continue }
+        let (heap, other) = if a_is_heap { (r.entity_a, r.entity_b) } else { (r.entity_b, r.entity_a) }
+        let (known, slot) = find_body_slot(pw, other)
+        if !known { continue }
+        let (center, _axes) = mass_frame(pw, slot)
+        let push = if a_is_heap { r.normal.double().neg() } else { r.normal.double() }
+        for k in 0..r.count.to_u64() {
+            if r.points.at[k].impulse.to_f64() < least { continue }
+            let core = if a_is_heap { r.points.at[k].core_b } else { r.points.at[k].core_a }
+            found.push(HeapPush { heap, point: center.add(core.double()).add(push.scale(POUR_BEHIND)), push })
+        }
+    }
+    found
+}
+
+/// The voxel of rubble that a push drives away: its middle, and the middle of a cell beside it into which it can go. None
+/// if it stays.
+///
+/// Loose rubble has no strength of its own. It bears something only where other rubble or something fixed holds it
+/// together, so a voxel goes if nothing fixed is behind it, or if nothing fixed is on two or more of its four sides.
+pub fn PourGround.gives_way(g: PourGround, voxels: cabal_voxel.VoxelWorld, p: HeapPush) -> Option<(Vec3f, Vec3f)> {
+    let .Some(at) = g.place_of(p.heap) else { return .None }
+    let heap = g.bodies[at.to_u64()]
+    let .Some(middle) = heap.rubble_at(voxels, p.point) else { return .None }
+    let .Some(to) = g.way_out(voxels, middle, p.push, heap.size) else { return .None }
+    .Some((middle, to))
+}
+
+/// Where a pushed voxel of rubble goes, or none if it stays.
+priv fn PourGround.way_out(g: PourGround, voxels: cabal_voxel.VoxelWorld, middle: Vec3f, push: Vec3f, side: f64) -> Option<Vec3f> {
+    let (x, y, z) = (Vec3f { x: side, y: 0.0, z: 0.0 }, Vec3f { x: 0.0, y: side, z: 0.0 }, Vec3f { x: 0.0, y: 0.0, z: side })
+    let (px, py, pz) = (push.x.abs(), push.y.abs(), push.z.abs())
+    let (along, one, two) = if py >= px && py >= pz {
+        (y.scale(push.y.signum()), x, z)
+    } else if px >= pz {
+        (x.scale(push.x.signum()), y, z)
+    } else {
+        (z.scale(push.z.signum()), x, y)
+    }
+    let behind = middle.add(along)
+    if !g.is_fixed(voxels, behind) { return .Some(behind) }
+    let open: Option<Vec3f> = .None
+    let count = 0u64
+    for d in [one, one.neg(), two, two.neg()] {
+        if g.is_fixed(voxels, middle.add(d)) { continue }
+        count += 1
+        if open is .None { open = .Some(middle.add(d)) }
+    }
+    if count >= 2 { open } else { .None }
+}
+
+/// Whether something fixed is at a point.
+priv fn PourGround.is_fixed(g: PourGround, voxels: cabal_voxel.VoxelWorld, point: Vec3f) -> bool {
+    for i in g.over(point) {
+        let b = g.bodies[i.to_u64()]
+        if b.kind is .Fixed && b.meets(voxels, point, 0.0) is .Held { return true }
+    }
+    false
+}
+
+/// The bodies that may reach into a cube with this middle.
+priv fn PourGround.over(g: PourGround, middle: Vec3f) -> Vec<u32> {
+    let all = g.wide.clone()
+    let list = pour_list(pour_square(middle.x), pour_square(middle.z))
+    for k in g.starts[list].to_u64()..g.starts[list + 1].to_u64() { all.push(g.near[k]) }
+    all
+}
+
+priv fn lies_still(b: BodyState, bounds: Aabb3f) -> bool {
+    b.sleeping || b.velocity.length() + b.angular_velocity.length() * 0.5 * bounds.max.sub(bounds.min).length() < POUR_STILL
+}
+
+@inline
+priv fn pour_square(v: f64) -> i64 {
+    clamp_f64((v / POUR_SQUARE).floor(), -1.0e9, 1.0e9).to_i64()
+}
+
+@inline
+@overflow(wrap)
+priv fn pour_list(x: i64, z: i64) -> u64 {
+    ((x * 31 + z) & (POUR_LISTS - 1).to_i64()).to_u64()
+}
+
+priv fn PourGround.sort_into_squares(mut g: PourGround) {
+    let counts: Vec<u32> = Vec.filled(POUR_LISTS + 1, 0u32)
+    let entries: Vec<(u32, u32)> = []
+    for i in 0..g.bodies.len() {
+        let b = g.bodies[i].bounds
+        let (x0, x1) = (pour_square(b.min.x - POUR_REACH), pour_square(b.max.x + POUR_REACH))
+        let (z0, z1) = (pour_square(b.min.z - POUR_REACH), pour_square(b.max.z + POUR_REACH))
+        if x1 - x0 >= POUR_WIDE || z1 - z0 >= POUR_WIDE {
+            g.wide.push(i.to_u32())
+            continue
+        }
+        for z in z0..z1 + 1 {
+            for x in x0..x1 + 1 {
+                let list = pour_list(x, z)
+                entries.push((list.to_u32(), i.to_u32()))
+                counts[list + 1] += 1
+            }
+        }
+    }
+    for k in 0..POUR_LISTS { counts[k + 1] += counts[k] }
+    let next = counts.clone()
+    let near: Vec<u32> = Vec.filled(entries.len(), 0u32)
+    for (list, body) in entries {
+        near[next[list.to_u64()].to_u64()] = body
+        next[list.to_u64()] += 1
+    }
+    g.starts = move counts
+    g.near = move near
+}
+
+/// The view of a volume that was changed since.
+pub fn PourGround.renew(mut g: PourGround, voxels: cabal_voxel.VoxelWorld, entity_id: u64, volume: u32) {
+    for i in 0..g.bodies.len() {
+        if g.bodies[i].entity_id == entity_id && (try cabal_voxel.view_volume(voxels, volume)) is .Ok(view) {
+            g.bodies[i].view = view
+        }
+    }
+}
+
+/// Adds the bodies that can reach into cubes above and below each other, with their middles at `x` and `z` and this half
+/// side, which is at most `POUR_REACH`.
+pub fn PourGround.add_column(g: PourGround, x: f64, z: f64, half: f64, mut column: Vec<u32>) {
+    for i in 0..g.wide.len() {
+        if g.bodies[g.wide[i].to_u64()].is_over(x, z, half) { column.push(g.wide[i]) }
+    }
+    let list = pour_list(pour_square(x), pour_square(z))
+    for k in g.starts[list].to_u64()..g.starts[list + 1].to_u64() {
+        if g.bodies[g.near[k].to_u64()].is_over(x, z, half) { column.push(g.near[k]) }
+    }
+}
+
+/// What is in the cube with this middle and this half side. `add_column` has put the bodies over it into `column`, from
+/// `first` on and before `end`.
+pub fn PourGround.cell_in(g: PourGround, voxels: cabal_voxel.VoxelWorld, column: Vec<u32>, first: u64, end: u64, middle: Vec3f, half: f64) -> PourCell {
+    let taken = false
+    for k in first..end {
+        match g.bodies[column[k].to_u64()].meets(voxels, middle, half) {
+            .Held => { return .Held },
+            .Taken => { taken = true },
+            .Free => {},
+        }
+    }
+    if taken { .Taken } else { .Free }
+}
+
+/// Where a cube has to be looked at next that falls and isn't held at `middle`: the height of its middle is at most this.
+/// None if nothing is below. Takes the same bodies as `cell_in`.
+pub fn PourGround.next_below(g: PourGround, voxels: cabal_voxel.VoxelWorld, column: Vec<u32>, first: u64, middle: Vec3f, half: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    for k in first..column.len() {
+        let b = g.bodies[column[k].to_u64()]
+        if b.bounds.min.y > middle.y + half { continue }
+        let next = min_f64(b.bounds.max.y + half, middle.y)
+        if b.kind is .Fixed && b.size > 0.0 && !b.is_turned && next == middle.y {
+            // Most of a building is air, and an empty brick has none of the voxels that would hold the cube.
+            let d = middle.sub(b.at).scale(1.0 / b.size)
+            let (x, y, z) = (voxel_index(d.x), voxel_index(d.y), voxel_index(d.z))
+            if b.view.brick(voxels, x >> 3, y >> 3, z >> 3) == 0 { next = min_f64(next, b.at.y + (y & ~7).to_f64() * b.size) }
+        }
+        if best is .Some(t) && t >= next { continue }
+        best = .Some(next)
+    }
+    best
+}
+
+/// `cell_in` for a single cube.
+pub fn PourGround.cell(g: PourGround, voxels: cabal_voxel.VoxelWorld, middle: Vec3f, half: f64) -> PourCell {
+    let column: Vec<u32> = []
+    g.add_column(middle.x, middle.z, half, mut column)
+    g.cell_in(voxels, column, 0, column.len(), middle, half)
+}
+
+@inline
+priv fn PourBody.is_over(b: PourBody, x: f64, z: f64, half: f64) -> bool {
+    x + half >= b.bounds.min.x && x - half <= b.bounds.max.x && z + half >= b.bounds.min.z && z - half <= b.bounds.max.z
+}
+
+priv fn PourBody.meets(b: PourBody, voxels: cabal_voxel.VoxelWorld, middle: Vec3f, half: f64) -> PourCell {
+    if middle.x + half < b.bounds.min.x || middle.x - half > b.bounds.max.x || middle.y + half < b.bounds.min.y ||
+        middle.y - half > b.bounds.max.y || middle.z + half < b.bounds.min.z || middle.z - half > b.bounds.max.z {
+        return .Free
+    }
+    let d = middle.sub(b.at)
+    if b.is_turned { d = b.turn.inv_rotate(d) }
+    if b.kind is .Fixed {
+        let inside = if b.size > 0.0 {
+            b.view.is_filled(voxels, voxel_index(d.x / b.size), voxel_index(d.y / b.size), voxel_index(d.z / b.size))
+        } else {
+            b.shape.contains(d)
+        }
+        return if inside { .Held } else { .Free }
+    }
+    if b.size > 0.0 {
+        let reach = turned_extent(b.turn.conjugate().to_mat(), Vec3f.splat(half))
+        if !any_voxel(voxels, b.view, d.sub(reach).scale(1.0 / b.size), d.add(reach).scale(1.0 / b.size)) { return .Free }
+    }
+    if b.kind is .Resting { .Held } else { .Taken }
+}
+
+/// Whether a point in the frame of a shape is in it. A shape of voxels has its own way.
+priv fn Shape.contains(s: Shape, p: Vec3f) -> bool {
+    match s {
+        .Sphere { radius } => p.dot(p) <= radius * radius,
+        .Box { half_extents } => p.x.abs() <= half_extents.x && p.y.abs() <= half_extents.y && p.z.abs() <= half_extents.z,
+        .Plane { normal, offset } => p.dot(normal) <= offset,
+        .Capsule { radius, half_height } => {
+            let over = max_f64(p.y.abs() - half_height, 0.0)
+            p.x * p.x + over * over + p.z * p.z <= radius * radius
+        },
+        .Voxels { .. } => false,
+    }
+}
+
+/// Whether one of the few voxels that a box reaches is filled. The box is in voxels.
+priv fn any_voxel(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, lo: Vec3f, hi: Vec3f) -> bool {
+    let (x0, y0, z0) = (voxel_index(lo.x), voxel_index(lo.y), voxel_index(lo.z))
+    let (x1, y1, z1) = (voxel_index(hi.x), voxel_index(hi.y), voxel_index(hi.z))
+    for z in z0..z1 + 1 {
+        for y in y0..y1 + 1 {
+            for x in x0..x1 + 1 {
+                if view.is_filled(voxels, x, y, z) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A fixed volume, not turned, that the world of physics doesn't know yet.
+pub fn PourGround.add_volume(mut g: PourGround, voxels: cabal_voxel.VoxelWorld, entity_id: u64, volume: u32, at: Vec3f) {
+    let .Ok(view) = try cabal_voxel.view_volume(voxels, volume) else { return }
+    let size = voxel_size(view)
+    let far = Vec3f { x: view.bricks_x.to_f64() * 8.0 * size, y: view.bricks_y.to_f64() * 8.0 * size, z: view.bricks_z.to_f64() * 8.0 * size }
+    g.wide.push(g.bodies.len().to_u32())
+    g.bodies.push(PourBody {
+        entity_id, kind: .Fixed, shape: .Voxels { volume }, view, size, at, turn: Quatf.IDENTITY, is_turned: false, is_loose: true
+        bounds: Aabb3f { min: at, max: at.add(far) }
+    })
+}
+
+/// Two numbers that change when something on which rubble can lie comes, goes, moves by about a centimetre, starts to
+/// move, loses what it stands on, or gets other voxels.
+pub fn PourGround.mark(g: PourGround) -> [u64; 2] {
+    let mark: [u64; 2] = [0u64; 2]
+    for i in 0..g.bodies.len() {
+        let b = g.bodies[i]
+        if b.kind is .Moving { continue }
+        let one = stir_in(stir_in(b.entity_id, b.view.content[0]), b.view.content[1])
+        for v in [b.bounds.min, b.bounds.max, b.at] {
+            for x in [v.x, v.y, v.z] { one = stir_in(one, rounded_bits(x)) }
+        }
+        mark = [stir_in(mark[0], one), stir_in(mark[1], one ^ 0x5bd1_e995_9e37_79b9)]
+    }
+    // Numbers that every reader of a saved game can hold.
+    [mark[0] >> 11, mark[1] >> 11]
+}
+
+/// The same for all numbers that round to the same hundredth. Adding zero makes one out of the two zeros.
+priv fn rounded_bits(x: f64) -> u64 {
+    ((x * 100.0).round() + 0.0).to_bits()
+}
+
+@inline
+@overflow(wrap)
+priv fn stir_in(a: u64, b: u64) -> u64 {
+    let x = (a ^ b) * 0x9e37_79b9_7f4a_7c15u64
+    (x ^ (x >> 29)) + 0x1656_67b1_9e37_79f9u64
+}
