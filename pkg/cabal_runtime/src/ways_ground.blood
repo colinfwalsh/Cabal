@@ -1,0 +1,416 @@
+namespace cabal_runtime
+
+// The ground that people walk on, worked out from the solids of the world: floors, stairs and walls, voxel buildings,
+// and loose things that have come to rest. It is cut into tiles, and a tile depends on nothing but the solids that touch
+// it. Every solid has a number, and every tile the sum of the numbers of its solids. So one look at the sums tells which
+// tiles are out of date, and a ground made anew after loading is the same as one that was kept up tick by tick.
+
+/// Ticks between two looks at which loose bodies have come to rest.
+const REST_LOOK_TICKS: u64 = 30
+/// Seconds that a body must have been slow before it counts as lying still.
+const REST_SECONDS: f64 = 0.25
+/// Metres or radians a second below which a body that lies on something counts as still.
+const REST_SPEED: f64 = 0.05
+/// Metres that it may move, and the cosine of half the angle that it may turn, before it is loose again.
+const REST_MOVE: f64 = 0.05
+const REST_TURN: f64 = 0.99966
+/// Loose bodies smaller than this in every direction are stepped over, in metres.
+const REST_LEAST: f64 = 0.2
+/// Fields that are cut back when the ground changes. Further ones begin again, which costs less at once.
+const FIELDS_CUT: u64 = 4
+
+/// Something solid, as the ground knows it.
+struct WaySolid {
+    id: u64
+    shape: cabal_physics.Shape
+    at: cabal_physics.Vec3f
+    turn: cabal_physics.Quatf
+    /// Around it, in the world.
+    low: cabal_physics.Vec3f
+    high: cabal_physics.Vec3f
+    /// Stands for all of the above. 0 as long as it isn't in the sums.
+    hash: u64 = 0
+    /// A volume whose bricks lie straight in the world is in the sums column by column.
+    straight: bool = false
+    /// Metres along a brick of a volume.
+    side: f64 = 0.0
+    /// The sum of the columns of a volume that doesn't.
+    content: u64 = 0
+    /// One for a volume, none for other shapes.
+    columns: Vec<cabal_voxel.SeenColumns> = []
+}
+
+/// Everything about the ways that follows from the state. Can be thrown away at any time.
+struct WayCache {
+    /// One, or none if there is no ground.
+    ground: Vec<cabal_ai.Ground> = []
+    sketch: Vec<cabal_ai.GroundSketch> = []
+    /// In the order of the ids.
+    solids: Vec<WaySolid> = []
+    /// For each tile the sum of its solids as they are now, and as they were when it was calculated.
+    sums: Vec<u64> = []
+    built: Vec<u64> = []
+    /// In the order of the goals.
+    fields: Vec<WayField> = []
+    /// All bodies with legs, in the order of their ids.
+    walkers: Vec<u64> = []
+    /// Who walks to a goal in this tick, in the order of their ids.
+    striding: Vec<u64> = []
+    /// The state has been replaced as a whole, so that nothing here can be trusted without a look.
+    stale: bool = false
+}
+
+/// Mixes one more number into a hash.
+@inline
+@overflow(wrap)
+priv fn stir(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 0x9E37_79B9_7F4A_7C15u64
+    let w = (v ^ (v >> 32)) * 0xD6E8_FEB8_6659_FD93u64
+    w ^ (w >> 29)
+}
+
+@inline
+priv fn number_of(x: f64) -> u64 { if x == 0.0 { 0u64 } else { x.to_bits() } }
+
+priv fn stir_place(h: u64, p: cabal_physics.Vec3f) -> u64 {
+    stir(stir(stir(h, number_of(p.x)), number_of(p.y)), number_of(p.z))
+}
+
+priv fn solid_hash(s: WaySolid) -> u64 {
+    let h = match s.shape {
+        .Sphere { radius } => stir(1, number_of(radius))
+        .Box { half_extents } => stir_place(2, half_extents)
+        .Plane { normal, offset } => stir(stir_place(3, normal), number_of(offset))
+        .Capsule { radius, half_height } => stir(stir(4, number_of(radius)), number_of(half_height))
+        .Voxels { .. } => stir(5, s.content)
+    }
+    h = stir_place(h, s.at)
+    h = stir(stir(stir(stir(h, number_of(s.turn.x)), number_of(s.turn.y)), number_of(s.turn.z)), number_of(s.turn.w))
+    // 0 means that it isn't in the sums.
+    if h == 0 { 1 } else { h }
+}
+
+/// Adds a number to the sums of all tiles that a box touches.
+@overflow(wrap)
+priv fn WayCache.add_to_sums(mut c: WayCache, x0: f64, z0: f64, x1: f64, z1: f64, number: u64) {
+    let far = c.ground[0].config.reach()
+    let (c0, r0, c1, r1) = c.ground[0].tiles_in(x0 - far, z0 - far, x1 + far, z1 + far)
+    for row in r0..r1 {
+        for col in c0..c1 {
+            let tile = c.ground[0].tile_at(col, row)
+            c.sums[tile] = c.sums[tile].wrapping_add(number)
+        }
+    }
+}
+
+/// Where a body counts as solid: a static one where it is, any other where it came to rest.
+priv fn solid_place(engine: Engine, b: cabal_physics.BodyState) -> (cabal_physics.Vec3f, cabal_physics.Quatf) {
+    if b.shape is .Voxels { .. } && engine.body_links.lookup(b.entity_id) is .Some(link) {
+        // The corner of a volume, which physics knows only by its centre of mass.
+        let (p, q) = (link.transform.position, link.transform.rotation.normalized())
+        return (cabal_physics.Vec3f { x: p.x, y: p.y, z: p.z }, cabal_physics.Quatf { x: q.x, y: q.y, z: q.z, w: q.w })
+    }
+    (b.position, b.rotation)
+}
+
+/// Whether a body could be ground or an obstacle at all.
+priv fn may_count(b: cabal_physics.BodyState, walkers: Vec<u64>) -> bool {
+    if b.is_trigger || b.group == 0 || b.mask == 0 { return false }
+    if in_sorted(walkers, b.entity_id) { return false }
+    if b.family is .Some(carrier) && in_sorted(walkers, carrier) { return false }
+    true
+}
+
+fn in_sorted(list: Vec<u64>, x: u64) -> bool {
+    let (from, to) = (0u64, list.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if list[mid] == x { return true }
+        if list[mid] < x { from = mid + 1 } else { to = mid }
+    }
+    false
+}
+
+/// Whether a body has come to rest. Somebody who turns while leaning on it wakes it in every tick, so one that lies on
+/// something and doesn't move counts too. If it was only for a moment, `REST_MOVE` finds that out.
+priv fn has_settled(b: cabal_physics.BodyState) -> bool {
+    let slow = REST_SPEED * REST_SPEED
+    b.sleeping || b.rest_time >= REST_SECONDS || (b.grounded && b.velocity.length_sq() < slow && b.angular_velocity.length_sq() < slow)
+}
+
+/// Drops the records of bodies that are gone or have moved, and with `look` adds those that have come to rest.
+fn note_resting(engine: Engine, mut w: Ways, walkers: Vec<u64>, look: bool) {
+    if w.resting.is_empty() && !look { return }
+    let old = std.mem.replace(mut w.resting, [])
+    let k: u64 = 0
+    for b in engine.physics.bodies {
+        while k < old.len() && old[k].id < b.entity_id { k += 1 }
+        if b.kind is .Static { continue }
+        let known = k < old.len() && old[k].id == b.entity_id
+        if !known && !look { continue }
+        if !may_count(b, walkers) { continue }
+        let (at, turn) = solid_place(engine, b)
+        if known {
+            let r = old[k]
+            let near = r.position.sub(at).length_sq() <= REST_MOVE * REST_MOVE
+            let dot = r.rotation.x * turn.x + r.rotation.y * turn.y + r.rotation.z * turn.z + r.rotation.w * turn.w
+            if near && (dot >= REST_TURN || dot <= 0.0 - REST_TURN) {
+                w.resting.push(r)
+                continue
+            }
+        }
+        if !look || w.resting.len() >= MAX_RESTING { continue }
+        if !has_settled(b) { continue }
+        let wide = b.bounds.max.sub(b.bounds.min)
+        if wide.x < REST_LEAST && wide.y < REST_LEAST && wide.z < REST_LEAST { continue }
+        w.resting.push(RestingBody { id: b.entity_id, position: at, rotation: turn })
+    }
+}
+
+/// Brings the solids and the sums up to what the world is now.
+fn look_at_solids(engine: Engine, mut c: WayCache, resting: Vec<RestingBody>, walkers: Vec<u64>) {
+    // Whose turn it is in `solids`; a list with the same ids is changed where it is.
+    let ids: Vec<u64> = Vec.with_capacity(c.solids.len())
+    let k: u64 = 0
+    let same = true
+    for b in engine.physics.bodies {
+        if !(b.kind is .Static) {
+            while k < resting.len() && resting[k].id < b.entity_id { k += 1 }
+            if k >= resting.len() || resting[k].id != b.entity_id { continue }
+        }
+        if !may_count(b, walkers) { continue }
+        if ids.len() >= c.solids.len() || c.solids[ids.len()].id != b.entity_id { same = false }
+        ids.push(b.entity_id)
+    }
+    if !same || ids.len() != c.solids.len() {
+        let old = std.mem.replace(mut c.solids, [])
+        let n: u64 = 0
+        for s in move old {
+            while n < ids.len() && ids[n] < s.id {
+                c.solids.push(new_solid(ids[n]))
+                n += 1
+            }
+            if n < ids.len() && ids[n] == s.id {
+                c.solids.push(s)
+                n += 1
+            } else {
+                let gone = s
+                c.take_out(mut gone)
+            }
+        }
+        while n < ids.len() {
+            c.solids.push(new_solid(ids[n]))
+            n += 1
+        }
+    }
+    let (at_body, at_rest) = (0u64, 0u64)
+    for i in 0u64..c.solids.len() {
+        let id = c.solids[i].id
+        while engine.physics.bodies[at_body].entity_id != id { at_body += 1 }
+        let b: view cabal_physics.BodyState = engine.physics.bodies[at_body]
+        let (at, turn) = if b.kind is .Static { solid_place(engine, b) } else {
+            while resting[at_rest].id != id { at_rest += 1 }
+            (resting[at_rest].position, resting[at_rest].rotation)
+        }
+        c.see_solid(engine, i, b.shape, at, turn, b.kind is .Static)
+    }
+}
+
+priv fn new_solid(id: u64) -> WaySolid {
+    let zero = cabal_physics.Vec3f.ZERO
+    WaySolid { id, shape: .Sphere { radius: 0.0 }, at: zero, turn: cabal_physics.Quatf.IDENTITY, low: zero, high: zero }
+}
+
+/// Takes a solid out of the sums, before it goes or becomes another.
+priv fn WayCache.take_out(mut c: WayCache, mut s: WaySolid) {
+    if s.hash != 0 {
+        if s.straight {
+            let changed: Vec<cabal_voxel.ColumnChange> = []
+            for seen in s.columns { seen.leave(mut changed) }
+            c.sum_columns(s, changed)
+        } else {
+            c.add_to_sums(s.low.x, s.low.z, s.high.x, s.high.z, 0u64.wrapping_sub(s.hash))
+        }
+    }
+    s.hash = 0
+    s.content = 0
+    s.columns.clear()
+}
+
+/// The columns of a straight volume that have changed, in the sums.
+priv fn WayCache.sum_columns(mut c: WayCache, s: WaySolid, changed: Vec<cabal_voxel.ColumnChange>) {
+    let side = s.side
+    for ch in changed {
+        let key = stir(s.hash, (ch.x.to_u64() << 32) | ch.z.to_u64())
+        let before = if ch.before == 0 { 0u64 } else { stir(key, ch.before) }
+        let after = if ch.after == 0 { 0u64 } else { stir(key, ch.after) }
+        let (x, z) = (s.at.x + ch.x.to_f64() * side, s.at.z + ch.z.to_f64() * side)
+        c.add_to_sums(x, z, x + side, z + side, after.wrapping_sub(before))
+    }
+}
+
+/// Compares a solid with what it is now, and puts it into the sums anew if it is another.
+priv fn WayCache.see_solid(mut c: WayCache, engine: Engine, i: u64, shape: cabal_physics.Shape, at: cabal_physics.Vec3f, turn: cabal_physics.Quatf, fixed: bool) {
+    let volume: Option<u32> = if shape is .Voxels { volume } { .Some(volume) } else { .None }
+    let straight = volume is .Some(_) && fixed && turn == cabal_physics.Quatf.IDENTITY
+    let same = c.solids[i].hash != 0 && c.solids[i].shape == shape && c.solids[i].at == at && c.solids[i].turn == turn && c.solids[i].straight == straight
+    if same && volume is .None { return }
+    let s = std.mem.replace(mut c.solids[i], new_solid(0))
+    if !same {
+        c.take_out(mut s)
+        s.shape = shape
+        s.at = at
+        s.turn = turn
+        s.straight = straight
+        let box = cabal_physics.compute_rotated_bounds(at, turn, shape)
+        s.low = box.min
+        s.high = box.max
+    }
+    if volume is .Some(number) {
+        c.see_volume(engine, mut s, number, same)
+    } else {
+        s.hash = solid_hash(s)
+        c.add_to_sums(s.low.x, s.low.z, s.high.x, s.high.z, s.hash)
+    }
+    c.solids[i] = s
+}
+
+priv fn WayCache.see_volume(mut c: WayCache, engine: Engine, mut s: WaySolid, volume: u32, same: bool) {
+    let changed: Vec<cabal_voxel.ColumnChange> = []
+    if s.columns.is_empty() { s.columns.push(cabal_voxel.SeenColumns {}) }
+    if (try s.columns[0].look(engine.voxels, volume, mut changed)) is .Err(_) {
+        // Its entity names a volume that isn't there, so there is nothing to stand on.
+        return
+    }
+    if same && changed.is_empty() { return }
+    let .Ok(spec) = (try cabal_voxel.volume_spec(engine.voxels, volume)) else { return }
+    if !same {
+        s.side = spec.voxel_mm.to_f64() * 0.008
+        let half = cabal_physics.Vec3f { x: spec.chunks_x.to_f64() * 2.0 * s.side, y: spec.chunks_y.to_f64() * 2.0 * s.side, z: spec.chunks_z.to_f64() * 2.0 * s.side }
+        let box = cabal_physics.compute_rotated_bounds(s.at.add(s.turn.rotate(half)), s.turn, .Box { half_extents: half })
+        s.low = box.min
+        s.high = box.max
+    }
+    if s.straight {
+        // The number of the volume plays no part, because a game that is loaded may give it another.
+        if !same { s.hash = solid_hash(s) }
+        c.sum_columns(s, changed)
+        return
+    }
+    if s.hash != 0 { c.add_to_sums(s.low.x, s.low.z, s.high.x, s.high.z, 0u64.wrapping_sub(s.hash)) }
+    for ch in changed {
+        let key = stir(6, (ch.x.to_u64() << 32) | ch.z.to_u64())
+        if ch.before != 0 { s.content = s.content.wrapping_sub(stir(key, ch.before)) }
+        if ch.after != 0 { s.content = s.content.wrapping_add(stir(key, ch.after)) }
+    }
+    s.hash = solid_hash(s)
+    c.add_to_sums(s.low.x, s.low.z, s.high.x, s.high.z, s.hash)
+}
+
+/// One number for all sums; see `Ways.seen`.
+fn WayCache.seen(c: WayCache) -> u64 {
+    let all: u64 = 0
+    for tile in 0u64..c.sums.len() { all = all.wrapping_add(stir(tile + 1, c.sums[tile])) }
+    all >> 11
+}
+
+priv fn to_vec3a(p: cabal_physics.Vec3f) -> cabal_ai.Vec3a { cabal_ai.Vec3a { x: p.x, y: p.y, z: p.z } }
+
+/// Calculates one tile from the solids that touch it. True if it isn't what it was.
+fn WayCache.build_tile(mut c: WayCache, voxels: cabal_voxel.VoxelWorld, tile: u64) -> bool {
+    let (col, row) = c.ground[0].tile_place(tile)
+    c.sketch[0].begin_tile(col, row)
+    let (x0, z0, x1, z1) = c.sketch[0].window()
+    for i in 0u64..c.solids.len() {
+        let s: view WaySolid = c.solids[i]
+        if s.hash == 0 || s.low.x > x1 || s.high.x < x0 || s.low.z > z1 || s.high.z < z0 { continue }
+        sketch_solid(mut c.sketch[0], voxels, s)
+    }
+    c.built[tile] = c.sums[tile]
+    let made = c.sketch[0].finish_tile()
+    c.ground[0].put_tile(tile, move made)
+}
+
+priv fn sketch_solid(mut sketch: cabal_ai.GroundSketch, voxels: cabal_voxel.VoxelWorld, s: WaySolid) {
+    match s.shape {
+        .Sphere { radius } => sketch.add_sphere(to_vec3a(s.at), radius)
+        .Box { half_extents } => {
+            let m = s.turn.to_mat()
+            sketch.add_box(to_vec3a(s.at), to_vec3a(half_extents), to_vec3a(m.c0), to_vec3a(m.c1), to_vec3a(m.c2))
+        }
+        .Capsule { radius, half_height } => {
+            let up = s.turn.rotate(cabal_physics.Vec3f { x: 0.0, y: half_height, z: 0.0 })
+            let parts = std.num.min(std.f64.ceil(half_height * 4.0 / std.f64.max(radius, 0.01)).to_u64() + 1, 64)
+            for k in 0u64..=parts {
+                sketch.add_sphere(to_vec3a(s.at.add(up.scale(2.0 * k.to_f64() / parts.to_f64() - 1.0))), radius)
+            }
+        }
+        .Plane { normal, offset } => {
+            if normal.y > 0.9999 { sketch.add_floor(offset / normal.y) }
+        }
+        .Voxels { volume } => sketch_volume(mut sketch, voxels, s, volume)
+    }
+}
+
+/// The brick that `v` metres from the corner of a volume lie in, and the first one that lies wholly beyond them.
+priv fn brick_below(v: f64, side: f64, most: u64) -> u64 { std.f64.floor(std.f64.clamp(v / side, 0.0, most.to_f64())).to_u64() }
+priv fn brick_above(v: f64, side: f64, most: u64) -> u64 { std.f64.ceil(std.f64.clamp(v / side, 0.0, most.to_f64())).to_u64() }
+
+priv fn sketch_volume(mut sketch: cabal_ai.GroundSketch, voxels: cabal_voxel.VoxelWorld, s: WaySolid, volume: u32) {
+    let .Ok(spec) = (try cabal_voxel.volume_spec(voxels, volume)) else { return }
+    let (across, deep) = (spec.chunks_x.to_u64() * 4, spec.chunks_z.to_u64() * 4)
+    let bricks: Vec<cabal_voxel.BrickSolids> = []
+    if s.straight {
+        let (x0, z0, x1, z1) = sketch.window()
+        sketch.begin_voxels(to_vec3a(s.at), s.side / 8.0, spec.chunks_y.to_u64() * 32)
+        for bz in brick_below(z0 - s.at.z, s.side, deep)..brick_above(z1 - s.at.z, s.side, deep) {
+            for bx in brick_below(x0 - s.at.x, s.side, across)..brick_above(x1 - s.at.x, s.side, across) {
+                bricks.clear()
+                let _ = try cabal_voxel.solids_above(voxels, volume, bx.to_u32(), bz.to_u32(), mut bricks)
+                for b in bricks { sketch.add_brick(bx, b.y.to_u64(), bz, b.mask) }
+            }
+        }
+        sketch.end_voxels()
+        return
+    }
+    let m = s.turn.to_mat()
+    let voxel = s.side / 8.0
+    for bz in 0u64..deep {
+        for bx in 0u64..across {
+            bricks.clear()
+            let _ = try cabal_voxel.solids_above(voxels, volume, bx.to_u32(), bz.to_u32(), mut bricks)
+            for b in bricks {
+                let .Some((low, high)) = tight_box(b.mask) else { continue }
+                let corner = cabal_physics.Vec3f { x: bx.to_f64() * 8.0, y: b.y.to_f64() * 8.0, z: bz.to_f64() * 8.0 }
+                let centre = corner.add(low.add(high).scale(0.5)).scale(voxel)
+                sketch.add_box(to_vec3a(s.at.add(s.turn.rotate(centre))), to_vec3a(high.sub(low).scale(0.5 * voxel)), to_vec3a(m.c0), to_vec3a(m.c1), to_vec3a(m.c2))
+            }
+        }
+    }
+}
+
+/// The smallest box around the solid voxels of a brick, in voxels.
+priv fn tight_box(mask: [u64; 8]) -> Option<(cabal_physics.Vec3f, cabal_physics.Vec3f)> {
+    let all: u64 = 0
+    let (z0, z1) = (8u64, 0u64)
+    for z in 0u64..8 {
+        if mask[z] == 0 { continue }
+        all |= mask[z]
+        z0 = std.num.min(z0, z)
+        z1 = z + 1
+    }
+    if all == 0 { return .None }
+    let (x0, x1, y0, y1) = (8u64, 0u64, 8u64, 0u64)
+    for y in 0u64..8 {
+        let line = (all >> (8 * y)) & 255
+        if line == 0 { continue }
+        y0 = std.num.min(y0, y)
+        y1 = y + 1
+        for x in 0u64..8 {
+            if (line >> x) & 1 == 0 { continue }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x + 1)
+        }
+    }
+    .Some((cabal_physics.Vec3f { x: x0.to_f64(), y: y0.to_f64(), z: z0.to_f64() }, cabal_physics.Vec3f { x: x1.to_f64(), y: y1.to_f64(), z: z1.to_f64() }))
+}

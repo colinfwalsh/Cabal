@@ -1,0 +1,723 @@
+namespace cabal_runtime
+
+// Who is on the way walks here: along the corners of a way, turning into it, making room for others, waiting where
+// others wait, and stopping at the goal. A body with legs gets nothing but a speed over the ground, as from the rule
+// action `drive`; stairs, slopes and falling are up to its legs.
+
+/// Ticks between two looks at where the entities of a goal are, and how far they move until the way is another.
+const GOAL_LOOK_TICKS: u64 = 15
+const GOAL_MOVE: f64 = 0.5
+/// Metres within which the goal itself is walked to if nothing is in between, without a search.
+const STRAIGHT_FAR: f64 = 30.0
+/// So many spots beside walls are fine on a straight way.
+const STRAIGHT_TIGHT: u64 = 10
+/// Corners that all together find in one tick. Whoever comes too late looks in the next one.
+const WAY_LEGS_PER_TICK: u64 = 48
+/// Metres from a corner at which the next one is walked to if nothing is in between, and at which it is in any case.
+const CORNER_NEAR: f64 = 0.35
+const CORNER_AT: f64 = 0.05
+/// Ticks between two looks at whether the way is still free.
+const LEG_LOOK_TICKS: u64 = 6
+/// Ticks without getting nearer until the way is looked for again, until somebody alone gives up, until somebody does
+/// who has others around them, and until somebody behind others does who are on the way too.
+const STILL_LOOK: u64 = 120
+const STILL_ALONE: u64 = 300
+const STILL_CROWD: u64 = 900
+const STILL_QUEUE: u64 = 1800
+/// Ticks without getting nearer until somebody looks for a way around people who stand there, how often they look
+/// again, how many do so in one tick, and the metres at which somebody ahead counts as in the way.
+const STILL_ROUND: u64 = 30
+const ROUND_AGAIN: u64 = 60
+const ROUNDS_PER_TICK: u64 = 1
+const BEFORE_NEAR: f64 = 0.6
+/// Ticks without getting nearer until somebody who is there already, and makes room for others, stops: behind somebody
+/// who stands, and in any case.
+const STILL_ROOM: u64 = 30
+const STILL_ROOM_ALONE: u64 = 600
+/// Metres from the middle of a goal at which nobody goes on to make room.
+const MIDDLE_NEAR: f64 = 0.3
+/// Metres to somebody who is before one in the same queue.
+const QUEUE_NEAR: f64 = 2.0
+/// Metres a second below which somebody counts as standing.
+const STANDS: f64 = 0.1
+
+/// Where somebody shall go, and how. Both the rule action and the method make one.
+struct Order {
+    /// A selector, or empty for a place.
+    to: str = ""
+    at: Option<cabal_core.Vec3Data> = .None
+    within: Option<f64> = .None
+    speed: f64
+    turn_speed: Option<f64> = .None
+    acceleration: Option<f64> = .None
+    state: str = ""
+    topic: str = ""
+}
+
+/// Metres from a place that count as there, unless an order says otherwise. An entity takes up room itself.
+fn usual_within(to: str) -> f64 { if to.is_empty() { 0.3 } else { 1.0 } }
+
+fn no_ground_text() -> str {
+    "the game has no ground to find ways on. Call ai.set_ground once, with a box around everything where people walk"
+}
+
+/// What is wrong with a goal that can be said without looking at the world.
+fn goal_problem(to: str, at: Option<cabal_core.Vec3Data>, within: Option<f64>) -> Option<str> {
+    if to.is_empty() == (at is .None) { return .Some("say where to: give either `to`, a selector, or `at`, a place in the world") }
+    if !to.is_empty() && selector_problem(to) is .Some(problem) { return .Some(problem) }
+    if at is .Some(p) && (!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) || p.length() >= 1.0e7) {
+        return .Some("`at` must have finite numbers below 10,000 km")
+    }
+    if within is .Some(near) { return within_problem(near) }
+    .None
+}
+
+fn order_problem(o: Order) -> Option<str> {
+    if goal_problem(o.to, o.at, o.within) is .Some(problem) { return .Some(problem) }
+    if o.turn_speed is .Some(v) && !(v > 0.0 && v <= MAX_TURN_SPEED) { return .Some("turn_speed is $v; use more than 0 and at most ${MAX_TURN_SPEED} degrees a second") }
+    if o.acceleration is .Some(v) && !(v > 0.0 && v <= MAX_ACCELERATION) { return .Some("acceleration is $v; use more than 0 and at most ${MAX_ACCELERATION} m/s in a second") }
+    speed_problem(o.speed)
+}
+
+/// The order of the rule action `go_to`.
+fn order_of(a: GameAction) -> Order {
+    Order {
+        to: a.to.clone(), at: a.at, within: if a.within >= 1.0e9 { .None } else { .Some(a.within) }, speed: a.speed
+        turn_speed: a.turn_speed, acceleration: a.acceleration, state: a.state.clone() ?? "", topic: a.topic.clone()
+    }
+}
+
+/// Where a body stands: below its lower end, by the length of its legs.
+fn feet_below(engine: Engine, b: cabal_physics.BodyState) -> cabal_ai.Vec3a {
+    let legs = if engine.body_links.lookup(b.entity_id) is .Some(link) { leg_room(link.rigid_body, link.collider, link.transform.scale) } else { 0.0 }
+    cabal_ai.Vec3a { x: b.position.x, y: b.bounds.min.y - legs, z: b.position.z }
+}
+
+/// Where somebody stands, or the place of an entity without a body.
+fn feet_of_body(engine: Engine, id: cabal_core.EntityId) -> cabal_ai.Vec3a {
+    if engine.physics.get_body(id.to_u64()) is .Some(b) { return feet_below(engine, b) }
+    let p = place_of(engine.world, id)
+    cabal_ai.Vec3a { x: p.x, y: p.y, z: p.z }
+}
+
+/// Whether `id` could walk to a goal over the ground as it is now.
+fn way_answer(engine: Engine, c: GameCheck, id: cabal_core.EntityId, me: Option<cabal_core.EntityId>, other: Option<cabal_core.EntityId>) -> CheckAnswer {
+    let raw = id.to_u64()
+    if engine.way_cache.ground.is_empty() { return CheckAnswer { holds: false, actual: no_ground_text() } }
+    let g: view cabal_ai.Ground = engine.way_cache.ground[0]
+    let waiting = engine.way_cache.waiting()
+    if waiting > 0 { return CheckAnswer { holds: true, actual: "entity $raw may have a way: $waiting tiles of the ground have changed and are still to be calculated" } }
+    let feet = feet_of_body(engine, id)
+    let .Some(spot) = g.spot_near(feet, 2) else { return CheckAnswer { holds: false, actual: "entity $raw stands where there is no ground" } }
+    let places: Vec<cabal_ai.Vec3a> = []
+    if c.at is .Some(p) { places.push(cabal_ai.Vec3a { x: p.x, y: p.y, z: p.z }) }
+    if !c.to.is_empty() {
+        for o in select_entities(engine.world, c.to, me, other) {
+            if places.len() >= MAX_GOAL_PLACES { break }
+            let p = place_of(engine.world, o)
+            places.push(cabal_ai.Vec3a { x: p.x, y: p.y, z: p.z })
+        }
+    }
+    if places.is_empty() { return CheckAnswer { holds: false, actual: "nothing matches ${c.to}" } }
+    let spots = goal_spots(g, WayGoal { number: 0, places, within: c.within })
+    if spots.is_empty() { return CheckAnswer { holds: false, actual: "there is no ground within ${c.within} metres of the goal" } }
+    let mine = g.island(spot)
+    if spots.any({ s => g.island(s) == mine }) { return CheckAnswer { holds: true, actual: "entity $raw has a way" } }
+    CheckAnswer { holds: false, actual: "nothing leads there from where entity $raw stands" }
+}
+
+fn going_answer(engine: Engine, id: cabal_core.EntityId) -> CheckAnswer {
+    let raw = id.to_u64()
+    for e in engine.game.ways.errands.view_of() {
+        if e.entity != raw { continue }
+        for g in engine.game.ways.goals.view_of() {
+            if g.number == e.goal { return CheckAnswer { holds: true, actual: "entity $raw is on the way to ${goal_text(g)}" } }
+        }
+    }
+    CheckAnswer { holds: false, actual: "entity $raw isn't on the way to anything" }
+}
+
+/// Places of a goal, or what is wrong with it.
+fn goal_places(engine: Engine, to: str, at: Option<cabal_core.Vec3Data>) -> Result<Vec<cabal_ai.Vec3a>, str> {
+    let out: Vec<cabal_ai.Vec3a> = []
+    if at is .Some(p) {
+        out.push(cabal_ai.Vec3a { x: p.x, y: p.y, z: p.z })
+        return .Ok(out)
+    }
+    for id in select_entities(engine.world, to, .None, .None) {
+        if out.len() >= MAX_GOAL_PLACES { return .Err("$to stands for more than ${MAX_GOAL_PLACES} entities; name fewer, for example with a tag of their own") }
+        let p = place_of(engine.world, id)
+        out.push(cabal_ai.Vec3a { x: p.x, y: p.y, z: p.z })
+    }
+    if out.is_empty() { return .Err("nothing matches $to; look at the names and tags with world.query") }
+    .Ok(out)
+}
+
+/// Sends `id` on the way. Returns what is wrong, if anything is; then nothing has changed.
+fn send_off(mut engine: Engine, id: cabal_core.EntityId, order: Order) -> Option<str> {
+    let raw = id.to_u64()
+    let .Some(config) = engine.game.ways.ground else { return .Some(no_ground_text()) }
+    if order_problem(order) is .Some(problem) { return .Some(problem) }
+    if !is_dynamic(engine.world, id) {
+        return .Some("entity $raw has no dynamic rigid body, so it can't walk. Give it a rigid_body with a mass, fixed_rotation and step_height, and a capsule as collider")
+    }
+    if engine.physics.get_body(raw) is .Some(b) {
+        let wide = std.f64.max(b.bounds.max.x - b.bounds.min.x, b.bounds.max.z - b.bounds.min.z) * 0.5
+        if wide > config.radius + 0.01 {
+            return .Some("entity $raw has a radius of $wide metres, and this ground is made for ${config.radius}. Call ai.set_ground with a `radius` of at least $wide")
+        }
+    }
+    if !order.state.is_empty() && cabal_core.get_animator(engine.world, id) is .None {
+        return .Some("entity $raw has no animator, so it is never in the state '${order.state}'; leave out `state`")
+    }
+    let within = order.within ?? usual_within(order.to)
+    let places = match move goal_places(engine, order.to, order.at) {
+        .Ok(found) => found,
+        .Err(problem) => return .Some(problem),
+    }
+    let mine: Option<u64> = .None
+    for i in 0u64..engine.game.ways.errands.len() {
+        if engine.game.ways.errands[i].entity == raw { mine = .Some(i) }
+    }
+    if mine is .None && engine.game.ways.errands.len() >= MAX_ERRANDS {
+        return .Some("${MAX_ERRANDS} entities are on their way, which is the limit; send this one when another has arrived")
+    }
+    let goal: Option<u64> = .None
+    for g in engine.game.ways.goals.view_of() {
+        if g.to == order.to && g.within == within && (!order.to.is_empty() || g.places == places) { goal = .Some(g.number) }
+    }
+    if goal is .None {
+        if engine.game.ways.goals.len() >= MAX_WAY_GOALS {
+            return .Some("there are ${MAX_WAY_GOALS} different goals already, which is the limit; send several to the same `to` or `at`")
+        }
+        let number = engine.game.ways.next_goal
+        engine.game.ways.next_goal += 1
+        engine.game.ways.goals.push(WayGoal { number, to: order.to.clone(), places, within })
+        goal = .Some(number)
+    }
+    let errand = Errand {
+        entity: raw, goal: goal ?? 0, speed: order.speed, turn_speed: order.turn_speed ?? 360.0
+        acceleration: order.acceleration ?? 8.0, state: order.state.clone(), topic: order.topic.clone()
+    }
+    if mine is .Some(i) {
+        if engine.game.ways.errands[i].goal == errand.goal {
+            // The same order again, as from a rule that runs in every tick: what is known of the way stays.
+            let old = std.mem.replace(mut engine.game.ways.errands[i], errand)
+            engine.game.ways.errands[i].way = old.way
+            engine.game.ways.errands[i].ends = old.ends
+            engine.game.ways.errands[i].version = old.version
+            engine.game.ways.errands[i].best = old.best
+            engine.game.ways.errands[i].still = old.still
+            engine.game.ways.errands[i].stopping = old.stopping
+            return .None
+        }
+        engine.game.ways.errands[i] = errand
+        engine.game.ways.forget_goals()
+        return .None
+    }
+    let place: u64 = 0
+    while place < engine.game.ways.errands.len() && engine.game.ways.errands[place].entity < raw { place += 1 }
+    let _ = try engine.game.ways.errands.insert(place, errand)
+    .None
+}
+
+/// Lets `id` stop where it is. False if it wasn't on the way.
+fn call_back(mut engine: Engine, id: cabal_core.EntityId) -> bool {
+    let raw = id.to_u64()
+    let before = engine.game.ways.errands.len()
+    engine.game.ways.errands.retain { e => e.entity != raw }
+    if engine.game.ways.errands.len() == before { return false }
+    engine.game.ways.forget_goals()
+    steer(mut engine, id, AxisVelocity { x: .Some(0.0), z: .Some(0.0) })
+    true
+}
+
+/// Drops the goals that nobody is on the way to.
+priv fn Ways.forget_goals(mut w: Ways) {
+    let old = std.mem.replace(mut w.goals, [])
+    for g in move old {
+        let number = g.number
+        if w.errands.any({ e => e.goal == number }) { w.goals.push(g) }
+    }
+}
+
+/// A goal in words, for events.
+fn goal_text(g: WayGoal) -> str {
+    if !g.to.is_empty() { return g.to.clone() }
+    let p = g.places[0]
+    "(${in_cm(p.x)}, ${in_cm(p.y)}, ${in_cm(p.z)})"
+}
+
+priv fn in_cm(x: f64) -> f64 { std.f64.round(x * 100.0) / 100.0 }
+
+/// Somebody with legs, as seen in this tick.
+priv struct Person {
+    id: u64
+    feet: cabal_ai.Vec3a
+    vx: f64
+    vz: f64
+    /// Where the front points.
+    front_x: f64
+    front_z: f64
+    radius: f64
+    spot: u32
+    /// The place of the errand in the list, or `NOBODY`.
+    errand: u64
+    /// It lies, or its machine does something else.
+    paused: bool = false
+}
+
+priv const NOBODY: u64 = 18446744073709551615
+
+priv enum Ending {
+    Arrived
+    /// With the reason.
+    NoWay(str)
+}
+
+/// Whether an errand is left alone for now, because the figure has fallen or does something else.
+priv fn is_otherwise_busy(engine: Engine, id: cabal_core.EntityId, state: str) -> bool {
+    let .Some(anim) = cabal_core.get_animator(engine.world, id) else { return false }
+    if is_limp(engine, anim) { return true }
+    if state.is_empty() { return false }
+    let .Some(at) = engine.game.figures.machine_of(anim.machine) else { return false }
+    let m: view AnimatorMachine = engine.game.figures.machines[at]
+    m.states[state_place(m.states, m.start, anim.state)].name != state
+}
+
+priv fn people_on(engine: Engine, g: cabal_ai.Ground, w: Ways, walkers: Vec<u64>) -> Vec<Person> {
+    let out: Vec<Person> = Vec.with_capacity(walkers.len())
+    // Those on the way who have no legs are people too, only for stairs they aren't made.
+    let ids = walkers.clone()
+    for e in w.errands.view_of() {
+        if !in_sorted(walkers, e.entity) { ids.push(e.entity) }
+    }
+    if ids.len() > walkers.len() { ids.sort() }
+    let k: u64 = 0
+    for raw in ids {
+        let .Some(b) = engine.physics.get_body(raw) else { continue }
+        let id = cabal_core.EntityId.from_u64(raw)
+        while k < w.errands.len() && w.errands[k].entity < raw { k += 1 }
+        let mine = k < w.errands.len() && w.errands[k].entity == raw
+        let feet = feet_below(engine, b)
+        let front = b.rotation.rotate(cabal_physics.Vec3f { x: 0.0, y: 0.0, z: -1.0 })
+        out.push(Person {
+            id: raw, feet, vx: b.velocity.x, vz: b.velocity.z, front_x: front.x, front_z: front.z
+            radius: std.f64.max(b.bounds.max.x - b.bounds.min.x, b.bounds.max.z - b.bounds.min.z) * 0.5
+            spot: if mine { g.spot_near(feet, 2) ?? cabal_ai.NO_SPOT } else { cabal_ai.NO_SPOT }
+            errand: if mine { k } else { NOBODY }
+            paused: mine && is_otherwise_busy(engine, id, w.errands[k].state)
+        })
+    }
+    out
+}
+
+/// Looks where the entities of the goals are now.
+priv fn look_at_goals(engine: Engine, mut w: Ways, mut c: WayCache, now: u64) -> Vec<u64> {
+    let lost: Vec<u64> = []
+    for i in 0u64..w.goals.len() {
+        let number = w.goals[i].number
+        if w.goals[i].to.is_empty() || (now + number) % GOAL_LOOK_TICKS != 0 { continue }
+        let .Ok(places) = goal_places(engine, w.goals[i].to, .None) else {
+            lost.push(number)
+            continue
+        }
+        let same = places.len() == w.goals[i].places.len()
+        if same {
+            for k in 0u64..places.len() {
+                if places[k].sub(w.goals[i].places[k]).length() > GOAL_MOVE { same = false }
+            }
+        }
+        if same { continue }
+        w.goals[i].places = places
+        w.goals[i].front = 0
+        w.goals[i].version += 1
+        c.fields.retain { f => f.number != number }
+    }
+    lost
+}
+
+/// Metres over the ground from somebody to the nearest place of a goal on the same floor.
+priv fn left_to(goal: WayGoal, feet: cabal_ai.Vec3a, high: f64) -> (f64, u64) {
+    let (best, which) = (std.f64.INFINITY, 0u64)
+    for i in 0u64..goal.places.len() {
+        let p = goal.places[i]
+        if (p.y - feet.y).abs() > high { continue }
+        let far = std.f64.hypot(p.x - feet.x, p.z - feet.z)
+        if far < best {
+            best = far
+            which = i
+        }
+    }
+    (best, which)
+}
+
+/// Finds the next corners, without a search if the goal can be seen. Returns how many looks it took, 0 for no way.
+priv fn find_way(c: WayCache, k: u64, goal: WayGoal, p: Person, mut e: Errand) -> u64 {
+    let g: view cabal_ai.Ground = c.ground[0]
+    let config = g.config
+    let (far, which) = left_to(goal, p.feet, config.height)
+    if far < STRAIGHT_FAR {
+        let to = goal.places[which]
+        if g.walk_straight(p.spot, p.feet.x, p.feet.z, to.x, to.z) is .Some(end) && end.tight <= STRAIGHT_TIGHT &&
+            (g.place(end.spot).y - to.y).abs() <= 2.0 * config.step + 0.1 {
+            e.way = [cabal_ai.Vec3a { y: g.place(end.spot).y, ..to }]
+            e.ends = true
+            e.version = goal.version
+            return 1
+        }
+    }
+    if c.fields[k].field.is_empty() { return 0 }
+    let f: view cabal_ai.GroundField = c.fields[k].field[0]
+    let way: Vec<cabal_ai.Vec3a> = []
+    let (spot, x, z) = (p.spot, p.feet.x, p.feet.z)
+    let ends = false
+    while way.len() < MAX_WAY_LEGS && !ends {
+        let .Some(next) = g.way_ahead(f, spot, x, z) else { break }
+        let .Some(there) = g.spot_near(next.at, 0) else { break }
+        ends = next.ends
+        way.push(next.at)
+        if there == spot && !ends { break }
+        spot = there
+        x = next.at.x
+        z = next.at.z
+    }
+    if way.is_empty() { return 0 }
+    let looks = way.len()
+    e.way = way
+    e.ends = ends
+    e.version = goal.version
+    looks
+}
+
+/// What is left of a way to the middle of the goal, in the measure of a search. A search ends at the rim.
+priv fn rank_of(c: WayCache, k: u64, goal: WayGoal, far: f64, p: Person, e: Errand) -> u32 {
+    let cell = c.ground[0].config.cell
+    if far <= goal.within { return as_cost(far, cell) }
+    if p.spot != cabal_ai.NO_SPOT && !c.fields[k].field.is_empty() {
+        if c.fields[k].field[0].cost(p.spot) is .Some(cost) { return cost.saturating_add(as_cost(goal.within, cell)) }
+    }
+    let (sum, at) = (0.0f64, p.feet)
+    for leg in e.way {
+        sum += std.f64.hypot(leg.x - at.x, leg.z - at.z)
+        at = leg
+    }
+    as_cost(sum, cell)
+}
+
+priv fn as_cost(far: f64, cell: f64) -> u32 {
+    std.f64.round(std.f64.min(far / cell * cabal_ai.STEP_COST.to_f64(), 4.0e9)).to_u32()
+}
+
+/// Everybody on the way goes on by one tick.
+fn run_ways(mut engine: Engine, now: u64) {
+    engine.way_cache.striding.clear()
+    if engine.game.ways.errands.is_empty() || engine.way_cache.ground.is_empty() { return }
+    let c = std.mem.replace(mut engine.way_cache, WayCache {})
+    let w = std.mem.replace(mut engine.game.ways, Ways {})
+    let lost = look_at_goals(engine, mut w, mut c, now)
+    let people = people_on(engine, c.ground[0], w, c.walkers)
+    let endings: Vec<(u64, Ending)> = []
+    for i in 0u64..w.errands.len() {
+        let id = cabal_core.EntityId.from_u64(w.errands[i].entity)
+        if cabal_core.is_alive(engine.world, id) && !is_dynamic(engine.world, id) {
+            endings.push((i, .NoWay("entity ${w.errands[i].entity} has no dynamic rigid body any more")))
+        }
+    }
+    let passers: Vec<cabal_ai.Passer> = Vec.with_capacity(people.len())
+    let looks: u64 = 0
+    // For each goal whether somebody waits for the search.
+    let wanted: Vec<bool> = Vec.filled(w.goals.len(), false)
+    let dt = engine.fixed_dt
+    let outside = still_outside(c.ground[0], w, people)
+    let standing: Vec<Person> = []
+    for p in people {
+        if p.errand == NOBODY || p.paused || w.errands[p.errand].stopping { standing.push(p.clone()) }
+    }
+    let rounds: u64 = 0
+    for p in people {
+        let still = cabal_ai.Passer { at: p.feet, vx: p.vx, vz: p.vz, radius: p.radius, stands: true }
+        if p.errand == NOBODY || p.paused {
+            passers.push(still)
+            continue
+        }
+        let i = p.errand
+        let place: u64 = 0
+        while w.goals[place].number != w.errands[i].goal { place += 1 }
+        let k = c.field_of(w.goals[place])
+        let e = std.mem.replace(mut w.errands[i], Errand { entity: p.id, goal: 0, speed: 1.0, turn_speed: 1.0, acceleration: 1.0 })
+        let goal: view WayGoal = w.goals[place]
+        let wait = !w.queue.is_empty()
+        if lost.contains(e.goal) {
+            endings.push((i, .NoWay("nothing matches ${goal.to} any more")))
+        }
+        let (far, which) = left_to(goal, p.feet, c.ground[0].config.height)
+        if !e.stopping {
+            let middle = goal.places[which]
+            let last = if e.ends && e.way.len() == 1 { std.f64.hypot(e.way[0].x - p.feet.x, e.way[0].z - p.feet.z) } else { std.f64.INFINITY }
+            if last < 0.15 && outside[place] > 0 && far > MIDDLE_NEAR && p.spot != cabal_ai.NO_SPOT && can_walk(c.ground[0], p, middle) {
+                // A search ends at the rim, and others are still behind.
+                e.way = [middle]
+                last = far
+            }
+            // Who comes first goes on to the middle, and the others to the free place next to it. So a goal fills from
+            // its middle outward, and nobody stops in the door that leads to it while others are still behind.
+            let room = outside[place] > 0 && far > MIDDLE_NEAR && e.still < STILL_ROOM_ALONE
+            if far <= goal.within && room && !e.round && e.still >= STILL_ROOM && stands_before(standing, p, middle) && p.spot != cabal_ai.NO_SPOT &&
+                rounds < ROUNDS_PER_TICK {
+                rounds += 1
+                let around = c.ground[0].way_round(c.fields[k].field, middle, goal.within, p.spot, p.feet, standing_for(standing, p))
+                room = !around.is_empty()
+                if room {
+                    e.way = around
+                    e.ends = false
+                    e.round = true
+                    last = std.f64.INFINITY
+                }
+            }
+            // The way around the others led to a free place.
+            let placed = e.round && far <= goal.within && e.way.len() == 1 &&
+                std.f64.hypot(e.way[0].x - p.feet.x, e.way[0].z - p.feet.z) < cabal_ai.ROUND_NEAR
+            e.stopping = (far <= goal.within && !room) || placed || last < 0.15
+        }
+        if e.stopping {
+            if std.f64.hypot(p.vx, p.vz) < STANDS { endings.push((i, .Arrived)) }
+            w.errands[i] = e
+            passers.push(cabal_ai.Passer { speed: 0.3, stands: false, goal: goal.number, ..still })
+            continue
+        }
+        if p.spot == cabal_ai.NO_SPOT {
+            if !wait { e.still += 1 }
+            if e.still >= STILL_LOOK && !wait { endings.push((i, .NoWay("entity ${p.id} stands where there is no ground"))) }
+        } else {
+            if e.round && !e.way.is_empty() && (now + p.id) % LEG_LOOK_TICKS == 3 && !cabal_ai.passes_people(standing_for(standing, p), p.feet, e.way[0]) {
+                // Somebody else has stopped there meanwhile.
+                e.way.clear()
+            }
+            keep_way(c, k, goal, p, now, wait, mut e, mut looks)
+            if !e.round && e.still % ROUND_AGAIN == STILL_ROUND && rounds < ROUNDS_PER_TICK && !e.way.is_empty() && stands_before(standing, p, e.way[0]) {
+                rounds += 1
+                let around = c.ground[0].way_round(c.fields[k].field, goal.places[which], goal.within, p.spot, p.feet, standing_for(standing, p))
+                if !around.is_empty() {
+                    e.way = around
+                    e.ends = false
+                    e.round = true
+                }
+            }
+            if e.way.is_empty() {
+                let mine = c.ground[0].island(p.spot)
+                if !wait && !c.fields[k].islands.contains(mine) {
+                    let why = if c.fields[k].spots.is_empty() { "there is no ground within ${goal.within} metres of it" } else { "nothing leads there from where entity ${p.id} stands" }
+                    endings.push((i, .NoWay(why)))
+                } else {
+                    wanted[place] = true
+                }
+            }
+        }
+        let rank = rank_of(c, k, goal, far, p, e)
+        let passer = cabal_ai.Passer { stands: false, speed: e.speed, goal: goal.number, rank, ..still }
+        if !e.way.is_empty() {
+            let (dx, dz) = (e.way[0].x - p.feet.x, e.way[0].z - p.feet.z)
+            let length = std.f64.hypot(dx, dz)
+            let speed = e.speed
+            if e.ends && e.way.len() == 1 {
+                speed = std.f64.min(speed, std.f64.max(std.f64.sqrt(e.acceleration * length), 0.2))
+            }
+            if length > 1.0e-6 {
+                // Whoever looks elsewhere turns first.
+                let ahead = (p.front_x * dx + p.front_z * dz) / length
+                speed *= std.f64.clamp(0.4 + 0.6 * ahead, 0.1, 1.0)
+                passer.wanted_x = dx / length * speed
+                passer.wanted_z = dz / length * speed
+            }
+            if rank.to_u64() + cabal_ai.STEP_COST.to_u64() / 2 < e.best.to_u64() {
+                e.best = rank
+                e.still = 0
+            } else if !wait {
+                e.still += 1
+            }
+        }
+        w.errands[i] = e
+        passers.push(passer)
+    }
+    c.search_on(mut w, wanted)
+
+    let ways = c.ground[0].pass_by(passers)
+    for n in 0u64..people.len() {
+        let p = people[n]
+        if passers[n].stands { continue }
+        let e: view Errand = w.errands[p.errand]
+        if e.still >= STILL_LOOK {
+            let who = in_the_way(people, passers, n)
+            let patience = if waits_behind(passers, n) { STILL_QUEUE } else if e.round || !who.is_empty() || has_company(passers, n) { STILL_CROWD } else { STILL_ALONE }
+            if e.still >= patience {
+                endings.push((p.errand, .NoWay("entity ${p.id} hasn't got any nearer for ${e.still} ticks$who")))
+            }
+        }
+        let (vx, vz) = ways[n]
+        if e.stopping {
+            vx = 0.0
+            vz = 0.0
+        } else {
+            c.striding.push(p.id)
+        }
+        let (ax, az) = (vx - p.vx, vz - p.vz)
+        let (change, most) = (std.f64.hypot(ax, az), e.acceleration * dt)
+        if change > most {
+            vx = p.vx + ax / change * most
+            vz = p.vz + az / change * most
+        }
+        let (gx, gz) = c.ground[0].stay_on(p.feet, vx, vz, dt)
+        let id = cabal_core.EntityId.from_u64(p.id)
+        steer(mut engine, id, AxisVelocity { x: .Some(gx), z: .Some(gz) })
+        if !e.stopping {
+            // Into the way, or to where others push one aside if that is most of it.
+            let (tx, tz) = (passers[n].wanted_x + gx, passers[n].wanted_z + gz)
+            if std.f64.hypot(tx, tz) > 0.2 { turn_along(mut engine, id, tx, tz, e.turn_speed) }
+        }
+    }
+    end_errands(mut engine, mut w, now, endings)
+    let goals: view Vec<WayGoal> = w.goals
+    c.fields.retain { f => goals.any({ g => g.number == f.number }) }
+    engine.way_cache = c
+    engine.game.ways = w
+}
+
+/// For each goal how many are on the way to it and not there yet.
+priv fn still_outside(g: cabal_ai.Ground, w: Ways, people: Vec<Person>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(w.goals.len(), 0)
+    for p in people {
+        if p.errand == NOBODY { continue }
+        for k in 0u64..w.goals.len() {
+            if w.goals[k].number != w.errands[p.errand].goal { continue }
+            let (far, _) = left_to(w.goals[k], p.feet, g.config.height)
+            if far > w.goals[k].within { out[k] += 1 }
+        }
+    }
+    out
+}
+
+/// Whether somebody stands before `p` on the way to `to`.
+priv fn stands_before(standing: Vec<Person>, p: Person, to: cabal_ai.Vec3a) -> bool {
+    standing.any { s => s.id != p.id && std.f64.hypot(s.feet.x - p.feet.x, s.feet.z - p.feet.z) < s.radius + p.radius + BEFORE_NEAR &&
+        (s.feet.y - p.feet.y).abs() < 1.0 && (s.feet.x - p.feet.x) * (to.x - p.feet.x) + (s.feet.z - p.feet.z) * (to.z - p.feet.z) > 0.0 }
+}
+
+priv fn standing_for(standing: Vec<Person>, p: Person) -> Vec<cabal_ai.Standing> {
+    let out: Vec<cabal_ai.Standing> = []
+    for s in standing {
+        // Two of them keep 0.1 metres apart, and a corner is met within a hand's breadth.
+        if s.id != p.id { out.push(cabal_ai.Standing { at: s.feet, room: s.radius + p.radius + 0.15 }) }
+    }
+    out
+}
+
+/// Names somebody who stands right before one, for the reason of giving up.
+priv fn in_the_way(people: Vec<Person>, passers: Vec<cabal_ai.Passer>, n: u64) -> str {
+    let me = passers[n]
+    for k in 0u64..people.len() {
+        let (dx, dz) = (passers[k].at.x - me.at.x, passers[k].at.z - me.at.z)
+        let near = std.f64.hypot(dx, dz) < me.radius + passers[k].radius + 0.4 && (passers[k].at.y - me.at.y).abs() < 1.0
+        if k != n && passers[k].stands && near && dx * me.wanted_x + dz * me.wanted_z > 0.0 {
+            return "; entity ${people[k].id} stands in the way"
+        }
+    }
+    ""
+}
+
+/// Goes from corner to corner, and looks for a new way when there is none, when the old one is shut or when the ground
+/// has changed.
+priv fn keep_way(c: WayCache, k: u64, goal: WayGoal, p: Person, now: u64, wait: bool, mut e: Errand, mut looks: u64) {
+    let g: view cabal_ai.Ground = c.ground[0]
+    let turn = (now + p.id) % LEG_LOOK_TICKS
+    if e.round {
+        while e.way.len() >= 2 && is_past(g, p, e.way, CORNER_NEAR * 0.5) { let _ = try e.way.remove(0) }
+        if e.way.len() == 1 && std.f64.hypot(e.way[0].x - p.feet.x, e.way[0].z - p.feet.z) < cabal_ai.ROUND_NEAR { e.way.clear() }
+        if !e.way.is_empty() && (turn != 3 || can_walk(g, p, e.way[0])) { return }
+        // Around them all, or something else has changed: on by the usual way.
+        e.way.clear()
+        e.round = false
+    }
+    while e.way.len() >= 2 && is_past(g, p, e.way, CORNER_NEAR) { let _ = try e.way.remove(0) }
+    if turn == 0 && e.way.len() >= 2 && can_walk(g, p, e.way[1]) { let _ = try e.way.remove(0) }
+    let known = !c.fields[k].field.is_empty() && c.fields[k].field[0].cost(p.spot) is .Some(_)
+    if turn == 3 && !e.way.is_empty() && (!wait || known) && !can_walk(g, p, e.way[0]) { e.way.clear() }
+    if e.still == STILL_LOOK { e.way.clear() }
+    let short = !e.ends && e.way.len() <= 1
+    if !(e.way.is_empty() || short || e.version != goal.version) || looks >= WAY_LEGS_PER_TICK { return }
+    let version = e.version
+    looks += std.num.max(find_way(c, k, goal, p, mut e), 1)
+    if e.version != version { e.best = 4294967295 }
+}
+
+/// Whether the first corner of a way is behind somebody. At the top of stairs the next one can be close and yet a drop
+/// away, so being near isn't enough.
+priv fn is_past(g: cabal_ai.Ground, p: Person, way: Vec<cabal_ai.Vec3a>, near: f64) -> bool {
+    let far = std.f64.hypot(way[0].x - p.feet.x, way[0].z - p.feet.z)
+    far < CORNER_AT || (far < near && can_walk(g, p, way[1]))
+}
+
+priv fn can_walk(g: cabal_ai.Ground, p: Person, to: cabal_ai.Vec3a) -> bool {
+    let .Some(end) = g.walk_straight(p.spot, p.feet.x, p.feet.z, to.x, to.z) else { return false }
+    (g.place(end.spot).y - to.y).abs() <= 2.0 * g.config.step + 0.1
+}
+
+priv fn has_company(people: Vec<cabal_ai.Passer>, n: u64) -> bool {
+    let at = people[n].at
+    for k in 0u64..people.len() { if k != n && people[k].at.sub(at).length() < QUEUE_NEAR { return true } }
+    false
+}
+
+/// Whether somebody with the same goal is close by and nearer to it.
+priv fn waits_behind(people: Vec<cabal_ai.Passer>, n: u64) -> bool {
+    let me = people[n]
+    people.any { p => !p.stands && p.goal == me.goal && p.rank < me.rank && p.at.sub(me.at).length() < QUEUE_NEAR }
+}
+
+/// The searches that somebody waits for go on, the oldest goal first.
+priv fn WayCache.search_on(mut c: WayCache, mut w: Ways, wanted: Vec<bool>) {
+    let left = WAY_SPOTS_PER_TICK
+    for i in 0u64..w.goals.len() {
+        if !wanted[i] || left == 0 { continue }
+        let k = c.field_of(w.goals[i])
+        if c.fields[k].spots.is_empty() { continue }
+        if c.fields[k].field.is_empty() {
+            c.fields[k].field.push(cabal_ai.GroundField.new(c.ground[0], c.fields[k].spots))
+        }
+        left = left.saturating_sub(c.fields[k].field[0].grow(c.ground[0], left))
+        w.goals[i].front = c.fields[k].field[0].front
+    }
+}
+
+/// Takes those who are there, or can't get there, off the list and says so.
+priv fn end_errands(mut engine: Engine, mut w: Ways, now: u64, endings: Vec<(u64, Ending)>) {
+    let over: Vec<u64> = []
+    for (i, how) in endings {
+        // One reason is enough.
+        if over.contains(i) { continue }
+        over.push(i)
+        let e: view Errand = w.errands[i]
+        let number = e.goal
+        let to = ""
+        for g in w.goals.view_of() { if g.number == number { to = goal_text(g) } }
+        steer(mut engine, cabal_core.EntityId.from_u64(e.entity), AxisVelocity { x: .Some(0.0), z: .Some(0.0) })
+        match how {
+            .Arrived => {
+                engine.game.note(now, "arrived", .Some(e.entity), .None, to)
+                engine.game.raise(if e.topic.is_empty() { "arrived" } else { e.topic }, .Some(e.entity), to)
+            },
+            .NoWay(why) => {
+                engine.game.note(now, "no_way", .Some(e.entity), .None, "$to: $why")
+                engine.game.raise("no_way", .Some(e.entity), e.topic)
+            },
+        }
+    }
+    let i: u64 = 0
+    let world: view cabal_core.World = engine.world
+    let old = std.mem.replace(mut w.errands, [])
+    for e in move old {
+        if !over.contains(i) && cabal_core.is_alive(world, cabal_core.EntityId.from_u64(e.entity)) { w.errands.push(e) }
+        i += 1
+    }
+    w.forget_goals()
+}
