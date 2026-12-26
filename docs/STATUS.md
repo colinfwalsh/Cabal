@@ -1,16 +1,16 @@
 # Status
 
-As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.** It is a tested simulation engine with an unusually good interface for agents and a large gap in presentation: drawing, characters and platforms.
+As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.** It is a tested simulation engine with an unusually good interface for agents and a large gap in presentation: drawing on a GPU and platforms.
 
 ## Compared with Unity and Unreal
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 176 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 182 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
-| Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping | compound shapes, convex hulls, triangle meshes, height fields, characters, vehicles |
+| Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping, capsules on legs that walk over steps and rubble | compound shapes, convex hulls, triangle meshes, height fields, vehicles |
 | Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark | proof on a display that games run in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs is written, and [what isn't measured](#a-game-in-a-window) is listed. The bounced light and the mirrors on the GPU, so closed rooms are bright there; clouds and weather; textures, transparency, anti-aliasing |
 | Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | the shaders for textures and glass are written and have never run on a GPU. Morph targets, compressed textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; models with joints and clips from `.glb`, drawn in software; state machines with mixes, layers, markers and smooth transitions; entities that hang on a joint; feet that stay where they stand, on stairs, slopes and rubble; figures that fall as bodies on joints and get up | proof on a GPU: the shaders that bend a model in a window are compared with the software renderer on the processor and have never run on one |
@@ -28,13 +28,13 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1841 unit and property tests | every package |
+| 1842 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 578 answers of four sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 | `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
-| `fuzz_files.py` | damaged pictures, models, sounds, fonts and saved games: no crash, and a refused file changes nothing |
+| `fuzz_files.py` | damaged pictures, models, figures with joints and clips, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
 
@@ -52,6 +52,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Storing one state of that game | about 1 ms and 7.1 MB, so 15 seconds at every 30 ticks take 220 MB |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.2 ms, 4.1 ms at worst |
+| Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.7 ms; [more numbers](specs/models-and-animation.md#cost) |
 | Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
 | Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
 | Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
