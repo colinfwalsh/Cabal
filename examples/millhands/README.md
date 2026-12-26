@@ -24,7 +24,8 @@ build/cabal_cli play millhands.game.json --project examples/millhands           
 | `cabal.project.json` | names the eight figures |
 | `figures/*.glb` | eight builds and outfits with 20 joints and the same 19 clips each |
 | `sounds/*.wav` | the horn, the east door and a press |
-| `tests/people.test.json` | work, a blow at the wall, the horn with an open and with a blocked door, the lock, the way back in, and racks that fall on somebody |
+| `tests/people.test.json` | work, a blow at the wall, the horn with an open and with a blocked door, the lock, the way back in, and racks that stand when the horn sounds and fall on somebody when they are struck |
+| `film.py` | plays the story once with the inputs of a player and writes 40 seconds of it as numbered pictures and a sound: `python3 examples/millhands/film.py build/cabal_cli build/millhands-film` |
 | `build.py` | builds the game through the API and saves it. Who stands where, what they wear and how quick they are comes from `SEED` |
 | `make_figures.py` | draws the figures and their clips, from the parts of [the walker's](../walker/README.md) |
 | `make_sounds.py` | calculates the sounds |
