@@ -38,7 +38,7 @@ About five minutes. The shots in **bold** are new, the others get people, light 
 | Bodies, stacks, joints with motors and limits | 3, 5, 7 | lamps on chains only |
 | Figures, state machines, hands that reach, falls | 3, 5, 6, 10 | works in [Walker](../../examples/walker/README.md) |
 | Ways, crowds, behavior trees, blackboards | 3, 6 | a mesh of one level that doesn't follow what breaks |
-| Sky, haze, sunbeams, dust, the eye | all | software renderer; small tests on the GPU come next |
+| Sky, haze, sunbeams, dust, the eye | all | software renderer and GPU, whose pictures are less than 0.6 % apart |
 | Textures, normal maps, glass, cut-outs, recipes for materials | all | software renderer and shaders |
 | Ground from noise, particles | 1, after it | a table of heights that nothing collides with, and particles that nobody sees |
 | Sound with voices, hits and slides | all | in the game, without echo or walls that muffle |
