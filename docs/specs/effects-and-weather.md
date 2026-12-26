@@ -140,7 +140,7 @@ A sky adds 4 to 5 %. An eye adds about 1.5 ms at 1280 × 720 with one thread. Wi
 
 ## On the GPU
 
-Everything below is written, planned and checked on the processor. **None of it has ever run on a GPU.** Apple's compiler accepts the shaders in CI.
+Everything below is written, planned and checked on the processor, and Apple's compiler accepts the shaders in CI. **On a GPU only the dust has run, in one picture of 64 × 64 pixels,** which is [close to the software's](gpu-renderer.md#checks).
 
 **The air** (`gpu_air.blood`, `air_shaders.blood`). One pass computes the light on 32 steps of a ray for each corner of a square of 8 × 8 pixels: the sun with its shadow maps, lamps, sky, boxes and the shadow of dust. The passes that draw surfaces and the background read it. Three more passes count the brightness of the picture and set the eye. Its past comes from the processor and its new state goes back there, so the window and a single picture follow the same rules as in software.
 
@@ -156,7 +156,7 @@ Everything below is written, planned and checked on the processor. **None of it 
 
 **What it would cost is an estimate, not a measurement.** At 1280 × 720 there are 14,651 rays and 469,000 steps, with 4 to 9 million reads of shadow maps, about 7.5 million tests of boxes at most and 15 million of lamps at most. That should take 0.3 to 0.5 ms on a GPU of the M1 class, so the budget of 0.5 ms is realistic and tight. The rays need 9.6 MB.
 
-The first thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a small picture of dust.
+The next thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a larger picture of dust.
 
 ## Limits
 

@@ -110,7 +110,7 @@ The shader reads 4 × 4 texels around a point and compares each with the depth t
 
 ## Dust
 
-Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. They have never run on a GPU; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Chips aren't drawn.
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn one small picture, which is [close to the software's](#checks); [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Chips aren't drawn.
 
 ## Lockups
 
@@ -144,6 +144,12 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 
 **The run that was stopped:** on 2026-12-24 the test with 100,000 instances didn't end within 20 seconds. It had been built without `--release`, where the processor needs 1.7 s for each copy of a picture; the same test without a GPU runs out of time too. The system log has no GPU error from that time. The test is now three, one for each number of instances, and each prints how long it waited, calculated and drew, and gives up by itself.
 
-`scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. It has only run with `--pretend`, which uses no GPU.
+`scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
+
+**The runs of 2026-12-25** passed the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. No GPU error was logged. **Dust at 320 × 180 hasn't been seen yet, nor have haze, textures made from pictures, or a game in which something breaks.**
+
+Two things stopped these runs. The first picture of voxels was 3.5% off: when haze was added, its settings got the slot in a frame's list where the voxels' triangles were noted, so buildings were drawn with the settings of the haze as corners. The triangles have no slot any more, and a test without a GPU looks at every draw of a frame. Later the test of dust drew two sizes in one program and met the fault of macOS that the next paragraph describes. It is two tests now.
+
+The GPU takes four samples a pixel and the software renderer one. Where a small picture is full of edges, that alone makes 1.9%, so the tests of dust compare with a software picture that is drawn four times as wide and high and averaged.
 
 After a change to the shaders or the driver, first run the test "a small picture" with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. In macOS 27.3 the second of these stops a program whose textures get other sizes from one frame to the next, with `unrecognized selector … enumerateBufferIndices`; `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` avoids it and keeps the other checks.
