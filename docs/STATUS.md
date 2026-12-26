@@ -28,13 +28,14 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 2033 unit and property tests | every package |
+| 2120 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
 | `check_saves.py` | 16 moments of a collapse and 8 of an evacuation: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 | `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
+| `check_collapse_sound.py` | fifteen collapses, heard from the yard or as the game's camera hears them: from the first piece that falls to the last large hit no 50 ms are more than 12 dB quieter than the half second around them, unless [next to nothing lands](specs/sound.md#a-collapse) |
 | `fuzz_files.py` | damaged pictures, models, figures with joints and clips, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
@@ -56,11 +57,12 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.7 ms, 4.7 ms at worst |
 | Tick with 100 figures of 64 joints that walk with their feet on the ground | 0.9 ms; [more numbers](specs/models-and-animation.md#cost) |
 | Tick with 100 figures that leave a mill of voxels, each on their own legs | 1.2 ms, 1.9 ms when all set out at once, 1.7 ms at worst after a wall has gone ***** |
-| Sound, 64 moving recordings | 0.12 ms, 0.13 ms at worst *** |
-| Sound, 64 bodies that ring at 32 frequencies each | 0.5 ms, also at worst *** |
-| Sound, 256 hits in every tick | 1.0 ms, 1.1 ms at worst *** |
-| Sound, 1,024 sources, 256 hits, 32 breaks and 32 sliding bodies in every tick | 1.3 ms, also at worst *** |
-| `audio.listen` instead of `sim.step`, 1,000 boxes landing, and the mill example collapsing | 0.03 to 0.05 and 0.2 to 0.3 ms more per tick, and 4 ms once per call *** |
+| Sound, 64 moving recordings; with a wall before each and the echo of a hall | 0.12 and 0.19 ms *** |
+| Sound, 64 bodies that ring at 32 frequencies each; with a wall before each and the echo of a hall | 0.58 and 0.69 ms, 0.71 ms at worst *** |
+| Sound, 256 hits in every tick | 1.2 ms, also at worst *** |
+| Sound, 1,024 sources, 256 hits, 32 breaks and 32 sliding bodies in every tick | 1.6 ms *** |
+| Working out walls and rooms for a listener in the mill, per tick: in the hall while it stands and while it falls, and in the yard | 0.07 and 0.16 ms, 0.03 and 0.14 ms; at worst 0.3 ms. For the first listener, or after a jump, 0.2 ms, in single ticks up to 0.9 ms *** |
+| `audio.listen` instead of `sim.step`, 1,000 boxes landing, and the mill example collapsing | 0.2 and 0.85 ms more per tick, up to 0.6 and 1.3 ms when most happens, and under 1 ms once per call *** |
 | Interface of 200 elements with 2,172 letters at 1920 × 1080, in software | 0.02 ms to lay out, 2.3 ms to draw, 0.12 ms more the first time **** |
 | Tick with 200 texts that show a value of the game | nothing that can be measured; 0.04 ms if a rule watches all of them **** |
 | Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 13 ms, 4 ms with 8 threads |
@@ -90,7 +92,7 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 
 \*\* `cabal_voxel_bench game examples/mill/mill.game.json west`, best of 5 runs on the same busy machine. A third argument says how many ticks lie between two stored states.
 
-\*\*\* The first four rows `cabal_sound_bench`, best and median of 5 runs. "At worst" is the slowest tick when each counts with its best run, because other programs interrupted some (load 10 to 15 on 14 cores); with the interruptions the last of the four took 1.4 ms, and 2 to 4 ms at a load of 20. The row about `audio.listen` is measured from outside, best of 3 to 5 runs, at a load of 16.
+\*\*\* The first four rows `cabal_sound_bench`, best of 5 runs, at a load of 13 to 15 on 14 cores; the medians are at most 3 % higher, and "at worst" is the slowest tick when each counts with its best run. The fifth is `cabal_voxel_bench around examples/mill/mill.game.json west`, the middle of 5 runs, at a load of 8 to 10. The row about `audio.listen` is measured from outside on one thread, in steps of 24 ticks, best of 3 to 5 runs, at a load of 6 to 9.
 
 \*\*\*\* The first row `cabal_ui_bench`, best of 5 runs, at a load of 9. The second is measured from outside, against the same game with 200 entities that show nothing.
 
@@ -117,7 +119,7 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a 
 
 Measured on an M4 Max without the GPU, 900 ticks with the charges in the west from tick 1, 30, 60 or 90, the middle of five runs each, at a load of 45 to 7; at most 3 of the 900 ticks took more than 16.7 ms. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
 
-Sound costs a tick nothing that can be measured. The mill coming down at 60 ticks a second, 480 ticks, five runs each in turn, the middle run: with sound (muted) the slowest 1% of the ticks took 6.2 ms and more, without it 5.9 ms. No tick began late with sound, no sample was missing, and the state at the end was the same.
+What sound costs the game is the work of finding out what is heard, because the mixer has a thread of its own. Before there were walls and rooms that could not be measured: the mill coming down at 60 ticks a second, 480 ticks, five runs each in turn, the middle run: with sound (muted) the slowest 1% of the ticks took 6.2 ms and more, without it 5.9 ms. No tick began late with sound, no sample was missing, and the state at the end was the same. Walls and rooms add what the table above says. `cabal play` has not been timed again since.
 
 
 ## Physics in detail
@@ -323,6 +325,8 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A crowd is slow at a door: three to four people a second leave through one of 2.4 m.
 - Dust flows through walls, and chips stop only at those that stood still when something broke: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
+- What walls take away from a single sound is an estimate, 6 dB off on average while a building falls. All sounds together are right within 0.3 dB. [More about it](specs/sound.md#what-is-estimated-and-what-is-missing).
+- While a game goes back in time and shows its pictures backwards, it is silent.
 - A hall echoes as one room: no single echo comes back from a far wall. Outside a hall, hits, breaks and rubble in it ring on, but bangs and recordings only get quieter and duller.
 - Figures and things smaller than half a metre don't stop sound, and only the 1,024 largest things do. A model without `sound_material` counts as brick.
 - A recording that is replaced while `cabal play` runs is heard after a restart.
