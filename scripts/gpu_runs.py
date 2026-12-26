@@ -3,7 +3,7 @@
 
     scripts/gpu_runs.py                     shows the runs and starts nothing
     scripts/gpu_runs.py --pretend STAGE     tries this script: the same runs without the GPU and without a window
-    scripts/gpu_runs.py --start STAGE       uses the GPU. Stages in their order: small, sizes, hidden, windows
+    scripts/gpu_runs.py --start STAGE       uses the GPU. Stages in their order: small, sizes, hidden, front, windows
 
 A mistake on the GPU can lock up the whole Mac, for every program on it. So one program runs at a time, each with
 a time limit, and before and after each this looks for training runs, GPU errors in the system log and new
@@ -30,7 +30,9 @@ STOPPED = os.path.join(OUT, "STOPPED")
 STATE = os.path.join(OUT, "state.json")
 CLI = os.path.join(ROOT, "build", "cabal_cli")
 REPORTS = "/Library/Logs/DiagnosticReports/gpuEvent*"
-STAGES = ["small", "sizes", "hidden", "windows"]
+# "front" opens one window over everything else, for ten seconds: only then does a display show the pictures, so that the
+# time from a key to its picture is a real one. Ask the person at the Mac first. The windows of "windows" stay behind.
+STAGES = ["small", "sizes", "hidden", "front", "windows"]
 MAX_WINDOWS = 5
 # A program that takes longer has hung.
 LIMIT_S = 20
@@ -41,12 +43,13 @@ LAYERS = {"MTL_DEBUG_LAYER": "1", "MTL_SHADER_VALIDATION": "1"}
 RESIZING = {**LAYERS, "MTL_SHADER_VALIDATION_RESOURCE_USAGE": "0"}
 
 
-def test(name, environment, *flags):
-    return {"name": name, "test": name, "environment": environment, "flags": list(flags)}
+def test(name, environment):
+    return {"name": name, "test": name, "environment": environment}
 
 
 def play(name, game, *options, environment=None, times=1):
-    line = ["play", f"examples/{game}/{game}.game.json", *options]
+    folder, _, file = game.rpartition("/")
+    line = ["play", f"{file}.game.json", "--project", f"examples/{folder or file}", *options]
     return [{"name": name, "play": line, "environment": environment or {}}] * times
 
 
@@ -66,9 +69,13 @@ def runs(stage):
             test("a larger picture of dust", LAYERS),
             test("a small picture of a figure", LAYERS),
             test("a larger picture of a figure", LAYERS),
+            *[test(name, LAYERS) for name in (
+                "a small interface", "a small picture of haze", "a small picture of a sky", "a small picture for an eye",
+                "a small picture of textured models", "a small picture of textured voxels", "a larger interface",
+                "a larger picture of haze", "lamps in fog", "voxels in haze", "a larger picture of a sky")],
         ]
     if stage == "sizes":
-        return [test(f"{n} things that stay", {}, "--release") for n in ("a thousand", "ten thousand", "a hundred thousand")]
+        return [test(f"{n} things that stay", {}) for n in ("a thousand", "ten thousand", "a hundred thousand")]
     tiny = ["--width", "64", "--height", "64"]
     full = ["--width", "1920", "--height", "1080", "--ticks", "600"]
     down = ["--press", "enter@30"]  # The button West has the focus.
@@ -83,7 +90,20 @@ def runs(stage):
             *play("mill, 60 a second", "mill", "--hidden", "--pace", "60", *full, times=6),
             *play("mill, 120 a second", "mill", "--hidden", "--pace", "120", *full, times=5),
             *play("mill comes down, 60 a second", "mill", "--hidden", "--pace", "60", *full, *down, times=5),
+            # Figures, haze and textures, first as small as possible.
+            *[run for name, game, more in (
+                ("walker", "walker", ["--press", "jump@60"]),
+                ("first light", "mill/first_light", ["--press", "hammer@30"]),
+                ("load_bearing", "load_bearing", ["--press", "enter@30"]),
+                ("textured mill", "mill/mill_textured", down),
+            ) for run in [
+                *play(f"tiny {name}, checked by Metal", game, "--hidden", *tiny, "--ticks", "120", *more, environment=RESIZING),
+                *play(f"{name}, 60 a second", game, "--hidden", "--pace", "60", *full, *more, times=2),
+            ]],
         ]
+    if stage == "front":
+        keys = [part for tick in range(120, 570, 30) for part in ("--press", f"d@{tick}:{tick + 6}")]
+        return play("window in front, mill comes down", "mill", "--width", "960", "--height", "540", "--ticks", "600", *down, *keys)
     small = ["--behind", "--width", "960", "--height", "540", "--ticks", "600"]
     return [
         *play("window, orb_run and a key", "orb_run", *small, "--press", "enter@30", "--press", "d@60:90"),
@@ -163,8 +183,10 @@ def one(run, number, pretend):
     environment = dict(run["environment"])
     bench = stem + ".json"
     if "test" in run:
-        command = ["blood", "test", "pkg/cabal_metal", "-k", run["test"], "--show-output", "--timeout", "15", *run["flags"]]
-        # Compiling takes longer than the test and doesn't belong into its time.
+        command = ["blood", "test", "pkg/cabal_metal", "-k", run["test"], "--release", "--show-output",
+                   "--timeout", "15"]
+        # Compiling takes longer than the test and doesn't belong into its time. Optimised, because the pictures of the
+        # software renderer to compare with would otherwise take most of the time, on a busy computer all of it.
         if execute(command, {}, 300, stem + ".build.log") != 0:
             raise NotNow(f"the test doesn't build or doesn't exist: {stem}.build.log")
         environment["BLOOD_NO_VERDICT_CACHE"] = "1"
@@ -172,11 +194,15 @@ def one(run, number, pretend):
             environment["CABAL_GPU"] = "1"
         environment["CABAL_PICTURES"] = OUT
     else:
-        command = [CLI, *run["play"], "--volume", "0", "--bench", os.path.relpath(bench, ROOT)]
+        # A game writes only below its project folder.
+        project = os.path.join(ROOT, run["play"][run["play"].index("--project") + 1])
+        written = os.path.join(project, "gpu_run_bench.json")
+        command = [CLI, *run["play"], "--volume", "0", "--bench", os.path.basename(written)]
         if pretend:
             command = [part for part in command if part not in ("--hidden", "--behind")] + ["--no-gpu"]
-        if os.path.exists(bench):
-            os.remove(bench)
+        for old in (bench, written):
+            if os.path.exists(old):
+                os.remove(old)
     reports = set(glob.glob(REPORTS))
     start = datetime.datetime.now()
     before = time.monotonic()
@@ -193,9 +219,10 @@ def one(run, number, pretend):
     print(f"  ok, {took:.1f} s", flush=True)
     if "test" in run:
         for line in text.splitlines():
-            if " ms" in line:
+            if " ms" in line or " % different" in line:
                 print("    " + line.strip()[:230])
         return None
+    shutil.move(written, bench)
     return json.load(open(bench))
 
 
@@ -225,6 +252,13 @@ def table(results):
         tenths = [x for r in all_runs for x in r["gpu_tenths"]]
         if tenths:
             print(f"{'':39}  tenths of the runs, GPU: {min(tenths):.2f} to {max(tenths):.2f}")
+        passes = [p for r in all_runs for p in r["gpu_passes"]]
+        dearest = sorted(dict.fromkeys(p["name"] for p in passes), reverse=True,
+                         key=lambda name: max(p["in_slowest"] for p in passes if p["name"] == name))
+        for name in dearest[:6]:
+            same = [p for p in passes if p["name"] == name]
+            print(f"{'':39}  {name}: median {statistics.median(p['median'] for p in same):.2f}, "
+                  f"in the slowest pictures {statistics.median(p['in_slowest'] for p in same):.2f}")
         keys = sorted(x for r in all_runs for x in r["press_to_picture_ms"])
         if keys:
             print(f"{'':39}  from a key to its picture: median {statistics.median(keys):.1f}, worst {keys[-1]:.1f} "
@@ -237,6 +271,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--start", choices=STAGES)
     parser.add_argument("--pretend", choices=STAGES)
+    parser.add_argument("--only", metavar="TEXT", help="only the runs whose name has this in it; the stage isn't done then")
     given = parser.parse_args()
     if not given.start and not given.pretend:
         for stage in STAGES:
@@ -260,13 +295,15 @@ def main():
         for earlier in STAGES[:STAGES.index(stage)]:
             if earlier not in state["done"]:
                 sys.exit(f"first run the stage before it on this commit: --start {earlier}")
-    if stage in ("hidden", "windows") and not os.path.exists(CLI):
+    if stage in ("hidden", "front", "windows") and not os.path.exists(CLI):
         sys.exit("build/cabal_cli is missing: run scripts/check.sh build")
     if stage in ("small", "sizes") and shutil.which("blood") is None:
         sys.exit('blood is not on the PATH: export PATH="$PWD/.toolchain/blood:$PATH"')
     print(subprocess.run(["uptime"], capture_output=True, text=True).stdout.strip())
     results = []
-    todo = runs(stage)
+    todo = [r for r in runs(stage) if given.only is None or given.only.lower() in r["name"].lower()]
+    if not todo:
+        sys.exit(f"no run of this stage has {given.only!r} in its name")
     if pretend:
         # Once each is enough to try the script.
         todo = list({r["name"]: r for r in todo}.values())
@@ -275,7 +312,7 @@ def main():
         print(f"{i + 1} of {len(todo)}: {run['name']}", flush=True)
         try:
             look_before()
-            if stage == "windows" and not pretend:
+            if stage in ("front", "windows") and not pretend:
                 if state["windows"] >= MAX_WINDOWS:
                     raise NotNow(f"{MAX_WINDOWS} windows were opened already, and the person at this Mac was promised no more")
                 state["windows"] += 1
@@ -296,7 +333,7 @@ def main():
     if results:
         table(results)
     print(subprocess.run(["uptime"], capture_output=True, text=True).stdout.strip())
-    if not pretend:
+    if not pretend and given.only is None:
         state["done"].append(stage)
         json.dump(state, open(STATE, "w"))
     return 0

@@ -358,14 +358,69 @@ static bool is_open(depth2d_array<float> maps, constant View* views, constant Li
     return true;
 }
 
-// The share of the way from `from` to `to` that a light reaches, where it reaches one of the two ends. The place where
+// One map of a sun along a ray. These maps have no perspective: where the ray is in the map changes evenly with depth.
+struct SunOnRay {
+    float3 at, more;     // the place in the map for a depth of 0, and what each metre of depth adds
+    float begins, ends;  // the depths between which this map is the one to look at
+    uint map;            // or NONE where no map has the ray: the air counts as lit there
+};
+
+// The map to look at for the depth `z` of a ray: the first one that has this place.
+static SunOnRay sun_on_ray(depth2d_array<float> maps, constant View* views, constant Light& light, float3 dir, float z) {
+    float edge = 1.0 - 4.0 / float(maps.get_width());
+    SunOnRay r;
+    r.at = float3(0.0);
+    r.more = float3(0.0);
+    r.begins = -1e30;
+    r.ends = 1e30;
+    r.map = NONE;
+    for (uint n = 0; n < 6; n++) {
+        if (n >= light.map_count) { break; }
+        uint k = min(light.first_map + n, maps.get_array_size() - 1);
+        constant View& v = views[1 + k];
+        float3 at = float3(v.x.w, v.y.w, v.z.w);
+        float3 more = float3(dot(v.x.xyz, dir), dot(v.y.xyz, dir), dot(v.z.xyz, dir));
+        // A ray along a side of the map never gets to that side.
+        for (uint i = 0; i < 3; i++) { if (abs(more[i]) < 1e-9) { more[i] = 1e-9; } }
+        float3 low = (float3(-edge, -edge, 0.0) - at) / more;
+        float3 high = (float3(edge, edge, 1.0) - at) / more;
+        float3 first = min(low, high);
+        float3 last = max(low, high);
+        float enters = max(first.x, max(first.y, first.z));
+        float leaves = min(last.x, min(last.y, last.z));
+        if (enters >= leaves) { continue; }
+        if (z < enters) {
+            r.ends = min(r.ends, enters);
+        } else if (z > leaves) {
+            r.begins = max(r.begins, leaves);
+        } else {
+            r.at = at;
+            r.more = more;
+            r.begins = max(r.begins, enters);
+            r.ends = min(r.ends, leaves);
+            r.map = k;
+            break;
+        }
+    }
+    return r;
+}
+
+// `is_open` for a sun and the depth `z` of a ray. `r` is what the look before found, which mostly still holds.
+static bool is_sunny(depth2d_array<float> maps, constant View* views, constant Light& light, float3 dir, thread SunOnRay& r, float z) {
+    if (z < r.begins || z > r.ends) { r = sun_on_ray(maps, views, light, dir, z); }
+    if (r.map == NONE) { return true; }
+    float3 c = r.at + r.more * z;
+    return c.z >= maps.read(uint2(float2(0.5 + 0.5 * c.x, 0.5 - 0.5 * c.y) * float(maps.get_width())), r.map);
+}
+
+// The share of the way from `from` to `to` that a sun reaches, where it reaches one of the two ends. The place where
 // its shadow begins is found by halving, so that a beam gets wider and narrower without steps.
-static float share_in_light(depth2d_array<float> maps, constant View* views, constant Light& light, float3 dir, float from, float to, bool is_open_first) {
+static float share_in_light(depth2d_array<float> maps, constant View* views, constant Light& light, float3 dir, thread SunOnRay& r, float from, float to, bool is_open_first) {
     float low = from;
     float high = to;
     for (uint n = 0; n < AIR_HALVINGS; n++) {
         float middle = 0.5 * (low + high);
-        if (is_open(maps, views, light, dir * middle) == is_open_first) { low = middle; } else { high = middle; }
+        if (is_sunny(maps, views, light, dir, r, middle) == is_open_first) { low = middle; } else { high = middle; }
     }
     float share = (0.5 * (low + high) - from) / (to - from);
     return is_open_first ? share : 1.0 - share;
@@ -409,13 +464,15 @@ kernel void light_air(uint t [[thread_position_in_grid]],
     // What stays the same along the ray.
     float suns[MAX_AIR_SUNS];
     bool was_open[MAX_AIR_SUNS];
+    SunOnRay seen[MAX_AIR_SUNS];
     uint count = 0;
     for (uint i = 0; i < 32; i++) {
         if (i >= f.lights || count >= MAX_AIR_SUNS) { break; }
         constant Light& light = lights[i];
         if (light.kind != 0) { continue; }
         suns[count] = 0.25 * scattered_onward(h.color.w, dot(look, float3(light.axis)));
-        was_open[count] = is_open(shadow_maps, views, light, dir * f.forward.w);
+        seen[count] = sun_on_ray(shadow_maps, views, light, dir, f.forward.w);
+        was_open[count] = is_sunny(shadow_maps, views, light, dir, seen[count], f.forward.w);
         count++;
     }
 
@@ -442,24 +499,32 @@ kernel void light_air(uint t [[thread_position_in_grid]],
                 for (uint n = 0; n < 2; n++) {
                     halves[n] = left_of_light(air, i, true, dir * (begins + (ends - begins) * (0.25 + 0.5 * float(n))), light.axis, AIR_END);
                 }
+                SunOnRay r = seen[sun];
+                if (r.map == NONE && begins >= r.begins && ends <= r.ends) {
+                    for (uint e = 0; e < 8; e++) { source[e] += color * halves[e / 4]; }
+                    was_open[sun] = true;
+                    sun++;
+                    continue;
+                }
                 // Far away the parts are long, and a beam could lie between two looks.
-                uint looks = light.map_count == 0 ? 1 : clamp(uint(ceil(part / AIR_LOOK)), 1u, AIR_LOOKS);
+                uint looks = clamp(uint(ceil(part / AIR_LOOK)), 1u, AIR_LOOKS);
                 float stretch = part / float(looks);
                 for (uint e = 0; e < 8; e++) {
                     float lit = 0.0;
                     for (uint n = 0; n < looks; n++) {
                         float from = begins + part * float(e) + stretch * float(n);
-                        bool open_next = is_open(shadow_maps, views, light, dir * (from + stretch));
+                        bool open_next = is_sunny(shadow_maps, views, light, dir, r, from + stretch);
                         if (open == open_next) {
                             lit += open ? 1.0 : 0.0;
                         } else {
-                            lit += share_in_light(shadow_maps, views, light, dir, from, from + stretch, open);
+                            lit += share_in_light(shadow_maps, views, light, dir, r, from, from + stretch, open);
                         }
                         open = open_next;
                     }
                     source[e] += color * (halves[e / 4] * lit / float(looks));
                 }
                 was_open[sun] = open;
+                seen[sun] = r;
                 sun++;
                 continue;
             }
