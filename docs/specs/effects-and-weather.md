@@ -119,7 +119,7 @@ The path tracer has the same air, sky and dust and is the judge. Light is the me
 | Lamps in fog | 0.340 | 0.304 | 12 % | 0.18 (0.04) | fog far from the lamps is too bright |
 | A house in haze at noon | 0.748 | 0.745 | 2.2 % | 0.05 (0.03) | hardly anything |
 | The same with a low sun | 0.480 | 0.490 | 4.0 % | 0.09 (0.04) | rooms behind the hole and the windows are too bright |
-| Dust that falls through a beam | 0.021 | 0.022 | 30 % | 0.12 (0.11) | the glow around the hole is too weak, more so than in haze |
+| Dust that falls through a beam | 0.020 | 0.022 | 32 % | 0.12 (0.11) | the glow around the hole is too weak, more so than in haze |
 | Mirrors under a sky | 0.246 | 0.247 | 3.3 % | 0.05 (0.02) | a rough golden ball is a little too bright |
 | A room lit by the sky through a hole | 0.015 | 0.014 | 8.2 % | 0.04 (0.03) | nothing that stands out from the noise |
 | The mill under a sky, noon | 0.264 | 0.264 | 0.1 % | 0.01 (0.01) | nothing |
@@ -129,17 +129,17 @@ The path tracer has the same air, sky and dust and is the judge. Light is the me
 
 | Moment | Light | Correct | Error | FLIP | What one sees |
 | --- | --- | --- | --- | --- | --- |
-| before the blow | 0.00009 | 0.00003 | 187 % | 0.07 (0.03) | the room is three times too bright, and both are nearly black |
-| half a second after it | 0.004 | 0.005 | 44 % | 0.26 (0.11) | the dust by the hole is an even tan and should glow, whitest at the hole |
-| ten seconds after it | 0.014 | 0.014 | 5.6 % | 0.20 (0.09) | room and beam are right; a few bright specks stand on narrow edges, and only the software shows chips |
+| before the blow | 0.00003 | 0.00003 | 52 % | 0.03 (0.03) | nothing: both are nearly black. Only the posts are a trace too bright |
+| half a second after it | 0.004 | 0.005 | 43 % | 0.24 (0.11) | the dust by the hole is an even tan and should glow, whitest at the hole |
+| ten seconds after it | 0.014 | 0.014 | 5.3 % | 0.18 (0.09) | room and beam are right; a few bright specks stand on narrow edges, and only the software shows chips |
 
 The same in [Load-bearing](../../examples/load_bearing/README.md), whose hall has pale dust and an eye that is up to 24 times open, with 128 paths. Three blows open its wall:
 
 | Moment | Light | Correct | Error | FLIP | What one sees |
 | --- | --- | --- | --- | --- | --- |
-| just after the second blow | 0.010 | 0.010 | 13 % | 0.17 (0.13) | chips, which only the software shows |
-| just after the third, in the thickest dust | 0.014 | 0.025 | 47 % | 0.34 (0.16) | the dust in the hole is tan and should be white, and its glow in the room is less than half as strong as it should be |
-| five seconds later | 0.008 | 0.008 | 11 % | 0.18 (0.20) | nothing that stands out from the noise |
+| just after the second blow | 0.009 | 0.010 | 12 % | 0.17 (0.13) | chips, which only the software shows |
+| just after the third, in the thickest dust | 0.013 | 0.025 | 47 % | 0.35 (0.16) | the dust in the hole is tan and should be white, and its glow in the room is less than half as strong as it should be |
+| five seconds later | 0.008 | 0.008 | 12 % | 0.19 (0.20) | nothing that stands out from the noise |
 | the third blow, seen from outside | 0.210 | 0.217 | 5.7 % | 0.12 (0.06) | the cloud is a little too tan |
 | the mill falls, half a second after its walls break | 0.115 | 0.114 | 5.9 % | 0.11 (0.05) | chips, which only the software shows |
 | the same six seconds later, when dust covers the yard | 0.100 | 0.094 | 15 % | 0.15 (0.05) | the dust is about a fifth too bright and its edge is too sharp |
@@ -207,7 +207,7 @@ The next thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends 
 - **The haze of open land doesn't dim the sun,** neither here nor in the path tracer: the colour and strength of a light from far away are what arrives below the haze. Boxes of denser air do dim it, and a sky reddens and dims it.
 - **In a very dark room an eye that opens wide shows faint soft blotches** on floor and walls, and bright specks on narrow edges. They come from the light that walls send back, for which each place looks around with only 32 rays; without air they are there too. Places near each other share what few rays found, so there are no square patches any more.
 - **Right after a break, the glow in thick dust indoors is too weak:** less than half as strong as it should be in the worst moment, for a second or two. Light that dust has turned aside is known on a grid as fine as the dust's shadow, for one light from far away, and all dust in a picture counts with its mean colour.
-- In thick fog, places far from a lamp are up to 1.45 times too bright. Very dark corners of a hazy room are up to 2 to 3 times too bright, and single pixels at the edge of a box of air are off by 10 to 20 % of the brightest pixel.
+- In thick fog, places far from a lamp are up to 1.45 times too bright. Rooms behind the windows of a hazy house are up to 1.4 times too bright when the sun is low, and single pixels at the edge of a box of air are off by 10 to 20 % of the brightest pixel.
 - **The glow around a hole is too weak:** light that is scattered more than once on its way is only known at a few places. Beside the hole a finished picture is about 15 % too dark in haze and 25 to 40 % in dust.
 - What sunlit dust sends to walls is only known roughly.
 - A sky with the sun 4° below the horizon is up to three times too bright on its dark side, at very small values. A dim directional light can serve as a moon; there are no stars.
