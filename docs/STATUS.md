@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1984 unit and property tests | every package |
+| 1989 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
