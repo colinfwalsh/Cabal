@@ -31,6 +31,9 @@ import threading
 import time
 import traceback
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from with_input import run_with_input  # noqa: E402
+
 ANSWER_WITHIN = 10.0
 WORDS = ["Player", "Coin", "a", "b", "", "self", "other", "id:0", "id:1", "id:2", "name:Player", "tag:coin", "x",
          "move_x", "cube", "sphere", "score", "position.x", "transform.position.y", "light.intensity", "demo", "é漢"]
@@ -625,8 +628,7 @@ def protocol_run(api, rng, report):
         for command, probe in (("serve", b"engine.status"), ("mcp", b"ping")):
             last = b'{"jsonrpc":"2.0","id":"last","method":"' + probe + b'"}\n'
             try:
-                done = subprocess.run([api.binary, command], input=b"\n".join(lines) + b"\n" + last,
-                                      capture_output=True, timeout=60)
+                done = run_with_input([api.binary, command], b"\n".join(lines) + b"\n" + last, timeout=60)
                 why = "" if done.returncode == 0 and b'"last"' in done.stdout else done.stderr[-400:].decode(errors="replace")
                 failed = bool(why) or done.returncode != 0 or b'"last"' not in done.stdout
             except subprocess.TimeoutExpired:

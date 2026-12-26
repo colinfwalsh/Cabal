@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 182 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 189 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -51,13 +51,14 @@ The simulation moves in ticks of 1/60 s and never reads a clock. `run_tick` in `
 
 1. Leases that have run out are given up.
 2. Clips, springs and animators write their properties.
-3. Rules for start, tick, every and input run, then behavior trees, then the crowd.
-4. Rubble moves: what gives way or has lost its support falls, and what has come down is laid. Then physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities. Then figures move on: their machines change state by the speed they really have and by the blows of this step, feet find their ground, figures that begin to fall get their limbs, and what hangs on a joint follows it.
+3. Rules for start, tick, every and input run, then behavior trees, then the crowd. Whoever is [on the way](#ways) takes the next step of it.
+4. Rubble moves: what gives way or has lost its support falls, and what has come down is laid. Then physics steps. Contacts are found once, then joints and contacts are solved in 4 substeps by default. The results are written back to the entities. Then figures move on: their machines change state by the speed they really have and by the blows of this step, feet find their ground, figures that begin to fall get their limbs, what hangs on a joint follows it, and hands reach for what they hold.
 5. Rules for touches run.
 6. Particles move.
 7. Rubble that bears too much is crushed. While a collapse is on, blows break what they hit, and the loads of buildings are calculated. If too many pieces move after that, the lightest turn to rubble that falls.
 8. Rules for topics run, and with them whatever was raised during the tick.
 9. Sounds that are over end, and if somebody listens, the mixer is told what sounds in this tick.
+10. The ground for ways is calculated again where something changed it, a few tiles in each tick.
 
 A game is data: entities with components, plus rules of the form *on this trigger, when these checks hold, do these actions*. `engine.describe` lists the triggers, checks and actions. Games that need code can use the packages from Blood, as `cabal_arena` does.
 
@@ -70,9 +71,9 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays four sessions and compares 578 answers with stored ones: one through every subsystem, the course of the demo, one with textures and one with sky and haze. `scripts/check.sh same` does so with 1 and with 8 threads. Then `scripts/check_saves.py` saves a collapse in the middle, loads it into another engine and compares how both go on. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays five sessions and compares 645 answers with stored ones: one through every subsystem, the course of the demo, one with textures, one with sky and haze, and one of people who leave a house. `scripts/check.sh same` does so with 1 and with 8 threads. Then `scripts/check_saves.py` saves a collapse and an evacuation in the middle, loads them into another engine and compares how both go on. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 27 answers are about textures and materials. The 34 before them are the course of [load_bearing](../examples/load_bearing/README.md), played by two engines at the same time. The 83 before them are about the interface. The 21 before those are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 67 answers are about the people who leave a house while rubble closes their door. The 27 before the ones about sky and haze are about textures and materials. The 34 before them are the course of [load_bearing](../examples/load_bearing/README.md), played by two engines at the same time. The 83 before them are about the interface. The 21 before those are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
 Two limits. A saved game contains what physics remembers only if the game has voxels. Without them a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
@@ -159,6 +160,23 @@ Equal versions share a mark, so ticks that change no voxel need no new one. `MAX
 - **Transactions.** While a named agent has one open, others can read but not write. An unnamed transaction keeps nobody out.
 
 The server listens on the loopback address only and wants a token on every request but `/health`. It refuses requests from web pages of other origins. [SECURITY.md](../SECURITY.md) has the details.
+
+## Ways
+
+A game names a box of the world as its ground (`ai.set_ground`), and says how large its people are. A rule, a behavior tree or an agent then says where somebody shall go (`go_to`, `ai.go_to`). `cabal_ai` has the ground, the search and the rule by which people pass each other. It knows neither entities nor voxels; `cabal_runtime` translates.
+
+- **The ground is cells of 0.2 m with a list of floors each** (`ground_tile.blood`), so it can have several levels. A cell is joined to the next one if the step is low enough and there is room for the head. 16 × 16 cells are a tile, and a tile depends on nothing but the solids that touch it: static bodies, buildings of voxels, and loose things that have come to rest.
+- **It follows what breaks.** At the end of a tick, tiles whose solids are others than before are shut, and `WAY_TILES_PER_TICK` of them are calculated anew in each tick (`ways_settle.blood`). What a call changes between two ticks is taken in at once.
+- **One search serves all who go to the same place** (`ground_field.blood`). It spreads out from the goal, by at most `WAY_SPOTS_PER_TICK` spots in a tick, and only as far as somebody waits for it. When a tile changes, it is cut back to what still holds.
+- **Ground and searches are no state.** They follow from the world and from `Ways` (`ways.blood`): who is on the way where, what lies still, which tiles wait, and how far each search has come. That is in undo, files and the hash, and the rest is made again.
+- **Walking is a speed over the ground,** as from the action `drive` (`ways_walk.blood`). Stairs, slopes and falling are up to the legs. Others are avoided by half planes of speeds (`passing.blood`). Somebody who doesn't get past people who stand there looks for a way around them (`way_round.blood`).
+- **What lies on something is reached from beside it.** A goal such as a crate on a table takes the ground around the table, not the table top.
+- **Longer legs climb out.** Somebody who stands where no way begins, such as between fallen racks, looks for the nearest spot with a way, if their `step_height` is higher than the ground's `step`. If they could step over what lies between, they go there straight, hold on to what is steep, and then go on as usual.
+- **It always ends.** A walk ends with the event `arrived` or `no_way`, and `no_way` gives the reason. If somebody is in the way, it names them.
+
+Two things that look alike stay beside it: the mesh of one level (`navmesh.blood`), which an agent bakes by hand, and the crowd of points (`crowd.blood`), which has no bodies.
+
+`cabal_bench mills` compares the ground with a plain search over all cells in 64 broken mills, and `cabal_bench ways` times 100 people.
 
 ## Rendering
 
@@ -320,7 +338,7 @@ The simulation decides what sounds, and a mixer plays it. Nothing comes back fro
 ### What the game says
 
 - **Sounds that somebody starts** are state: `audio_source` on an entity, `audio.play`, and the rule actions `play_sound` and `stop_sound`. The state holds the clip, the start tick, the place, group, priority and fade (`game_sound.blood`). Undo, rewinding, saved games, recordings and the world hash know them.
-- **Hits, slides and breaks** follow from what happens in a tick and need no state (`sound_ears.blood`, `sound_breaks.blood`). A hit comes from the contacts of physics with their closing speed; a break from what an explosion, a collapse, a blow or crushed rubble takes out of a volume. A body that comes apart as it lands is heard as a hit only with the share that stays whole and was stopped, because its pieces fly on and hit by themselves. The material is that of the voxels, or the entity's data `sound_material`.
+- **Hits, slides, steps and breaks** follow from what happens in a tick and need no state (`sound_ears.blood`, `sound_steps.blood`, `sound_breaks.blood`). A step is a foot that stands now and was in the air a tick ago: a hit of a shoe on the voxel below it. A hit comes from the contacts of physics with their closing speed; a break from what an explosion, a collapse, a blow or crushed rubble takes out of a volume. A body that comes apart as it lands is heard as a hit only with the share that stays whole and was stopped, because its pieces fly on and hit by themselves. The material is that of the voxels, or the entity's data `sound_material`.
 - **Explosions** have a bang that follows from their radius and power (`sound_blasts.blood`). `voxel.explode` acts between two ticks, so its bang waits in the state until the next tick is over. The world hash leaves it out, because nothing in the game depends on it.
 - **Nobody listens** most of the time. Then no contact is looked at and no sample is made.
 

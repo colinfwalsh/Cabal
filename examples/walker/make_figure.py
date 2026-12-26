@@ -108,9 +108,9 @@ def aim(rest, now, hinge):
 # --- Body ---
 
 class Body:
-    def __init__(self):
+    def __init__(self, materials=len(MATERIALS)):
         self.points, self.follows = [], []
-        self.triangles = [[] for _ in MATERIALS]
+        self.triangles = [[] for _ in range(materials)]
 
     def tube(self, rings):
         """A closed skin around rings: (centre, one half axis, the other, who it follows, material up to the next)."""
@@ -154,6 +154,57 @@ def shared(low, high, part):
     return {low: 1 - part, high: part}
 
 
+def limb(a, c, spots):
+    """Rings around the way from a to c: (part of the way, radius, who it follows, material up to the next)."""
+    along = unit(sub(c, a))
+    v = unit(cross((0, 0, 1), along))
+    u = cross(along, v)
+    return [(add(a, scale(sub(c, a), t)), scale(v, r), scale(u, r), who, m) for t, r, who, m in spots]
+
+
+def arm(b, side, upper, skin, sleeve=0.5, lower=None):
+    """An arm with a hand. The sleeve ends at `sleeve` of the upper arm, or goes to the wrist if `lower` has a material."""
+    arm, fore, hand = f"upper_arm_{side}", f"forearm_{side}", f"hand_{side}"
+    bare = skin if lower is None else lower
+    b.tube(limb(PLACE[arm], PLACE[fore], [
+        (-0.12, 0.040, shared("chest", arm, 0.4), upper), (0.02, 0.058, shared("chest", arm, 0.6), upper),
+        (0.18, 0.055, {arm: 1}, upper), (0.45, 0.053, {arm: 1}, upper), (sleeve, 0.043 if lower is None else 0.050, {arm: 1}, bare),
+        (0.85, 0.039 if lower is None else 0.046, shared(arm, fore, 0.15), bare),
+        (1.0, 0.038 if lower is None else 0.045, shared(arm, fore, 0.5), bare)]) + limb(PLACE[fore], PLACE[hand], [
+            (0.15, 0.039 if lower is None else 0.045, shared(arm, fore, 0.85), bare), (0.4, 0.037 if lower is None else 0.042, {fore: 1}, bare),
+            (0.85, 0.027 if lower is None else 0.036, shared(fore, hand, 0.1), skin),
+            (1.0, 0.026, shared(fore, hand, 0.5), skin), (1.12, 0.036, {hand: 1}, skin), (1.35, 0.038, {hand: 1}, skin),
+            (1.6, 0.028, {hand: 1}, skin), (1.72, 0.012, {hand: 1}, skin)]))
+
+
+def trouser_leg(b, side, trousers, shoes, wide=1.0):
+    thigh, shin, foot = f"thigh_{side}", f"shin_{side}", f"foot_{side}"
+    b.tube(limb(PLACE[thigh], PLACE[shin], [
+        (-0.08, 0.060 * wide, shared("hips", thigh, 0.4), trousers), (0.06, 0.084 * wide, shared("hips", thigh, 0.6), trousers),
+        (0.2, 0.084 * wide, {thigh: 1}, trousers), (0.5, 0.073 * wide, {thigh: 1}, trousers),
+        (0.88, 0.058 * wide, shared(thigh, shin, 0.15), trousers), (1.0, 0.056 * wide, shared(thigh, shin, 0.5), trousers)])
+        + limb(PLACE[shin], PLACE[foot], [
+            (0.12, 0.056 * wide, shared(thigh, shin, 0.85), trousers), (0.35, 0.056 * wide, {shin: 1}, trousers),
+            (0.7, 0.047 * wide, {shin: 1}, trousers), (0.95, 0.046 * wide, {shin: 1}, trousers), (1.0, 0.030, shared(shin, foot, 0.5), shoes)]))
+
+
+def shoe(b, side, shoes):
+    """From heel to tip. The sole lies on the ground."""
+    foot, toe, s = f"foot_{side}", f"toe_{side}", 1 if side == "l" else -1
+    x = PLACE[foot][0]
+    rings = []
+    for z, high, wide, who in [
+            (-0.068, 0.045, 0.022, {foot: 1}), (-0.055, 0.085, 0.036, {foot: 1}), (-0.01, 0.105, 0.041, {foot: 1}),
+            (0.04, 0.088, 0.043, {foot: 1}), (0.095, 0.060, 0.049, shared(foot, toe, 0.15)), (0.125, 0.052, 0.050, shared(foot, toe, 0.5)),
+            (0.155, 0.046, 0.046, shared(foot, toe, 0.9)), (0.185, 0.036, 0.034, {toe: 1}), (0.198, 0.022, 0.018, {toe: 1})]:
+        rings.append(((x + 0.004 * s, high / 2, z), (wide, 0, 0), (0, high / 2, 0), who, shoes))
+    b.tube(rings)
+    # A round tube has a round sole: press everything near the ground flat.
+    for i in range(len(b.points) - len(rings) * SIDES - 2, len(b.points)):
+        px, py, pz = b.points[i]
+        b.points[i] = (px, 0.0 if py < 0.013 else py, pz)
+
+
 def body():
     b = Body()
     skin, shirt, trousers, shoes, hair = range(5)
@@ -172,51 +223,10 @@ def body():
     b.ball((0, 1.655, 0.108), (0.013, 0.022, 0.016), "head", skin, 4)
     for x in (-0.03, 0.03):
         b.ball((x, 1.685, 0.094), (0.009, 0.011, 0.012), "head", hair, 4)
-    for side, s in (("l", 1), ("r", -1)):
-        arm, fore, hand = f"upper_arm_{side}", f"forearm_{side}", f"hand_{side}"
-        thigh, shin, foot, toe = f"thigh_{side}", f"shin_{side}", f"foot_{side}", f"toe_{side}"
-
-        def limb(a, c, spots, out):
-            along = unit(sub(c, a))
-            v = unit(cross((0, 0, 1), along))
-            u = cross(along, v)
-            for t, r, who, m in spots:
-                out.append((add(a, scale(sub(c, a), t)), scale(v, r), scale(u, r), who, m))
-
-        rings = []
-        limb(PLACE[arm], PLACE[fore], [
-            (-0.12, 0.040, shared("chest", arm, 0.4), shirt), (0.02, 0.058, shared("chest", arm, 0.6), shirt),
-            (0.18, 0.055, {arm: 1}, shirt), (0.45, 0.053, {arm: 1}, shirt), (0.5, 0.043, {arm: 1}, skin),
-            (0.85, 0.039, shared(arm, fore, 0.15), skin), (1.0, 0.038, shared(arm, fore, 0.5), skin)], rings)
-        limb(PLACE[fore], PLACE[hand], [
-            (0.15, 0.039, shared(arm, fore, 0.85), skin), (0.4, 0.037, {fore: 1}, skin), (0.85, 0.027, shared(fore, hand, 0.1), skin),
-            (1.0, 0.026, shared(fore, hand, 0.5), skin), (1.12, 0.036, {hand: 1}, skin), (1.35, 0.038, {hand: 1}, skin),
-            (1.6, 0.028, {hand: 1}, skin), (1.72, 0.012, {hand: 1}, skin)], rings)
-        b.tube([(c, u, v, who, m) for c, u, v, who, m in rings])
-
-        rings = []
-        limb(PLACE[thigh], PLACE[shin], [
-            (-0.08, 0.060, shared("hips", thigh, 0.4), trousers), (0.06, 0.084, shared("hips", thigh, 0.6), trousers),
-            (0.2, 0.084, {thigh: 1}, trousers), (0.5, 0.073, {thigh: 1}, trousers), (0.88, 0.058, shared(thigh, shin, 0.15), trousers),
-            (1.0, 0.056, shared(thigh, shin, 0.5), trousers)], rings)
-        limb(PLACE[shin], PLACE[foot], [
-            (0.12, 0.056, shared(thigh, shin, 0.85), trousers), (0.35, 0.056, {shin: 1}, trousers), (0.7, 0.047, {shin: 1}, trousers),
-            (0.95, 0.046, {shin: 1}, trousers), (1.0, 0.030, shared(shin, foot, 0.5), shoes)], rings)
-        b.tube([(c, u, v, who, m) for c, u, v, who, m in rings])
-
-        # The shoe, from heel to tip. Its sole lies on the ground.
-        x = PLACE[foot][0]
-        rings = []
-        for z, high, wide, who in [
-                (-0.068, 0.045, 0.022, {foot: 1}), (-0.055, 0.085, 0.036, {foot: 1}), (-0.01, 0.105, 0.041, {foot: 1}),
-                (0.04, 0.088, 0.043, {foot: 1}), (0.095, 0.060, 0.049, shared(foot, toe, 0.15)), (0.125, 0.052, 0.050, shared(foot, toe, 0.5)),
-                (0.155, 0.046, 0.046, shared(foot, toe, 0.9)), (0.185, 0.036, 0.034, {toe: 1}), (0.198, 0.022, 0.018, {toe: 1})]:
-            rings.append(((x + 0.004 * s, high / 2, z), (wide, 0, 0), (0, high / 2, 0), who, shoes))
-        b.tube(rings)
-        # A round tube has a round sole: press everything near the ground flat.
-        for i in range(len(b.points) - len(rings) * SIDES - 2, len(b.points)):
-            px, py, pz = b.points[i]
-            b.points[i] = (px, 0.0 if py < 0.013 else py, pz)
+    for side in ("l", "r"):
+        arm(b, side, shirt, skin)
+        trouser_leg(b, side, trousers, shoes)
+        shoe(b, side, shoes)
     return b
 
 
@@ -397,12 +407,31 @@ def weights_of(follows):
     return [j for j, _ in pairs], [w for _, w in pairs]
 
 
-def main(path):
+def clip(out, name, seconds, movement):
+    """A movement that begins again when it is over, with KEYS_PER_SECOND poses of all joints it moves."""
+    keys = round(seconds * KEYS_PER_SECOND)
+    poses = [movement(k / keys) for k in range(keys)]
+    poses.append(poses[0])
+    made = {"name": name, "samplers": [], "channels": []}
+    at = out.floats("SCALAR", [(k * seconds / keys,) for k in range(keys + 1)], True)
+
+    def track(joint, part, kind, values):
+        made["channels"].append({"sampler": len(made["samplers"]), "target": {"node": NUMBER[joint], "path": part}})
+        made["samplers"].append({"input": at, "output": out.floats(kind, values)})
+
+    track("hips", "translation", "VEC3", [p[0] for p in poses])
+    for joint, _, _ in JOINTS:
+        if joint in poses[0][1]:
+            track(joint, "rotation", "VEC4", [p[1][joint] for p in poses])
+    return made
+
+
+def save(path, b, materials, clips, generator, size=1):
+    """Writes a body and what `clips` makes in the File it is given. `size` makes the whole person taller."""
     out = File()
-    b = body()
     follows = [weights_of(f) for f in b.follows]
     attributes = {
-        "POSITION": out.floats("VEC3", b.points, True),
+        "POSITION": out.floats("VEC3", [scale(p, size) for p in b.points], True),
         "NORMAL": out.floats("VEC3", b.normals()),
         "JOINTS_0": out.put("B", "VEC4", [j for j, _ in follows], 5121),
         "WEIGHTS_0": out.put("B", "VEC4", [w for _, w in follows], 5121, whole=True),
@@ -411,43 +440,26 @@ def main(path):
     for m, triangles in enumerate(b.triangles):
         numbers = [(i,) for t in triangles for i in t]
         primitives.append({"attributes": attributes, "indices": out.put("H", "SCALAR", numbers, 5123), "material": m})
-    binds = [(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -x, -y, -z, 1) for _, _, (x, y, z) in JOINTS]
-
-    animations = []
-    for name, seconds, movement in CLIPS:
-        keys = round(seconds * KEYS_PER_SECOND)
-        poses = [movement(k / keys) for k in range(keys)]
-        poses.append(poses[0])
-        clip = {"name": name, "samplers": [], "channels": []}
-        at = out.floats("SCALAR", [(k * seconds / keys,) for k in range(keys + 1)], True)
-
-        def track(joint, part, kind, values):
-            clip["channels"].append({"sampler": len(clip["samplers"]), "target": {"node": NUMBER[joint], "path": part}})
-            clip["samplers"].append({"input": at, "output": out.floats(kind, values)})
-
-        track("hips", "translation", "VEC3", [p[0] for p in poses])
-        for joint, _, _ in JOINTS:
-            if joint in poses[0][1]:
-                track(joint, "rotation", "VEC4", [p[1][joint] for p in poses])
-        animations.append(clip)
+    binds = [(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -x * size, -y * size, -z * size, 1) for _, _, (x, y, z) in JOINTS]
+    animations = clips(out)
 
     nodes = []
     for name, parent, at in JOINTS:
         node = {"name": name}
         if parent:
-            node["translation"] = [round(x, 6) for x in sub(at, PLACE[parent])]
+            node["translation"] = [round(x * size, 6) for x in sub(at, PLACE[parent])]
         children = [NUMBER[n] for n, p, _ in JOINTS if p == name]
         if children:
             node["children"] = children
         nodes.append(node)
     nodes.append({"name": "figure", "mesh": 0, "skin": 0})
     text = json.dumps({
-        "asset": {"version": "2.0", "generator": "examples/walker/make_figure.py"},
+        "asset": {"version": "2.0", "generator": generator},
         "scene": 0, "scenes": [{"nodes": [0, len(nodes) - 1]}], "nodes": nodes,
         "meshes": [{"name": "figure", "primitives": primitives}],
         "skins": [{"joints": list(range(len(JOINTS))), "inverseBindMatrices": out.floats("MAT4", binds)}],
         "materials": [{"name": n, "pbrMetallicRoughness": {"baseColorFactor": [*c, 1], "metallicFactor": 0, "roughnessFactor": r}}
-                      for n, c, r in MATERIALS],
+                      for n, c, r in materials],
         "animations": animations, "accessors": out.accessors, "bufferViews": out.views,
         "buffers": [{"byteLength": len(out.data) + -len(out.data) % 4}],
     }, separators=(",", ":")).encode()
@@ -458,6 +470,10 @@ def main(path):
     with open(path, "wb") as f:
         f.write(whole)
     print(f"{path}: {len(whole)} bytes, {len(b.points)} vertices, {sum(map(len, b.triangles))} triangles")
+
+
+def main(path):
+    save(path, body(), MATERIALS, lambda out: [clip(out, *one) for one in CLIPS], "examples/walker/make_figure.py")
 
 
 if __name__ == "__main__":
