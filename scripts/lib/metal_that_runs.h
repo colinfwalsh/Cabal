@@ -1,4 +1,4 @@
-// Gives a body to those functions of metal_stand_in.h that the shaders for air and exposure use, so that they can run on
+// Gives a body to those functions of metal_stand_in.h that the shaders for air, dust and exposure use, so that they can run on
 // the processor (scripts/check_air_shader.py). Where Metal leaves a result open, such as the last bits of `exp`, this is
 // one of the results it allows, and not the one of a graphics processor.
 //
@@ -38,6 +38,7 @@ static int max(int a, int b) { return a > b ? a : b; }
 #define PAIRS(T, N) \
     static T##N min(T##N a, T##N b) { for (int k = 0; k < N; k++) { a[k] = min(a[k], b[k]); } return a; } \
     static T##N max(T##N a, T##N b) { for (int k = 0; k < N; k++) { a[k] = max(a[k], b[k]); } return a; }
+PAIRS(uint, 2)
 PAIRS(float, 2)
 PAIRS(float, 3)
 PAIRS(float, 4)
@@ -46,6 +47,7 @@ static float3 max(float3 a, float b) { return max(a, (float3){b, b, b}); }
 
 static float clamp(float x, float low, float high) { return min(max(x, low), high); }
 static uint clamp(uint x, uint low, uint high) { return min(max(x, low), high); }
+static int clamp(int x, int low, int high) { return min(max(x, low), high); }
 static float2 clamp(float2 a, float2 low, float2 high) { return min(max(a, low), high); }
 static float3 clamp(float3 a, float3 low, float3 high) { return min(max(a, low), high); }
 static float2 clamp(float2 a, float low, float high) { return clamp(a, (float2){low, low}, (float2){high, high}); }
@@ -79,6 +81,10 @@ template <class T, class U> static T as_type(U a) {
     return out;
 }
 
+static float3 operator*(float3x3 m, float3 v) { return m[0] * v.x + m[1] * v.y + m[2] * v.z; }
+static float3 operator*(float3 v, float3x3 m) { return (float3){dot(v, m[0]), dot(v, m[1]), dot(v, m[2])}; }
+inline level::level(float) {}
+
 // Pictures that lie in the processor's memory, layer after layer.
 template <> struct depth2d_array<float> {
     const float* texels;
@@ -94,10 +100,20 @@ template <> struct depth2d_array<float> {
 template <> struct texture2d_array<float> {
     const float4* texels;
     uint width, height, layers;
-    float4 sample(sampler, float2, uint, level) const; // without a body
     float4 read(uint2 at, uint layer, uint = 0) const {
         if (at.x >= width || at.y >= height || layer >= layers) { __builtin_trap(); }
         return texels[(layer * height + at.y) * width + at.x];
+    }
+    // Whatever the sampler says, the picture repeats itself, and four texels are blended. It has one size only.
+    float4 sample(sampler, float2 at, uint layer, level) const {
+        float2 q = {at.x * float(width) - 0.5f, at.y * float(height) - 0.5f}, corner = floor(q), part = q - corner;
+        float4 sum = {0, 0, 0, 0};
+        for (int k = 0; k < 4; k++) {
+            int x = int(corner.x) + k % 2, y = int(corner.y) + k / 2;
+            uint2 texel = {uint(x - int(width) * int(floor(float(x) / float(width)))), uint(y - int(height) * int(floor(float(y) / float(height))))};
+            sum += read(texel, layer) * ((k % 2 == 0 ? 1 - part.x : part.x) * (k / 2 == 0 ? 1 - part.y : part.y));
+        }
+        return sum;
     }
     uint get_width(uint = 0) const { return width; }
     uint get_height(uint = 0) const { return height; }

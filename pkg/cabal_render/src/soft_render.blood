@@ -73,6 +73,8 @@ priv struct DrawItem {
     emissive: RgbColor
     recipe: u64
     texture: u64
+    /// Its glow lights nothing (`SoftInstance.is_lamp`).
+    is_lamp: bool = false
     /// Some part of it has holes or lets light through.
     see_through: bool
     coat: Option<Coat> = .None
@@ -167,6 +169,8 @@ pub struct SoftDrawing {
     debris: Debris
     /// What the eye multiplies light with. Known after `PictureStep.Look`.
     eye: f64
+    /// The light that scatters in the eye.
+    glare: Glare
     rgba: Vec<u8>
 }
 
@@ -317,6 +321,7 @@ priv fn place_instance(
         roughness: inst.roughness
         metallic: inst.metallic
         emissive: if is_usable_color(inst.emissive) { inst.emissive } else { RgbColor {} }
+        is_lamp: inst.is_lamp
         recipe
         texture
         see_through: mesh.see_through && recipe == NO_SURFACE_SLOT && texture == NO_SURFACE_SLOT
@@ -478,6 +483,7 @@ pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, libra
                     to_local
                     center: item.center
                     radius: item.radius
+                    bounds: bvh_node(item_bounds(item, library), 0, 0)
                 })
             }
             items.push(item)
@@ -509,20 +515,21 @@ pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, libra
             continue
         }
         if coat is .Some(c) { item.see_through = library.store.materials[c.material.to_u64()].alpha_mode != .Opaque }
+        item.posed = posed
         if inst.cast_shadows && affine_inverse(item.to_world) is .Some(to_local) {
             casters.push(ShadowCaster {
                 item: items.len()
                 mesh: mesh_index
-                shape: mesh.shape
+                shape: mesh_of(library, item).shape
                 shaft: item.shaft
                 see_through: item.see_through
                 coat: item.coat
                 to_local
                 center: item.center
                 radius: item.radius
+                bounds: bvh_node(item_bounds(item, library), 0, 0)
             })
         }
-        item.posed = posed
         items.push(item)
     }
 
@@ -537,8 +544,9 @@ pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, libra
     let shows_air = options.view == SoftViewMode.Shaded && frame.rays.air.on
     let air = if shows_air { new_air_grid(projection.width, projection.height) } else { no_air_grid() }
     if shows_air && puffs > 0u64 {
-        air.balls = dust_in_air(frame, scene.puffs)
-        frame.rays.air.clouds = dust_clouds(air.balls)
+        let (balls, few) = dust_in_air(frame, scene.puffs)
+        air.balls = move balls
+        frame.rays.air.clouds = dust_clouds(few)
     }
     SoftDrawing {
         frame
@@ -547,6 +555,7 @@ pub fn SoftDrawing.place_planned(move plan: PicturePlan, scene: SoftScene, libra
         cuts
         ready: []
         gamma: GammaSteps { starts: [], first: [] }
+        glare: no_glare()
         tallies
         unresolved
         unposed
@@ -1053,14 +1062,28 @@ priv struct TileScratch {
     stack: Vec<NodeAhead>
 }
 
-/// Boxes around the bounding spheres of all casters.
 priv fn build_caster_tree(casters: [ShadowCaster]) -> Bvh {
     let boxes: Vec<Aabb> = Vec.with_capacity(casters.len())
     for c in casters {
-        let r = Vec3r.new(c.radius, c.radius, c.radius)
-        boxes.push(aabb_grow(aabb_grow(aabb_empty(), c.center.sub(r)), c.center.add(r)))
+        let b = c.bounds
+        boxes.push(Aabb { min_x: b.min_x, min_y: b.min_y, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y, max_z: b.max_z })
     }
     build_bvh(boxes)
+}
+
+/// A box that is wider by `radius` on all sides: it holds every point that is as near to the box.
+@inline(always)
+priv fn widened(n: BvhNode, radius: f64) -> BvhNode {
+    BvhNode {
+        min_x: n.min_x - radius
+        min_y: n.min_y - radius
+        min_z: n.min_z - radius
+        max_x: n.max_x + radius
+        max_y: n.max_y + radius
+        max_z: n.max_z + radius
+        first: n.first
+        count: n.count
+    }
 }
 
 /// Lists casters that could block `light` from any point within `radius` of `center`.
@@ -1085,18 +1108,7 @@ priv fn gather_casters(
     let at: u64 = 0
     while at != NO_NODE {
         let node = f.caster_tree.nodes[at]
-        // A box that is wider by the radius holds every point that is as near to the box.
-        let n = BvhNode {
-            min_x: node.min_x - radius
-            min_y: node.min_y - radius
-            min_z: node.min_z - radius
-            max_x: node.max_x + radius
-            max_y: node.max_y + radius
-            max_z: node.max_z + radius
-            first: node.first
-            count: node.count
-        }
-        if !ray_hits_node(n, ray) {
+        if !ray_hits_node(widened(node, radius), ray) {
             at = any_ahead(stack, mut depth)
             continue
         }
@@ -1112,7 +1124,7 @@ priv fn gather_casters(
             let w = f.casters[i].center.sub(center)
             let t = std.f64.clamp(w.dot(dir), 0.0, len)
             let reach = f.casters[i].radius + radius
-            if w.sub(dir.scale(t)).length_sq() <= reach * reach { out.push(i.to_u32()) }
+            if w.sub(dir.scale(t)).length_sq() <= reach * reach && ray_hits_node(widened(f.casters[i].bounds, radius), ray) { out.push(i.to_u32()) }
         }
         at = any_ahead(stack, mut depth)
     }
@@ -1136,11 +1148,12 @@ priv fn is_shadowed(
     let origin = hit.position.add(hit.face.scale(eps))
     let own: view DrawItem = f.rays.items[hit.item]
     let skip = left_behind(own, hit.item, mesh_of(library, own), hit.position, hit.face)
+    let ray = bvh_ray(origin, dir, 0.0, dist - eps)
     for k in 0..casters.len() {
         let ci = casters[k].to_u64()
         let caster: view ShadowCaster = f.casters[ci]
-        if caster.item == skip && caster.shape != ShadowShape.Triangles { continue }
-        if caster_blocks(caster, f.rays.items, library, origin, dir, dist - eps, mut stack) {
+        if !ray_hits_node(caster.bounds, ray) || caster.item == skip && caster.shape != ShadowShape.Triangles { continue }
+        if caster_in_the_way(caster, f.rays.items, library, origin, dir, dist - eps, mut stack) {
             // Neighbouring pixels are usually blocked by the same caster: try it first next time.
             let first = casters[0]
             casters[0] = casters[k]
@@ -1189,7 +1202,7 @@ priv fn add_light(
             }
         }
         let ndotl = hit.normal.dot(dir)
-        if !(ndotl > 0.0) { continue }
+        if !(ndotl > 0.0) || is_black_metal(hit) { continue }
         if test_shadows {
             if !gathered {
                 gather_casters(f, light, center, radius, mut tile.casters, mut tile.stack)
@@ -1209,7 +1222,7 @@ priv fn add_light(
 priv fn whole_light(d: SoftDrawing, scene: SoftScene, library: MeshLibrary, part: LightPart) -> Vec<f64> {
     let all: Vec<f64> = Vec.with_capacity(d.frame.projection.width * d.frame.projection.height * 3u64)
     for ty in 0..tiles_along(d.frame.projection.height, TILE_SIDE) {
-        let (light, _) = shade_tiles(scene, library, d.frame, d.field, d.air, d.options, part, ty)
+        let (light, _) = shade_tiles(scene, library, d.frame, d.field, d.air, d.debris.haze, d.options, part, ty)
         if d.puffs > 0u64 { draw_debris(mut light, ty * TILE_SIDE, d.frame, d.air, d.debris) }
         all.append_copy(light)
     }
@@ -1266,6 +1279,7 @@ priv fn shade_tiles(
     f: PreparedFrame,
     field: LightField,
     air: AirGrid,
+    haze: Haze,
     options: SoftRenderOptions,
     part: LightPart,
     ty: u64,
@@ -1307,6 +1321,8 @@ priv fn shade_tiles(
                 set_light(mut light, i - first, c)
                 continue
             }
+            // Light that nobody will see needn't be found.
+            if haze.cell != 0u64 && haze_at(haze, px, py, 1.0 / front_at(f.target, px, py).inv_depth).clear < LOST_IN_DUST { continue }
             tile.places[k] = tile.hits.len().to_u32()
             tile.hits.push(surface_hit(f, library, mut tri, px, py))
         }
@@ -1348,6 +1364,17 @@ priv fn set_light(mut light: Vec<f64>, pixel: u64, c: RgbColor) {
     light[pixel * 3u64 + 2u64] = c.b
 }
 
+/// Whether no light that falls on these surfaces comes back. Unlit ones are a black metal, which mirrors nothing.
+priv fn only_show_themselves(hits: [SurfaceHit]) -> bool {
+    for h in hits {
+        if !is_black_metal(h) { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn is_black_metal(h: SurfaceHit) -> bool { h.metallic >= 1.0 && h.base.r == 0.0 && h.base.g == 0.0 && h.base.b == 0.0 }
+
 /// Fills `tile.lit` with the light that the surfaces of a tile send to the viewer.
 priv fn light_hits(
     scene: SoftScene,
@@ -1363,11 +1390,14 @@ priv fn light_hits(
         tile.lit = Vec.filled(tile.hits.len(), RgbColor {})
         return
     }
-    if is_traced && part != LightPart.Lamps { light_tile(field, f.rays, library, f.projection.width, mut tile) }
     tile.lobes.truncate(0)
     tile.lit.truncate(0)
+    if only_show_themselves(tile.hits) {
+        for h in tile.hits { tile.lit.push(if part == LightPart.ScatteredSky { RgbColor {} } else { h.emissive }) }
+        return
+    }
+    if is_traced && part != LightPart.Lamps { light_tile(field, f.rays, library, f.projection.width, mut tile) }
     let bounds = aabb_empty()
-    if tile.hits.len() == 0u64 { return }
     let material = lobe_basis(tile.hits[0].base, tile.hits[0].metallic, tile.hits[0].roughness)
     for k in 0..tile.hits.len() {
         let hit: view SurfaceHit = tile.hits[k]
@@ -1473,11 +1503,11 @@ priv fn show_rows(d: SoftDrawing, library: MeshLibrary, first: u64, end: u64) ->
     match d.options.view {
         .Shaded => {
             let post = PostProcessConfig { exposure: d.options.post.exposure * d.eye, ..d.options.post }
-            finish_rows(w, h, d.light, d.gamma, post, first, end, mut out)
+            finish_rows(w, h, d.light, d.gamma, d.glare, post, first, end, mut out)
         }
         .Unlit => {
             let plain = PostProcessConfig { enabled: false, ..d.options.post }
-            finish_rows(w, h, d.light, d.gamma, plain, first, end, mut out)
+            finish_rows(w, h, d.light, d.gamma, d.glare, plain, first, end, mut out)
         }
         .Normals => {
             let tri = empty_triangle_frame()

@@ -8,17 +8,17 @@ namespace cabal_runtime
 //
 // Nothing reads the records but pictures and `engine.status`. `world_hash` leaves them out.
 
-/// Most records at a time. Above that, breaks near each other are joined, and then the oldest go.
+/// Most records at a time. Above that, small breaks join others near them.
 pub const MAX_BREAK_RECORDS: u64 = 256
 
 /// How many are left after joining, so that it isn't needed again for the next break.
-priv const RECORDS_AFTER_JOINING: u64 = 208
+priv const RECORDS_AFTER_JOINING: u64 = 224
 
 /// Breaks further apart than this are never joined, in metres.
-priv const FARTHEST_JOINED: f64 = 4.0
+priv const FARTHEST_JOINED: f64 = 8.0
 
 /// A tick between two breaks counts as much as this many metres.
-priv const METRES_PER_TICK: f64 = 0.1
+priv const METRES_PER_TICK: f64 = 0.05
 
 /// The ground below a record is looked at again every so many ticks, so that chips fall into a hole that opens
 /// below them. Each record has its turn at another tick.
@@ -70,6 +70,8 @@ pub struct BreakRecord {
     pub push_z: i32
     /// The height at which chips come to rest, in millimetres. The lowest number there is if nothing is below.
     pub floor: i32
+    /// How far chips could fly when it broke before something stopped them.
+    pub open: cabal_render.OpenAround = cabal_render.OpenAround {}
     /// Ticks until nothing of it is left.
     pub lasts: u32
     pub seed: u32
@@ -411,7 +413,7 @@ priv fn keep_break(mut engine: Engine, s: BreakSource) {
     for (_, cubic) in s.broken {
         all += cubic
     }
-    let floor: Option<i32> = .None
+    let around: Option<(i32, cabal_render.OpenAround)> = .None
     for (material, cubic) in s.broken {
         let cm3 = (cubic * 1_000_000.0).round()
         if cm3 < LEAST_BREAK_CM3 || cubic * 20.0 < all {
@@ -425,9 +427,12 @@ priv fn keep_break(mut engine: Engine, s: BreakSource) {
         if !(seconds > 0.0) {
             continue
         }
-        if floor is .None {
-            floor = .Some(floor_of(engine, still_things(engine), s.at))
+        if around is .None {
+            let still = still_things(engine)
+            let floor = floor_of(engine, still, s.at)
+            around = .Some((floor, open_above(engine, still, s.at, s.radius, floor)))
         }
+        let (floor, open) = around ?? (NO_FLOOR, cabal_render.OpenAround {})
         let record = BreakRecord {
             tick: engine.world.tick
             x
@@ -439,7 +444,8 @@ priv fn keep_break(mut engine: Engine, s: BreakSource) {
             push_x: push_in_mm(s.push.x)
             push_y: push_in_mm(s.push.y)
             push_z: push_in_mm(s.push.z)
-            floor: floor ?? NO_FLOOR
+            floor
+            open
             lasts: std.num.min((std.num.min(seconds, MAX_BREAK_SEC) / engine.fixed_dt).ceil(), MAX_BREAK_TICKS.to_f64()).to_u32()
             seed: 0
         }
@@ -487,93 +493,66 @@ priv fn gap_between(a: BreakMoment, b: BreakMoment) -> f64 {
     dx * dx + dy * dy + dz * dz + dt * dt
 }
 
-/// The larger of the two goes on where it is and as it moves, with what the other had. So nothing that is seen
-/// of it jumps.
-priv fn joined(a: BreakRecord, b: BreakRecord) -> BreakRecord {
-    let (large, small) = if a.volume > b.volume || (a.volume == b.volume && a <= b) { (a, b) } else { (b, a) }
-    large.volume = large.volume.saturating_add(small.volume)
-    let ends = std.num.max(large.tick + large.lasts.to_u64(), small.tick + small.lasts.to_u64())
-    large.lasts = std.num.min(ends - large.tick, MAX_BREAK_TICKS.to_u64()).to_u32()
-    large
+/// How much of the dust of a record still hangs in the air at the tick `now`, as a part of 1.
+priv fn dust_part(r: BreakRecord, now: u64) -> f64 {
+    let left = std.f64.max(1.0 - now.saturating_sub(r.tick).to_f64() / std.num.max(r.lasts, 1u32).to_f64(), 0.0)
+    left * left
 }
 
-/// Joins breaks that are close together in place and time, the closest first, and then drops those that end
-/// first. The records are in their own order, so it doesn't matter in which order they came.
+/// `r` with the dust that `other` still has at the tick `now`. It stays where it is and goes on as it did.
+priv fn joined(r: BreakRecord, other: BreakRecord, now: u64) -> BreakRecord {
+    let part = dust_part(r, now)
+    if !(part > 0.0) { return r }
+    let more = (other.volume.to_f64() * std.f64.min(dust_part(other, now) / part, 4.0)).to_u32()
+    BreakRecord { volume: r.volume.saturating_add(more), ..r }
+}
+
+/// Makes room for new records. Those with the least dust go first, because nobody sees that: each joins the nearest
+/// one of its material. If too few have a neighbour, others go without. The records are in their own order, so it
+/// doesn't matter in which order they came.
 fn BreakRecords.make_room(mut b: BreakRecords) {
-    let reach = (FARTHEST_JOINED / METRES_PER_TICK).to_u64()
-    while b.list.len() > RECORDS_AFTER_JOINING {
-        let n = b.list.len()
-        let moments: Vec<BreakMoment> = Vec.with_capacity(n)
-        for r in b.list { moments.push(BreakMoment { tick: r.tick, x: r.x, y: r.y, z: r.z, material: r.material }) }
-        // The next of the same material, or `n`.
-        let next: Vec<u64> = Vec.filled(n, n)
-        let latest: [u64; 256] = [n; 256]
-        for back in 0u64..n {
-            let i = n - 1 - back
-            next[i] = latest[moments[i].material]
-            latest[moments[i].material] = i
-        }
-        let pairs: Vec<(f64, u64, u64)> = []
-        for i in 0u64..n {
-            // The nearest that comes after it.
-            let own = moments[i]
-            let (best, least) = (n, FARTHEST_JOINED * FARTHEST_JOINED)
-            let j = next[i]
-            while j < n && moments[j].tick - own.tick <= reach {
-                let gap = gap_between(own, moments[j])
-                if gap < least || (best == n && gap == least) {
-                    best = j
-                    least = gap
-                }
-                j = next[j]
-            }
-            if best < n {
-                pairs.push((least, i, best))
-            }
-        }
-        if pairs.is_empty() {
-            break
-        }
-        pairs.sort_unstable_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { p.1.cmp(q.1) } }
-        let gone: Vec<bool> = Vec.filled(n, false)
-        let changed: Vec<bool> = Vec.filled(n, false)
-        let left = n
-        for (_, i, j) in pairs {
-            if left <= RECORDS_AFTER_JOINING {
-                break
-            }
-            if gone[i] || gone[j] || changed[i] || changed[j] {
-                continue
-            }
-            b.list[i] = joined(b.list[i], b.list[j])
-            changed[i] = true
-            gone[j] = true
-            left -= 1
-        }
-        let kept: Vec<BreakRecord> = Vec.with_capacity(MAX_BREAK_RECORDS)
-        for i in 0u64..n {
-            if !gone[i] {
-                kept.push(b.list[i])
-            }
-        }
-        b.list = kept
-        b.list.sort()
+    let n = b.list.len()
+    if n <= RECORDS_AFTER_JOINING { return }
+    let now = b.list[n - 1].tick
+    let order: Vec<(f64, u64)> = Vec.with_capacity(n)
+    let moments: Vec<BreakMoment> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let r = b.list[i]
+        order.push((r.volume.to_f64() * dust_part(r, now), i))
+        moments.push(BreakMoment { tick: r.tick, x: r.x, y: r.y, z: r.z, material: r.material })
     }
-    if b.list.len() > RECORDS_AFTER_JOINING {
-        let ends: Vec<(u64, u64)> = []
-        for i in 0u64..b.list.len() {
-            ends.push((b.list[i].tick + b.list[i].lasts.to_u64(), i))
-        }
-        ends.sort()
-        let last = ends[b.list.len() - RECORDS_AFTER_JOINING - 1]
-        let kept: Vec<BreakRecord> = Vec.with_capacity(MAX_BREAK_RECORDS)
-        for i in 0u64..b.list.len() {
-            if (b.list[i].tick + b.list[i].lasts.to_u64(), i) > last {
-                kept.push(b.list[i])
+    order.sort_unstable_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { p.1.cmp(q.1) } }
+    let gone: Vec<bool> = Vec.filled(n, false)
+    let left = n
+    for (_, i) in order {
+        if left <= RECORDS_AFTER_JOINING { break }
+        let own = moments[i]
+        let (best, least) = (n, FARTHEST_JOINED * FARTHEST_JOINED)
+        for j in 0u64..n {
+            if j == i || gone[j] || moments[j].material != own.material { continue }
+            let gap = gap_between(own, moments[j])
+            if gap < least {
+                best = j
+                least = gap
             }
         }
-        b.list = kept
+        if best == n { continue }
+        b.list[best] = joined(b.list[best], b.list[i], now)
+        gone[i] = true
+        left -= 1
     }
+    for (_, i) in order {
+        if left <= RECORDS_AFTER_JOINING { break }
+        if gone[i] { continue }
+        gone[i] = true
+        left -= 1
+    }
+    let kept: Vec<BreakRecord> = Vec.with_capacity(MAX_BREAK_RECORDS)
+    for i in 0u64..n {
+        if !gone[i] { kept.push(b.list[i]) }
+    }
+    kept.sort()
+    b.list = kept
 }
 
 /// Once a tick: forgets what is over, and looks at the ground below some of the others again.

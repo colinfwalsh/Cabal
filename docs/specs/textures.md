@@ -48,7 +48,7 @@ A texture gets the name of its file without the ending, unless you give a `name`
 | `roughness_texture` | none | roughness in green, metal in blue, as in glTF |
 | `roughness`, `metallic` | 0.9 without a picture and 1 with one, 0 | multiply that picture. For metal say `"metallic": 1` |
 | `occlusion_texture`, `occlusion_strength` | none, 1 | red: how much light from around gets into the grooves |
-| `glow`, `glow_texture` | none | light that the surface sends out, up to 10,000. It lights what is around it in the colour of its picture, unevenly if it is small |
+| `glow`, `glow_texture` | none | light that the surface sends out, up to 10,000. It lights what is around it in the colour of its picture, unevenly if it is small. If the entity also has a `light` that is on, that alone lights the surroundings, and the glow is only seen: so a bulb is one lamp and not two |
 | `alpha_mode`, `alpha_cutoff` | `opaque`, 0.5 | `mask`: holes where alpha is below the cutoff, for leaves and fences. `blend`: glass |
 | `double_sided` | false | both sides can be seen |
 | `unlit` | false | the colour as it is, without light |

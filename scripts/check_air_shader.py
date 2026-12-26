@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Runs the shaders of air, sky and exposure on the processor and compares them with the software renderer.
+"""Runs the shaders of air, sky, dust and exposure on the processor and compares them with the software renderer.
 
     blood build cabal_bench.main --release -o build/cabal_bench
     scripts/check_air_shader.py build/cabal_bench
 
 This compiles the whole text of the shaders as C++, with `scripts/lib/metal_that_runs.h` in the place of Metal's library,
-and calls the kernels `light_air`, `count_light`, `add_light` and `set_eye` and the functions of
-`pkg/cabal_metal/src/air_shaders.blood` that the other shaders use. They read the very buffers that a frame would send.
-`cabal_bench air-cases` writes those, and the right answers (`pkg/cabal_render/src/air_shader_cases.blood`). No GPU is
-used. It needs `clang++`.
+and calls the kernels `light_air`, `count_light`, `add_light`, `set_eye`, `light_dust` and the three of the glare, the
+function `dust_fragment`, and those of `pkg/cabal_metal/src/air_shaders.blood` that the other shaders use. They read the
+very buffers that a frame would send.
+`cabal_bench air-cases` writes those, and the right answers (`air_shader_cases.blood` and `dust_shader_cases.blood` in
+`pkg/cabal_render/src`). No GPU is used. It needs `clang++`.
 
 It proves the arithmetic of these functions and that they read their buffers as the engine writes them. It proves nothing
 about a GPU: neither how fast it is, nor its own shadow maps, nor that its threads wait for each other where they must.
@@ -171,6 +172,93 @@ static bool check_eye(Words& w) {
     return good;
 }
 
+static bool check_glare(Words& w) {
+    printf("light that scatters in the eye\n");
+    Tally all{"light of each pixel"};
+    bool good = true;
+    for (uint n = w.next(); n > 0; n--) {
+        texture2d_array<float> hdr;
+        hdr.width = w.next(); hdr.height = w.next(); hdr.layers = 1;
+        std::vector<float4> texels(hdr.width * hdr.height);
+        for (float4& t : texels) { t = make_float4(w.three(), 1.0); }
+        hdr.texels = texels.data();
+        struct Step { uint kind; GlareStep words; uint pixels; };
+        auto words = [&](GlareStep& s) { for (uint k = 0; k < sizeof(GlareStep) / 4; k++) { ((uint*)&s)[k] = w.next(); } };
+        std::vector<Step> steps(w.next());
+        for (Step& s : steps) { s.kind = w.next(); words(s.words); s.pixels = w.next(); }
+        GlareStep shown;
+        words(shown);
+        std::vector<float4> levels(w.next());
+        __builtin_memset((void*)levels.data(), 255, levels.size() * sizeof(float4));
+        for (const Step& s : steps) {
+            // A group of threads may reach beyond the end.
+            for (uint t = 0; t < s.pixels + 3; t++) {
+                if (s.kind == 0) { gather_glare(t, s.words, levels.data(), hdr); }
+                if (s.kind == 1) { shrink_glare(t, s.words, levels.data()); }
+                if (s.kind == 2) { spread_glare(t, s.words, levels.data()); }
+            }
+        }
+        float exposure = w.number();
+        Tally one{"light of each pixel"};
+        for (uint i = 0; i < texels.size(); i++) {
+            float3 c = clean(texels[i].xyz) * exposure;
+            float3 got = c * shown.keeps + scattered_to(shown, levels.data(), make_uint2(i % hdr.width, i / hdr.width)) * exposure, want = w.three();
+            // Shares of the right light, or the lamps would hide how far off the dark is.
+            for (int k = 0; k < 3; k++) { one.see(got[k] / want[k], 1.0); all.see(got[k] / want[k], 1.0); }
+        }
+        if (!(one.worst < 0.001)) { printf("BAD  %u x %u is off by %.6f\n", hdr.width, hdr.height, one.worst); good = false; }
+    }
+    return all.tell(0.0001, 0.001, false) && good;
+}
+
+static bool check_dust(Words& w) {
+    bool good = true;
+    for (uint scenes = w.next(), s = 0; s < scenes; s++) {
+        printf("dust, scene %u\n", s + 1);
+        std::vector<uint> frame = w.table(), lights = w.table(), views = w.table(), air = w.table(), dust = w.table(), layers = w.table();
+        std::vector<float4> aligned_frame((frame.size() + 3) / 4), aligned_views((views.size() + 3) / 4), aligned_air((air.size() + 3) / 4);
+        __builtin_memcpy(aligned_frame.data(), frame.data(), frame.size() * 4);
+        __builtin_memcpy(aligned_views.data(), views.data(), views.size() * 4);
+        __builtin_memcpy(aligned_air.data(), air.data(), air.size() * 4);
+        const Frame& f = *(const Frame*)aligned_frame.data();
+        const DustHead& head = *as<DustHead>(dust);
+        texture2d_array<float> billows, hdr;
+        billows.width = billows.height = billows.layers = BILLOW_SIDE;
+        std::vector<float4> lumps(layers.size());
+        for (size_t i = 0; i < layers.size(); i++) {
+            for (int k = 0; k < 4; k++) { lumps[i][k] = float(layers[i] >> (8 * k) & 255) / 255; }
+        }
+        if (lumps.size() != BILLOW_SIDE * BILLOW_SIDE * BILLOW_SIDE) { printf("BAD  the frame sends no billows\n"); return false; }
+        billows.texels = lumps.data();
+        hdr.width = w.next(); hdr.height = w.next(); hdr.layers = 1;
+        std::vector<float4> behind(hdr.width * hdr.height);
+        hdr.texels = behind.data();
+
+        uint balls = w.next();
+        if (balls != head.balls) { printf("BAD  %u balls instead of %u\n", head.balls, balls); return false; }
+        std::vector<DustLight> shine(balls);
+        __builtin_memset((void*)shine.data(), 255, shine.size() * sizeof(DustLight));
+        for (uint t = 0; t < balls + 3; t++) {
+            light_dust(t, f, as<Light>(lights), (const View*)aligned_views.data(), (const uint*)aligned_air.data(), dust.data(), shine.data(), depth2d_array<float>{});
+        }
+        Tally even{"light of the sky and of lamps"}, lit{"light of the sun"}, light{"light of the dust"}, clear{"what the dust lets through"};
+        for (uint i = 0; i < balls; i++) { even.see(shine[i].even.xyz, w.three()); lit.see(shine[i].lit.xyz, w.three()); }
+        for (uint n = w.next(); n > 0; n--) {
+            uint2 p; p.x = w.next(); p.y = w.next();
+            behind[dust_pixel(p, head.cell, hdr).y * hdr.width + dust_pixel(p, head.cell, hdr).x].w = 1 / w.number();
+            float4 at = {float(p.x) + 0.5f, float(p.y) + 0.5f, 0, 1};
+            float4 got = dust_fragment(at, f, dust.data(), shine.data(), hdr, billows);
+            light.see(got.xyz, w.three());
+            clear.see(got.w, w.number());
+        }
+        good &= even.tell(0.0001, 0.001, true);
+        if (head.sun != NONE) { good &= lit.tell(0.0001, 0.001, true); }
+        good &= light.tell(0.002, 0.15, true);
+        good &= clear.tell(0.001, 0.01, false);
+    }
+    return good;
+}
+
 static int run(int count, char** args) {
     Words w;
     FILE* file = count > 1 ? fopen(args[1], "rb") : nullptr;
@@ -182,6 +270,8 @@ static int run(int count, char** args) {
     bool good = true;
     for (const Scene& s : SCENES) { good &= check_scene(w, s.name, s.most); }
     good &= check_eye(w);
+    good &= check_glare(w);
+    good &= check_dust(w);
     if (w.at != w.all.size()) { printf("the file is longer than it says\n"); return 1; }
     return good ? 0 : 1;
 }

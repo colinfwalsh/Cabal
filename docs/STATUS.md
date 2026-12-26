@@ -11,7 +11,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
 | Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping, capsules on legs that walk over steps and rubble | compound shapes, convex hulls, triangle meshes, height fields, vehicles |
-| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark | proof that a person can play in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs draws games on the GPU, but [nobody has seen its window yet](#a-game-in-a-window). The bounced light and the mirrors on the GPU, so closed rooms are bright there; chips on the GPU; clouds and weather |
+| Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark and in which light scatters | proof that a person can play in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs draws games on the GPU, but [nobody has seen its window yet](#a-game-in-a-window). The bounced light and the mirrors on the GPU, so closed rooms are bright there; chips on the GPU; clouds and weather |
 | Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | textures and glass have run on [one GPU](specs/gpu-renderer.md#checks), an M4 Max. Morph targets, compressed textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; models with joints and clips from `.glb`, drawn in software; state machines with mixes, layers, markers and smooth transitions; entities that hang on a joint; feet that stay where they stand, on stairs, slopes and rubble; hands that take, carry and hold things; figures that fall as bodies on joints and get up | many figures at once on a GPU: one has been drawn there, [as in software](specs/gpu-renderer.md#figures) |
 | Sound | recordings that entities, rules and calls start, with distance, direction, groups and fades; hits, slides, steps and breaks computed from the physics; `audio.listen` and the check `heard` for agents and tests; on Macs out of the speakers with `cabal play` | output on Linux, in browsers and in the Mac demos; echo and walls that muffle; music that changes with the game; streaming long files |
@@ -28,7 +28,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 1932 unit and property tests | every package |
+| 1958 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 of them are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_saves.py` | 16 moments of a collapse and 8 of an evacuation: saved there and loaded into another engine, the game goes on with the same hashes |
@@ -255,7 +255,7 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 | White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
 | A room, lit only through a hole in its wall | 0.134 | 0.132 | 4.0% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
-| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 28% | 0.48 |
+| The same room, closed, with a small glowing ball | 0.11 | 0.12 | 20% | 0.38 |
 | A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.0% | 0.11 |
 | A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
 
@@ -263,7 +263,7 @@ Seven more scenes have haze, dust or a sky. [The spec](specs/effects-and-weather
 
 In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
-- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives square patches on its walls. A sharp mirror can show that as soft blotches.
+- **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives uneven walls, though places near each other share what they found. A glowing thing whose entity carries a `light` doesn't have this problem. A sharp mirror can show that as soft blotches.
 - **Distant brickwork of voxels shows faint waves** where a brick is only one or two pixels wide.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
@@ -316,7 +316,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.
 - All people who find their way in a game are of one size, and what moves, such as a lift, is no ground for them. Somebody who stands still in a narrow door blocks it.
 - A crowd is slow at a door: about three people a second leave through one of 2.4 m.
-- Chips fly through walls, and dust doesn't flow around them: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
+- Dust flows through walls, and chips stop only at those that stood still when something broke: see [what is missing](specs/effects-and-weather.md#what-is-missing-or-wrong).
 - `audio.listen` hears the bang of a `voxel.explode` that a call makes between two ticks, but not what it broke. Of an explosion that a rule makes it hears both.
 - Sounds have no travel time: a bang is heard in the tick of the explosion, however far away.
 - A recording that is replaced while `cabal play` runs is heard after a restart.
