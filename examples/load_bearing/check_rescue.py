@@ -161,11 +161,14 @@ def trouble(played, binary, worlds, only=None):
 
     def lease():
         """Somebody else is working on the building: it gives up."""
+        scope = {"EntitySubtree": {"root_id": mill}}
+
         def claim(ticks):
             if ticks == 1:
                 played.call("loom.register_agent", agent="Somebody")
-                played.call("loom.claim_lease", agent="Somebody", scope={"EntitySubtree": {"root_id": mill}}, ttl_ticks=10000)
+                played.call("loom.claim_lease", agent="Somebody", scope=scope, ttl_ticks=10000)
         end = ask(meanwhile=claim)
+        played.call("loom.release_lease", agent="Somebody", scope=scope)  # Loading the next game doesn't end it.
         return end["stage"] == "gave up" and "Somebody else" in end["says"] and building() == before, end
 
     def nothing():
