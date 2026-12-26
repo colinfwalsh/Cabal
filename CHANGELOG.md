@@ -76,7 +76,7 @@ The first version meant for others. If you used an earlier state of the reposito
   - `tall` in an element is a second layout for pictures that are taller than wide: other places and sizes, the same words.
   - `ui.give_image` shows a picture that comes with the call, for programs that join a game. A recording holds it, a saved game only its name, size and SHA-256.
   - Rules have the triggers `ui_pressed` and `ui_changed`, play tests the checks `ui_visible`, `ui_text`, `ui_uncovered` and `ui_fits`.
-  - Screenshots show it over the finished picture. The pass for the GPU is compared on the processor; no test compares its picture from a GPU yet.
+  - Screenshots show it over the finished picture. The GPU draws the same: in pictures of `orb_run` no colour is off by more than 1 of 255.
   - `cabal play` gives the mouse, the keys and the gamepad to the interface first: a click, or arrows and Enter while a button has the focus. Escape opens a menu of the window with go on, start again, volume and quit. Errors and the numbers of F1 stand in the picture and no longer in the title.
   - [Orb Run](examples/orb_run/README.md) and [the mill](examples/mill/README.md) start from a menu, show a clock and their numbers, and end with a card. Of the stored answers, 32 from games with the mill changed: it has 22 more entities, and how a piece breaks depends on its number.
   - Around the yard of the mill lies ground, so that nothing falls out of the world any more: of 64 collapses, pieces still fell after 13 seconds in 27. The 48 stored answers from games with the mill changed, because it has four more entities.
@@ -94,7 +94,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Dark rooms without square patches:** where few rays find light, places near each other on a surface share what they found. A glowing thing whose entity carries a `light` that is on lights its surroundings through that light alone, so it no longer counts twice. Of the stored answers, pictures of dark rooms and of dust in haze changed by these two.
 - **Pictures in numbers:** `render.capture_fx` says whether a sunbeam is visible, where and how strong, and whether the picture is too dark or burnt out. A play test asks the same with `picture`.
 - **["First light"](examples/mill/README.md#first-light)** in the example of the mill: a hammer opens the sunny wall of a dark room, a beam stands in the dust, and the room gets brighter. Two play tests prove it.
-- **Shaders for all of this,** for `cabal play`. `scripts/check_air_shader.py` runs their text on the processor and compares it with the software renderer. They have never run on a GPU, and a closed room isn't dark there yet.
+- **Shaders for all of this,** for `cabal play`. `scripts/check_air_shader.py` runs their text on the processor and compares it with the software renderer. On an M4 Max their pictures are less than 0.6 % away from the software's. A closed room isn't dark there yet.
 - **Checks:** fuzzers for calls and for damaged files, smoke test, bit-exact comparison between platforms, saves in the middle of a collapse, CI workflow.
 - **CI compiles the Metal shaders** with Apple's compiler, which needs no graphics processor: `scripts/check_shaders.sh`, or `scripts/check.sh shaders`. `cabal_bench shaders` prints their text.
 

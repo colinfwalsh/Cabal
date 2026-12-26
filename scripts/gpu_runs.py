@@ -71,8 +71,8 @@ def runs(stage):
             test("a larger picture of a figure", LAYERS),
             *[test(name, LAYERS) for name in (
                 "a small interface", "a small picture of haze", "a small picture of a sky", "a small picture for an eye",
-                "a small picture of textured models", "a small picture of textured voxels", "a larger interface",
-                "a larger picture of haze", "lamps in fog", "voxels in haze", "a larger picture of a sky")],
+                "an eye that looks at", "a small picture of textured models", "a small picture of textured voxels",
+                "a larger interface", "a larger picture of haze", "lamps in fog", "voxels in haze", "a larger picture of a sky")],
         ]
     if stage == "sizes":
         return [test(f"{n} things that stay", {}) for n in ("a thousand", "ten thousand", "a hundred thousand")]

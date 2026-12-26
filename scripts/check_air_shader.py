@@ -5,11 +5,10 @@
     scripts/check_air_shader.py build/cabal_bench
 
 This compiles the whole text of the shaders as C++, with `scripts/lib/metal_that_runs.h` in the place of Metal's library,
-and calls the kernels `light_air`, `count_light`, `add_light`, `set_eye`, `light_dust` and the three of the glare, the
+and calls the kernels `light_air`, `clear_light`, `count_light`, `set_eye`, `light_dust` and the three of the glare, the
 function `dust_fragment`, and those of `pkg/cabal_metal/src/air_shaders.blood` that the other shaders use. They read the
-very buffers that a frame would send.
-`cabal_bench air-cases` writes those, and the right answers (`air_shader_cases.blood` and `dust_shader_cases.blood` in
-`pkg/cabal_render/src`). No GPU is used. It needs `clang++`.
+very buffers that a frame would send. `cabal_bench air-cases` writes those, and the right answers
+(`air_shader_cases.blood` and `dust_shader_cases.blood` in `pkg/cabal_render/src`). No GPU is used. It needs `clang++`.
 
 It proves the arithmetic of these functions and that they read their buffers as the engine writes them. It proves nothing
 about a GPU: neither how fast it is, nor its own shadow maps, nor that its threads wait for each other where they must.
@@ -154,14 +153,13 @@ static bool check_eye(Words& w) {
         EyeHead head;
         uint* words = (uint*)&head;
         for (uint k = 0; k < sizeof(EyeHead) / 4; k++) { words[k] = w.next(); }
-        Frame f{};
-        f.origin_rest.w = float(hdr.height);
-        std::vector<uint2> counts(hdr.height * EYE_BINS);
-        std::vector<float2> bins(EYE_BINS);
-        for (uint t = 0; t < hdr.height; t++) { count_light(t, counts.data(), hdr); }
-        for (uint t = 0; t < EYE_BINS; t++) { add_light(t, f, counts.data(), bins.data()); }
+        // What the picture before left there. A pass has threads in groups of 64, so some find nothing to do.
+        std::vector<uint> counts(EYE_BINS * 3, 7);
+        for (uint t = 0; t < EYE_BINS * 3 + 32; t++) { clear_light(t, counts.data()); }
+        uint squares = ((hdr.width + 7) / 8) * ((hdr.height + 7) / 8);
+        for (uint t = 0; t < squares + 63; t++) { count_light(t, (atomic_uint*)counts.data(), hdr); }
         float4 result{};
-        set_eye(0, head, bins.data(), &result);
+        set_eye(0, head, counts.data(), &result);
         now.see(log2(result.x), log2(w.number()));
         rest.see(log2(result.y), log2(w.number()));
         bright.see(result.z, w.number());
@@ -248,12 +246,16 @@ static bool check_dust(Words& w) {
             behind[dust_pixel(p, head.cell, hdr).y * hdr.width + dust_pixel(p, head.cell, hdr).x].w = 1 / w.number();
             float4 at = {float(p.x) + 0.5f, float(p.y) + 0.5f, 0, 1};
             float4 got = dust_fragment(at, f, dust.data(), shine.data(), hdr, billows);
-            light.see(got.xyz, w.three());
-            clear.see(got.w, w.number());
+            float3 light_there = w.three();
+            float clear_there = w.number();
+            // Rays that meet no dust would make the average small, and any difference large beside it.
+            if (got.w == 1 && clear_there == 1) { continue; }
+            light.see(got.xyz, light_there);
+            clear.see(got.w, clear_there);
         }
         good &= even.tell(0.0001, 0.001, true);
         if (head.sun != NONE) { good &= lit.tell(0.0001, 0.001, true); }
-        good &= light.tell(0.002, 0.15, true);
+        good &= light.tell(0.002, 0.02, true);
         good &= clear.tell(0.001, 0.01, false);
     }
     return good;
@@ -308,7 +310,7 @@ def main() -> int:
         folder = pathlib.Path(made)
         (folder / "shader.cpp").write_text(BEFORE + text + LIMITS + MAIN + AFTER)
         subprocess.run(
-            ["clang++", "-std=c++20", "-O2", "-ffp-contract=off", "-Xclang", "-cl-single-precision-constant", "-w",
+            ["clang++", "-std=c++20", "-O2", "-fno-strict-aliasing", "-ffp-contract=off", "-Xclang", "-cl-single-precision-constant", "-w",
              "-fsanitize=undefined", "-fsanitize-trap=undefined", "-I", LIB, "-o", folder / "shader", folder / "shader.cpp"],
             check=True)
         subprocess.run([bench, "air-cases", "--out", folder / "cases"], check=True, stdout=subprocess.DEVNULL)

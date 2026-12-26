@@ -1,6 +1,6 @@
 # Spec: effects, air and light
 
-**Status:** in every screenshot, what breaks throws chips and gives off dust. A game can have a sky, haze with sunbeams, and an eye that gets used to the dark, and an agent can ask in numbers what a picture is like. [`examples/mill/first_light.game.json`](../../examples/mill/README.md#first-light) shows all of it. The shaders for a GPU, and with them for `cabal play`, are written and have never run on one. Clouds, rain, wind, wet ground, smoke, sparks and water don't exist yet.
+**Status:** in every screenshot, what breaks throws chips and gives off dust. A game can have a sky, haze with sunbeams, and an eye that gets used to the dark, and an agent can ask in numbers what a picture is like. [`examples/mill/first_light.game.json`](../../examples/mill/README.md#first-light) shows all of it. On a GPU, and so in `cabal play`, all but the chips is drawn, [near the software's](gpu-renderer.md#checks). Clouds, rain, wind, wet ground, smoke, sparks and water don't exist yet.
 
 ## Decisions
 
@@ -164,7 +164,7 @@ A sky adds 4 to 5 %. An eye adds about 1.5 ms at 1280 × 720 with one thread. Wi
 
 ## On the GPU
 
-Everything below is written, planned and checked on the processor, and Apple's compiler accepts the shaders in CI. **On a GPU only the dust has run,** in small pictures that were [close to the software's](gpu-renderer.md#checks) and on a hidden screen, and that was its earlier version: torn dust that rolls outwards has only been checked on the processor. Sky, haze and the eye haven't run.
+Everything below has run on an M4 Max, in small pictures that are [near the software's](gpu-renderer.md#checks) and in whole games, except for what came later: torn dust that rolls outwards along the ground, the glare of the eye, and the way its brightness is counted now. Those three have only been checked on the processor, as all these shaders are, and Apple's compiler accepts them in CI.
 
 **The air** (`gpu_air.blood`, `air_shaders.blood`). One pass computes the light on 32 steps of a ray for each corner of a square of 8 × 8 pixels: the sun with its shadow maps, lamps, sky, boxes and the shadow of dust. The passes that draw surfaces and the background read it. Three more passes count the brightness of the picture and set the eye, and with `glare` a few small ones scatter its light. Its past comes from the processor and its new state goes back there, so the window and a single picture follow the same rules as in software.
 
@@ -179,9 +179,7 @@ Everything below is written, planned and checked on the processor, and Apple's c
 - Dust in haze is lit by the simpler formulas for dust in clear air. The light on a ball is known at four points, and a roof above it doesn't hold back light of the sky.
 - No chips. They would need a list of small boxes for each picture, about 16,000 at most, with their places from the processor, and one more draw call; the rays that let them lie on rubble cost the processor time in every picture.
 
-**What it would cost is an estimate, not a measurement.** At 1280 × 720 there are 14,651 rays and 469,000 steps, with 4 to 9 million reads of shadow maps, about 7.5 million tests of boxes at most and 15 million of lamps at most. That should take 0.3 to 0.5 ms on a GPU of the M1 class, so the budget of 0.5 ms is realistic and tight. The rays need 9.6 MB.
-
-The next thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a larger picture of dust.
+**What it costs.** In `first_light` at 1920 × 1080 the haze takes 3.2 ms of an M4 Max, [more than anything else in the picture](gpu-renderer.md#checks). The estimate before it ran was 0.3 to 0.5 ms at 1280 × 720 on a GPU of the M1 class, so the budget of 0.5 ms is missed by far.
 
 ## Limits
 

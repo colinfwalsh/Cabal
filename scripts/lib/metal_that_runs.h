@@ -81,6 +81,13 @@ template <class T, class U> static T as_type(U a) {
     return out;
 }
 
+// One thread runs after the other here.
+static uint atomic_fetch_add_explicit(volatile atomic_uint* a, uint more, memory_order) {
+    uint before = a->kept;
+    a->kept = before + more;
+    return before;
+}
+
 static float3 operator*(float3x3 m, float3 v) { return m[0] * v.x + m[1] * v.y + m[2] * v.z; }
 static float3 operator*(float3 v, float3x3 m) { return (float3){dot(v, m[0]), dot(v, m[1]), dot(v, m[2])}; }
 inline level::level(float) {}
