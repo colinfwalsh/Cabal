@@ -122,6 +122,16 @@ class Person:
         self.hold("ahead", 0)
         self.step()
 
+    def back_away(self, x, z, height):
+        """Walks backwards to x, z and keeps looking the other way, at a point 20 m off at this height."""
+        here = self.place()
+        far = math.hypot(x - here[0], z - here[2])
+        self.look(here[0] + (here[0] - x) * 20 / far, height, here[2] + (here[2] - z) * 20 / far)
+        self.hold("ahead", 1)
+        self.step(round(far / STEP))
+        self.hold("ahead", 0)
+        self.step()
+
     def strike(self, x, y, z):
         self.look(x, y, z)
         self.tap("strike")
@@ -178,7 +188,7 @@ def first_light(p):
         if p.story("state") == "racks":
             break
     p.wait_for("racks", 60)
-    p.walk(-4.4, -3.2)
+    p.back_away(-4.4, -3.2, -0.6)
     p.look(-9, 0.0, -5.3)
     p.step(200)  # The dust thins out.
     p.picture("2b-light")
@@ -199,15 +209,15 @@ def weight(p):
     p.wait_for("out", 600)
     p.step(120)
     p.walk(0, -6.5)
-    p.walk(0, -20)
-    p.walk(-8, -36)
+    p.walk(0, -16)
+    p.back_away(-6, -37, 9)
     p.wait_for("loads")
 
 
 def one_charge(p):
     p.look(0, 8, 0)
     p.hold("loads", 1)
-    p.step(90)
+    p.step(420)
     p.picture("4a-loads")
     p.hold("loads", 0)
     p.step(2)
@@ -270,10 +280,8 @@ def it_holds(p):
     p.wait_for("steel")
     p.step(100)
     p.picture("7-steel")
-    p.walk(3, -27)  # In front of the cart entry, where the steel can be seen.
-    p.look(4, 4.6, -10)
     p.wait_for("ready")
-    p.step(30)
+    p.step(120)
     p.picture("7-ready")
     p.tap("back")
     p.step(130)

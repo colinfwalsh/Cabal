@@ -21,6 +21,7 @@ found.loader.exec_module(mill)
 COLUMNS, at, box, element, joined = mill.COLUMNS, mill.at, mill.box, mill.element, mill.joined
 sys.path.insert(0, HERE)
 import look  # noqa: E402
+import views  # noqa: E402
 
 GAME = os.path.join(HERE, "load_bearing.game.json")
 
@@ -441,6 +442,8 @@ PLAYER = {"name": "Player", "tag": "player", "position": at(*START), "components
 FAR, NEAR = 44, 65  # The mill fills the picture while it is being built. Whoever walks has a wider view.
 EYE = {"name": "Eye", "parent": "Player", "components": {
     "transform": {"position": at(0, 0.7, 0), "rotation": looking(191, 10)}, "camera": {"fov_deg": FAR, "active": True}}, "data": {"wide": False}}
+# See views.py. It is spawned last, and `returns` in the story says whether the eyes come back when its view is over.
+CRANE = {"name": "Crane", "data": {"crane": True}, "components": {"transform": {"position": at(0, 20, -40)}, "camera": {"fov_deg": views.WIDE, "active": False}}}
 HAMMER = [
     {"name": "Arm", "parent": "Eye", "components": {"transform": {"position": at(0.42, -0.62, -0.75)}}},
     block("Handle", (0, 0.2, 0), (0.026, 0.56, 0.026), tag="hammer", parent="Arm", shown=False, mesh_asset="hammer_handle", cast_shadows=False),
@@ -490,7 +493,7 @@ STAGES = {
 }
 STORY = {"name": "Story", "data": {
     "state": "menu", "shot": "", "goal": "", "hint": "", "charges": 0, "last": "-", "pause": 0, "rest": 0, "quiet": 0, "dusk": 0, "lamps": 0, "push": 0,
-    "open": "no", "steel": "no", "sink": 0, "down": False, "corner": "-", "swing": 0,
+    "open": "no", "steel": "no", "view": "", "returns": False, "due": "", "sink": 0, "down": False, "corner": "-", "swing": 0,
     "first": "-", "second": "-", "third": "-", "first_post": "-", "first_did": "", "third_post": "another post", "third_did": "?", "verdict": "", "title": "", "text": ""}}
 
 
@@ -525,6 +528,24 @@ def show(name, shown):
 
 def put(target, component, **value):
     return {"action": "set_component", "target": target, "component": component, "value": value}
+
+
+def view(name, beside=None):
+    """Shows a view of the crane, from its beginning."""
+    wide, returns, _ = views.VIEWS[name]
+    return [*([{"action": "teleport", "target": "name:Crane", "to": beside, "at": at(*views.BESIDE)}] if beside else []),
+            put("name:Eye", "camera", active=False), put("name:Crane", "camera", active=True, fov_deg=wide),
+            {"action": "play_clip", "target": "name:Crane", "clip": f"view: {name}"},
+            set_data("view", name), set_data("returns", returns), show("Sight", False), show("Own eyes", name != "replay")]
+
+
+def own_eyes():
+    return [put("name:Crane", "camera", active=False), put("name:Eye", "camera", active=True), {"action": "stop_clip", "target": "name:Crane"},
+            set_data("view", ""), show("Own eyes", False), {"action": "raise", "topic": "own eyes"}]
+
+
+# Whoever walks isn't taken away from what they see.
+STILL = [{"check": "input", "name": name, "op": "==", "value": 0} for name in ("side", "ahead")]
 
 
 def rule(name, on, actions, when=(), **more):
@@ -576,7 +597,12 @@ def rules(voxels, ground_floor):
                                      {"action": "turn", "target": "name:Eye", "input": "pitch", "axis": "pitch", "speed": 120, "lowest": -80, "highest": 80}]),
         rule("nobody is lost", "tick", [{"action": "teleport", "at": at(*START)}], each="name:Player",
              when=[{"check": "position", "axis": "y", "op": "<", "value": -3}]),
+        # The views of the crane. In the replay the inputs are those of the first time.
+        *(rule(f"own eyes: {name}", pressed(name), own_eyes(), when=[data("view", "!=", ""), data("state", "!=", "again")]) for name in ("side", "ahead")),
+        rule("the view is over", topic("clip_finished"), own_eyes(), when=[of_self("crane", True), data("view", "!=", ""), data("returns", "==", True)]),
+        rule("the dot again", topic("own eyes"), [show("Sight", True)], when=[data("open", "==", "no"), data("state", "!=", "end")]),
         # Shot 1.
+        rule("see it rise", topic("build"), view("rise"), when=STILL),
         rule("begin", button("Start"), [*go("build"), show("Menu", False), show("Goal", True), show("Numbers", True), show("Sight", True),
                                         {"action": "build", "target": "name:Mill", "key": "mill", "ticks": BUILD_TICKS, "topic": "built"}]),
         *(rule(f"shutters {side}", "tick", [put("self", "mesh_renderer", visible=True)], each=f"tag:shutter {side}", once=True,
@@ -609,6 +635,8 @@ def rules(voxels, ground_floor):
         rule("light falls in", "tick", [*go("racks"), set_data("dusk", 420), put("name:Head lamp", "light", intensity=0.02)],
              when=[state("dark"), {"check": "voxels", "of": "name:Mill", "op": "<=", "value": voxels - LIGHT}]),
         # Shot 3. For seven seconds there is only the light from the hole.
+        rule("see the racks fall", "tick", [*view("racks"), put("tag:hammer", "mesh_renderer", visible=False)], once=True,
+             when=[state("racks"), {"check": "position", "of": "tag:rack top", "axis": "y", "op": "<", "value": 2.1}, *STILL]),
         rule("dusk", "tick", [add_data("dusk", -1)], when=[data("dusk", ">", 0)]),
         rule("the end of dusk", "tick", [{"action": "raise", "topic": "lamps"}, put("name:Head lamp", "light", intensity=0)], when=[data("dusk", "==", 1)]),
         rule("the lamps go on", topic("lamps"), [set_data("lamps", len(ROWS) * ROW_TICKS)]),
@@ -636,6 +664,8 @@ def rules(voxels, ground_floor):
         rule("measure at once", pressed("loads"), [{"action": "raise", "topic": "measure"}, show("Loads", True)], when=[data("state", "!=", "menu"), data("state", "!=", "build")]),
         rule("measure", {"event": "every", "ticks": 30}, [{"action": "raise", "topic": "measure"}],
              when=[{"check": "input", "name": "loads", "op": ">", "value": 0}, data("state", "!=", "menu"), data("state", "!=", "build")]),
+        rule("see the loads", pressed("loads"), view("loads"), when=[state("loads"), *STILL]),
+        rule("seen enough", topic("fire"), own_eyes(), when=[data("view", "==", "loads")]),
         rule("sense the loads", topic("measure"), [{"action": "sense_load", "target": f"tag:{tag}", "to": "name:Mill", "within": within} for tag, within in GAUGES.items()]),
         *(rule(f"colour {n} of each {tag}", topic("measure"), [put("self", "mesh_renderer", visible=True, color=shade)], each=f"tag:{tag}",
                when=carries("self", n)) for n, (_, _, shade) in enumerate(LOADS) for tag in GAUGES),
@@ -647,7 +677,7 @@ def rules(voxels, ground_floor):
         rule("seen the loads", {"event": "input_released", "name": "loads"}, go("fire"), when=[state("loads")]),
         # The charges. `newest` marks the last one, and `after` counts how long after the first one each of them was set
         # off, for the attack in shot 7. A pause of more than two seconds counts as two seconds.
-        *(rule(f"open the board: {name}", pressed("board"), [*board(True), set_data("open", "now")], when=[state(name), data("open", "==", "no")])
+        *(rule(f"open the board: {name}", pressed("board"), [*own_eyes(), *board(True), set_data("open", "now")], when=[state(name), data("open", "==", "no")])
           for name in CHOOSING),
         rule("close the board", pressed("board"), [*board(False), set_data("open", "no")], when=[data("open", "==", "yes")]),
         rule("the board is open", "tick", [set_data("open", "yes")], when=[data("open", "==", "now")]),
@@ -662,7 +692,12 @@ def rules(voxels, ground_floor):
             set_data("lit", True, f"name:Charge {place}"), set_data("kept", True, f"name:Charge {place}"),
             put(f"name:Charge {place}", "mesh_renderer", mesh_asset="charge_lit"), put(f"name:Fire {place}", "ui", enabled=False, text="–", background="disabled", color="disabled_text"),
             add_data("charges", 1), set_data("last", place), set_data("pause", 0), set_data("open", "no"), *board(False),
-            {"action": "keep_moment", "moment": "last charge"}]) for place in PLACES),
+            {"action": "keep_moment", "moment": "last charge"}, {"action": "raise", "topic": "a charge"}]) for place in PLACES),
+        # It is seen from near by. Then either everything comes down, or the corner, or the mill stands.
+        rule("see the charge", topic("a charge"), view("charge", beside="self"), each="tag:charge", when=[of_self("newest", True), *STILL]),
+        rule("see it stand", "tick", view("stands"), when=[data("pause", "==", 150), data("view", "==", "charge"), data("state", "!=", "attack")]),
+        rule("see it fall", "tick", view("falls"), when=[data("sink", "==", 1), data("charges", ">", 0), data("state", "!=", "again"), *STILL]),
+        rule("see the corner fall", topic("the corner"), view("corner"), when=[data("sink", "==", 0), data("charges", ">", 0), data("state", "!=", "again"), *STILL]),
         *(rule(f"the first is {place}", button(f"Fire {place}"), [set_data("first_post", place)], when=[state("fire")]) for place in PLACES),
         *(rule(f"the other is {place}", button(f"Fire {place}"), [set_data("third_post", place)], when=[data("second", "!=", "-")]) for place in PLACES),
         rule("pause", "tick", [add_data("pause", 1)], when=[data("charges", ">", 0)]),
@@ -671,7 +706,7 @@ def rules(voxels, ground_floor):
         rule("the corner was gone", "tick", [set_data("corner", "gone")], when=[data("corner", "==", "-"), CORNER_OFF]),
         rule("the corner falls", "tick", [set_data("corner", "fell")], when=[
             data("corner", "==", "loose"), {"check": "touching", "of": "name:Corner top", "to": "tag:voxel_piece", "negate": True}]),
-        rule("the corner breaks off", "tick", [set_data("corner", "loose")], when=[data("corner", "==", "stands"), CORNER_OFF]),
+        rule("the corner breaks off", "tick", [set_data("corner", "loose"), {"action": "raise", "topic": "the corner"}], when=[data("corner", "==", "stands"), CORNER_OFF]),
         rule("the lamp in the corner", "tick", [put("name:Hook 7", "rigid_body", is_kinematic=False), put("name:Lamp 7", "light", intensity=0),
                                                 put("name:Lamp 7", "mesh_renderer", mesh_asset="lamp")],
              when=[data("corner", "==", "loose"), data("sink", "==", 0), {"check": "exists", "of": "name:Hook 7"}], cooldown_ticks=6000),
@@ -711,9 +746,10 @@ def rules(voxels, ground_floor):
              when=[state("falling"), data("down", "==", True)]),
         rule("rest", "tick", [add_data("rest", 1)], when=[state("fallen")]),
         # Shot 5.
-        rule("back", pressed("back"), [*go("again"), *RISEN, {"action": "go_back", "moment": "last charge", "backwards_sec": BACKWARDS, "carry": ["name:Story"], "replay": True}],
+        rule("back", pressed("back"), [*go("again"), *RISEN, set_data("due", "replay"), {"action": "go_back", "moment": "last charge", "backwards_sec": BACKWARDS, "carry": ["name:Story"], "replay": True}],
              when=[state("fallen")]),
         rule("the replay shows", "tick", [show("Replay", True), show("Hashes", True)], when=[state("again")]),
+        rule("see the replay", "tick", [*view("replay"), set_data("due", "")], when=[data("due", "==", "replay")]),
         rule("the same collapse", "tick", [{"action": "take_hash", "target": "name:Story", "key": "second"}],
              when=[state("again"), data("down", "==", True), data("second", "==", "-")]),
         rule("the replay goes on", "tick", [add_data("rest", -1)], when=[state("again"), data("second", "!=", "-")]),
@@ -727,7 +763,9 @@ def rules(voxels, ground_floor):
                                                  {"action": "go_back", "moment": "last charge", "backwards_sec": BACKWARDS, "carry": ["name:Story"]}], when=[state("same")]),
         rule("put it out", "tick", [set_data("lit", False, "self"), set_data("fuse", FUSE, "self"), put("self", "mesh_renderer", mesh_asset="charge")],
              each="tag:charge", when=[state("other"), of_self("newest", True), of_self("lit", True)]),
-        rule("the board again", "tick", [*board(True), show("Hashes", False), set_data("open", "yes")], when=[data("open", "==", "again")]),
+        rule("the board again", "tick", [*own_eyes(), *board(True), show("Hashes", False), set_data("open", "yes"), {"action": "raise", "topic": "a pause"}], when=[data("open", "==", "again")]),
+        # In shot 7 all of them go off as fast as they did here, but nobody can see two at once.
+        rule("a pause between two", topic("a pause"), [add_data("after", 90, "self")], each="tag:charge", when=[of_self("kept", False)]),
         rule("another collapse", "tick", [{"action": "take_hash", "target": "name:Story", "key": "third"}],
              when=[state("toppling"), data("down", "==", True), data("third", "==", "-")]),
         # Or only the corner fell this time.
@@ -739,12 +777,14 @@ def rules(voxels, ground_floor):
         # Shot 7. The charges remember what the person did.
         rule("back to the whole mill", pressed("back"), [*go("steel"), *RISEN, {"action": "go_back", "moment": "built", "backwards_sec": BACKWARDS, "carry": ["name:Story", "tag:charge"]}],
              when=[state("ruin")]),
-        rule("steel", "tick", [set_data("steel", "going in"), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"},
+        rule("steel", "tick", [set_data("steel", "going in"), *own_eyes(), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"},
+                               {"action": "raise", "topic": "steel goes in"},
                                # As in shot 1 nothing gives way before all of it is there. A half-built beam draws load to it that it
                                # can't carry on yet.
                                {"action": "set_collapse", "on": False},
                                {"action": "build", "target": "name:Mill", "key": "steel", "ticks": 300, "topic": "steel is in"}],
              when=[state("steel"), data("steel", "==", "no")]),
+        rule("see the steel", topic("steel goes in"), view("steel"), when=STILL),
         rule("the same charges", topic("shutters"), [put("self", "mesh_renderer", visible=True)], each="tag:charge", when=[state("steel"), of_self("kept", True)]),
         rule("steel is in", topic("steel is in"), [*go("ready"), {"action": "set_collapse", "on": True}]),
         rule("the attack", pressed("back"), go("attack"), when=[state("ready")]),
@@ -753,10 +793,13 @@ def rules(voxels, ground_floor):
         rule("the loads go on", {"event": "every", "ticks": 30}, [{"action": "raise", "topic": "measure"}], when=[state("attack")]),
         rule("they wait", topic("attack"), [set_data("waits", True, "self")], each="tag:charge", when=[of_self("kept", True)]),
         rule("wait", "tick", [add_data("after", -1, "self")], each="tag:charge", when=[of_self("waits", True)]),
-        rule("their turn", "tick", [set_data("lit", True, "self"), set_data("waits", False, "self"), put("self", "mesh_renderer", mesh_asset="charge_lit")],
+        rule("their turn", "tick", [
+            set_data("lit", True, "self"), set_data("waits", False, "self"), put("self", "mesh_renderer", mesh_asset="charge_lit"),
+            set_data("newest", False, "tag:charge"), set_data("newest", True, "self"), {"action": "raise", "topic": "a charge"}],
              each="tag:charge", when=[of_self("waits", True), data("after", "<", 0, of="self")]),
         rule("quiet", "tick", [add_data("quiet", 1)], when=[state("attack"), data("kept", "==", True, of="tag:charge"),
              data("waits", "==", True, of="tag:charge", negate=True), data("lit", "==", True, of="tag:charge", negate=True)]),
+        rule("see it hold", "tick", view("holds"), when=[state("attack"), data("quiet", "==", 70), *STILL]),
         # The end, good or bad. Nobody gets stuck.
         *the_end("it holds", [state("attack"), data("quiet", ">=", 600), STANDS, CORNER_STANDS], "It holds",
                  "All of your charges went off once more, and this time the mill stands on its steel."),
@@ -783,65 +826,75 @@ def board(is_open):
 
 
 def the_end(name, when, title, text):
-    return [rule(name, "tick", [*go("end"), set_data("title", title), set_data("text", text), show("End", True), show("Goal", False), *board(False), show("Sight", False)], when=when)]
+    return [rule(name, "tick", [*go("end"), set_data("title", title), set_data("text", text), show("End", True), show("Goal", False), *board(False), show("Sight", False), show("Own eyes", False)], when=when)]
 
 
 # ------------------------------------------------------------------------------------------------------ the interface
 
-SMALL = {"kind": "text", "size": 26, "color": "muted"}
+# Nothing stands in front of what a shot shows: the words are on a band at the lower edge that fades into the picture,
+# and what comes only sometimes lies on dark glass in a corner. White on this glass has a contrast of 5 to 1 even with
+# white behind it. `tall` is the layout for a window that is taller than wide.
+INK, GLASS = "#0a0e16", "#0a0e16b0"
+SMALL = {"kind": "text", "size": 24, "color": "#d9dfe9"}
+BAND = {"kind": "panel", "anchor": "bottom", "fill": "width", "arrange": "row", "align": "end", "gap": 40, "padding": 28,
+        "background": f"{INK}00", "background_to": f"{INK}e8", "gradient": "down"}
+ON_GLASS = {"kind": "panel", "padding": 14, "radius": 10, "background": GLASS, "show": False}
 
 
 def line(name, label, value):
-    return [element(f"{name} line", "Hashes", kind="panel", arrange="row", gap=16, align="middle"),
-            element(name, f"{name} line", kind="text", size=32, bold=True, width=170, text=value),
+    return [element(f"{name} line", "Hashes", kind="panel", arrange="row", gap=14, align="middle"),
+            element(name, f"{name} line", kind="text", size=28, bold=True, width=140, text=value),
             element(f"{name} label", f"{name} line", text=label, **SMALL)]
 
 
 INTERFACE = [
     element("Sight", kind="panel", anchor="center", width=6, height=6, radius=3, background="#ffffffb0", show=False),
-    element("Left", kind="panel", x=32, y=32, arrange="column", gap=16),
-    element("Numbers", "Left", kind="panel", arrange="column", gap=4, background="panel", padding=20, radius=16, show=False),
-    element("Clock", "Numbers", kind="text", size=56, bold=True, text="{time:m:ss.00}"),
-    element("Voxels", "Numbers", text="{Mill.voxels:0,000} voxels joined", **SMALL),
-    element("Pieces", "Numbers", text="Loose pieces: {tag:voxel_piece.count}", **SMALL),
-    element("Goal", kind="panel", anchor="bottom", y=-32, fill="width", margin=24, max_width=1240, arrange="column", gap=6, padding=24,
-            radius=20, background="panel", show=False),
-    element("Shot", "Goal", text="{Story.shot}", **SMALL),
-    element("What to do", "Goal", kind="text", size=40, bold=True, wrap=True, text="{Story.goal}"),
-    element("Hint", "Goal", wrap=True, text="{Story.hint}", **SMALL),
-    element("Hashes", "Left", kind="panel", arrange="column", gap=4, padding=20, radius=16, background="panel", show=False),
+    element("Goal", show=False, min_height=280, **BAND, tall={"arrange": "column", "align": "start", "justify": "end", "gap": 12, "padding": 20, "min_height": 300}),
+    element("Words", "Goal", kind="panel", fill="width", arrange="column", gap=2),
+    element("Shot", "Words", text="{Story.shot}", **SMALL),
+    element("What to do", "Words", kind="text", size=38, bold=True, wrap=True, text="{Story.goal}", tall={"size": 32}),
+    element("Hint", "Words", wrap=True, text="{Story.hint}", **SMALL),
+    element("Numbers", "Goal", kind="panel", arrange="column", align="end", gap=2, show=False, tall={"arrange": "row", "align": "middle", "gap": 18}),
+    element("Clock", "Numbers", kind="text", size=38, bold=True, text="{time:m:ss.00}", tall={"size": 24}),
+    element("Voxels", "Numbers", text="{Mill.voxels:0,000} voxels joined", **SMALL, tall={"size": 20}),
+    element("Pieces", "Numbers", text="{tag:voxel_piece.count} loose pieces", **SMALL, tall={"size": 20}),
+    element("Left", kind="panel", x=24, y=24, arrange="column", gap=12, tall={"x": 16, "y": 16}),
+    element("Hashes", "Left", arrange="column", gap=2, **ON_GLASS, tall={"y": 56}),
     *line("First", "{Story.first_post}: {Story.first_did}", "{Story.first}"),
     *line("Second", "the same input again", "{Story.second}"),
     *line("Third", "{Story.third_post}: {Story.third_did}", "{Story.third}"),
     element("Verdict", "Hashes", text="{Story.verdict}", **SMALL),
-    element("Replay", kind="text", anchor="top_right", x=-32, y=32, size=36, bold=True, padding=16, radius=12, background="panel", color="warning", text="Replay", show=False),
-    element("Loads", "Left", kind="panel", arrange="column", gap=8, padding=20, radius=16, background="panel", show=False),
-    element("Loads title", "Loads", kind="text", size=30, bold=True, text="Load, in % of what breaks it"),
-    element("Load colours", "Loads", kind="panel", arrange="row", gap=28),
-    *(element(f"Load colours {side}", "Load colours", kind="panel", arrange="column", gap=8) for side in (0, 1)),
+    element("Replay", anchor="top_right", x=-24, y=24, **{**ON_GLASS, "kind": "text", "size": 30, "bold": True, "color": "warning"}, text="Replay", tall={"x": -16, "y": 16}),
+    element("Own eyes", anchor="top_right", x=-24, y=24, **{**ON_GLASS, **SMALL, "size": 22, "padding": 10}, text="W A S D: your own eyes", tall={"x": -16, "y": 16, "size": 18}),
+    element("Loads", "Left", arrange="column", gap=8, **ON_GLASS, tall={"y": 56}),
+    element("Loads legend", "Loads", kind="panel", arrange="row", align="middle", gap=24, tall={"arrange": "column", "align": "start", "gap": 6}),
+    element("Loads title", "Loads legend", kind="text", size=24, bold=True, text="Load, in % of what breaks it"),
+    element("Load colours", "Loads legend", kind="panel", arrange="row", align="middle", gap=20),
     *(part for n, (low, code, _) in enumerate(LOADS) for part in (
-        element(f"Load {n}", f"Load colours {n // 2}", kind="panel", arrange="row", gap=16, align="middle"),
-        element(f"Load {n} colour", f"Load {n}", kind="panel", width=48, height=28, radius=6, background=code),
-        element(f"Load {n} label", f"Load {n}", text=f"{'above' if n else 'up to'} {low if n else LOADS[1][0]}", **SMALL))),
-    element("Steel", "Loads", kind="panel", arrange="column", gap=4, show=False),
-    element("Steel title", "Steel", kind="text", size=30, bold=True, text="The steel"),
-    element("Board", kind="panel", anchor="right", x=-32, y=-36, arrange="column", align="middle", gap=10, padding=20, radius=24, background="panel", show=False),
-    element("Board title", "Board", kind="text", size=34, bold=True, text="Which post?"),
+        element(f"Load {n}", "Load colours", kind="panel", arrange="row", gap=8, align="middle"),
+        element(f"Load {n} colour", f"Load {n}", kind="panel", width=30, height=22, radius=4, background=code),
+        element(f"Load {n} label", f"Load {n}", text=f"{'over' if n else 'to'} {low if n else LOADS[1][0]}", **SMALL))),
+    element("Steel", "Loads", kind="panel", arrange="row", align="middle", gap=20, show=False, tall={"gap": 12}),
+    element("Steel title", "Steel", kind="text", size=24, bold=True, text="The steel", tall={"size": 20}),
+    element("Board", anchor="right", x=-24, y=-60, arrange="column", align="middle", gap=8, **{**ON_GLASS, "padding": 18}, tall={"anchor": "bottom", "x": 0, "y": -300, "gap": 6, "padding": 12}),
+    element("Board title", "Board", kind="text", size=28, bold=True, text="Which post?", tall={"size": 24}),
     *(part for number in (4, 3, 2, 1) for part in (
-        element(f"Row {number}", "Board", kind="panel", arrange="row", gap=12),
-        *(element(f"Fire {letter}{number}", f"Row {number}", tag="fire", kind="button", size=34, width=110, text=f"{letter}{number}", focus=True)
+        element(f"Row {number}", "Board", kind="panel", arrange="row", gap=8),
+        *(element(f"Fire {letter}{number}", f"Row {number}", tag="fire", kind="button", size=28, width=84, text=f"{letter}{number}", focus=True, tall={"width": 92, "size": 24})
           for letter in "ABCD"))),
-    element("Board hint", "Board", text="The colours show what each carries.\nThe door is at the bottom. Tab closes this.", **SMALL),
-    element("Menu", **mill.CARD),
-    element("Title", "Menu", kind="text", size=56, bold=True, text="Load-bearing"),
-    element("About", "Menu", kind="text", size=30, wrap=True,
+    element("Board hint", "Board", text="The door is at the bottom.\nTab closes this.", **{**SMALL, "size": 20}, text_align="middle"),
+    element("Menu", min_height=460, **BAND, tall={"arrange": "column", "align": "start", "justify": "end", "gap": 20, "padding": 24, "min_height": 560}),
+    element("Menu words", "Menu", kind="panel", fill="width", arrange="column", gap=8),
+    element("Title", "Menu words", kind="text", size=88, bold=True, text="Load-bearing", tall={"size": 72}),
+    element("About", "Menu words", kind="text", size=30, wrap=True, max_width=1100,
             text="A mill of a million small blocks. Every wall and column carries what stands on it, until you take one away."),
-    element("Start", "Menu", kind="button", size=36, fill="width", text="Start", focus=True),
+    element("Start", "Menu", kind="button", size=38, min_width=280, text="Start", focus=True, tall={"fill": "width"}),
     # Low, so that the ground floor with its steel stays visible.
-    element("End", show=False, **{**mill.CARD, "padding": 20, "gap": 8, "max_width": 1240}),
-    element("End title", "End", kind="text", size=44, bold=True, text="{Story.title}"),
-    element("End text", "End", kind="text", size=28, wrap=True, text="{Story.text}"),
-    element("Again", "End", kind="button", size=30, text="Play again", focus=True),
+    element("End", show=False, min_height=230, **BAND, tall={"arrange": "column", "align": "start", "justify": "end", "gap": 14, "padding": 20, "min_height": 320}),
+    element("End words", "End", kind="panel", fill="width", arrange="column", gap=4),
+    element("End title", "End words", kind="text", size=48, bold=True, text="{Story.title}"),
+    element("End text", "End words", kind="text", size=26, wrap=True, text="{Story.text}"),
+    element("Again", "End", kind="button", size=30, min_width=240, text="Play again", focus=True, tall={"fill": "width"}),
 ]
 
 # ------------------------------------------------------------------------------------------------------------ building
@@ -972,9 +1025,10 @@ def main(binary):
     clock_parts, clips = clocks()
     for thing in [*crates(), *lamp_parts, *clock_parts, *CHARGES, *gauges(), *collars(reinforced), PLAYER, EYE, *HAMMER, STORY, *INTERFACE, mill.TOWER_TOP, CORNER_TOP]:
         engine.spawn(thing)
-    for thing in [element(f"Steel at {place}", "Steel", text=f"at {place}: {{Steel {place}.board.load:0}} %", **SMALL) for place in reinforced]:
+    for thing in [element(f"Steel at {place}", "Steel", text=f"{place} {{Steel {place}.board.load:0}} %", **SMALL, tall={"size": 20}) for place in reinforced]:
         call("ai.set_bb", entity_id=engine.ids[thing["name"].replace(" at", "")], key="load", num_val=0)  # A text needs a value from the start.
         engine.spawn(thing)
+    engine.spawn(CRANE)
     for above, below, anchor_a, anchor_b in joints:
         call("world.set_joint", entity_id=engine.ids[below], body_a=engine.ids[above], body_b=engine.ids[below], kind="ball", anchor_a=anchor_a, anchor_b=anchor_b)
 
@@ -990,7 +1044,7 @@ def main(binary):
         clip("wider", 1.5, named("Eye", "camera.fov", [(0, FAR), (1.5, NEAR)]), autoplay=False),
         clip("swing", 0.33, named("Arm", "rotation.pitch", [(0, 0), (0.1, -63), (0.33, 0)]), autoplay=False),
     ]
-    for one in clips:
+    for one in [*clips, *(views.flight(name, engine.ids["Crane"]) for name in views.VIEWS)]:
         call("media.add_clip", clip=one)
     call("sim.set_controls", controls=[{"input": name, "control": control, "value": value} for name, control, value in CONTROLS])
     for one in rules(voxels, ground_floor=voxels // 5):
