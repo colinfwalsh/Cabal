@@ -97,16 +97,16 @@ A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a 
 
 `cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
 
-**On 2026-12-25 it drew on the GPU for the first time**: [37 runs of seven games on a screen that nobody sees](specs/gpu-renderer.md#checks) and four in windows, without an error. Other windows covered the four, so none of their pictures got to the display, and nobody has played yet. If the GPU reports an error, a person has to agree before anything runs there again.
+**On 2026-12-25 it drew on the GPU for the first time**: [runs of seven games on a screen that nobody sees](specs/gpu-renderer.md#checks) and five in windows, without an error. One of the five was in front, and 839 of its 847 pictures got to the display. Nobody has played yet. If the GPU reports an error, a person has to agree before anything runs there again.
 
 | Goal | Result |
 | --- | --- |
 | The standing mill at 1920 × 1080: no picture above 16.7 ms in a minute | nearly, on a hidden screen. The GPU takes 1.7 ms. On the processor 2 of 3,598 pictures took longer at a load of 5 to 9, and 15 of 3,600 at 12 to 14 |
 | The mill coming down: 99% of the pictures within 16.7 ms | yes on a hidden screen, as long as the computer isn't busy with something else: 9 ms on the processor and 3.9 ms on the GPU, which work at the same time. At a load of 12 to 14 on 14 cores that held in three of five runs; in the other two the processor needed 55 and 72 ms, and the game fell behind for up to 0.65 s |
-| From a key to the picture in at most 3 pictures | not measured, because no picture has got to a display |
-| First picture of the mill in under 1 s | yes: 73 to 146 ms on a hidden screen, 184 to 194 ms in a window |
+| From a key to the picture in at most 3 pictures | not always: 10 of 16 keys took 3 pictures (34 ms on a display with 85 a second), the other 6 took 4 (46 ms) |
+| First picture of the mill in under 1 s | yes: 73 to 146 ms on a hidden screen, 184 to 452 ms in five windows |
 | Memory doesn't grow in 60 minutes of play | holds without drawing: the mill 67 to 72 MB, `orb_run` 59 to 61 MB. With drawing not measured |
-| Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not in 71 runs of 10 seconds or less |
+| Whether the GPU's [slow state](specs/gpu-renderer.md#checks) appears at 60 and at 120 pictures a second | not in the mill. `first_light` changes between 6.9 and 9.3 ms |
 
 Measured on an M4 Max without the GPU, 900 ticks with the charges in the west from tick 1, 30, 60 or 90, the middle of five runs each, at a load of 45 to 7; at most 3 of the 900 ticks took more than 16.7 ms. The same ticks through `cabal serve` take as long. Two agents that call without a pause during the collapse get about 8,000 answers a second each, and the game keeps its 60 ticks a second.
 

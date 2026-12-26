@@ -1,6 +1,6 @@
 # Spec: GPU renderer and player
 
-**Status:** stages 1 and 2 are done on a Mac, behind `cabal screenshot --gpu-experimental`, and buildings of voxels are drawn. Stage 3, the window, opens and draws, but so far always behind other windows, where the display shows none of it; [what has to be measured](#what-is-open) before it counts as done is listed. **Why:** no Cabal game can be played at 60 frames per second with the engine's own drawing.
+**Status:** stages 1 and 2 are done on a Mac, behind `cabal screenshot --gpu-experimental`, and buildings of voxels are drawn. Stage 3, the window, opens and draws on a display, but nobody has played in it yet; [what is still open](#what-is-open) before it counts as done is listed. **Why:** no Cabal game can be played at 60 frames per second with the engine's own drawing.
 
 ## Decisions
 
@@ -13,7 +13,7 @@
 
 1. **Offscreen on Metal.** Instanced opaque meshes, depth, metal/roughness shading, sky light, up to 32 lights, tone mapping. *Done.*
 2. **Shadows and anti-aliasing.** 4× multisampling and [shadow maps](#shadows). *Done.*
-3. **[The player](#the-player).** *Runs in a window. Nobody has seen it on a display yet.*
+3. **[The player](#the-player).** *Runs in a window. Nobody has played in it yet.*
 4. **[Textures and transparency](textures.md#on-the-gpu).** *Written, has never run on a GPU.*
 5. **Linux and browsers** through WebGPU. The shaders move to one source at that point.
 
@@ -103,8 +103,8 @@ Not measured: a level larger than the mill, the search for the right volume amon
 
 `scripts/gpu_runs.py` has the runs in their order, and [Checks](#checks) has what they gave. Not measured:
 
-- A window that a person can see: that it takes keys, mouse and gamepad, and gets through a new size, another display and sleep. The four windows of 2026-12-25 opened, drew for ten seconds each and closed, but others covered them, so none of their 4,710 pictures got to the display.
-- The time from a key to its picture on a display.
+- A window that a person can see: that it takes keys, mouse and gamepad, and gets through a new size, another display and sleep. So far a program pressed the keys. On 2026-12-25 four windows drew behind others, which covered them, and a fifth drew in front for ten seconds while the mill came down: 839 of its 847 pictures got to the display, which shows 85 a second, and none was late.
+- **A key that takes four pictures.** In that window 16 keys were pressed. Ten were on the display after 34 ms, which is three of its pictures, and six after 46 ms, which is four. The goal is three. A tick every 16.7 ms and a picture every 11.8 ms don't keep in step, and pictures lie between the last two ticks, so some keys wait longer.
 - An hour of drawing without growing memory. Without drawing it doesn't grow.
 
 ### What happens before a game begins
@@ -158,7 +158,7 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 | A machine without a GPU, or a program built without the headers of Metal 4, answers with a clear error | the second is tested, with `-DCABAL_NO_METAL4`. The first is written for Linux and not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
 
-**The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. In games it didn't appear: in 71 runs on 2026-12-25, at 60 and 120 pictures a second and as fast as possible, the tenths of the standing mill's runs were all between 1.68 and 1.75 ms. That is more than the 0.7 to 0.8 ms above, which are of a view inside.
+**The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. In the mill it didn't appear: in all runs on 2026-12-25, at 60 and 120 pictures a second and as fast as possible, the tenths of the standing mill's runs were all between 1.68 and 1.75 ms. `first_light` does change between two speeds, 6.9 and 9.3 ms, within a run. Haze, shadow maps and the search for what is visible take the same time in both; everything that goes over all pixels takes 1.7 times as long. That is more than the 0.7 to 0.8 ms above, which are of a view inside.
 
 **The run that was stopped:** on 2026-12-24 the test with 100,000 instances didn't end within 20 seconds. It had been built without `--release`, where the processor needs 1.7 s for each copy of a picture; the same test without a GPU runs out of time too. The system log has no GPU error from that time. The test is now three, one for each number of instances, and each prints how long it waited, calculated and drew, and gives up by itself.
 
@@ -201,7 +201,20 @@ Four more games followed at a load of 20 to 40, 60 pictures a second. That load 
 | `mill_textured`, coming down | 3.6 and 4.1 | 5.0 and 5.0 |
 | `first_light`, a sunbeam in haze | 5.9 and 6.5 | 12.3 and 12.6 |
 
-Each game ended with the same hash as without the GPU. **Haze is the dearest effect** and takes more than the [demo](demo.md#what-it-may-cost) may spend on a whole picture.
+Each game ended with the same hash as without the GPU.
+
+**Where the time goes in `first_light`** was measured once the report listed passes, at a load of 5 to 12 and with a haze that looks faster into the sun's maps. The slowest hundredth is now 9.4 ms in both runs:
+
+| Pass | GPU, ms: fast | slow |
+| --- | --- | --- |
+| Light in the air | 3.2 | 3.2 |
+| Counting the light of all pixels, for the eye | 1.1 | 2.0 |
+| Scene | 1.1 | 1.9 |
+| Adding up those counts | 0.3 | 0.6 |
+| Dust, and the light behind it | 0.3 | 0.6 |
+| All others together | 0.8 | 1.0 |
+
+The eye takes up to 2.6 ms for a single number. It counts with one thread for each row of the picture, far fewer than the GPU could run at once. That is the next thing to make faster.
 
 At a load of 12 to 14 the times on the GPU were the same, but the processor's weren't: in two of five collapses the simulation got so little of it that the slowest hundredth took 55 and 72 ms and the game fell up to 0.65 s behind. The other three stayed below 14 ms. All five ended with the same hash, so the work was the same. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms.
 
