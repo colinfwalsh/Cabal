@@ -1033,9 +1033,9 @@ class Shift:
         out += tipping(self) if self.racks_tip else []
         return out + counting(self)
 
-    def prepare(self, call, folder):
+    def prepare(self, call, folder, sounds=("horn", "press")):
         """The figures, the sounds and the machine of their movements. `folder` is that of the game: figures and sounds are
-        copied there, because a game only reads its own files."""
+        copied there, because a game only reads its own files. `sounds` are those that it plays, see make_sounds.py."""
         os.makedirs(os.path.join(folder, "figures"), exist_ok=True)
         os.makedirs(os.path.join(folder, "sounds"), exist_ok=True)
         for name, _, _ in figures.PEOPLE:
@@ -1045,7 +1045,7 @@ class Shift:
         call("animator.set_machine", machine=MACHINE)
         call("material.set", name="horn glass", color={"r": 0.30, "g": 0.03, "b": 0.02}, roughness=0.2)
         call("material.set", name="horn glass lit", color={"r": 1, "g": 0.2, "b": 0.1}, glow={"r": 6, "g": 0.12, "b": 0.04})
-        for name, seconds in script("make_sounds", "make_sounds.py").main(os.path.join(folder, "sounds")).items():
+        for name, seconds in script("make_sounds", "make_sounds.py").main(os.path.join(folder, "sounds"), sounds).items():
             call("audio.set_clip", name=name, path=f"sounds/{name}.wav", seconds=seconds)
 
     def stand_racks(self, engine):

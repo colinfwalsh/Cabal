@@ -145,7 +145,7 @@ def begin(n, rng):
 
 GATE = 21.3  # The gates are in the walls at 20 m.
 SHIFT = Shift(
-    seed=1871,  # Who stands where, what they wear and how quick they are.
+    seed=1871, zone_group=4,  # Who stands where, what they wear and how quick they are.
     carts=[(-4.3, -7.3), (-4.3, -4.5)], racks=[(3.9, z) for z in (-4.6, -2.8, -1.0, 0.8)], begin=begin,
     # Along the north wall: a lever and the press that it moves, all driven by one shaft under the ceiling.
     levers=[-7.4, -4.4, -1.5, 1.5, 4.4, 7.4], lever_z=7.45, shaft=(3.15, 8.95, 18.6),
@@ -258,7 +258,7 @@ def main(binary):
     call = engine.call
     for material in mill.MATERIALS:
         call("voxel.set_material", **material)
-    SHIFT.prepare(call, HERE)
+    SHIFT.prepare(call, HERE, sounds=("horn", "door", "press"))
     call("material.set", name="lamp glass", color={"r": 1, "g": 0.86, "b": 0.62}, glow={"r": 6, "g": 4.4, "b": 2.6})
     call("material.set", name="lamp glass dim", color={"r": 1, "g": 0.80, "b": 0.5}, glow={"r": 2, "g": 1.2, "b": 0.5})
     call("render.set_air", **AIR)
