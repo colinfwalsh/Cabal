@@ -22,6 +22,7 @@ COLUMNS, at, box, element, joined = mill.COLUMNS, mill.at, mill.box, mill.elemen
 sys.path.insert(0, HERE)
 import look  # noqa: E402
 import rescue  # noqa: E402
+import sounds  # noqa: E402
 import views  # noqa: E402
 
 views.VIEWS.update(rescue.VIEWS)
@@ -605,6 +606,7 @@ def rules(voxels, ground_floor):
     """`voxels` is how many the finished mill has, `ground_floor` how many it has when the shutters can go in."""
     out = [
         *rescue.rules(sys.modules[__name__], steel_goes_in),
+        *sounds.rules(sys.modules[__name__]),
         rule("remember the start", "start", [{"action": "keep_moment", "moment": "start"}]),
         # Walking and looking. The body never turns, only the eye does.
         rule("walk", "tick", [{"action": "drive", "speed": 4.5, "x_input": "side", "z_input": "ahead", "facing": "name:Eye"}], each="name:Player"),
@@ -926,7 +928,7 @@ class Engine:
 
     def spawn(self, thing):
         """`parent` is the name of the entity that holds it."""
-        thing = dict(thing)
+        thing = sounds.dressed(dict(thing))
         parent = thing.pop("parent", None)
         self.ids[thing["name"]] = self.call("world.spawn", **thing, **({"parent_id": self.ids[parent]} if parent else {}))["entity_u64"]
 
@@ -1017,6 +1019,7 @@ def main(binary):
     engine = Engine(binary)
     call = engine.call
     dress(call)
+    sounds.prepare(call, HERE)
     for material in MATERIALS:
         call("voxel.set_material", **material)
 
