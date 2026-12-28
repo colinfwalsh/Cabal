@@ -1,0 +1,343 @@
+namespace cabal_runtime
+
+// Rubble: what the hits don't tell. The physics finds one contact for two bodies in a step and stops them with
+// a few impulses, but pieces that fall on each other lose their energy in thousands of small breaks and
+// scrapes. So the ears look at the energy instead: what the bodies of a place had before the step and don't
+// have after it, without what was told as hits and what rubbing turned into heat, is told as rubble.
+//
+// Most of what breaks in a collapse never becomes a body. It falls as loose rubble (`voxel_heap.blood`), and what
+// that brings to the ground belongs to the same heaps.
+
+/// Added to the number of a common sound: the rubble of a material is one line in the list.
+priv const RUBBLE: u64 = 1 << 59
+/// What bodies lose within a cube of this many metres is one heap.
+priv const HEAP_M: f64 = 8.0
+/// More places than this in one tick are told with the last of them.
+const MAX_RUBBLE_PLACES: u64 = 64
+/// Less than this in one tick is no rubble: it is somebody who puts down a box.
+priv const LEAST_RUBBLE_J: f64 = 0.5
+/// A heap of a material goes on as the same sound in the list within so many ticks.
+priv const ONE_HEAP_TICKS: u64 = 60
+/// Of a piece that lands on what doesn't move, the ground gets as much as the piece.
+priv const GROUND_GETS: f64 = 0.5
+/// A heap that has this part of its energy from one body sounds like that body, from all its sides. It is less than half, because
+/// the ground gets the other half.
+priv const MOSTLY: f64 = 0.4
+/// Loose rubble has pieces from bricks to grit. For the ears they are as large as a voxel of it, and half as thick.
+priv const LOOSE_M: f64 = 0.1
+/// What such a piece, which weighs 1 kg, leaves of its energy to the ground: a slab of eight times its size, as in a hit, that
+/// weighs 100 kg. As there, the lighter one takes more of the blow.
+priv const LOOSE_SHAKES: f64 = 0.01
+/// What a heap of loose rubble sounds like when something hits it: it gives way like earth and doesn't ring, whatever it is made of.
+const HEAP_SOUNDS_LIKE: str = "soil"
+
+/// What a body lost in a step.
+@derive(Copy)
+priv struct BodyLoss {
+    entity: u64
+    /// The energy of its motion and its height, before the step without after it. Less than 0 for a body that
+    /// another one pushed.
+    lost_j: f64
+    at: cabal_physics.Vec3f
+    touches: bool = false
+    /// The strongest push it got, and where. That is where it breaks and rubs, and not in its middle.
+    push: f64 = 0.0
+    pushed_at: cabal_physics.Vec3f = cabal_physics.Vec3f.ZERO
+    /// Something that doesn't move, if it touches such a thing, and where.
+    ground: Option<(u64, cabal_physics.Vec3f)> = .None
+}
+
+/// Loose rubble that came down in a tick, in one lot.
+@derive(Copy)
+priv struct CameDown {
+    material: u64
+    energy_j: f64
+    at: cabal_physics.Vec3f
+    pieces: u64
+    /// What it came down on, and where.
+    ground: Option<(u64, cabal_physics.Vec3f)>
+}
+
+/// Whose pieces a heap is of. They sound apart, since they differ in size.
+@derive(Copy, Eq)
+priv enum HeapOf {
+    Bodies
+    Loose
+    /// The ground that loose rubble comes down on.
+    Under
+}
+
+/// The rubble of one material at one place.
+priv struct Heap {
+    place: u64
+    material: u64
+    of: HeapOf = .Bodies
+    energy_j: f64 = 0.0
+    /// Sums, weighted with the energy.
+    at: cabal_physics.Vec3f = cabal_physics.Vec3f.ZERO
+    length: f64 = 0.0
+    thickness: f64 = 0.0
+    pieces: u64 = 0
+    /// The body that lost the most of it.
+    most_j: f64 = 0.0
+    most: cabal_sound.SoundBody
+}
+
+/// The energy of a body's motion.
+priv fn motion_j(b: cabal_physics.BodyState, velocity: cabal_physics.Vec3f, spin: cabal_physics.Vec3f, turned: cabal_physics.Quatf) -> f64 {
+    let w = turned.inv_rotate(spin)
+    let turning: f64 = 0.0
+    if b.inv_inertia.x > 0.0 { turning += w.x * w.x / b.inv_inertia.x }
+    if b.inv_inertia.y > 0.0 { turning += w.y * w.y / b.inv_inertia.y }
+    if b.inv_inertia.z > 0.0 { turning += w.z * w.z / b.inv_inertia.z }
+    0.5 * (b.mass * velocity.dot(velocity) + turning)
+}
+
+/// What damping took from the motion that a body has after a step. Nothing breaks by that, so it makes no sound.
+priv fn damped_j(b: cabal_physics.BodyState, velocity: cabal_physics.Vec3f, motion: f64, dt: f64) -> f64 {
+    let onwards = 0.5 * b.mass * velocity.dot(velocity)
+    let (slower, turns_slower) = (1.0 + b.linear_damping * dt, 1.0 + b.angular_damping * dt)
+    onwards * (slower * slower - 1.0) + std.f64.max(motion - onwards, 0.0) * (turns_slower * turns_slower - 1.0)
+}
+
+/// Notes what each body lost in this step, after the physics and before anything breaks.
+fn Ears.note_losses(mut ears: Ears, engine: Engine, contacts: Vec<cabal_physics.Contact>) {
+    ears.losses.clear()
+    ears.loss_of.clear()
+    ears.moving_j = 0.0
+    let gravity = engine.physics.config.gravity
+    for b in engine.physics.bodies {
+        if !(b.kind is .Dynamic) || b.is_trigger || is_somebody(b) { continue }
+        let still = b.sleeping
+        let v = if still { cabal_physics.Vec3f.ZERO } else { b.velocity }
+        let after = if still { 0.0 } else { motion_j(b, v, b.angular_velocity, b.rotation) }
+        ears.moving_j += after
+        let .Some(m) = ears.before.lookup(b.entity_id) else { continue }
+        // The two halves of the step: how far it fell in it is what the mean of both speeds says.
+        let fell = if b.use_gravity { 0.5 * engine.fixed_dt * b.gravity_scale * m.velocity.add(v).dot(gravity) } else { 0.0 }
+        ears.loss_of.insert(b.entity_id, ears.losses.len())
+        ears.losses.push(BodyLoss { entity: b.entity_id, lost_j: m.energy_j - after + b.mass * fell - damped_j(b, v, after, engine.fixed_dt), at: m.at })
+    }
+    for c in contacts {
+        if c.is_trigger || !(c.impulse > 0.0) { continue }
+        let (a, b) = (engine.physics.get_body(c.entity_a), engine.physics.get_body(c.entity_b))
+        ears.touch(c.entity_a, c.entity_b, c.point, c.impulse)
+        ears.touch(c.entity_b, c.entity_a, c.point, c.impulse)
+        // What rubs turns to heat, and a slide tells what is heard of it.
+        let before = along_surface(ears.velocity_at(c.entity_a, c.point).sub(ears.velocity_at(c.entity_b, c.point)), c.normal)
+        let after = along_surface(velocity_now(a, c.point).sub(velocity_now(b, c.point)), c.normal)
+        let grip = std.f64.sqrt((if a is .Some(x) { x.friction } else { 0.0 }) * (if b is .Some(y) { y.friction } else { 0.0 }))
+        ears.take_from_loss(c.entity_a, c.entity_b, rubbing_j(grip * c.impulse, before, after, mass_between(a, b)))
+    }
+}
+
+priv fn along_surface(v: cabal_physics.Vec3f, normal: cabal_physics.Vec3f) -> f64 {
+    v.sub(normal.scale(v.dot(normal))).length()
+}
+
+/// How fast a body moves at a point after the step.
+priv fn velocity_now(b: Option<cabal_physics.BodyState>, at: cabal_physics.Vec3f) -> cabal_physics.Vec3f {
+    let .Some(x) = b else { return cabal_physics.Vec3f.ZERO }
+    if !(x.kind is .Dynamic) || x.sleeping { return cabal_physics.Vec3f.ZERO }
+    x.velocity.add(x.angular_velocity.cross(at.sub(x.position)))
+}
+
+/// The mass that a push between two bodies moves. What doesn't move by itself has no end of it.
+priv fn mass_between(a: Option<cabal_physics.BodyState>, b: Option<cabal_physics.BodyState>) -> f64 {
+    let inverse = 0.0
+    if a is .Some(x) && x.kind is .Dynamic { inverse += 1.0 / x.mass }
+    if b is .Some(y) && y.kind is .Dynamic { inverse += 1.0 / y.mass }
+    if inverse > 0.0 { 1.0 / inverse } else { 0.0 }
+}
+
+/// What friction turns to heat in a tick, with at most this push and with the speeds along the surface before and
+/// after. If the slide ends in the tick, there is no more than the motion it had.
+fn rubbing_j(push: f64, before: f64, after: f64, mass: f64) -> f64 {
+    let work = push * 0.5 * (before + after)
+    if after < 0.1 * before { std.f64.min(work, 0.5 * mass * before * before) } else { work }
+}
+
+priv fn Ears.touch(mut ears: Ears, entity: u64, other: u64, at: cabal_physics.Vec3f, push: f64) {
+    let .Some(i) = ears.loss_of.lookup(entity) else { return }
+    ears.losses[i].touches = true
+    if push > ears.losses[i].push {
+        ears.losses[i].push = push
+        ears.losses[i].pushed_at = at
+    }
+    if ears.loss_of.lookup(other) is .None { ears.losses[i].ground = .Some((other, at)) }
+}
+
+/// This energy is accounted for: a hit was told, or it became heat. The one that lost more pays first, since what
+/// falls on a heap has lost it, and not the heap.
+fn Ears.take_from_loss(mut ears: Ears, a: u64, b: u64, energy_j: f64) {
+    match (ears.loss_of.lookup(a), ears.loss_of.lookup(b)) {
+        (.Some(i), .Some(k)) => {
+            let ahead = ears.losses[i].lost_j - ears.losses[k].lost_j
+            let first = std.f64.min(std.f64.abs(ahead), energy_j)
+            let both = 0.5 * (energy_j - first)
+            ears.losses[i].lost_j -= both + (if ahead > 0.0 { first } else { 0.0 })
+            ears.losses[k].lost_j -= both + (if ahead > 0.0 { 0.0 } else { first })
+        },
+        (.Some(i), .None) => { ears.losses[i].lost_j -= energy_j },
+        (.None, .Some(k)) => { ears.losses[k].lost_j -= energy_j },
+        (.None, .None) => {},
+    }
+}
+
+priv fn heap_cell(p: cabal_physics.Vec3f) -> (i64, i64, i64) {
+    (std.f64.floor(p.x / HEAP_M).to_i64(), std.f64.floor(p.y / HEAP_M).to_i64(), std.f64.floor(p.z / HEAP_M).to_i64())
+}
+
+/// Of a body that came apart, only what the blow stopped has lost its energy. The rest moves on.
+fn Ears.keep_what_stopped(mut ears: Ears, apart: Vec<CameApart>) {
+    for one in apart {
+        if ears.loss_of.lookup(one.entity) is .Some(i) { ears.losses[i].lost_j *= one.stays }
+    }
+    let sum: f64 = 0.0
+    for l in ears.losses {
+        if l.touches { sum += l.lost_j }
+    }
+    for c in ears.came_down { sum += c.energy_j }
+    ears.lost_j = std.f64.max(sum, 0.0)
+}
+
+/// Notes a lot of loose rubble that has come down on these cells.
+priv fn hear_landing(mut engine: Engine, f: FallingRubble, cells: Vec<(i32, i32, i32)>) {
+    if cells.is_empty() { return }
+    let .Some(ears) = std.mem.replace(mut engine.ears, .None) else { return }
+    let gravity = engine.physics.config.gravity.length()
+    let v = f.velocity
+    let thrown = 0.5 * (v.x * v.x + v.y * v.y + v.z * v.z)
+    let gained: f64 = 0.0
+    let at = cabal_physics.Vec3f.ZERO
+    for (x, y, z) in cells {
+        let there = cell_middle(x, y, z)
+        gained += thrown + gravity * std.f64.max(f.at.y - there.y, 0.0)
+        at = at.add(there)
+    }
+    // What the lowest of it falls on. The heap that it adds to doesn't have it yet.
+    let low = cell_middle(cells[0].0, cells[0].1, cells[0].2)
+    for (x, y, z) in cells {
+        let there = cell_middle(x, y, z)
+        if there.y < low.y { low = there }
+    }
+    let below = engine.physics.raycast_with(engine.voxels, low, cabal_physics.Vec3f { x: 0.0, y: -1.0, z: 0.0 }, 3.0 * LOOSE_M, cabal_physics.QueryFilter {})
+    let ground: Option<(u64, cabal_physics.Vec3f)> = .None
+    if below is .Some(hit) { ground = .Some((hit.entity_id, hit.point)) }
+    let of = f.material.to_u64()
+    ears.came_down.push(CameDown {
+        material: if of < ears.materials.len() { ears.materials[of] } else { 0u64 }
+        energy_j: kg_of_units(engine, f.material, RUBBLE_CELL) * gained
+        at: at.scale(1.0 / cells.len().to_f64())
+        pieces: cells.len(), ground
+    })
+    engine.ears = .Some(ears)
+}
+
+/// Which place this is in, a new one if there is still room for one.
+priv fn heap_at(mut places: Vec<(i64, i64, i64)>, mut nets: Vec<f64>, mut gross: Vec<f64>, p: cabal_physics.Vec3f) -> u64 {
+    let cell = heap_cell(p)
+    for i in 0..places.len() {
+        if places[i] == cell { return i }
+    }
+    if places.len() >= MAX_RUBBLE_PLACES { return places.len() - 1 }
+    places.push(cell)
+    nets.push(0.0)
+    gross.push(0.0)
+    places.len() - 1
+}
+
+/// Tells the mixer what is left. Bodies push each other, so what counts is the sum of a place.
+fn Ears.tell_rubble(mut ears: Ears, engine: Engine) {
+    let places: Vec<(i64, i64, i64)> = []
+    let nets: Vec<f64> = []
+    let gross: Vec<f64> = []
+    let heaps: Vec<Heap> = []
+    let losses = std.mem.replace(mut ears.losses, [])
+    for l in losses {
+        if !l.touches { continue }
+        let lost = l.lost_j
+        let where = if l.push > 0.0 { l.pushed_at } else { l.at }
+        let place = heap_at(mut places, mut nets, mut gross, where)
+        nets[place] += lost
+        if !(lost > 0.0) { continue }
+        gross[place] += lost
+        let body = ears.body_of(engine, l.entity, where)
+        let own = lost
+        if l.ground is .Some((ground, at)) {
+            own = lost * (1.0 - GROUND_GETS)
+            add_to_heap(mut heaps, place, ears.body_of(engine, ground, at), at, lost - own, 1, .Bodies)
+        }
+        add_to_heap(mut heaps, place, body, where, own, 1, .Bodies)
+    }
+    ears.losses = losses
+    ears.losses.clear()
+    for c in ears.came_down {
+        let place = heap_at(mut places, mut nets, mut gross, c.at)
+        let body = cabal_sound.SoundBody { id: RUBBLE | c.material, material: c.material, mass_kg: 0.0, length_m: LOOSE_M, thickness_m: 0.5 * LOOSE_M }
+        let own = c.energy_j
+        if c.ground is .Some((ground, at)) {
+            own = c.energy_j * (1.0 - LOOSE_SHAKES)
+            let under = ears.body_of(engine, ground, at)
+            let length = std.f64.min(under.length_m, 8.0 * LOOSE_M)
+            let slab = cabal_sound.SoundBody { length_m: length, thickness_m: std.f64.min(under.thickness_m, 0.1 * length), mass_kg: 0.0, ..under }
+            add_to_heap(mut heaps, place, slab, at, c.energy_j - own, c.pieces, .Under)
+        }
+        add_to_heap(mut heaps, place, body, c.at, own, c.pieces, .Loose)
+    }
+    ears.came_down.clear()
+    for h in heaps {
+        if h.material == 0 || h.of is .Bodies && !(nets[h.place] > 0.0) { continue }
+        // Nothing that lands gives loose rubble its energy back, so all of that counts.
+        let energy_j = if h.of is .Bodies { h.energy_j * std.f64.min(nets[h.place] / gross[h.place], 1.0) } else { h.energy_j }
+        if energy_j < LEAST_RUBBLE_J { continue }
+        let each = 1.0 / h.energy_j
+        let id = RUBBLE | h.material
+        let what = cabal_sound.SoundRubble {
+            id, material: h.material, energy_j, pieces: h.pieces
+            at: cabal_sound.SoundVec { x: h.at.x * each, y: h.at.y * each, z: h.at.z * each }
+            piece_m: h.length * each, piece_thickness_m: h.thickness * each
+        }
+        // If it is mostly one large body that is crushed, all of that sounds.
+        let from: Option<cabal_sound.SoundBody> = if h.most_j >= MOSTLY * h.energy_j { .Some(h.most) } else { .None }
+        if !ears.tell_from(cabal_sound.SoundCommand.Rubble(what), from) || ears.live.on { continue }
+        ears.note(id, what.at, SoundNote.Break(BreakNote { material: h.material, energy_j }))
+    }
+}
+
+priv fn add_to_heap(mut heaps: Vec<Heap>, place: u64, body: cabal_sound.SoundBody, at: cabal_physics.Vec3f, energy_j: f64, pieces: u64, of: HeapOf) {
+    let i = heaps.len()
+    for k in 0..heaps.len() {
+        if heaps[k].place == place && heaps[k].material == body.material && heaps[k].of == of { i = k }
+    }
+    if i == heaps.len() { heaps.push(Heap { place, material: body.material, of, most: body }) }
+    heaps[i].energy_j += energy_j
+    heaps[i].at = heaps[i].at.add(at.scale(energy_j))
+    heaps[i].length += body.length_m * energy_j
+    heaps[i].thickness += body.thickness_m * energy_j
+    heaps[i].pieces += pieces
+    if body.mass_kg > 0.0 && energy_j > heaps[i].most_j {
+        heaps[i].most_j = energy_j
+        heaps[i].most = body
+    }
+}
+
+/// The line of the rubble of a material.
+fn Ears.line_of_rubble(mut ears: Ears, id: u64, now: u64) -> u64 {
+    let new = ears.arrived_from(id) ?? Arrived { began: now }
+    let broke = new.broke
+    if ears.lines_of_bodies.lookup(id) is .Some(line) {
+        if line >= ears.lines.len() || broke is .None { return line }
+        if was_within(ONE_HEAP_TICKS, ears.lines[line].last, now) {
+            ears.lines[line].last = now
+            if ears.lines[line].broke is .Some(old) && broke is .Some(b) && b.energy_j > old.energy_j { ears.lines[line].broke = broke }
+            return line
+        }
+    }
+    let line = ears.add_line(HeardLine {
+        cause: "rubble", body: true, entity: .None, sound: .None, clip: "", began: new.began, last: now, loudest_tick: now, energy: 0.0
+        direction: 0.0, distance: 0.0, hits: 0, note: .None, broke, charge_kg: .None, why: ""
+    })
+    ears.lines_of_bodies.insert(id, line)
+    line
+}
