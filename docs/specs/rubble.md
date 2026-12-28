@@ -22,6 +22,14 @@
 9. **People take a heap as ground.** They walk over what is low enough for a step (0.35 m unless `ai.set_ground` says otherwise) and around what is higher. Pieces from 0.2 m on count once they lie still, rubble once it has landed.
 10. **A heap rests under somebody who stands on it.** Their weight presses on a piece without waking it, as the weight of a box would. When they leave, the piece wakes once, because it may have been their weight that held it.
 
+## What the heap looks like
+
+A loose volume shows the mean colour of the broken material, including any interior texture. Its cells vary in brightness and the light falls on two facets per face with bevelled edges. Vertical sides catch some light from above. This leaves the collision surface, depth and silhouette of the merged faces intact.
+
+The renderer scatters up to 4,096 pieces across exposed top cells. A hash of the cell and volume chooses the pieces independently of camera and tick. There are short bricks, thin timber splinters, plaster flakes and other stones. Each takes its colour from the cell beneath. Even at the edge of a step their corners stay within 4 cm of the supporting cell. They have no mass or contacts.
+
+Up to 1,024 chips show loose material in flight. The renderer estimates the path from velocity, release height, arrival tick and the support now below the destination. A support that moves or crumbles can change this estimate. Chips stop at arrival even if the simulation has to wait for space. The separate spray from a break is an effect of its own.
+
 ## Checks
 
 - `heap:` tests in `voxel_heap_tests.blood` of `cabal_runtime`: no unit is lost in a collapse and in explosions, no voxel hangs, one voxel bears nothing and a layer does, and undo, rewinding and loading go on in the same bits.

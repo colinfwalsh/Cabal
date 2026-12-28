@@ -128,7 +128,7 @@ The shader reads 4 × 4 texels around a point and compares each with the depth t
 
 ## Dust
 
-Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Chips aren't drawn.
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. The spray of chips from a break is missing. [Loose rubble](rubble.md) uses ordinary box instances for its fragments and flying chips. The volume row carries a loose flag in word 18. The shader uses it to shade the broken material without wall patterns, with the same facets as in software. Only the CPU recorder and shader checks have exercised these changes.
 
 ## Lockups
 

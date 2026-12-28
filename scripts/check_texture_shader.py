@@ -174,11 +174,19 @@ int main(int argc, char** argv) {
         int x = int(w.next()), y = int(w.next()), z = int(w.next());
         solid.see(was_solid(built.data(), uint(built.size()), 0u, x, y, z) ? 1 : 0, w.next());
     }
+    Tally rubble{"loose rubble", 1e-5};
+    for (uint n = w.next(); n > 0; n--) {
+        uint axis = w.next();
+        float3 offset = w.three();
+        float a = w.number(), b = w.number(), fade = w.number();
+        float4 f = rubble_facet(axis, offset, a, b, fade);
+        rubble.see(f.x, w.number()); rubble.see(f.y, w.number()); rubble.see(f.z, w.number()); rubble.see(f.w, w.number());
+    }
     if (w.at != w.all.size()) { printf("the file is longer than it says\n"); return 1; }
     bool good = true;
     good &= color.tell(0.0005); good &= metal.tell(0.0005); good &= lean.tell(0.0005); good &= holes.tell(0.0003);
     good &= sides.tell(0); good &= laid.tell(0); good &= bent.tell(0.001);
-    good &= along.tell(0.002); good &= hands.tell(0); good &= solid.tell(0);
+    good &= along.tell(0.002); good &= hands.tell(0); good &= solid.tell(0); good &= rubble.tell(0);
     return good ? 0 : 1;
 }
 """

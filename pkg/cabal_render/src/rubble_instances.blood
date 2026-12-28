@@ -1,0 +1,141 @@
+namespace cabal_render
+
+// Both renderers instance the same box mesh. Only the colour and the pose vary.
+/// Most pieces on the surface of all heaps in a picture.
+pub const MAX_RUBBLE_FRAGMENTS: u64 = 4096
+/// Most chips in flight in a picture.
+pub const MAX_FLYING_CHIPS: u64 = 1024
+/// A picture-only id like the outlines. Chips in flight have no entity that can be picked.
+pub const FLYING_CHIP_ID: u64 = 1u64 << 61
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Fragment { Brick, Timber, Plaster, Stone }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FlyingChip {
+    pub position: Vec3r
+    pub material: u8
+    pub seed: u64
+    pub seconds: f64
+}
+
+@derive(Copy)
+priv struct Scatter {
+    seed: u64
+    volume: u64
+    cell: cabal_voxel.Voxel
+    material: u8
+}
+
+priv fn fragment_size(kind: Fragment) -> Vec3r {
+    match kind {
+        .Brick => Vec3r.new(0.052, 0.017, 0.029)
+        .Timber => Vec3r.new(0.063, 0.009, 0.013)
+        .Plaster => Vec3r.new(0.039, 0.009, 0.033)
+        .Stone => Vec3r.new(0.034, 0.020, 0.029)
+    }
+}
+
+priv fn fragment_of(looks: [VoxelLook], number: u64) -> Fragment {
+    if number == 0 || number > looks.len() { return .Stone }
+    looks[number - 1].fragment
+}
+
+priv fn loose_bit(kind: Fragment, color: RgbColor, seed: u64, time: Option<f64>) -> SoftInstance {
+    let size = 0.62 + (seed & 255).to_f64() * (0.38 / 255.0)
+    let light = 0.56 + ((seed >> 8) & 255).to_f64() * (0.79 / 255.0)
+    let yaw = ((seed >> 16) & 65535).to_f64() * (6.283185307179586 / 65536.0)
+    let tilt = ((seed >> 32) & 255).to_f64() * (0.28 / 255.0) - 0.14
+    let turn = Quatr.from_axis_angle(Vec3r.new(0.0, 1.0, 0.0), yaw)
+    let spin = if time is .Some(t) { t * (7.0 + 24.0 * tilt) } else { 0.0 }
+    SoftInstance {
+        entity_id: FLYING_CHIP_ID
+        half_extents: fragment_size(kind).scale(size)
+        rotation: turn.mul(Quatr.from_axis_angle(Vec3r.new(0.0, 0.0, 1.0), tilt + spin))
+        base_color: scale_color(color, light)
+        roughness: .Some(0.95)
+        cast_shadows: false
+    }
+}
+
+/// Compete for a slot by the hash of the cell. A change to a rectangle or its neighbours leaves
+/// the other cells in place. Even a large heap gets fragments on all sides.
+priv fn scatter_on(mut slots: Vec<Option<Scatter>>, g: cabal_voxel.VoxelGeometry, index: u64, volume: u64, id: u32) {
+    let v: view cabal_voxel.VolumeGeometry = g.volumes[index]
+    let across = v.spec.chunks_x
+    let up = v.spec.chunks_y
+    for p in 0..v.meshes.len() {
+        if v.meshes[p] == 0 { continue }
+        let mesh: view cabal_voxel.ChunkMesh = g.meshes[v.meshes[p] - 1]
+        let place = p.to_u32()
+        for i in mesh.first[3]..mesh.first[4] {
+            let face = cabal_voxel.unpack_face(mesh.faces[i.to_u64()])
+            let y = (place / across % up) * 32 + face.y
+            for dz in 0..face.high {
+                let z = (place / across / up) * 32 + face.z + dz
+                for dx in 0..face.wide {
+                    let cell = cabal_voxel.Voxel { x: (place % across) * 32 + face.x + dx, y, z }
+                    let seed = voxel_seed(cabal_voxel.Voxel { x: cell.x ^ id, y, z })
+                    if seed >> 61 != 0 { continue }
+                    let at = (seed >> 40) % MAX_RUBBLE_FRAGMENTS
+                    if slots[at] is .Some(was) && was.seed <= seed { continue }
+                    slots[at] = .Some(Scatter { seed, volume, cell, material: face.material })
+                }
+            }
+        }
+    }
+}
+
+/// Append cosmetic instances after the entities, before any outlines. A fragment rests at the centre
+/// of its own top face. At 10 cm the farthest corner is within 65 mm horizontally of that centre
+/// and rises less than 32 mm, so even at an exposed edge it lies within 36 mm of the collider.
+pub fn SoftScene.add_rubble(mut scene: SoftScene, library: MeshLibrary, falling: [FlyingChip]) {
+    let g: view cabal_voxel.VoxelGeometry = library.voxels
+    let slots: Vec<Option<Scatter>> = []
+    for i in 0..scene.volumes.len() {
+        let v: view SoftVolume = scene.volumes[i]
+        if !v.visible { continue }
+        let .Some(index) = g.volume_index(v.volume) else { continue }
+        if !g.volumes[index].spec.loose || !is_usable_volume(v) { continue }
+        if slots.is_empty() { slots = Vec.filled(MAX_RUBBLE_FRAGMENTS, .None) }
+        scatter_on(mut slots, g, index, i, v.volume)
+    }
+    if slots.is_empty() && falling.is_empty() { return }
+    // A registered mesh named box could be any size and would ignore the half extents.
+    let box = "box"
+    if library.registered.contains(box) {
+        for i in 0..library.registered.len() {
+            box = "rubble/${i}/box"
+            if !library.registered.contains(box) { break }
+        }
+    }
+    let cache = new_surface_cache(false)
+    let looks = voxel_surfaces(mut cache, library, scene.voxel_looks)
+    for slot in slots {
+        let .Some(chip) = slot else { continue }
+        let v: view SoftVolume = scene.volumes[chip.volume]
+        let .Some(index) = g.volume_index(v.volume) else { continue }
+        let unit = g.volumes[index].spec.voxel_mm.to_f64() * 0.001
+        let scale = std.f64.min(1.0, unit * 10.0)
+        let cell = chip.cell
+        let middle = Vec3r.new(cell.x.to_f64() + 0.5, cell.y.to_f64() + 1.0, cell.z.to_f64() + 0.5).scale(unit)
+        middle.y += 0.006 * scale
+        let n = chip.material.to_u64()
+        let part = loose_bit(fragment_of(scene.voxel_looks, n), looks[n].inside.color, chip.seed, .None)
+        let turn = v.rotation.normalize()
+        part.entity_id = v.entity_id
+        part.half_extents = part.half_extents.scale(scale)
+        part.rotation = turn.mul(part.rotation)
+        part.position = v.position.add(turn.rotate(middle))
+        part.mesh_asset = box.clone()
+        scene.instances.push(part)
+    }
+    for i in 0..std.num.min(falling.len(), MAX_FLYING_CHIPS) {
+        let chip = falling[i]
+        let n = chip.material.to_u64()
+        let part = loose_bit(fragment_of(scene.voxel_looks, n), looks[n].inside.color, chip.seed, .Some(chip.seconds))
+        part.position = chip.position
+        part.mesh_asset = box.clone()
+        scene.instances.push(part)
+    }
+}
