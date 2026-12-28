@@ -1,0 +1,1022 @@
+namespace cabal_metal
+
+// The light that air in haze gets from the sky, from surfaces and from other air, in kernels. The software does the same in
+// `air_light.blood` of `pkg/cabal_render`. `gpu_bounce.blood` there lists the passes, which run only while there is haze.
+//
+// `GLOW_TABLES` is what the picture's air and the probes read, `GLOW_SHADERS` what finds it.
+
+priv const GLOW_TABLES: str = """
+// ---------------------------------------------------------------------------- light that the air throws back
+//
+// Like `air_light.blood` of the software renderer: change both or neither. Air in haze gets light from the sky, from
+// surfaces and from other air. It is looked for at a few places: some on the way through the middle of each of the
+// columns that share the picture, some on ways all around the camera.
+
+/// What the passes need to know. `first_ray` is the first ray of a place in the table of rays, `looks` how many places a
+/// ray looks at on its way. The rows are those of the brightest lights in the table `RayLamp`. The corners are those of
+/// the squares of `side` pixels in which the picture's air gets its light, `slots` counts the places.
+struct GlowPlan {
+    uint wide, high, first_ray, looks;
+    uint suns, lamps, corners_wide, corners_high;
+    uint side, slots, width, height;
+    uint sun_rows[MAX_AIR_SUNS];
+    uint lamp_rows[MAX_AIR_LAMPS];
+};
+
+// What pixels and surfaces read lies in one table. First come four numbers, of which the first says whether any column has
+// air outdoors behind a room. Then for each column the depth from which on it is outdoors. Then the light: for each column
+// at `AIR_KNOTS` depths five rows, once as seen from the room and once outdoors. In the end for each corner how far away the
+// farthest thing around it is if that is outdoors, otherwise 0.
+constant uint GLOW_ROWS = 5;
+constant uint GLOW_HELD_AIM = 0;
+constant uint GLOW_LIT = 1;
+constant uint GLOW_AIM = 2;
+constant uint GLOW_BRIGHT = 3;
+constant uint GLOW_SEEN = 4;
+/// Farther than anything. Shaders reckon without infinity.
+constant float ENDLESS_WAY = 1e30f;
+
+static uint first_glow_row(const device GlowPlan& g) { return (g.wide * g.high + 7) / 4; }
+static uint first_glow_corner(const device GlowPlan& g) { return 4 * (first_glow_row(g) + 2 * g.wide * g.high * AIR_KNOTS * GLOW_ROWS); }
+
+/// How deep in the picture a knot lies.
+static float depth_of_knot(uint k) { return k == 0 ? 0.0f : AIR_NEAR * (exp2(float(k * STEPS_PER_KNOT) * AIR_GROWS) - 1.0f); }
+
+/// The four columns around a place in the picture, what each counts for, and how much of it is outdoors.
+struct GlowCorners { uint4 column; float4 share; float4 past; };
+
+static GlowCorners corners_of_glow(float2 pixel, float depth, const device GlowPlan& g, const device uint* table) {
+    const float2 most = float2(float(g.wide - 1), float(g.high - 1));
+    const float2 at = clamp(pixel / float2(float(g.width), float(g.height)) * (most + 1.0f) - 0.5f, float2(0.0f), most);
+    const uint left = min(uint(at.x), g.wide - 1), right = min(left + 1, g.wide - 1);
+    const uint above = min(uint(at.y), g.high - 1), below = min(above + 1, g.high - 1);
+    const float across = at.x - float(left), down = at.y - float(above);
+    GlowCorners out;
+    out.column = uint4(above * g.wide + left, above * g.wide + right, below * g.wide + left, below * g.wide + right);
+    out.share = float4((1.0f - across) * (1.0f - down), across * (1.0f - down), (1.0f - across) * down, across * down);
+    out.past = float4(0.0f);
+    const float2 corner = floor(max(pixel, float2(0.0f)) / float(g.side) + 0.5f);
+    const uint number = min(uint(corner.y), g.corners_high - 1) * g.corners_wide + min(uint(corner.x), g.corners_wide - 1);
+    if (as_type<float>(table[first_glow_corner(g) + number]) > 0.0f) {
+        for (uint k = 0; k < 4; k++) {
+            const float past = as_type<float>(table[4 + out.column[k]]);
+            out.past[k] = past < ENDLESS_WAY ? clamp(4.0f * (min(depth, ENDLESS_WAY) / past - 1.0f), 0.0f, 1.0f) : 0.0f;
+        }
+    }
+    return out;
+}
+
+/// One of the five rows at a knot.
+static float3 glow_at_knot(uint which, uint knot, const thread GlowCorners& c, const device GlowPlan& g, const device uint* table) {
+    const device float4* rows = (const device float4*)table + first_glow_row(g);
+    const uint outdoors = g.wide * g.high;
+    float3 sum = float3(0.0f);
+    for (uint k = 0; k < 4; k++) {
+        const uint row = knot * GLOW_ROWS + which, each = AIR_KNOTS * GLOW_ROWS;
+        float3 here = rows[c.column[k] * each + row].xyz;
+        if (c.past[k] > 0.0f) { here = mix(here, rows[(outdoors + c.column[k]) * each + row].xyz, c.past[k]); }
+        sum += here * c.share[k];
+    }
+    return sum;
+}
+
+/// What the eye sees of that light along the way through a corner of the squares, at each knot. How far the picture goes
+/// there says whether the air behind a room is outdoors.
+struct GlowOnWay { float3 knots[AIR_KNOTS]; };
+
+static GlowOnWay glow_on_way(uint corner, const device GlowPlan& g, const device uint* table) {
+    const float2 pixel = float2(float(corner % g.corners_wide), float(corner / g.corners_wide)) * float(g.side);
+    const GlowCorners c = corners_of_glow(pixel, as_type<float>(table[first_glow_corner(g) + corner]), g, table);
+    GlowOnWay out;
+    for (uint k = 0; k < AIR_KNOTS; k++) { out.knots[k] = glow_at_knot(GLOW_SEEN, k, c, g, table); }
+    return out;
+}
+
+/// How much brighter or darker something with the direction `aim` is on the side toward `n`.
+static float glow_onto(float3 aim, float3 n) { return max(1.0f + 2.0f * dot(aim, n), 0.1f); }
+
+/// The light that air at a place in the picture sends to a surface that faces `n` and sees nothing but air.
+static float3 brightness_of_air(float2 pixel, float depth, float3 n, const device GlowPlan& g, const device uint* table) {
+    const GlowCorners c = corners_of_glow(pixel, depth, g, table);
+    uint k = 1;
+    while (k + 1 < AIR_KNOTS && depth_of_knot(k) < depth) { k++; }
+    const float before = depth_of_knot(k - 1);
+    const float part = clamp((depth - before) / (depth_of_knot(k) - before), 0.0f, 1.0f);
+    const float3 bright = mix(glow_at_knot(GLOW_BRIGHT, k - 1, c, g, table), glow_at_knot(GLOW_BRIGHT, k, c, g, table), part);
+    const float3 lit = mix(glow_at_knot(GLOW_LIT, k - 1, c, g, table), glow_at_knot(GLOW_LIT, k, c, g, table), part);
+    const float3 aim = mix(glow_at_knot(GLOW_AIM, k - 1, c, g, table), glow_at_knot(GLOW_AIM, k, c, g, table), part);
+    const float3 held = mix(glow_at_knot(GLOW_HELD_AIM, k - 1, c, g, table), glow_at_knot(GLOW_HELD_AIM, k, c, g, table), part);
+    return bright + lit * (glow_onto(aim, n) / glow_onto(held, n));
+}
+"""
+
+priv const GLOW_SHADERS: str = """
+// --------------------------------------------------------------------------- finding the light that air throws back
+//
+// First come the ways on which places lie: `look_around_air` sees how far they go, `leave_building`, `limit_ways` and
+// `open_corners` where the picture shows air outdoors from a room, and `place_air` puts the places. `send_place_rays` and
+// `sum_places` find what light comes to them, and how much of it from the air at which other places. Then they give each
+// other light in rounds, `light_of_places`, `mix_places` and `finish_places`: once so that cells of surfaces get light from
+// the air, and once at the end for `air_tables`, which writes what everybody reads.
+
+/// The middle of a column in pixels.
+static float2 middle_of_column(uint column, const device GlowPlan& g) {
+    return float2((float(column % g.wide) + 0.5f) / float(g.wide) * float(g.width), (float(column / g.wide) + 0.5f) / float(g.high) * float(g.height));
+}
+
+/// The way from the camera through a place in the picture, one metre deep.
+static float3 way_through_place(float2 pixel, const device LightPlan& p) {
+    return p.ahead.xyz + p.right.xyz * (pixel.x / (0.5f * float(p.width)) - 1.0f) + p.up.xyz * (1.0f - pixel.y / (0.5f * float(p.height)));
+}
+
+/// The directions of the ways around the camera: along the axes, then toward the corners of a cube.
+static float3 direction_around(uint i) {
+    const float sign = i % 2 == 0 ? 1.0f : -1.0f;
+    if (i < 6) { return float3(i / 2 == 0 ? sign : 0.0f, i / 2 == 1 ? sign : 0.0f, i / 2 == 2 ? sign : 0.0f); }
+    const uint k = i - 6;
+    const float part = 0.57735026919f;
+    return float3(part * sign, k / 2 % 2 == 0 ? part : -part, k / 4 == 0 ? part : -part);
+}
+
+/// Where a way ends, how deep in it a building ends behind which it goes on outdoors (0 if none does), how deep that way
+/// goes, and the pixel through which it leads. First come the ways around the camera, then the columns.
+struct AirWay { float end; float leaves; float far; uint pixel; };
+
+/// Whether the camera stands in a room.
+static bool is_indoors(const device AirWay* ways) {
+    uint open = 0;
+    for (uint i = 0; i < DIRECTIONS_AROUND; i++) { open += ways[i].end >= NOWHERE ? 1 : 0; }
+    return open < OPEN_AROUND;
+}
+
+/// Whether nothing is above a place relative to the camera.
+static bool is_under_sky(float3 at, const device LightPlan& p, const thread RayWorld& w) {
+    return walk_world<false>(p.shift + at, float3(0.0f, 1.0f, 0.0f), NOWHERE, NO_ITEM, 0, w).item == NO_ITEM;
+}
+
+kernel void look_around_air(uint t [[thread_position_in_grid]],
+                            const device TraceSizes& ray_sizes [[buffer(0)]],
+                            const device RayNode* ray_nodes [[buffer(1)]],
+                            const device uint* ray_order [[buffer(2)]],
+                            const device RayItem* ray_items [[buffer(3)]],
+                            const device RayNode* mesh_nodes [[buffer(4)]],
+                            const device RayTriangle* triangles [[buffer(5)]],
+                            const device GridVolume* volumes [[buffer(6)]],
+                            const device uint* places [[buffer(7)]],
+                            const device uint* chunks [[buffer(8)]],
+                            const device uint2* bricks [[buffer(9)]],
+                            const device LightSizes& light_sizes [[buffer(10)]],
+                            const device ItemLook* item_looks [[buffer(11)]],
+                            const device MeanLook* looks [[buffer(12)]],
+                            const device TriangleLook* triangle_looks [[buffer(13)]],
+                            const device uint* voxels [[buffer(14)]],
+                            const device uint* worn [[buffer(15)]],
+                            const device uint* built [[buffer(16)]],
+                            const device RayLamp* lamps [[buffer(17)]],
+                            const device RayNode* lamp_nodes [[buffer(18)]],
+                            const device uint* air [[buffer(19)]],
+                            const device LightPlan& p [[buffer(20)]],
+                            const device GlowPlan& g [[buffer(22)]],
+                            device AirWay* ways [[buffer(23)]]) {
+    if (t >= DIRECTIONS_AROUND + g.wide * g.high) { return; }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    AirWay way = {NOWHERE, 0.0f, 0.0f, 0};
+    if (t < DIRECTIONS_AROUND) {
+        const RayMet hit = walk_world<false>(p.shift, direction_around(t), NOWHERE, NO_ITEM, 0, w);
+        if (hit.item != NO_ITEM) { way.end = hit.t; }
+    } else {
+        const LightSizes light_n = light_sizes;
+        const LightWorld l = {light_n, item_looks, looks, triangle_looks, voxels, worn, built, lamps, lamp_nodes, air};
+        const float2 middle = middle_of_column(t - DIRECTIONS_AROUND, g);
+        const uint2 pixel = uint2(min(uint(middle.x), p.width - 1), min(uint(middle.y), p.height - 1));
+        SurfaceMet s;
+        float3 at;
+        uint piece;
+        if (surface_ahead(way_ahead(pixel, p), p, w, l, s, at, piece)) { way.end = dot(at - float3(p.shift), p.ahead.xyz); }
+        way.pixel = pixel.y * p.width + pixel.x;
+    }
+    ways[t] = way;
+}
+
+/// How deep the picture is where a look at it went. Looks that lie outside of the picture must be left out before.
+static float depth_of_look(uint x, uint y, const device LightLook* seen, const device LightPlan& p) {
+    const device LightLook& look = seen[(y / 8 * p.columns + x / 8) * LOOKS_OF_TILE + y % 8 * 8 + x % 8];
+    return look.weight == SHOWS_NOTHING ? NOWHERE : max(dot(float3(look.origin) - float3(p.shift), p.ahead.xyz), 0.0f);
+}
+
+// In a room, looks for the farthest thing in each column. If the way there leaves the building, there are places outdoors too.
+kernel void leave_building(uint t [[thread_position_in_grid]],
+                           const device TraceSizes& ray_sizes [[buffer(0)]],
+                           const device RayNode* ray_nodes [[buffer(1)]],
+                           const device uint* ray_order [[buffer(2)]],
+                           const device RayItem* ray_items [[buffer(3)]],
+                           const device RayNode* mesh_nodes [[buffer(4)]],
+                           const device RayTriangle* triangles [[buffer(5)]],
+                           const device GridVolume* volumes [[buffer(6)]],
+                           const device uint* places [[buffer(7)]],
+                           const device uint* chunks [[buffer(8)]],
+                           const device uint2* bricks [[buffer(9)]],
+                           const device LightPlan& p [[buffer(20)]],
+                           const device GlowPlan& g [[buffer(22)]],
+                           device AirWay* ways [[buffer(23)]],
+                           const device LightLook* seen [[buffer(24)]]) {
+    if (t >= g.wide * g.high || !is_indoors(ways)) { return; }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    const uint x = t % g.wide, y = t / g.wide, step = p.spacing / 8;
+    const uint2 begin = uint2(x * p.width / g.wide, y * p.height / g.high), end = uint2((x + 1) * p.width / g.wide, (y + 1) * p.height / g.high);
+    const float2 middle = middle_of_column(t, g);
+    float far = 0.0f, nearest = 0.0f;
+    uint2 pixel = uint2(0, 0);
+    for (uint ly = begin.y / step; ly < min(end.y / step + 1, p.rows * 8); ly++) {
+        for (uint lx = begin.x / step; lx < min(end.x / step + 1, p.columns * 8); lx++) {
+            const uint2 at = uint2(lx * step + step / 2, ly * step + step / 2);
+            if (at.x < begin.x || at.y < begin.y || at.x >= end.x || at.y >= end.y) { continue; }
+            const float depth = depth_of_look(lx, ly, seen, p);
+            const float2 off = float2(float(at.x), float(at.y)) + 0.5f - middle;
+            const float aside = dot(off, off);
+            // Of two that are equally far away the one nearer to the middle.
+            if (depth > far || (depth == far && aside < nearest)) {
+                far = depth;
+                nearest = aside;
+                pixel = at;
+            }
+        }
+    }
+    const float end_of_way = ways[DIRECTIONS_AROUND + t].end;
+    if (!(far > FAR_PAST * end_of_way)) { return; }
+    const float3 dir = way_ahead(pixel, p);
+    float inside = end_of_way, outside = min(far, end_of_way + MOST_PAST);
+    for (uint k = 0; k <= HALVED_PAST; k++) {
+        const float at = k == 0 ? 0.999f * outside : 0.5f * (inside + outside);
+        if (is_under_sky(dir * at, p, w)) {
+            outside = at;
+        } else if (k == 0) {
+            return;
+        } else {
+            inside = at;
+        }
+    }
+    if (!(outside < far)) { return; }
+    ways[DIRECTIONS_AROUND + t].leaves = outside;
+    ways[DIRECTIONS_AROUND + t].far = far;
+    ways[DIRECTIONS_AROUND + t].pixel = pixel.y * p.width + pixel.x;
+}
+
+// A column without places outdoors takes over the least depth of those beside it.
+kernel void limit_ways(uint t [[thread_position_in_grid]],
+                       const device GlowPlan& g [[buffer(22)]],
+                       const device AirWay* ways [[buffer(23)]],
+                       device uint* table [[buffer(25)]]) {
+    const uint columns = g.wide * g.high;
+    if (t >= columns) { return; }
+    float past = ways[DIRECTIONS_AROUND + t].leaves;
+    if (!(past > 0.0f)) {
+        past = NOWHERE;
+        for (uint k = 0; k < 9; k++) {
+            const uint x = t % g.wide + k % 3, y = t / g.wide + k / 3;
+            if (x < 1 || y < 1 || x > g.wide || y > g.high) { continue; }
+            const float beside = ways[DIRECTIONS_AROUND + (y - 1) * g.wide + x - 1].leaves;
+            if (beside > 0.0f) { past = min(past, beside); }
+        }
+    }
+    table[4 + t] = as_type<uint>(past);
+    if (t == 0) {
+        uint has_past = 0;
+        for (uint k = 0; k < columns; k++) { has_past |= ways[DIRECTIONS_AROUND + k].leaves > 0.0f ? 1 : 0; }
+        table[0] = has_past;
+        table[1] = 0;
+        table[2] = 0;
+        table[3] = 0;
+    }
+}
+
+// Whether what the picture shows around a corner of the squares is outdoors, and how far away it is.
+kernel void open_corners(uint t [[thread_position_in_grid]],
+                         const device TraceSizes& ray_sizes [[buffer(0)]],
+                         const device RayNode* ray_nodes [[buffer(1)]],
+                         const device uint* ray_order [[buffer(2)]],
+                         const device RayItem* ray_items [[buffer(3)]],
+                         const device RayNode* mesh_nodes [[buffer(4)]],
+                         const device RayTriangle* triangles [[buffer(5)]],
+                         const device GridVolume* volumes [[buffer(6)]],
+                         const device uint* places [[buffer(7)]],
+                         const device uint* chunks [[buffer(8)]],
+                         const device uint2* bricks [[buffer(9)]],
+                         const device LightPlan& p [[buffer(20)]],
+                         const device GlowPlan& g [[buffer(22)]],
+                         const device LightLook* seen [[buffer(24)]],
+                         device uint* table [[buffer(25)]]) {
+    if (t >= g.corners_wide * g.corners_high) { return; }
+    const uint row = first_glow_corner(g) + t;
+    table[row] = 0;
+    if (table[0] == 0) { return; }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    const uint x = t % g.corners_wide * g.side, y = t / g.corners_wide * g.side, step = p.spacing / 8;
+    float deepest = 0.0f;
+    for (uint ly = (y > g.side ? y - g.side : 0) / step; ly < min((y + g.side) / step + 1, p.rows * 8); ly++) {
+        for (uint lx = (x > g.side ? x - g.side : 0) / step; lx < min((x + g.side) / step + 1, p.columns * 8); lx++) {
+            const uint2 at = uint2(lx * step + step / 2, ly * step + step / 2);
+            if (at.x >= p.width || at.y >= p.height || at.x + g.side < x || at.y + g.side < y || at.x >= x + g.side || at.y >= y + g.side) { continue; }
+            deepest = max(deepest, depth_of_look(lx, ly, seen, p));
+        }
+    }
+    const float2 pixel = float2(float(x), float(y));
+    const GlowCorners c = corners_of_glow(pixel, 0.0f, g, table);
+    float past = NOWHERE;
+    for (uint k = 0; k < 4; k++) { past = min(past, as_type<float>(table[4 + c.column[k]])); }
+    if (!(deepest > past)) { return; }
+    if (deepest >= NOWHERE || is_under_sky(way_through_place(pixel, p) * (0.95f * deepest), p, w)) { table[row] = as_type<uint>(deepest); }
+}
+
+/// A place in the air, relative to the camera, and its depth on its way. `look` is the direction in which one looks along
+/// the way. The last place of a way without end stands for all air behind it. `leaves` is where the way got outdoors, or 0.
+/// `spread` is the light that lamps would send there on all sides. A place without rays isn't used.
+struct AirPlace { packed_float3 at; float depth; packed_float3 look; uint set; float leaves; uint is_last; uint rays; float spread; };
+
+/// The slots of a column, and of a way around the camera.
+constant uint PLACES_OF_COLUMN = AIR_DEEP + DEEP_PAST;
+
+/// 1 - e^-x, and what x is for such a share.
+static float lost_after(float x) { return x < 0.01f ? x * (1.0f - x * (0.5f - x / 6.0f)) : 1.0f - exp(-x); }
+static float amount_for(float share) { return share < 0.01f ? share * (1.0f + share * (0.5f + share / 3.0f)) : -log(max(1.0f - share, 1e-30f)); }
+
+/// The density of all air at a place, without dust.
+static float density_of_air(const device uint* air, float3 at) {
+    const device AirHead& h = *(const device AirHead*)air;
+    const device AirBox* boxes = (const device AirBox*)(air + h.box_row);
+    float sum = haze_at(h, at.y);
+    for (uint i = 0; i < min(h.boxes, MAX_AIR_BOXES); i++) { sum += box_density(boxes[i], at); }
+    return sum;
+}
+
+/// How far one has to go from `from` until `amount` of the `whole` air up to `to` lies behind. `through_air` counts in
+/// lengths of `dir`, the amounts are in metres.
+static float way_through_air(const device uint* air, float3 dir, float from, float to, float whole, float amount) {
+    float low = from, high = to, t = low + (high - low) * (amount / whole);
+    const float each = length(dir);
+    for (uint k = 0; k < 40; k++) {
+        const float miss = through_air(air, float3(0.0f), dir, from, t) * each - amount;
+        if (abs(miss) <= 1e-6f * amount || high - low <= 1e-6f * high) { break; }
+        if (miss > 0.0f) { high = t; } else { low = t; }
+        const float density = density_of_air(air, dir * t) * each;
+        const float next = density > 0.0f ? t - miss / density : low;
+        t = next > low && next < high ? next : 0.5f * (low + high);
+    }
+    return t;
+}
+
+/// The light that lamps would send to a place on all sides if nothing were in the way. `at` is relative to the camera.
+static float light_spread_by_lamps(float3 at, const device GlowPlan& g, const device RayLamp* lamps, const device LightPlan& p) {
+    float sum = 0.0f;
+    for (uint i = 0; i < min(g.lamps, MAX_AIR_LAMPS); i++) {
+        const device RayLamp& lamp = lamps[g.lamp_rows[i]];
+        const float part = length(float3(lamp.place) - float3(p.shift) - at) / lamp.range;
+        sum += brightness(lamp.color) / (1.0f + part * (2.25f + 1.3f * part));
+    }
+    return sum;
+}
+
+kernel void place_air(uint t [[thread_position_in_grid]],
+                      const device RayLamp* lamps [[buffer(17)]],
+                      const device uint* air [[buffer(19)]],
+                      const device LightPlan& p [[buffer(20)]],
+                      const device GlowPlan& g [[buffer(22)]],
+                      const device AirWay* ways [[buffer(23)]],
+                      device AirPlace* places [[buffer(26)]]) {
+    if (t >= g.slots) { return; }
+    AirPlace out = {float3(0.0f), 0.0f, float3(0.0f), 0, 0.0f, 0, 0, 0.0f};
+    const uint of_columns = g.wide * g.high * PLACES_OF_COLUMN;
+    float3 dir = float3(0.0f);
+    float from = 0.0f, to = 0.0f;
+    uint k = 0, count = 1;
+    if (t < of_columns) {
+        const uint column = t / PLACES_OF_COLUMN;
+        const AirWay way = ways[DIRECTIONS_AROUND + column];
+        k = t % PLACES_OF_COLUMN;
+        count = AIR_DEEP;
+        out.set = column % g.wide % 2 + 2 * (column / g.wide % 2);
+        dir = way_through_place(middle_of_column(column, g), p);
+        to = way.end;
+        if (k >= AIR_DEEP) {
+            if (!(way.leaves > 0.0f)) {
+                places[t] = out;
+                return;
+            }
+            k -= AIR_DEEP;
+            count = DEEP_PAST;
+            dir = way_ahead(uint2(way.pixel % p.width, way.pixel / p.width), p);
+            from = way.leaves;
+            to = way.far;
+            out.leaves = way.leaves;
+        }
+    } else {
+        const uint around = min((t - of_columns) / DEEP_AROUND, DIRECTIONS_AROUND - 1);
+        k = (t - of_columns) % DEEP_AROUND;
+        count = DEEP_AROUND;
+        out.set = around % 4;
+        dir = direction_around(around);
+        to = ways[around].end;
+    }
+    const bool is_endless = to >= NOWHERE;
+    to = min(to, AIR_END);
+    const float whole = to > from ? through_air(air, float3(0.0f), dir, from, to) * length(dir) : 0.0f;
+    if (whole > 1e-9f) {
+        const float lost = lost_after(whole);
+        const bool is_last = k + 1 == count && (is_endless || lost > FAR_SHARE);
+        const float share = is_last ? FAR_SHARE : (float(k) + 0.5f) / float(count);
+        out.depth = way_through_air(air, dir, from, to, whole, min(amount_for(lost * share), whole));
+        out.at = dir * out.depth;
+        out.look = normalize(dir);
+        out.set += 4 * (k % 2);
+        out.is_last = is_last ? 1 : 0;
+        out.rays = is_indoors(ways) ? PLACE_RAYS_INDOORS : PLACE_RAYS;
+        out.spread = light_spread_by_lamps(dir * out.depth, g, lamps, p);
+    }
+    places[t] = out;
+}
+
+/// The direction of a ray of a place: `AIR_SETS` sets of them share the sphere.
+static float3 way_from_place(uint set, uint i, uint rays) {
+    const uint count = AIR_SETS * rays, k = i * AIR_SETS + set % AIR_SETS;
+    const float y = 1.0f - 2.0f * (float(k * RAY_LATTICE_STEP % count) + 0.5f) / float(count);
+    const float angle = 6.283185307f * ((float(k) + 0.5f) / float(count));
+    const float r = sqrt(max(1.0f - y * y, 0.0f));
+    return float3(r * cos(angle), y, r * sin(angle));
+}
+
+/// What the air on the way of a ray throws toward where the ray came from, how much of the light from its end gets
+/// through, and what of the air's light comes from lamps.
+struct GlowRay { packed_float3 glow; float clear; packed_float3 lamps; float spare; };
+
+/// Whether a place, relative to the anchor, gets light from a direction.
+static bool is_lit_from(float3 from, float3 toward, float metres, const device RayLamp& lamp, const thread RayWorld& w) {
+    return lamp.casts == 0 || walk_world<true>(from, toward, metres, NO_ITEM, CASTS, w).item == NO_ITEM;
+}
+
+/// The light from suns that air at a place throws toward somebody who looks along `look`. `at` is relative to the camera.
+static float3 air_lit_by_suns(float3 at, float3 look, const device GlowPlan& g, const thread RayWorld& w, const thread LightWorld& l) {
+    const float forward = (*(const device AirHead*)l.air).color.w;
+    float3 sum = float3(0.0f);
+    for (uint i = 0; i < min(g.suns, MAX_AIR_SUNS); i++) {
+        const device RayLamp& sun = l.lamps[g.sun_rows[i]];
+        const float left = left_of_light(l.air, sun.row, true, at, sun.axis, NOWHERE);
+        if (left > 0.0f && is_lit_from(at + l.n.shift.xyz, sun.axis, NOWHERE, sun, w)) {
+            sum += float3(sun.color) * (0.25f * left * scattered_onward(forward, dot(look, float3(sun.axis))));
+        }
+    }
+    return sum;
+}
+
+static float3 air_lit_by_lamps(float3 at, float3 look, const device GlowPlan& g, const thread RayWorld& w, const thread LightWorld& l) {
+    const float forward = (*(const device AirHead*)l.air).color.w;
+    float3 sum = float3(0.0f);
+    for (uint i = 0; i < min(g.lamps, MAX_AIR_LAMPS); i++) {
+        const device RayLamp& lamp = l.lamps[g.lamp_rows[i]];
+        const float3 d = float3(lamp.place) - l.n.shift.xyz - at;
+        const float metres = length(d);
+        if (metres >= lamp.range || !(metres > 1e-6f)) { continue; }
+        const float3 toward = d / metres;
+        float power = (1.0f - metres / lamp.range) / (1.0f + 0.15f * metres * metres);
+        if (lamp.kind == LAMP_SPOT) {
+            const float c = -dot(toward, float3(lamp.axis));
+            if (c <= lamp.cos_outer) { continue; }
+            if (c < lamp.cos_inner) { power *= (c - lamp.cos_outer) / (lamp.cos_inner - lamp.cos_outer); }
+        }
+        if (!is_lit_from(at + l.n.shift.xyz, toward, metres, lamp, w)) { continue; }
+        power *= left_of_light(l.air, lamp.row, false, at, toward, metres) * scattered_onward(forward, dot(look, toward));
+        sum += float3(lamp.color) * (0.25f * power);
+    }
+    return sum;
+}
+
+/// Light from the suns that dust throws back along a ray. Of all balls on the way one is chosen for each sun, a brighter
+/// one more often, and a ray toward the sun says whether it gets any light. The mean is that of asking for every ball.
+static float3 glow_of_dust(float3 at, float3 dir, float end, float shift, const device GlowPlan& g, const thread RayWorld& w, const thread LightWorld& l) {
+    const device AirHead& h = *(const device AirHead*)l.air;
+    const device CloudPart* parts = (const device CloudPart*)(l.air + h.part_row);
+    const device CloudBall* balls = (const device CloudBall*)(l.air + h.ball_row);
+    const uint suns = min(g.suns, MAX_AIR_SUNS);
+    const float spread_anew = 1.0f - max(h.color.w, 0.0f);
+    float3 sums[MAX_AIR_SUNS], chosen[MAX_AIR_SUNS];
+    float totals[MAX_AIR_SUNS], picks[MAX_AIR_SUNS];
+    for (uint s = 0; s < MAX_AIR_SUNS; s++) {
+        sums[s] = float3(0.0f);
+        chosen[s] = float3(0.0f);
+        totals[s] = 0.0f;
+        picks[s] = fract(shift + 0.41421356f * float(s + 1));
+    }
+    uint i = 0;
+    while (i < h.parts && suns > 0) {
+        const CloudPart part = parts[i];
+        const float3 toward = float3(part.middle) - at;
+        const float3 beside = toward - dir * clamp(dot(toward, dir), 0.0f, end);
+        if (!(dot(beside, beside) < part.radius * part.radius)) {
+            i = max(part.next, i + 1);
+            continue;
+        }
+        for (uint k = part.first; k < part.end; k++) {
+            const CloudBall ball = balls[k];
+            const float3 to_ball = float3(ball.center) - at;
+            const float middle = dot(to_ball, dir);
+            const float3 off = to_ball - dir * middle;
+            const float half_sq = ball.radius * ball.radius - dot(off, off);
+            if (!(half_sq > 0.0f)) { continue; }
+            const float within = sqrt(half_sq), q = half_sq / (ball.radius * ball.radius);
+            const float enters = max(middle - within, 0.0f), leaves = min(middle + within, end);
+            if (!(leaves > enters)) { continue; }
+            const float crossed = ball.thick * q * q * within * (dust_until(clamp((leaves - middle) / within, -1.0f, 1.0f)) - dust_until(clamp((enters - middle) / within, -1.0f, 1.0f)));
+            const float holds = lost_after(DUST_HOLDS * crossed);
+            if (!(holds > 0.0f)) { continue; }
+            const float t = enters + (leaves - enters) * shift;
+            const float3 there = at + dir * t;
+            const float seen = holds * exp(-through_air(l.air, at, dir, 0.0f, t) * spread_anew - through_dust(l.air, at, dir, t));
+            if (!(seen > 0.0f)) { continue; }
+            for (uint s = 0; s < suns; s++) {
+                const device RayLamp& sun = l.lamps[g.sun_rows[s]];
+                const float3 brings = float3(sun.color) * float3(ball.color) * (seen * left_of_light(l.air, sun.row, true, there, sun.axis, NOWHERE));
+                const float weight = brightness(brings);
+                if (!(weight > 0.0f)) { continue; }
+                sums[s] += brings;
+                totals[s] += weight;
+                const float share = weight / totals[s];
+                if (picks[s] < share) {
+                    chosen[s] = there;
+                    picks[s] = min(picks[s] / share, 0.9999999f);
+                } else {
+                    picks[s] = min((picks[s] - share) / max(1.0f - share, 1e-6f), 0.9999999f);
+                }
+            }
+        }
+        i++;
+    }
+    float3 sum = float3(0.0f);
+    for (uint s = 0; s < suns; s++) {
+        const device RayLamp& sun = l.lamps[g.sun_rows[s]];
+        if (totals[s] > 0.0f && is_lit_from(chosen[s] + l.n.shift.xyz, sun.axis, NOWHERE, sun, w)) {
+            sum += sums[s] * (0.25f * scattered_onward(h.color.w, dot(dir, float3(sun.axis))));
+        }
+    }
+    return sum;
+}
+
+/// Where a way enters a box of air and where it leaves it, or twice the same.
+static float2 way_in_box(const device AirBox& b, float3 o, float3 d, float from, float to) {
+    const float3 low = b.low, high = b.high;
+    for (uint i = 0; i < 3; i++) {
+        if (abs(d[i]) < 1e-7f) {
+            if (o[i] <= low[i] || o[i] >= high[i]) { return float2(0.0f); }
+            continue;
+        }
+        const float p = (low[i] - o[i]) / d[i], q = (high[i] - o[i]) / d[i];
+        from = max(from, min(p, q));
+        to = min(to, max(p, q));
+    }
+    return to > from ? float2(from, to) : float2(0.0f);
+}
+
+// The rays of the places. Along each one the light of the air on its way is looked for too. `looks` gets how far away these
+// looks are and what air there counts for, or 0.
+kernel void send_place_rays(uint t [[thread_position_in_grid]],
+                            const device TraceSizes& ray_sizes [[buffer(0)]],
+                            const device RayNode* ray_nodes [[buffer(1)]],
+                            const device uint* ray_order [[buffer(2)]],
+                            const device RayItem* ray_items [[buffer(3)]],
+                            const device RayNode* mesh_nodes [[buffer(4)]],
+                            const device RayTriangle* triangles [[buffer(5)]],
+                            const device GridVolume* volumes [[buffer(6)]],
+                            const device uint* places [[buffer(7)]],
+                            const device uint* chunks [[buffer(8)]],
+                            const device uint2* bricks [[buffer(9)]],
+                            const device LightSizes& light_sizes [[buffer(10)]],
+                            const device ItemLook* item_looks [[buffer(11)]],
+                            const device MeanLook* looks [[buffer(12)]],
+                            const device TriangleLook* triangle_looks [[buffer(13)]],
+                            const device uint* voxels [[buffer(14)]],
+                            const device uint* worn [[buffer(15)]],
+                            const device uint* built [[buffer(16)]],
+                            const device RayLamp* lamps [[buffer(17)]],
+                            const device RayNode* lamp_nodes [[buffer(18)]],
+                            const device uint* air [[buffer(19)]],
+                            const device LightPlan& p [[buffer(20)]],
+                            const device GlowPlan& g [[buffer(22)]],
+                            device LightRay* rays [[buffer(23)]],
+                            device GlowRay* glows [[buffer(24)]],
+                            device float2* glow_looks [[buffer(25)]],
+                            const device AirPlace* air_places [[buffer(26)]]) {
+    if (t >= g.slots * PLACE_RAYS_INDOORS) { return; }
+    LightRay ray = {float3(0.0f), 0.0f, float3(0.0f), NO_ITEM, float3(0.0f), END_NONE, float3(0.0f), NO_CELL, 1.0f};
+    GlowRay glow = {float3(0.0f), 1.0f, float3(0.0f), 0.0f};
+    for (uint k = 0; k < g.looks; k++) { glow_looks[t * g.looks + k] = float2(0.0f); }
+    const AirPlace place = air_places[t / PLACE_RAYS_INDOORS];
+    const uint i = t % PLACE_RAYS_INDOORS;
+    if (i >= place.rays) {
+        rays[g.first_ray + t] = ray;
+        glows[t] = glow;
+        return;
+    }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    const LightSizes light_n = light_sizes;
+    const LightWorld l = {light_n, item_looks, looks, triangle_looks, voxels, worn, built, lamps, lamp_nodes, air};
+    const device AirHead& h = *(const device AirHead*)air;
+    const float3 dir = way_from_place(place.set, i, place.rays), at = place.at, from = at + l.n.shift.xyz;
+    const LightEnd e = follow_light(from, dir, NO_ITEM, dir, w, l);
+    const float left = left_onward(from, dir, e.open ? AIR_END : e.t, l);
+    ray.light = (e.open ? light_ahead(dir, l) : e.light) * left;
+    ray.albedo = e.open ? float3(left) : e.albedo * left;
+    ray.t = e.t;
+    ray.kind = e.open ? END_SKY : e.has_end ? END_SURFACE : END_NONE;
+    ray.origin = e.origin;
+    ray.face = e.face;
+    ray.skip = e.skip;
+    ray.left = left;
+    rays[g.first_ray + t] = ray;
+
+    const float end = e.open ? AIR_END : min(e.t, AIR_END), shift = fract((float(i) + 0.5f) * 0.61803398875f);
+    const float spread_anew = 1.0f - max(h.color.w, 0.0f);
+    const device AirBox* boxes = (const device AirBox*)(air + h.box_row);
+    float3 suns_and_lamps = float3(0.0f), of_lamps = float3(0.0f);
+    // First the haze, then each box.
+    for (uint b = 0; b * GLOW_LOOKS < g.looks && b <= h.boxes; b++) {
+        float begins = 0.0f, ends = end, rate = 0.0f;
+        if (b == 0) {
+            rate = haze_at(h, at.y);
+            if (rate > 0.0f) { rate += max(dir.y, 0.0f) * h.haze.w; }
+        } else {
+            const float2 inside = way_in_box(boxes[b - 1], at, dir, 0.0f, end);
+            begins = inside.x;
+            ends = inside.y;
+            rate = boxes[b - 1].density;
+        }
+        if (!(ends > begins && rate > 0.0f)) { continue; }
+        const float cut = lost_after(rate * (ends - begins));
+        if (!(cut > 0.0f)) { continue; }
+        for (uint k = 0; k < GLOW_LOOKS; k++) {
+            const float beyond = amount_for(cut * (float(k) + shift) / float(GLOW_LOOKS));
+            const float metres = begins + beyond / rate;
+            const float3 there = at + dir * metres;
+            const float density = b == 0 ? haze_at(h, there.y) : box_density(boxes[b - 1], there);
+            if (!(density > 0.0f)) { continue; }
+            const float often = rate * exp(-beyond) / cut;
+            const float seen = exp(-through_air(air, at, dir, 0.0f, metres) * spread_anew - through_dust(air, at, dir, metres));
+            const float share = density * seen / often / float(GLOW_LOOKS);
+            if (!(share > 0.0f)) { continue; }
+            const float3 lamplight = air_lit_by_lamps(there, dir, g, w, l) * share;
+            of_lamps += lamplight;
+            suns_and_lamps += air_lit_by_suns(there, dir, g, w, l) * share + lamplight;
+            glow_looks[t * g.looks + b * GLOW_LOOKS + k] = float2(metres, share);
+        }
+    }
+    glow.glow = suns_and_lamps * h.color.rgb + glow_of_dust(at, dir, end, shift, g, w, l);
+    glow.lamps = of_lamps * h.color.rgb;
+    glow.clear = left;
+    glows[t] = glow;
+}
+
+/// The light in air at a place that comes from suns and lamps by way of air, the mean over all directions: `even`. `aim`
+/// is the direction from which most comes. `held` is how much of the light on its way to the place gets lost, and
+/// `held_aim` where. `seen` is `even` for somebody who looks along the way of the place, `lamps` its part from lamps, and
+/// `lamps_left` how much light of lamps is at the places from which this one gets air's light, compared with there.
+struct AirGlow {
+    packed_float3 even; float held;
+    packed_float3 aim; float lamps_left;
+    packed_float3 seen; float weights;
+    packed_float3 lamps; float spare_a;
+    packed_float3 held_aim; float spare_b;
+};
+
+/// How much a place counts for one that lies elsewhere. `off` is the difference of the logarithms of their distances.
+static float nearness(float off) {
+    const float part = 1.0f / (0.05f + off * off);
+    return part * part;
+}
+
+/// The slots of the way on which air at a place relative to the camera lies, and how far along it.
+struct PlacesNear { uint first, count; float metres; };
+
+static PlacesNear places_near(float3 at, const device GlowPlan& g, const device LightPlan& p) {
+    const float ahead = dot(at, p.ahead.xyz);
+    if (ahead > 0.0f) {
+        const float across = 0.5f + 0.5f * dot(at, p.right.xyz) / (dot(p.right.xyz, p.right.xyz) * ahead);
+        const float down = 0.5f - 0.5f * dot(at, p.up.xyz) / (dot(p.up.xyz, p.up.xyz) * ahead);
+        if (across >= 0.0f && across < 1.0f && down >= 0.0f && down < 1.0f) {
+            const uint x = min(uint(across * float(g.wide)), g.wide - 1), y = min(uint(down * float(g.high)), g.high - 1);
+            return PlacesNear {(y * g.wide + x) * PLACES_OF_COLUMN, PLACES_OF_COLUMN, ahead};
+        }
+    }
+    uint best = 0;
+    float most = -1e30f;
+    for (uint i = 0; i < DIRECTIONS_AROUND; i++) {
+        const float along = dot(at, direction_around(i));
+        if (along > most) {
+            most = along;
+            best = i;
+        }
+    }
+    return PlacesNear {g.wide * g.high * PLACES_OF_COLUMN + best * DEEP_AROUND, DEEP_AROUND, length(at)};
+}
+
+/// What place `k` of these counts for, or 0. Air outdoors asks no places indoors if `is_outdoors`.
+static float weight_of_place(const device AirPlace& place, float metres, bool is_outdoors) {
+    if (place.rays == 0 || metres < place.leaves || (is_outdoors && !(place.leaves > 0.0f))) { return 0.0f; }
+    return nearness(log(place.depth + 0.1f) - log(metres + 0.1f));
+}
+
+// Adds up what the rays of a place brought. `shares` gets how much of the light of the other places this one takes, once
+// for all directions and once as seen along its way.
+kernel void sum_places(uint t [[thread_position_in_grid]],
+                       const device RayLamp* lamps [[buffer(17)]],
+                       const device uint* air [[buffer(19)]],
+                       const device LightPlan& p [[buffer(20)]],
+                       const device GlowPlan& g [[buffer(22)]],
+                       const device GlowRay* glows [[buffer(24)]],
+                       const device float2* glow_looks [[buffer(25)]],
+                       const device AirPlace* air_places [[buffer(26)]],
+                       device float* shares [[buffer(27)]],
+                       device AirGlow* places [[buffer(28)]]) {
+    if (t >= g.slots) { return; }
+    device float* from_others = shares + 2 * t * g.slots;
+    device float* seen_from = from_others + g.slots;
+    for (uint k = 0; k < g.slots; k++) {
+        from_others[k] = 0.0f;
+        seen_from[k] = 0.0f;
+    }
+    AirGlow out = {float3(0.0f), 0.0f, float3(0.0f), 0.0f, float3(0.0f), 0.0f, float3(0.0f), 0.0f, float3(0.0f), 0.0f};
+    const AirPlace place = air_places[t];
+    if (place.rays == 0) {
+        places[t] = out;
+        return;
+    }
+    const float forward = min((*(const device AirHead*)air).color.w, 0.6f);
+    float3 even = float3(0.0f), aim = float3(0.0f), seen = float3(0.0f), of_lamps = float3(0.0f), held_aim = float3(0.0f);
+    float weights = 0.0f, held = 0.0f, held_seen = 0.0f, asked = 0.0f, left = 0.0f;
+    for (uint i = 0; i < min(place.rays, PLACE_RAYS_INDOORS); i++) {
+        const float3 dir = way_from_place(place.set, i, place.rays);
+        const float weight = scattered_onward(forward, dot(float3(place.look), dir));
+        const GlowRay ray = glows[t * PLACE_RAYS_INDOORS + i];
+        const float holds = 1.0f - ray.clear;
+        weights += weight;
+        held += holds;
+        held_seen += weight * holds;
+        held_aim += dir * holds;
+        even += float3(ray.glow);
+        aim += dir * brightness(ray.glow);
+        seen += float3(ray.glow) * weight;
+        of_lamps += float3(ray.lamps);
+        for (uint k = 0; k < g.looks; k++) {
+            const float2 look = glow_looks[(t * PLACE_RAYS_INDOORS + i) * g.looks + k];
+            if (!(look.y > 0.0f)) { continue; }
+            const float3 there = float3(place.at) + dir * look.x;
+            const PlacesNear near = places_near(there, g, p);
+            const bool is_outdoors = place.leaves > 0.0f;
+            float all = 0.0f, around = 0.0f;
+            for (uint s = near.first; s < near.first + near.count; s++) { all += weight_of_place(air_places[s], near.metres, is_outdoors); }
+            asked += look.y;
+            if (all > 0.0f) {
+                for (uint s = near.first; s < near.first + near.count; s++) {
+                    const float part = weight_of_place(air_places[s], near.metres, is_outdoors) / all;
+                    if (!(part > 0.0f)) { continue; }
+                    from_others[s] += look.y * part;
+                    seen_from[s] += look.y * part * weight;
+                    around += air_places[s].spread * part;
+                }
+            } else {
+                from_others[t] += look.y;
+                seen_from[t] += look.y * weight;
+                around = place.spread;
+            }
+            if (around > 0.0f) { left += look.y * min(light_spread_by_lamps(there, g, lamps, p) / around, 4.0f); }
+        }
+    }
+    const float count = float(place.rays), bright = brightness(even);
+    out.even = even / count;
+    out.held = held / count;
+    out.aim = bright > 0.0f ? aim / bright : float3(0.0f);
+    out.lamps_left = asked > 0.0f ? left / asked : 0.0f;
+    out.seen = seen / weights;
+    out.weights = weights;
+    out.lamps = of_lamps / count;
+    out.held_aim = held > 0.0f ? held_aim / held : float3(0.0f);
+    // The looks say from where the light comes, the rays how much. Behind the last place all air is like there.
+    float sum = 0.0f, sum_seen = 0.0f;
+    for (uint k = 0; k < g.slots; k++) {
+        sum += from_others[k];
+        sum_seen += seen_from[k];
+    }
+    const float part = place.is_last == 0 && sum > 0.0f ? out.held / sum : 0.0f;
+    const float part_seen = place.is_last == 0 && sum_seen > 0.0f ? held_seen / weights / sum_seen : 0.0f;
+    for (uint k = 0; k < g.slots; k++) {
+        from_others[k] *= part;
+        seen_from[k] *= part_seen;
+    }
+    if (place.is_last != 0) { seen_from[t] = held_seen / weights; }
+    places[t] = out;
+}
+
+// While places give each other light, `mixed` has seven parts of `g.slots` rows: the light that came last and before, which
+// change places, and the sum, first without that of lamps and then for lamps alone, and what one sees along the way
+// without it. The row behind them counts the rounds. The light of lamps grows weaker from place to place, so it goes alone.
+constant uint MIXED_PARTS = 7;
+
+kernel void light_of_places(uint t [[thread_position_in_grid]],
+                            const device uint* air [[buffer(19)]],
+                            const device LightPlan& p [[buffer(20)]],
+                            const device GlowPlan& g [[buffer(22)]],
+                            const device LightRay* rays [[buffer(23)]],
+                            device float4* mixed [[buffer(24)]],
+                            const device AirPlace* air_places [[buffer(26)]],
+                            const device AirGlow* places [[buffer(28)]],
+                            const device float4* light [[buffer(29)]]) {
+    if (t >= g.slots) { return; }
+    const AirPlace place = air_places[t];
+    const AirGlow glow = places[t];
+    float3 rest = float3(0.0f), of_lamps = float3(0.0f), seen = float3(0.0f);
+    if (place.rays != 0) {
+        const device AirHead& h = *(const device AirHead*)air;
+        const float forward = min(h.color.w, 0.6f);
+        float3 all = float3(0.0f), surfaces = float3(0.0f), ahead = float3(0.0f);
+        for (uint i = 0; i < min(place.rays, PLACE_RAYS_INDOORS); i++) {
+            const LightRay ray = rays[g.first_ray + t * PLACE_RAYS_INDOORS + i];
+            float3 brings = ray.light;
+            if (ray.kind != END_SKY && ray.cell != NO_CELL) { brings += float3(ray.albedo) * light[min(ray.cell & ~HAS_NUMBER, p.cells - 1)].xyz; }
+            all += brings;
+            if (ray.kind != END_SKY) { surfaces += brings; }
+            ahead += brings * scattered_onward(forward, dot(float3(place.look), way_from_place(place.set, i, place.rays)));
+        }
+        all /= float(place.rays);
+        surfaces /= float(place.rays);
+        // Surfaces get as much of their light from lamps as the air does.
+        const float by_lamps = brightness(glow.lamps), by_all = brightness(glow.even) + max(brightness(all) - brightness(surfaces), 0.0f);
+        of_lamps = float3(glow.lamps) + surfaces * (by_all > 0.0f ? by_lamps / by_all : 0.0f);
+        rest = float3(glow.even) + all - of_lamps;
+        seen = float3(glow.seen) + ahead / glow.weights;
+        if (place.is_last != 0) {
+            // All air behind it is like there, so its light goes on without end.
+            rest /= 1.0f - min(h.color.rgb * glow.held, float3(MOST_LEFT));
+            of_lamps /= 1.0f - min(h.color.rgb * (glow.held * glow.lamps_left), float3(MOST_LEFT));
+        }
+    }
+    mixed[t] = float4(rest, 0.0f);
+    mixed[g.slots + t] = float4(0.0f);
+    mixed[2 * g.slots + t] = float4(rest, 0.0f);
+    mixed[3 * g.slots + t] = float4(of_lamps, 0.0f);
+    mixed[4 * g.slots + t] = float4(0.0f);
+    mixed[5 * g.slots + t] = float4(of_lamps, 0.0f);
+    mixed[6 * g.slots + t] = float4(seen, 0.0f);
+    if (t == 0) { mixed[MIXED_PARTS * g.slots] = float4(0.0f); }
+}
+
+// Each place gets the light that the others threw on in the round before.
+kernel void mix_places(uint t [[thread_position_in_grid]],
+                       const device uint* air [[buffer(19)]],
+                       const device uint& round [[buffer(21)]],
+                       const device GlowPlan& g [[buffer(22)]],
+                       device float4* mixed [[buffer(24)]],
+                       const device float* shares [[buffer(27)]],
+                       const device AirGlow* places [[buffer(28)]]) {
+    if (t >= g.slots) { return; }
+    const device float* from_others = shares + 2 * t * g.slots;
+    const uint from = round % 2 * g.slots, to = (1 - round % 2) * g.slots;
+    float3 rest = float3(0.0f), of_lamps = float3(0.0f);
+    for (uint k = 0; k < g.slots; k++) {
+        const float share = from_others[k];
+        if (!(share > 0.0f)) { continue; }
+        rest += mixed[from + k].xyz * share;
+        of_lamps += mixed[3 * g.slots + from + k].xyz * share;
+    }
+    const float3 color = (*(const device AirHead*)air).color.rgb;
+    const float4 next = float4(rest * color, 0.0f), next_of_lamps = float4(of_lamps * color * places[t].lamps_left, 0.0f);
+    mixed[to + t] = next;
+    mixed[2 * g.slots + t] += next;
+    mixed[3 * g.slots + to + t] = next_of_lamps;
+    mixed[5 * g.slots + t] += next_of_lamps;
+    if (t == 0) { mixed[MIXED_PARTS * g.slots] = float4(float(round + 1), 0.0f, 0.0f, 0.0f); }
+}
+
+/// All further rounds as a multiple of the last one, from the brightest place in it and in the one before.
+static float3 further_rounds(uint before, uint last, const device GlowPlan& g, const device float4* mixed) {
+    float3 most_before = float3(0.0f), most = float3(0.0f);
+    for (uint k = 0; k < g.slots; k++) {
+        most_before = max(most_before, mixed[before + k].xyz);
+        most = max(most, mixed[last + k].xyz);
+    }
+    const float3 left = min(select(float3(0.0f), most / max(most_before, float3(1e-30f)), most_before > 0.0f), float3(MOST_LEFT));
+    return left / (1.0f - left);
+}
+
+// The light that air sends to a surface around a place, and what one sees along its way, two rows for each place in `shown`.
+kernel void finish_places(uint t [[thread_position_in_grid]],
+                          const device uint* air [[buffer(19)]],
+                          const device GlowPlan& g [[buffer(22)]],
+                          const device float4* mixed [[buffer(24)]],
+                          device float4* shown [[buffer(25)]],
+                          const device float* shares [[buffer(27)]],
+                          const device AirGlow* places [[buffer(28)]]) {
+    if (t >= g.slots) { return; }
+    const uint rounds = uint(mixed[MIXED_PARTS * g.slots].x);
+    const uint last = rounds % 2 * g.slots, before = (1 - rounds % 2) * g.slots, of_lamps = 3 * g.slots;
+    const float3 more = further_rounds(before, last, g, mixed), more_of_lamps = further_rounds(of_lamps + before, of_lamps + last, g, mixed);
+    const device float* from_others = shares + 2 * t * g.slots;
+    const device float* seen_from = from_others + g.slots;
+    const AirGlow glow = places[t];
+    float3 bright = float3(0.0f), seen = float3(0.0f);
+    bool asks = false;
+    for (uint k = 0; k < g.slots; k++) {
+        if (!(from_others[k] > 0.0f || seen_from[k] > 0.0f)) { continue; }
+        const float3 all = mixed[2 * g.slots + k].xyz + mixed[last + k].xyz * more
+            + (mixed[of_lamps + 2 * g.slots + k].xyz + mixed[of_lamps + last + k].xyz * more_of_lamps) * glow.lamps_left;
+        bright += all * from_others[k];
+        seen += all * seen_from[k];
+        asks = asks || from_others[k] > 0.0f;
+    }
+    const float3 color = (*(const device AirHead*)air).color.rgb;
+    if (asks && glow.held > 0.0f) {
+        bright /= glow.held;
+    } else {
+        bright = mixed[2 * g.slots + t].xyz + mixed[last + t].xyz * more + mixed[of_lamps + 2 * g.slots + t].xyz + mixed[of_lamps + last + t].xyz * more_of_lamps;
+    }
+    shown[2 * t] = float4(bright * color, 0.0f);
+    shown[2 * t + 1] = float4(mixed[6 * g.slots + t].xyz + seen * color, 0.0f);
+}
+
+// Cells start again, now with the light of the air between them and what they see.
+kernel void light_cells_by_air(uint t [[thread_position_in_grid]],
+                               const device LightPlan& p [[buffer(20)]],
+                               const device GlowPlan& g [[buffer(22)]],
+                               const device LightCell* cells [[buffer(23)]],
+                               const device float4* shown [[buffer(25)]],
+                               const device uint* users [[buffer(26)]],
+                               const device CellLink* links [[buffer(27)]],
+                               device float4* light [[buffer(28)]],
+                               const device uint* sums [[buffer(29)]],
+                               const device AirPlace* air_places [[buffer(30)]],
+                               const device AirGlow* places [[buffer(24)]]) {
+    if (t >= min(sums[0], p.cells)) { return; }
+    const uint sent = rays_of_cell(users[t]);
+    float3 start = float3(0.0f);
+    float left = 0.0f;
+    for (uint i = 0; i < sent; i++) {
+        start += float3(links[t * CELL_RAYS + i].light);
+        left += links[t * CELL_RAYS + i].left;
+    }
+    start /= float(sent);
+    const float held = 1.0f - left / float(sent);
+    if (held > 0.0f) {
+        const float3 face = cells[t].face;
+        const PlacesNear near = places_near(float3(cells[t].origin) - float3(p.shift), g, p);
+        float3 sum = float3(0.0f);
+        float all = 0.0f;
+        for (uint s = near.first; s < near.first + near.count; s++) {
+            const float weight = weight_of_place(air_places[s], near.metres, false);
+            if (!(weight > 0.0f)) { continue; }
+            const AirGlow glow = places[s];
+            const float3 lit = glow.held > 0.0f ? float3(glow.even) / glow.held : float3(0.0f);
+            sum += (shown[2 * s].xyz + lit * (glow_onto(glow.aim, face) / glow_onto(glow.held_aim, face))) * weight;
+            all += weight;
+        }
+        if (all > 0.0f) { start += sum * (held / all); }
+    }
+    light[t] = float4(start, 0.0f);
+    light[p.cells + t] = float4(start, 0.0f);
+}
+
+// Writes the table that everybody reads. A knot gets its light from the places of its own column and of those beside it.
+kernel void air_tables(uint t [[thread_position_in_grid]],
+                       const device GlowPlan& g [[buffer(22)]],
+                       const device AirPlace* air_places [[buffer(26)]],
+                       const device AirGlow* places [[buffer(28)]],
+                       const device float4* shown [[buffer(24)]],
+                       device uint* table [[buffer(25)]]) {
+    const uint columns = g.wide * g.high;
+    if (t >= 2 * columns * AIR_KNOTS) { return; }
+    const uint knot = t % AIR_KNOTS, column = t / AIR_KNOTS % columns;
+    const bool is_out = t / AIR_KNOTS >= columns && depth_of_knot(knot) > as_type<float>(table[4 + column]);
+    const float far = log(depth_of_knot(knot) + 0.1f);
+    float3 rows[GLOW_ROWS];
+    for (uint k = 0; k < GLOW_ROWS; k++) { rows[k] = float3(0.0f); }
+    float all = 0.0f;
+    for (uint k = 0; k < 9; k++) {
+        const uint x = column % g.wide + k % 3, y = column / g.wide + k / 3;
+        if (x < 1 || y < 1 || x > g.wide || y > g.high) { continue; }
+        const uint first = ((y - 1) * g.wide + x - 1) * PLACES_OF_COLUMN;
+        const float aside = 1.0f / (1.0f + (k % 3 == 1 ? 0.0f : 1.0f) + (k / 3 == 1 ? 0.0f : 1.0f));
+        for (uint s = first; s < first + PLACES_OF_COLUMN; s++) {
+            const AirPlace place = air_places[s];
+            if (place.rays == 0 || (place.leaves > 0.0f) != is_out) { continue; }
+            const float weight = aside * nearness(log(place.depth + 0.1f) - far);
+            const AirGlow glow = places[s];
+            all += weight;
+            rows[GLOW_HELD_AIM] += float3(glow.held_aim) * weight;
+            rows[GLOW_LIT] += (glow.held > 0.0f ? float3(glow.even) / glow.held : float3(0.0f)) * weight;
+            rows[GLOW_AIM] += float3(glow.aim) * weight;
+            rows[GLOW_BRIGHT] += shown[2 * s].xyz * weight;
+            rows[GLOW_SEEN] += shown[2 * s + 1].xyz * weight;
+        }
+    }
+    device float4* out = (device float4*)table + first_glow_row(g) + t * GLOW_ROWS;
+    for (uint k = 0; k < GLOW_ROWS; k++) { out[k] = float4(all > 0.0f ? rows[k] / all : float3(0.0f), 0.0f); }
+}
+"""

@@ -16,7 +16,7 @@ struct AirHead {
     uint wide, high, side, boxes;         // rays across and down, pixels from ray to ray, boxes of denser air
     uint is_hazy, has_sky, sun, spare;    // sun: row of the light that throws the shadow of dust, or NONE
     uint box_row, sky_row, shade_row, shade_wide; // where in the buffer boxes, sky and shadow of dust begin
-    uint shade_high, spare0, spare1, spare2;
+    uint shade_high, parts, part_row, ball_row;   // parts of the tree of dust, and where they and its balls begin
     float4 haze;       // density at its foot, height of its foot, height over which it thins out, one divided by that
     float4 color;      // of the air, and how much it scatters forward
     float4 shade_x;    // the plane that the shadow of dust falls on: its first direction and where it begins
@@ -471,6 +471,8 @@ kernel void light_air(uint t [[thread_position_in_grid]],
                       constant View* views [[buffer(7)]],
                       const device uint* air [[buffer(27)]],
                       device AirRay* rays [[buffer(30)]],
+                      const device GlowPlan& g [[buffer(22)]],
+                      const device uint* glow [[buffer(23)]],
                       depth2d_array<float> shadow_maps [[texture(3)]]) {
     const device AirHead& h = *(const device AirHead*)air;
     if (t >= h.wide * h.high) { return; }
@@ -479,7 +481,15 @@ kernel void light_air(uint t [[thread_position_in_grid]],
     float3 dir = f.forward.xyz + f.right.xyz * (ndc.x * f.right.w) + f.up.xyz * (ndc.y * f.up.w);
     float metres = length(dir); // for one metre of depth
     float3 look = dir / metres;
-    float3 around = sky_in_air(air, look, f.ambient.rgb);
+    // The light from around at the ends of every fourth step. Without places in the air it's the same all along.
+    float3 around[AIR_KNOTS];
+    if (g.wide > 0) {
+        const GlowOnWay seen = glow_on_way(t, g, glow);
+        for (uint k = 0; k < AIR_KNOTS; k++) { around[k] = seen.knots[k]; }
+    } else {
+        around[0] = sky_in_air(air, look, f.ambient.rgb);
+        for (uint k = 1; k < AIR_KNOTS; k++) { around[k] = around[0]; }
+    }
 
     // What stays the same along the ray.
     float suns[MAX_AIR_SUNS];
@@ -504,7 +514,10 @@ kernel void light_air(uint t [[thread_position_in_grid]],
         float part = (ends - begins) / 8.0;
         // The light that the air of each part gets, for a colour of white.
         float3 source[8];
-        for (uint e = 0; e < 8; e++) { source[e] = around; }
+        uint knot = k / STEPS_PER_KNOT;
+        float along = (float(k % STEPS_PER_KNOT) + 0.5) / float(STEPS_PER_KNOT);
+        float3 from_around = mix(around[knot], around[knot + 1], along);
+        for (uint e = 0; e < 8; e++) { source[e] = from_around; }
         uint sun = 0;
         uint lamps = 0;
         for (uint i = 0; i < 32; i++) {
@@ -593,7 +606,7 @@ kernel void light_air(uint t [[thread_position_in_grid]],
     }
 
     // Behind the last step the air goes on without end and without shadows.
-    float3 source = around;
+    float3 source = around[AIR_KNOTS - 1];
     uint sun = 0;
     for (uint i = 0; i < 32; i++) {
         if (i >= f.lights || sun >= MAX_AIR_SUNS) { break; }
@@ -617,42 +630,58 @@ static float bin_of(float3 light) {
     return min(float(bits >> 5) / 65536.0, float(EYE_BINS) - 0.0001);
 }
 
-// Counts the pixels of one row of the picture: for each bin how many there are, and how far they are above its lower
-// end together, in parts of 65536.
-kernel void count_light(uint t [[thread_position_in_grid]],
-                        device uint2* counts [[buffer(29)]],
-                        texture2d_array<float> hdr [[texture(4)]]) {
-    if (t >= hdr.get_height()) { return; }
-    uint2 bins[EYE_BINS];
-    for (uint i = 0; i < EYE_BINS; i++) { bins[i] = uint2(0); }
-    for (uint x = 0; x < hdr.get_width(); x++) {
-        float bin = bin_of(clean(hdr.read(uint2(x, t), 0).rgb));
-        uint i = min(uint(bin), EYE_BINS - 1);
-        bins[i] += uint2(1, uint((bin - float(i)) * 65536.0));
-    }
-    for (uint i = 0; i < EYE_BINS; i++) { counts[t * EYE_BINS + i] = bins[i]; }
+// Three numbers for each bin: its pixels, and in the lower and the upper half of 64 bits how far they are above its
+// lower end together, in parts of 65536.
+kernel void clear_light(uint t [[thread_position_in_grid]], device uint* counts [[buffer(28)]]) {
+    if (t < EYE_BINS * 3) { counts[t] = 0; }
 }
 
-// Adds up one bin over all rows. The second number is the mean place within the bin, from 0 to 1.
-kernel void add_light(uint t [[thread_position_in_grid]],
-                      constant Frame& f [[buffer(3)]],
-                      const device uint2* counts [[buffer(29)]],
-                      device float2* bins [[buffer(28)]]) {
-    if (t >= EYE_BINS) { return; }
-    uint pixels = 0;
-    float above = 0.0;
-    for (uint y = 0; y < uint(f.origin_rest.w); y++) {
-        uint2 c = counts[y * EYE_BINS + t];
-        pixels += c.x;
-        above += float(c.y) / 65536.0;
+static void add_pixels(device atomic_uint* counts, uint bin, uint2 found) {
+    atomic_fetch_add_explicit(&counts[bin * 3], found.x, memory_order_relaxed);
+    uint before = atomic_fetch_add_explicit(&counts[bin * 3 + 1], found.y, memory_order_relaxed);
+    if (before + found.y < before) { atomic_fetch_add_explicit(&counts[bin * 3 + 2], 1, memory_order_relaxed); }
+}
+
+// Counts the pixels of one square of 8 by 8. Neighbours are often in the same bin, so it goes from neighbour to
+// neighbour and only adds to the bins when the bin changes.
+kernel void count_light(uint t [[thread_position_in_grid]],
+                        device atomic_uint* counts [[buffer(28)]],
+                        texture2d_array<float> hdr [[texture(4)]]) {
+    uint2 size = uint2(hdr.get_width(), hdr.get_height());
+    uint across = (size.x + 7) / 8;
+    uint2 from = uint2(t % across, t / across) * 8;
+    if (from.y >= size.y) { return; }
+    uint wide = min(size.x - from.x, 8u);
+    uint high = min(size.y - from.y, 8u);
+    uint at = 0;
+    uint2 found = uint2(0);
+    for (uint y = 0; y < high; y++) {
+        for (uint k = 0; k < wide; k++) {
+            uint x = (y & 1) == 0 ? k : wide - 1 - k;
+            float bin = bin_of(clean(hdr.read(from + uint2(x, y), 0).rgb));
+            uint i = min(uint(bin), EYE_BINS - 1);
+            if (i != at) {
+                if (found.x > 0) { add_pixels(counts, at, found); }
+                at = i;
+                found = uint2(0);
+            }
+            found += uint2(1, uint((bin - float(i)) * 65536.0));
+        }
     }
-    bins[t] = float2(float(pixels), above / max(float(pixels), 1.0));
+    add_pixels(counts, at, found);
 }
 
 // The brightness of a picture: the mean of the logarithms to base 2, without the darkest and the brightest tenth.
-static float brightness_of(const device float2* bins) {
+static float brightness_of(const device uint* counts) {
+    // How many pixels, and their mean place within the bin, from 0 to 1.
+    float2 bins[EYE_BINS];
     float all = 0.0;
-    for (uint i = 0; i < EYE_BINS; i++) { all += bins[i].x; }
+    for (uint i = 0; i < EYE_BINS; i++) {
+        float pixels = float(counts[i * 3]);
+        float above = float(counts[i * 3 + 2]) * 65536.0 + float(counts[i * 3 + 1]) / 65536.0;
+        bins[i] = float2(pixels, above / max(pixels, 1.0));
+        all += pixels;
+    }
     float from = floor(all / EYE_LEAVES_OUT);
     float to = all - from;
     float sum = 0.0;
@@ -680,10 +709,10 @@ static float2 eye_now(constant EyeHead& e, float brightness) {
 
 kernel void set_eye(uint t [[thread_position_in_grid]],
                     constant EyeHead& eye [[buffer(27)]],
-                    const device float2* bins [[buffer(28)]],
+                    const device uint* counts [[buffer(28)]],
                     device float4* result [[buffer(30)]]) {
     if (t > 0) { return; }
-    float brightness = brightness_of(bins);
+    float brightness = brightness_of(counts);
     result[0] = float4(eye_now(eye, brightness), brightness, 0.0);
 }
 

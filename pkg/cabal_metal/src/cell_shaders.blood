@@ -1,0 +1,620 @@
+namespace cabal_metal
+
+// Light that goes from surface to surface, in kernels: rays from probes, patches of surfaces that stand for the places
+// where those rays end, rays from the patches, and the light between them. The software does the same in
+// `light_cells.blood` and `light_rays.blood` of `pkg/cabal_render`, one ray after the other. `gpu_bounce.blood` there lists
+// the passes.
+//
+// A patch, called a cell, is founded by the first ray that ends in a cube of the world and finds no cell there that it
+// can see. Up to four can be in one cube, for the sides of a wall. All threads found them at once and yet get the same
+// ones: in each of four rounds the lowest number among the rays without a cell founds one, and every ray that sees it
+// joins it.
+//
+// `scripts/check_cell_shader.py` runs these kernels on the processor and compares them with the software.
+
+priv const CELL_SHADERS: str = """
+
+// Patches of light.
+
+constant uint NO_CELL = 0xFFFFFFFF;
+constant uint NO_SLOT = 0xFFFFFFFF;
+constant uint CELL_VARIANTS = 4;
+constant uint CELL_RAYS = 32;
+constant uint FEW_RAYS = 16;
+constant uint FEW_USERS = 8;
+constant uint RAY_SETS = 16;
+constant uint RAY_LATTICE = 512;
+constant uint RAY_LATTICE_STEP = 89;
+/// How far a place is looked for in the table. It is at most half full.
+constant uint MOST_SLOTS = 128;
+constant uint COUNTED_AT_ONCE = 256;
+/// Bounces that are calculated one by one. A sum stands for all further ones.
+constant uint BOUNCES = 7;
+
+/// What a ray of a probe found.
+constant uint END_NONE = 0;
+constant uint END_SKY = 1;
+constant uint END_SURFACE = 2;
+
+/// What `LightRay.cell` says before the cells have their numbers: with the first of these the slot of the ray's place,
+/// with the second the number of its cell, and with neither the ray that founded the cell.
+constant uint STILL_LOOKS = 0x80000000;
+constant uint HAS_NUMBER = 0x40000000;
+
+struct LightProbe {
+    packed_float3 origin;
+    uint skip;
+    packed_float3 face;
+    uint set;
+    packed_float3 normal;
+    uint is_used;
+};
+
+struct LightRay {
+    packed_float3 light;
+    float t;
+    packed_float3 albedo;
+    uint skip;
+    packed_float3 origin;
+    uint kind;
+    packed_float3 face;
+    uint cell;
+    float left;
+};
+
+/// A ray of a probe with all bounces: the light that it brings, and that of the sky in its direction. `left` is the share of
+/// the sky's light that the air lets through. Where something hides the sky, it is -1 less the share for the way there.
+/// Without a sky of its own `sky` is the share of the light around.
+struct FoundRay {
+    packed_float3 light;
+    float left;
+    packed_float3 sky;
+    float t;
+};
+
+struct LightCell {
+    packed_float3 origin;
+    uint skip;
+    packed_float3 face;
+    float side;
+};
+
+/// What a ray of a cell found: light from the start, and which cell sends more, of which `albedo` arrives. The air on the
+/// way lets `left` through.
+struct CellLink {
+    packed_float3 light;
+    uint cell;
+    packed_float3 albedo;
+    float left;
+};
+
+/// The cube of a place and which of six ways its surface faces, as a number, and the cube's width.
+struct CellPlace { uint2 key; float side; };
+
+static CellPlace cell_place(float3 origin, float3 face, const device LightPlan& p, float3 shift) {
+    const float distance = length(origin - shift);
+    int level = 0;
+    float side = 1.0f;
+    for (float far = 8.0f; distance > far && level < 55; far *= 2.0f) {
+        side *= 2.0f;
+        level++;
+    }
+    for (float near = 1.0f; distance < near && level > -8; near *= 0.5f) {
+        side *= 0.5f;
+        level--;
+    }
+    const float3 a = abs(face);
+    const uint facing = a.x >= a.y && a.x >= a.z ? (face.x > 0.0f ? 0 : 1) : a.y >= a.z ? (face.y > 0.0f ? 2 : 3) : (face.z > 0.0f ? 4 : 5);
+    // Cubes up to 32 m fit into a step of the anchor, and steps of the anchor into larger ones. So only whole numbers
+    // carry the place in the world, and none of it is lost.
+    const float3 whole = clamp(floor((origin + face * (0.1f * side)) / min(side, 32.0f)), -2.0e9f, 2.0e9f);
+    int3 at = int3(int(whole.x), int(whole.y), int(whole.z));
+    if (level <= 5) {
+        at.x = int(uint(at.x) + (uint(p.anchor_x) << uint(5 - level)));
+        at.y = int(uint(at.y) + (uint(p.anchor_y) << uint(5 - level)));
+        at.z = int(uint(at.z) + (uint(p.anchor_z) << uint(5 - level)));
+    } else {
+        const int down = min(level - 5, 31);
+        at.x = int(uint(at.x) + uint(p.anchor_x)) >> down;
+        at.y = int(uint(at.y) + uint(p.anchor_y)) >> down;
+        at.z = int(uint(at.z) + uint(p.anchor_z)) >> down;
+    }
+    const uint2 key = uint2((uint(at.x) & 0xFFFF) | (uint(at.y) << 16), (uint(at.z) & 0xFFFF) | (facing << 16) | (uint(level + 8) << 19));
+    return {key, side};
+}
+
+/// Which directions the rays of a cell take, by its place: 4 x 4 cells beside each other on a wall or a floor all take
+/// others. It doesn't depend on the other cells, or else the light of all of them would jump with each new one.
+static uint set_of_cell(uint2 key) {
+    const uint x = key.x & 15, y = (key.x >> 16) & 15, z = key.y & 15, facing = (key.y >> 16) & 7;
+    const uint3 way = facing < 2 ? uint3(y, z, x) : facing < 4 ? uint3(x, z, y) : uint3(x, y, z);
+    return (way.x % 4 + way.y % 4 * 4 + way.z * 7 + facing * 5) % RAY_SETS;
+}
+
+static uint mixed(uint a, uint b, uint times) {
+    uint h = a * 0x9E3779B1 ^ times;
+    h = (h ^ (h >> 15)) * 0x85EBCA77;
+    h = ((h + b) ^ (h >> 13)) * 0xC2B2AE3D;
+    h = (h ^ (h >> 16)) * 0x27D4EB2F;
+    return h ^ (h >> 15);
+}
+
+/// Where the search for a place begins, and what its slot holds. Two places may have the same print, so whoever finds a
+/// cell by it compares the places too.
+static uint2 marks_of(uint2 key) { return uint2(mixed(key.x, key.y, 0), max(mixed(key.x, key.y, 0x5BD1E995), 1u)); }
+
+/// The slot of a place, which this takes for it if none has it.
+static uint take_slot(uint2 key, device atomic_uint* prints, uint slots) {
+    const uint2 marks = marks_of(key);
+    uint slot = marks.x & (slots - 1);
+    for (uint k = 0; k < MOST_SLOTS; k++) {
+        uint there = atomic_load_explicit(&prints[slot], memory_order_relaxed);
+        if (there == 0) {
+            if (atomic_compare_exchange_weak_explicit(&prints[slot], &there, marks.y, memory_order_relaxed, memory_order_relaxed)) { return slot; }
+            // This may fail for no reason, and then the slot is still free.
+            if (there == 0) { continue; }
+        }
+        if (there == marks.y) { return slot; }
+        slot = (slot + 1) & (slots - 1);
+    }
+    return NO_SLOT;
+}
+
+/// The slot of a place, or `NO_SLOT`.
+static uint find_slot(uint2 key, const device uint* prints, uint slots) {
+    const uint2 marks = marks_of(key);
+    uint slot = marks.x & (slots - 1);
+    for (uint k = 0; k < MOST_SLOTS && prints[slot] != 0; k++) {
+        if (prints[slot] == marks.y) { return slot; }
+        slot = (slot + 1) & (slots - 1);
+    }
+    return NO_SLOT;
+}
+
+/// Whether a surface point belongs to a cell of its place: two points of one cube may lie on two sides of a wall. Only
+/// what one point sees shares its light.
+static bool shares_cell(float3 at, float3 face, float3 cell_at, float3 cell_face, float side, const thread RayWorld& w) {
+    const float3 from = at + face * (0.02f * side);
+    const float3 way = cell_at + cell_face * (0.02f * side) - from;
+    const float distance = length(way);
+    if (distance < 1.0e-6f) { return true; }
+    return walk_world<true>(from, way / distance, distance, NO_ITEM, 0, w).item == NO_ITEM;
+}
+
+/// Two directions along a surface, square to each other and to its normal `n`.
+static void sides_of(float3 n, thread float3& across, thread float3& up) {
+    const float s = n.z >= 0.0f ? 1.0f : -1.0f;
+    const float a = -1.0f / (s + n.z);
+    const float b = n.x * n.y * a;
+    across = float3(1.0f + s * n.x * n.x * a, s * b, -s * n.x);
+    up = float3(b, s + n.y * n.y * a, -n.y);
+}
+
+/// Direction `i` of 32 of a set, around `n`, more of them near it as chalk scatters light. The sets together are one even
+/// lattice.
+static float3 way_of_light(uint set, uint i, float3 n) {
+    const uint k = i * RAY_SETS + set % RAY_SETS;
+    const float turn = 6.283185307179586f * ((float(k) + 0.5f) / float(RAY_LATTICE));
+    const float out = (float((k * RAY_LATTICE_STEP) % RAY_LATTICE) + 0.5f) / float(RAY_LATTICE);
+    const float r = sqrt(out);
+    float3 across, up;
+    sides_of(n, across, up);
+    return normalize(across * (r * cos(turn)) + up * (r * sin(turn)) + n * sqrt(1.0f - out));
+}
+
+/// A ball around balls of dust: those that hang here, and the part that comes after this one and all within it. Places are
+/// relative to the camera.
+struct CloudPart { packed_float3 middle; float radius; uint first, end, next, spare; };
+struct CloudBall { packed_float3 center; float radius; float thick; packed_float3 color; };
+
+/// How much of a ball's dust a ray has crossed, from -8/15 where it comes in to 8/15 where it leaves.
+static float dust_until(float u) {
+    const float s = u * u;
+    return u * (1.0f - s * (2.0f / 3.0f - s * 0.2f));
+}
+
+/// How much light the balls of dust hold back on the first `t` metres from `from`, relative to the camera.
+static float through_dust(const device uint* air, float3 from, float3 dir, float t) {
+    const device AirHead& h = *(const device AirHead*)air;
+    const device CloudPart* parts = (const device CloudPart*)(air + h.part_row);
+    const device CloudBall* balls = (const device CloudBall*)(air + h.ball_row);
+    float sum = 0.0f;
+    uint i = 0;
+    while (i < h.parts) {
+        const CloudPart part = parts[i];
+        const float3 toward = float3(part.middle) - from;
+        const float3 beside = toward - dir * clamp(dot(toward, dir), 0.0f, t);
+        if (!(dot(beside, beside) < part.radius * part.radius)) {
+            i = max(part.next, i + 1);
+            continue;
+        }
+        for (uint k = part.first; k < part.end; k++) {
+            const CloudBall ball = balls[k];
+            const float3 to_ball = float3(ball.center) - from;
+            const float middle = dot(to_ball, dir);
+            const float3 off = to_ball - dir * middle;
+            const float half_sq = ball.radius * ball.radius - dot(off, off);
+            if (!(half_sq > 0.0f)) { continue; }
+            const float within = sqrt(half_sq);
+            const float q = half_sq / (ball.radius * ball.radius);
+            sum += ball.thick * q * q * within * (dust_until(clamp((t - middle) / within, -1.0f, 1.0f)) - dust_until(clamp(-middle / within, -1.0f, 1.0f)));
+        }
+        // No more than a hundred-thousandth gets through so much.
+        if (sum * DUST_HOLDS > 12.0f) { break; }
+        i++;
+    }
+    return sum * DUST_HOLDS;
+}
+
+/// The share of light that air and dust on the way of a ray do not spread anew.
+static float left_onward(float3 from, float3 dir, float t, const thread LightWorld& l) {
+    const device AirHead& h = *(const device AirHead*)l.air;
+    if (h.is_hazy == 0) { return 1.0f; }
+    const float3 at = from - l.n.shift.xyz;
+    const float to = min(t, AIR_END);
+    return exp(-through_air(l.air, at, dir, 0.0f, to) * (1.0f - max(h.color.w, 0.0f)) - through_dust(l.air, at, dir, to));
+}
+
+kernel void clear_cells(uint t [[thread_position_in_grid]],
+                        const device LightPlan& p [[buffer(20)]],
+                        device uint* prints [[buffer(23)]],
+                        device uint* founders [[buffer(24)]],
+                        device uint* users [[buffer(26)]]) {
+    if (t < p.slots) {
+        prints[t] = 0;
+        for (uint k = 0; k < CELL_VARIANTS; k++) { founders[t * CELL_VARIANTS + k] = NO_CELL; }
+    }
+    if (t < 2 * p.cells) { users[t] = 0; }
+}
+
+kernel void send_probe_rays(uint t [[thread_position_in_grid]],
+                            const device TraceSizes& ray_sizes [[buffer(0)]],
+                            const device RayNode* ray_nodes [[buffer(1)]],
+                            const device uint* ray_order [[buffer(2)]],
+                            const device RayItem* ray_items [[buffer(3)]],
+                            const device RayNode* mesh_nodes [[buffer(4)]],
+                            const device RayTriangle* triangles [[buffer(5)]],
+                            const device GridVolume* volumes [[buffer(6)]],
+                            const device uint* places [[buffer(7)]],
+                            const device uint* chunks [[buffer(8)]],
+                            const device uint2* bricks [[buffer(9)]],
+                            const device LightSizes& light_sizes [[buffer(10)]],
+                            const device ItemLook* item_looks [[buffer(11)]],
+                            const device MeanLook* looks [[buffer(12)]],
+                            const device TriangleLook* triangle_looks [[buffer(13)]],
+                            const device uint* voxels [[buffer(14)]],
+                            const device uint* worn [[buffer(15)]],
+                            const device uint* built [[buffer(16)]],
+                            const device RayLamp* lamps [[buffer(17)]],
+                            const device RayNode* lamp_nodes [[buffer(18)]],
+                            const device uint* air [[buffer(19)]],
+                            const device LightPlan& p [[buffer(20)]],
+                            device LightRay* rays [[buffer(22)]],
+                            const device LightProbe* probes [[buffer(30)]]) {
+    if (t >= rays_of_probes(p)) { return; }
+    const uint of_grid = p.tiles * CELL_RAYS;
+    const uint n = t < of_grid ? t / CELL_RAYS : p.tiles + (t - of_grid) / FEW_RAYS;
+    LightRay ray = {float3(0.0f), 0.0f, float3(0.0f), NO_ITEM, float3(0.0f), END_NONE, float3(0.0f), NO_CELL, 1.0f};
+    if (n < p.probes && probes[n].is_used != 0) {
+        const LightProbe q = probes[n];
+        const TraceSizes ray_n = ray_sizes;
+        const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+        const LightSizes light_n = light_sizes;
+        const LightWorld l = {light_n, item_looks, looks, triangle_looks, voxels, worn, built, lamps, lamp_nodes, air};
+        const float3 dir = way_of_light(q.set, t < of_grid ? t % CELL_RAYS : (t - of_grid) % FEW_RAYS * 2, q.normal);
+        const LightEnd e = follow_light(q.origin, q.face, q.skip, dir, w, l);
+        const float left = left_onward(q.origin, dir, e.open ? AIR_END : e.t, l);
+        ray.light = (e.open ? light_ahead(dir, l) : e.light) * left;
+        // A ray into the sky meets no surface. Instead it keeps what the air lets through.
+        ray.albedo = e.open ? float3(left) : e.albedo * left;
+        ray.t = e.t;
+        ray.kind = e.open ? END_SKY : e.has_end ? END_SURFACE : END_NONE;
+        ray.origin = e.origin;
+        ray.face = e.face;
+        ray.skip = e.skip;
+        ray.left = left;
+    }
+    rays[t] = ray;
+}
+
+// Finds the slot of the place where a ray ended, and asks to found its first cell.
+kernel void place_ends(uint t [[thread_position_in_grid]],
+                       const device LightSizes& light_sizes [[buffer(10)]],
+                       const device LightPlan& p [[buffer(20)]],
+                       device LightRay* rays [[buffer(22)]],
+                       device atomic_uint* prints [[buffer(23)]],
+                       device atomic_uint* founders [[buffer(24)]]) {
+    if (t >= p.rays) { return; }
+    rays[t].cell = NO_CELL;
+    if (rays[t].kind != END_SURFACE) { return; }
+    const uint slot = take_slot(cell_place(rays[t].origin, rays[t].face, p, light_sizes.shift.xyz).key, prints, p.slots);
+    if (slot == NO_SLOT) { return; }
+    rays[t].cell = STILL_LOOKS | slot;
+    atomic_fetch_min_explicit(&founders[slot * CELL_VARIANTS], t, memory_order_relaxed);
+}
+
+// One round: rays that see the cell just founded at their place join it, and the others ask to found the next one.
+kernel void share_cells(uint t [[thread_position_in_grid]],
+                        const device TraceSizes& ray_sizes [[buffer(0)]],
+                        const device RayNode* ray_nodes [[buffer(1)]],
+                        const device uint* ray_order [[buffer(2)]],
+                        const device RayItem* ray_items [[buffer(3)]],
+                        const device RayNode* mesh_nodes [[buffer(4)]],
+                        const device RayTriangle* triangles [[buffer(5)]],
+                        const device GridVolume* volumes [[buffer(6)]],
+                        const device uint* places [[buffer(7)]],
+                        const device uint* chunks [[buffer(8)]],
+                        const device uint2* bricks [[buffer(9)]],
+                        const device LightSizes& light_sizes [[buffer(10)]],
+                        const device LightPlan& p [[buffer(20)]],
+                        const device uint& round [[buffer(21)]],
+                        device LightRay* rays [[buffer(22)]],
+                        device atomic_uint* founders [[buffer(24)]]) {
+    if (t >= p.rays || round >= CELL_VARIANTS) { return; }
+    const uint mark = rays[t].cell;
+    if (mark == NO_CELL || (mark & STILL_LOOKS) == 0) { return; }
+    const uint at = min(mark & ~STILL_LOOKS, p.slots - 1) * CELL_VARIANTS + round;
+    const uint founder = atomic_load_explicit(&founders[at], memory_order_relaxed);
+    bool shares = founder == t;
+    if (!shares && founder < p.rays) {
+        const float3 origin = rays[t].origin, face = rays[t].face, its_origin = rays[founder].origin, its_face = rays[founder].face;
+        const CellPlace place = cell_place(origin, face, p, light_sizes.shift.xyz);
+        const TraceSizes ray_n = ray_sizes;
+        const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+        shares = all(place.key == cell_place(its_origin, its_face, p, light_sizes.shift.xyz).key) && shares_cell(origin, face, its_origin, its_face, place.side, w);
+    }
+    if (shares) {
+        rays[t].cell = founder;
+    } else if (round + 1 < CELL_VARIANTS) {
+        atomic_fetch_min_explicit(&founders[at + 1], t, memory_order_relaxed);
+    } else {
+        rays[t].cell = NO_CELL;
+    }
+}
+
+// How many of the rays of a block founded a cell.
+kernel void count_founders(uint t [[thread_position_in_grid]],
+                           const device LightPlan& p [[buffer(20)]],
+                           const device LightRay* rays [[buffer(22)]],
+                           device uint* sums [[buffer(29)]]) {
+    const uint first = t * COUNTED_AT_ONCE;
+    if (first >= p.rays) { return; }
+    uint found = 0;
+    for (uint k = first; k < min(first + COUNTED_AT_ONCE, p.rays); k++) { found += rays[k].cell == k ? 1 : 0; }
+    sums[t + 1] = found;
+}
+
+// The number of the first cell of each block. The first word becomes the number of all cells. One thread does it.
+kernel void add_founders(uint t [[thread_position_in_grid]],
+                         const device LightPlan& p [[buffer(20)]],
+                         device uint* sums [[buffer(29)]]) {
+    if (t > 0) { return; }
+    uint before = 0;
+    for (uint k = 1; k <= (p.rays + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE; k++) {
+        const uint found = sums[k];
+        sums[k] = before;
+        before += found;
+    }
+    sums[0] = min(before, p.cells);
+}
+
+// Gives the cells their numbers, in the order of the rays that founded them. Those beyond the limit get none.
+kernel void number_cells(uint t [[thread_position_in_grid]],
+                         const device LightSizes& light_sizes [[buffer(10)]],
+                         const device LightPlan& p [[buffer(20)]],
+                         device LightRay* rays [[buffer(22)]],
+                         const device uint* prints [[buffer(23)]],
+                         device uint* founders [[buffer(24)]],
+                         device LightCell* cells [[buffer(25)]],
+                         const device uint* sums [[buffer(29)]]) {
+    const uint first = t * COUNTED_AT_ONCE;
+    if (first >= p.rays) { return; }
+    uint number = sums[t + 1];
+    for (uint k = first; k < min(first + COUNTED_AT_ONCE, p.rays); k++) {
+        if (rays[k].cell != k) { continue; }
+        const bool has_room = number < p.cells;
+        const float3 origin = rays[k].origin, face = rays[k].face;
+        const CellPlace place = cell_place(origin, face, p, light_sizes.shift.xyz);
+        const uint slot = find_slot(place.key, prints, p.slots);
+        for (uint i = 0; i < CELL_VARIANTS && slot != NO_SLOT; i++) {
+            if (founders[slot * CELL_VARIANTS + i] == k) {
+                founders[slot * CELL_VARIANTS + i] = has_room ? HAS_NUMBER | number : NO_CELL;
+                break;
+            }
+        }
+        if (has_room) { cells[number] = {origin, rays[k].skip, face, place.side}; }
+        rays[k].cell = has_room ? HAS_NUMBER | number : NO_CELL;
+        number++;
+    }
+}
+
+// Tells each ray the number of its cell, and each cell how many rays it has.
+kernel void join_cells(uint t [[thread_position_in_grid]],
+                       const device LightPlan& p [[buffer(20)]],
+                       device LightRay* rays [[buffer(22)]],
+                       device atomic_uint* users [[buffer(26)]]) {
+    if (t >= p.rays) { return; }
+    uint cell = rays[t].cell;
+    if (cell == NO_CELL) { return; }
+    if ((cell & HAS_NUMBER) == 0) {
+        cell = rays[min(cell, p.rays - 1)].cell;
+        rays[t].cell = cell;
+        if (cell == NO_CELL) { return; }
+    }
+    const uint number = min(cell & ~HAS_NUMBER, p.cells - 1);
+    atomic_fetch_add_explicit(&users[number], 1, memory_order_relaxed);
+    // The second half counts the rays of mirrors.
+    if (t >= rays_of_probes(p) && t < rays_of_probes(p) + rays_of_mirrors(p) * MIRROR_STEPS) { atomic_fetch_add_explicit(&users[p.cells + number], 1, memory_order_relaxed); }
+}
+
+/// Rays that a cell sends: fewer where little of the picture depends on it.
+static uint rays_of_cell(uint users) { return users < FEW_USERS ? FEW_RAYS : CELL_RAYS; }
+
+kernel void send_cell_rays(uint t [[thread_position_in_grid]],
+                           const device TraceSizes& ray_sizes [[buffer(0)]],
+                           const device RayNode* ray_nodes [[buffer(1)]],
+                           const device uint* ray_order [[buffer(2)]],
+                           const device RayItem* ray_items [[buffer(3)]],
+                           const device RayNode* mesh_nodes [[buffer(4)]],
+                           const device RayTriangle* triangles [[buffer(5)]],
+                           const device GridVolume* volumes [[buffer(6)]],
+                           const device uint* places [[buffer(7)]],
+                           const device uint* chunks [[buffer(8)]],
+                           const device uint2* bricks [[buffer(9)]],
+                           const device LightSizes& light_sizes [[buffer(10)]],
+                           const device ItemLook* item_looks [[buffer(11)]],
+                           const device MeanLook* looks [[buffer(12)]],
+                           const device TriangleLook* triangle_looks [[buffer(13)]],
+                           const device uint* voxels [[buffer(14)]],
+                           const device uint* worn [[buffer(15)]],
+                           const device uint* built [[buffer(16)]],
+                           const device RayLamp* lamps [[buffer(17)]],
+                           const device RayNode* lamp_nodes [[buffer(18)]],
+                           const device uint* air [[buffer(19)]],
+                           const device LightPlan& p [[buffer(20)]],
+                           const device uint* prints [[buffer(23)]],
+                           const device uint* founders [[buffer(24)]],
+                           const device LightCell* cells [[buffer(25)]],
+                           const device uint* users [[buffer(26)]],
+                           device CellLink* links [[buffer(27)]],
+                           const device uint* sums [[buffer(29)]]) {
+    const uint n = t / CELL_RAYS;
+    const uint count = min(sums[0], p.cells);
+    if (n >= count) { return; }
+    const uint i = t % CELL_RAYS;
+    const uint sent = rays_of_cell(users[n]);
+    if (i >= sent) { return; }
+    const LightCell from = cells[n];
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    const LightSizes light_n = light_sizes;
+    const LightWorld l = {light_n, item_looks, looks, triangle_looks, voxels, worn, built, lamps, lamp_nodes, air};
+    const uint set = set_of_cell(cell_place(from.origin, from.face, p, light_sizes.shift.xyz).key);
+    const float3 dir = way_of_light(set, i * (CELL_RAYS / sent), from.face);
+    const LightEnd e = follow_light(from.origin, from.face, from.skip, dir, w, l);
+    const float left = left_onward(from.origin, dir, e.open ? AIR_END : e.t, l);
+    CellLink link = {(e.open ? light_ahead(dir, l) : e.light) * left, NO_CELL, e.albedo * left, left};
+    if (e.has_end) {
+        // Where no ray of a probe has found the surface, it sees this cell, so it takes its light.
+        link.cell = n;
+        const CellPlace place = cell_place(e.origin, e.face, p, l.n.shift.xyz);
+        const uint slot = find_slot(place.key, prints, p.slots);
+        for (uint k = 0; k < CELL_VARIANTS && slot != NO_SLOT; k++) {
+            const uint word = founders[slot * CELL_VARIANTS + k];
+            const uint cell = word & ~HAS_NUMBER;
+            if (word == NO_CELL || cell >= count) { break; }
+            const float3 its_origin = cells[cell].origin, its_face = cells[cell].face;
+            if (all(place.key == cell_place(its_origin, its_face, p, l.n.shift.xyz).key) && shares_cell(e.origin, e.face, its_origin, its_face, place.side, w)) {
+                link.cell = cell;
+                break;
+            }
+        }
+    }
+    links[t] = link;
+}
+
+// `light` has five parts of `p.cells` rows: the light from the start, that after a bounce and that after the next, which
+// change places, and what the last bounce but one and the last one added. Then come two rows for each block of cells,
+// with the sums of what these two added.
+
+// The light that the rays of a cell bring without any other cell.
+kernel void start_cells(uint t [[thread_position_in_grid]],
+                        const device LightPlan& p [[buffer(20)]],
+                        const device uint* users [[buffer(26)]],
+                        const device CellLink* links [[buffer(27)]],
+                        device float4* light [[buffer(28)]],
+                        const device uint* sums [[buffer(29)]]) {
+    if (t >= min(sums[0], p.cells)) { return; }
+    const uint sent = rays_of_cell(users[t]);
+    float3 sum = float3(0.0f);
+    for (uint i = 0; i < sent; i++) { sum += float3(links[t * CELL_RAYS + i].light); }
+    const float4 start = float4(sum / float(sent), 0.0f);
+    light[t] = start;
+    light[p.cells + t] = start;
+}
+
+kernel void bounce_light(uint t [[thread_position_in_grid]],
+                         const device LightPlan& p [[buffer(20)]],
+                         const device uint& round [[buffer(21)]],
+                         const device uint* users [[buffer(26)]],
+                         const device CellLink* links [[buffer(27)]],
+                         device float4* light [[buffer(28)]],
+                         const device uint* sums [[buffer(29)]]) {
+    const uint count = min(sums[0], p.cells);
+    if (t >= count) { return; }
+    const uint from = (1 + round % 2) * p.cells;
+    const uint to = (2 - round % 2) * p.cells;
+    const uint sent = rays_of_cell(users[t]);
+    float3 sum = float3(0.0f);
+    for (uint i = 0; i < sent; i++) {
+        const CellLink link = links[t * CELL_RAYS + i];
+        if (link.cell < count) { sum += float3(link.albedo) * light[from + link.cell].xyz; }
+    }
+    const float3 next = light[t].xyz + sum / float(sent);
+    if (round + 2 >= BOUNCES) { light[(round + 2 == BOUNCES ? 3 : 4) * p.cells + t] = float4(next - light[from + t].xyz, 0.0f); }
+    light[to + t] = float4(next, 0.0f);
+}
+
+// What the last two bounces added to all cells of a block.
+kernel void add_steps(uint t [[thread_position_in_grid]],
+                      const device LightPlan& p [[buffer(20)]],
+                      device float4* light [[buffer(28)]],
+                      const device uint* sums [[buffer(29)]]) {
+    const uint first = t * COUNTED_AT_ONCE;
+    if (first >= p.cells) { return; }
+    float3 before = float3(0.0f), last = float3(0.0f);
+    for (uint k = first; k < min(first + COUNTED_AT_ONCE, min(sums[0], p.cells)); k++) {
+        before += light[3 * p.cells + k].xyz;
+        last += light[4 * p.cells + k].xyz;
+    }
+    light[5 * p.cells + 2 * t] = float4(before, 0.0f);
+    light[5 * p.cells + 2 * t + 1] = float4(last, 0.0f);
+}
+
+/// All further steps as a multiple of the step `last`, which followed the step `before`.
+static float rest_of_series(float before, float last) {
+    if (!(before > 0.0f && last > 0.0f)) { return 0.0f; }
+    const float factor = min(last / before, 0.95f);
+    return factor / (1.0f - factor);
+}
+
+// The light of a cell with all bounces. It takes the place of the light from the start.
+kernel void finish_cells(uint t [[thread_position_in_grid]],
+                         const device LightPlan& p [[buffer(20)]],
+                         device float4* light [[buffer(28)]],
+                         const device uint* sums [[buffer(29)]]) {
+    if (t >= min(sums[0], p.cells)) { return; }
+    float3 before = float3(0.0f), last = float3(0.0f);
+    for (uint k = 0; k < (p.cells + COUNTED_AT_ONCE - 1) / COUNTED_AT_ONCE; k++) {
+        before += light[5 * p.cells + 2 * k].xyz;
+        last += light[5 * p.cells + 2 * k + 1].xyz;
+    }
+    const float3 rest = float3(rest_of_series(before.x, last.x), rest_of_series(before.y, last.y), rest_of_series(before.z, last.z));
+    light[t] = float4(light[(1 + BOUNCES % 2) * p.cells + t].xyz + rest * light[4 * p.cells + t].xyz, 0.0f);
+}
+
+// Adds the light of the cells to that of the rays of the probes.
+kernel void light_rays(uint t [[thread_position_in_grid]],
+                       const device LightSizes& light_sizes [[buffer(10)]],
+                       const device uint* air [[buffer(19)]],
+                       const device LightPlan& p [[buffer(20)]],
+                       const device LightRay* rays [[buffer(22)]],
+                       device FoundRay* found [[buffer(27)]],
+                       const device float4* light [[buffer(28)]],
+                       const device LightProbe* probes [[buffer(30)]]) {
+    if (t >= rays_of_probes(p)) { return; }
+    const uint of_grid = p.tiles * CELL_RAYS;
+    const uint n = t < of_grid ? t / CELL_RAYS : p.tiles + (t - of_grid) / FEW_RAYS;
+    FoundRay out = {rays[t].light, -1.0f - rays[t].left, float3(0.0f), rays[t].t};
+    if (rays[t].cell != NO_CELL) {
+        out.light = float3(out.light) + float3(rays[t].albedo) * light[min(rays[t].cell & ~HAS_NUMBER, p.cells - 1)].xyz;
+    }
+    if (rays[t].kind == END_SKY) { out.left = float3(rays[t].albedo).x; }
+    if (n < p.probes && probes[n].is_used != 0) {
+        const float3 dir = way_of_light(probes[n].set, t < of_grid ? t % CELL_RAYS : (t - of_grid) % FEW_RAYS * 2, probes[n].normal);
+        const device AirHead& h = *(const device AirHead*)air;
+        out.sky = h.has_sky != 0 ? light_of_sky(air, dir) : float3(surroundings(dir.y, 0.0f));
+    }
+    found[t] = out;
+}
+"""

@@ -190,7 +190,7 @@ def main() -> int:
         (folder / "shader.cpp").write_text(BEFORE + f'#include "{RUNNING}"\n' + text + AFTER)
         # Numbers without a suffix have 32 bits in Metal. Warnings are left to scripts/check_shaders.sh.
         built = subprocess.run(
-            ["clang++", "-std=c++20", "-O2", "-Xclang", "-cl-single-precision-constant", "-ffp-contract=off",
+            ["clang++", "-std=c++20", "-O2", "-fno-strict-aliasing", "-Xclang", "-cl-single-precision-constant", "-ffp-contract=off",
              "-fsanitize=undefined", "-fsanitize-trap=undefined", "-Wno-everything", "-o", folder / "shader", folder / "shader.cpp"],
             capture_output=True, text=True)
         if built.returncode != 0:

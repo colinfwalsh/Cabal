@@ -1,0 +1,141 @@
+namespace cabal_render
+
+/// The scene with the tube, and what a frame of it sends and does.
+priv fn frame_with_figures(mut s: Shown, scene: SoftScene, library: MeshLibrary) -> GpuFrame fails { SoftRenderError, FrameError } {
+    s.scene.show(scene, library, true)
+    s.scene.place_light(scene, library, SoftRenderOptions {})
+    let f = s.scene.frame(scene, 320, 200, SoftRenderOptions {}, GpuWanted {})?
+    let _ = s.recorder.run(f.list)?
+    f
+}
+
+/// Those of the frame's kernels that bend figures.
+priv fn bending_kernels(f: GpuFrame) -> Vec<str> {
+    let out = light_kernels(f)
+    out.retain { name => name.contains("bend") || name.starts_with("join_triangles") || name.starts_with("join_runs") }
+    out
+}
+
+test "gpu figures: bent when the pose is new, and only then" {
+    let library = tube_library()?
+    let tube = library.model_of("tube")
+    let scene = tube_scene("tube", tube.matrices(0, 0.8))
+    let s = new_shown()
+    let first = bending_kernels(frame_with_figures(mut s, scene, library)?)
+    assert first[0] == "bend_triangles"
+    assert first[1] == "join_triangles"
+    assert first[first.len() - 1] == "bend_nodes"
+    // Nothing moves.
+    assert bending_kernels(frame_with_figures(mut s, scene, library)?).is_empty()
+    scene.instances[1].pose = tube.matrices(0, 0.9)
+    assert bending_kernels(frame_with_figures(mut s, scene, library)?) == first
+    assert bending_kernels(frame_with_figures(mut s, scene, library)?).is_empty()
+    // Another thing moves: the tables are written again, so the figure is bent again.
+    scene.instances[0].position.x += 0.25
+    assert bending_kernels(frame_with_figures(mut s, scene, library)?) == first
+    scene.instances[1].pose = []
+    assert bending_kernels(frame_with_figures(mut s, scene, library)?).is_empty()
+    assert s.scene.bounce.figures.all.is_empty()
+}
+
+test "gpu figures: every triangle and every box of each figure is in a batch" {
+    assert bend_batches(0) == 0
+    assert bend_batches(1) == 1
+    assert bend_batches(BATCH_SIZE) == 1
+    assert bend_batches(BATCH_SIZE + 1) == 2
+    let library = tube_library()?
+    let tube = library.model_of("tube")
+    let scene = tube_scene("tube", tube.matrices(0, 0.8))
+    for i in 0..3u64 {
+        scene.instances.push(SoftInstance { entity_id: 10 + i, mesh_asset: "tube", position: Vec3r.new(i.to_f64(), 0.0, -1.0), pose: tube.matrices(0, 0.2 * i.to_f64()) })
+    }
+    let s = new_shown()
+    let _f = frame_with_figures(mut s, scene, library)?
+    let figures: view GpuFigures = s.scene.bounce.figures
+    let tree: view Bvh = library.meshes[library.registered.get("tube")?].bvh
+    let (triangles, nodes) = (tree.order.len(), tree.nodes.len())
+    assert figures.all.len() == 4
+    assert figures.triangle_count == 4 * triangles
+    assert figures.node_count == 4 * nodes
+    for k in 0..4u64 {
+        let one = figures.all[k]
+        assert one.triangle == k * triangles
+        assert one.node == k * nodes
+        for b in 0..figures.triangle_batch_count {
+            let is_mine = b >= one.triangle_batch && (b - one.triangle_batch) * BATCH_SIZE < triangles
+            assert (figures.triangle_batches.words[b] == k.to_u32()) == is_mine
+        }
+        for b in 0..figures.node_batch_count {
+            let is_mine = b >= one.node_batch && (b - one.node_batch) * BATCH_SIZE < nodes
+            assert (figures.node_batches.words[b] == k.to_u32()) == is_mine
+        }
+    }
+}
+
+test "gpu figures: the triangles under a box are those of its children, side by side" {
+    let library = tube_library()?
+    let tree: view Bvh = library.meshes[library.registered.get("tube")?].bvh
+    let under = triangles_under(tree)
+    assert under[0].0 == 0
+    assert under[0].1.to_u64() == tree.order.len()
+    let inner: u64 = 0
+    for k in 0..tree.nodes.len() {
+        let n = tree.nodes[k]
+        assert under[k].0 < under[k].1
+        if n.count > 0 { continue }
+        inner += 1
+        let (a, b) = (under[n.first.to_u64()], under[n.first.to_u64() + 1])
+        assert a.1 == b.0 || b.1 == a.0
+        assert std.num.min(a.0, b.0) == under[k].0
+        assert std.num.max(a.1, b.1) == under[k].1
+    }
+    assert inner > 3
+}
+
+test "gpu figures: light passes by those that there's no room for, and the frame says so" {
+    let library = tube_library()?
+    let scene = tube_scene("tube", library.model_of("tube").matrices(0, 0.8))
+    let s = new_shown()
+    let _f = frame_with_figures(mut s, scene, library)?
+    let mesh = library.registered.get("tube")?
+    let run = s.scene.instances.pose_of[s.scene.instances.order[1]]
+    let full = new_gpu_figures()
+    let size = library.meshes[mesh].bvh.order.len()
+    for (used, fits) in [(0u64, true), (MAX_GPU_BENT_TRIANGLES - size, true), (MAX_GPU_BENT_TRIANGLES - size + 1, false)] {
+        full.triangle_count = used
+        let made = new_figure(full, s.scene.instances, s.scene.assets, library.meshes[mesh], mesh, run)
+        assert (made is .Some(_)) == fits
+    }
+    s.scene.bounce.figures.left_out = 2
+    let f = s.scene.frame(scene, 320, 200, SoftRenderOptions {}, GpuWanted {})?
+    assert f.warnings == ["light goes through 2 figures: all figures together have more than $MAX_GPU_BENT_TRIANGLES triangles"]
+}
+
+test "gpu figures: a new mesh takes the rows where figures were, and they move behind it" {
+    let library = tube_library()?
+    let _a = library.register_mesh("piece", flat_piece(4, 0.5f32))?
+    let scene = tube_scene("tube", library.model_of("tube").matrices(0, 0.8))
+    let s = new_shown()
+    let first = bending_kernels(frame_with_figures(mut s, scene, library)?)
+    let before = s.scene.bounce.world.triangle_count
+    let figure = s.scene.bounce.world.items.words[RAY_ITEM_WORDS + 13]
+    scene.instances.push(SoftInstance { mesh_asset: "piece", ..ball(3, 1.0) })
+    let f = frame_with_figures(mut s, scene, library)?
+    assert s.scene.bounce.world.triangle_count == before + 2
+    assert s.scene.bounce.world.items.words[RAY_ITEM_WORDS + 13] > figure
+    assert sent_words(f, "ray triangles").len() >= 2 * RAY_TRIANGLE_WORDS
+    assert bending_kernels(f) == first
+}
+
+test "gpu table: a row that a kernel may have written over is sent though it says the same" {
+    let numbers = GpuNumbers {}
+    let t = new_table("rows", 2, 4, 8)
+    let list = FrameList {}
+    set_row(mut t, 1, [5, 6])
+    let _place = add_table(mut t, mut numbers, mut list)
+    set_row(mut t, 1, [5, 6])
+    assert t.changed.is_empty()
+    put_row(mut t, 1, [5, 6])
+    put_row(mut t, 1, [5, 6])
+    assert t.changed == [1]
+}
