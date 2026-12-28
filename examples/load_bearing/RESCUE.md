@@ -79,14 +79,14 @@ examples/load_bearing/check_rescue.py build/cabal_cli --trouble all          # c
 
 ## What came out
 
-60 random attacks with 1 to 16 charges (`--seeds 0:60`), on a Mac with 14 cores and other programs running (load 15 to 53), with 4 test worlds at once:
+60 random attacks with 1 to 16 charges (`--seeds 0:60`), on a Mac with 14 cores and other programs running (load 9 to 29), with 4 test worlds at once:
 
 | | |
 | --- | --- |
 | The steel held | 60 of 60, and each mill ended with the hash of its test world |
-| Time from the question to the answer | best 3.5 s, median 6.4 s, longest 14.4 s |
-| Steel | 9.0 t on average, 20.1 t at most. The fixed frame of R needs 125.6 t |
-| Least to spare | 10 % |
-| The first round had one that is good enough | 60 of 60. The second round found a lighter one in 14 |
+| Time from the question to the answer | best 3.3 s, median 8.1 s, longest 16.1 s |
+| Steel | 9.3 t on average, 20.1 t at most. The fixed frame of R needs 125.6 t |
+| Least to spare | 11 % |
+| The first round had one that is good enough | 60 of 60. The second round found a lighter one in 7 |
 
-Steel columns in place of the blown posts won 37 times. In 9 attacks the mill needed no steel at all.
+Steel columns in place of the blown posts won 44 times. In 9 attacks the mill needed no steel at all.

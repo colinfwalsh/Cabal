@@ -72,6 +72,16 @@ struct Tally {
 
 template <class T> static const T* as(const std::vector<uint>& words) { return (const T*)words.data(); }
 
+static depth2d_array<float> shadow_maps_of(Words& w, std::vector<float>& depths) {
+    depth2d_array<float> maps;
+    maps.width = maps.height = w.next();
+    maps.layers = w.next();
+    depths.resize(size_t(maps.width) * maps.height * maps.layers);
+    for (float& d : depths) { d = w.number(); }
+    maps.texels = depths.data();
+    return maps;
+}
+
 static bool check_scene(Words& w, const char* name, const Limits& most) {
     printf("%s\n", name);
     std::vector<uint> frame = w.table(), lights = w.table(), views = w.table(), air = w.table();
@@ -84,12 +94,8 @@ static bool check_scene(Words& w, const char* name, const Limits& most) {
     const View* v = (const View*)aligned_views.data();
     const uint* a = (const uint*)aligned_air.data();
     const AirHead& h = *(const AirHead*)a;
-    depth2d_array<float> maps;
-    maps.width = maps.height = w.next();
-    maps.layers = w.next();
-    std::vector<float> depths(size_t(maps.width) * maps.height * maps.layers);
-    for (float& d : depths) { d = w.number(); }
-    maps.texels = depths.data();
+    std::vector<float> depths;
+    depth2d_array<float> maps = shadow_maps_of(w, depths);
 
     std::vector<AirRay> rays(h.wide * h.high);
     __builtin_memset((void*)rays.data(), 255, rays.size() * sizeof(AirRay));
@@ -228,6 +234,8 @@ static bool check_dust(Words& w) {
         }
         if (lumps.size() != BILLOW_SIDE * BILLOW_SIDE * BILLOW_SIDE) { printf("BAD  the frame sends no billows\n"); return false; }
         billows.texels = lumps.data();
+        std::vector<float> depths;
+        depth2d_array<float> maps = shadow_maps_of(w, depths);
         hdr.width = w.next(); hdr.height = w.next(); hdr.layers = 1;
         std::vector<float4> behind(hdr.width * hdr.height);
         hdr.texels = behind.data();
@@ -237,7 +245,7 @@ static bool check_dust(Words& w) {
         std::vector<DustLight> shine(balls);
         __builtin_memset((void*)shine.data(), 255, shine.size() * sizeof(DustLight));
         for (uint t = 0; t < balls + 3; t++) {
-            light_dust(t, f, as<Light>(lights), (const View*)aligned_views.data(), (const uint*)aligned_air.data(), dust.data(), shine.data(), depth2d_array<float>{});
+            light_dust(t, f, as<Light>(lights), (const View*)aligned_views.data(), (const uint*)aligned_air.data(), dust.data(), shine.data(), maps);
         }
         Tally even{"light of the sky and of lamps"}, lit{"light of the sun"}, light{"light of the dust"}, clear{"what the dust lets through"};
         for (uint i = 0; i < balls; i++) { even.see(shine[i].even.xyz, w.three()); lit.see(shine[i].lit.xyz, w.three()); }
@@ -253,7 +261,9 @@ static bool check_dust(Words& w) {
             light.see(got.xyz, light_there);
             clear.see(got.w, clear_there);
         }
-        good &= even.tell(0.0001, 0.001, true);
+        // At the edge of a shadow a map is off by its texels.
+        bool mapped = maps.layers > 0;
+        good &= even.tell(mapped ? 0.0002 : 0.0001, mapped ? 0.02 : 0.001, true);
         if (head.sun != NONE) { good &= lit.tell(0.0001, 0.001, true); }
         good &= light.tell(0.002, 0.02, true);
         good &= clear.tell(0.001, 0.01, false);

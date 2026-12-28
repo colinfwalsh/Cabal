@@ -68,6 +68,11 @@ class Commands(unittest.TestCase):
             done = cabal("test", "--project", folder, timeout=240)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
+    def test_the_people_of_the_mill_work_in_another_game(self):
+        done = subprocess.run([sys.executable, os.path.join(MILLHANDS, "small_game.py"), os.path.abspath(BINARY)],
+                              capture_output=True, text=True, timeout=240, env=environment())
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
     def test_a_folder_without_tests_fails(self):
         with tempfile.TemporaryDirectory() as empty:
             self.assertEqual(cabal("test", "--project", empty).returncode, 1)

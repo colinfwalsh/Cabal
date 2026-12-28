@@ -22,6 +22,7 @@ COLUMNS, at, box, element, joined = mill.COLUMNS, mill.at, mill.box, mill.elemen
 sys.path.insert(0, HERE)
 import look  # noqa: E402
 import rescue  # noqa: E402
+import sounds  # noqa: E402
 import views  # noqa: E402
 
 views.VIEWS.update(rescue.VIEWS)
@@ -98,10 +99,11 @@ CORNER_MODULES = {
         {"do": "fill", "material": "timber", "box": box((f"side - {CORNER}", ENTRY - BEAM, 0), (CORNER, BEAM, "wall"))},
         {"do": "fill", "material": "timber", "box": box(("side - wall", ENTRY - BEAM, 0), ("wall", BEAM, CORNER))}]},
     # Its shell is of one material, because it has to land in one piece. With a frame painted on it, it fell apart into
-    # frame, boards and sacks, and those took the whole mill along.
+    # frame, boards and sacks, and those took the whole mill along. It is narrow and stands right above A1. As a flat one
+    # over the whole corner, it let the corner lean on the mill for longer, and that brought the mill down more often.
     "loft": {"steps": [
-        {"do": "fill", "material": "tarred timber", "box": box((0, 0, 0), (5, 2.2, 5))},
-        {"do": "fill", "material": "sacks of flour", "box": box((0.2, 0.2, 0.2), (4.6, 1.8, 4.6))}]},
+        {"do": "fill", "material": "tarred timber", "box": box((0, 0, 0), (3.8, 3.4, 3.8))},
+        {"do": "fill", "material": "sacks of flour", "box": box((0.2, 0.2, 0.2), (3.4, 3.0, 3.4))}]},
 }
 
 
@@ -165,7 +167,7 @@ def bottom_up():
         {"do": "place", "module": "entry"},
         {"do": "repeat", "count": 3, "offset": at(0, "storey", 0), "steps": [
             {"do": "place", "module": "storey", "at": at(0, "storey", 0)}]},
-        {"do": "place", "module": "loft", "at": at(14.1, "storeys * storey", 0.9)},
+        {"do": "place", "module": "loft", "at": at(14.1, "storeys * storey", 2.1)},
         mill.MILL["steps"][-2]]}  # The tower.
 
 
@@ -577,7 +579,7 @@ GIVES_WAY = joined("<", 20)
 
 
 def corner(op, metres):
-    """The same for the corner, which reaches 18 m with its loft."""
+    """The same for the corner, which reaches 19 m with its loft."""
     x, z = PLACES["A1"]
     return {**joined(op, metres), "at": at(x, 0, z), "within": 2}
 
@@ -604,6 +606,7 @@ def rules(voxels, ground_floor):
     """`voxels` is how many the finished mill has, `ground_floor` how many it has when the shutters can go in."""
     out = [
         *rescue.rules(sys.modules[__name__], steel_goes_in),
+        *sounds.rules(sys.modules[__name__]),
         rule("remember the start", "start", [{"action": "keep_moment", "moment": "start"}]),
         # Walking and looking. The body never turns, only the eye does.
         rule("walk", "tick", [{"action": "drive", "speed": 4.5, "x_input": "side", "z_input": "ahead", "facing": "name:Eye"}], each="name:Player"),
@@ -925,7 +928,7 @@ class Engine:
 
     def spawn(self, thing):
         """`parent` is the name of the entity that holds it."""
-        thing = dict(thing)
+        thing = sounds.dressed(dict(thing))
         parent = thing.pop("parent", None)
         self.ids[thing["name"]] = self.call("world.spawn", **thing, **({"parent_id": self.ids[parent]} if parent else {}))["entity_u64"]
 
@@ -1016,6 +1019,7 @@ def main(binary):
     engine = Engine(binary)
     call = engine.call
     dress(call)
+    sounds.prepare(call, HERE)
     for material in MATERIALS:
         call("voxel.set_material", **material)
 
