@@ -1,0 +1,321 @@
+/// The echo of the room around the listener: a network of 16 delay lines (Jot and Chaigne, 1991).
+///
+/// Sound in a room goes from wall to wall, about as far as `path_m` each time, and loses a part of its power at each.
+/// Here it goes round in 16 lines of different lengths, as long as such ways on average. At the end of each line it
+/// loses what it would have lost in the room, more of the high tones than of the low ones, and then all lines
+/// are mixed so that no power is lost or won. So the echo is thin at first and gets denser, as in a room.
+namespace cabal_sound
+
+/// What the room around the listener does to every sound with a place. It glides to what is told.
+@derive(Eq, Show, Copy)
+pub struct SoundRoom {
+    /// How far sound goes from one wall to the next, on average.
+    pub path_m: f64 = 0.0
+    /// The time after which the echo is 60 dB quieter, in seconds.
+    pub fades_s: SoundBands = SoundBands { low: 0.0, middle: 0.0, high: 0.0 }
+    /// The power of the echo of an even noise, compared with that of the noise itself one metre away. 0 is no room.
+    pub loud: SoundBands = SoundBands { low: 0.0, middle: 0.0, high: 0.0 }
+}
+
+/// The filters at the ends of the lines are gentle, so that each of the three parts also gets something of what was meant
+/// for its neighbours. These numbers undo that. They are the inverse of what a filter for tones below 354 Hz and one
+/// for tones above 1414 Hz let through at the three pitches of `SoundBands`.
+priv const ECHO_LOW_HZ: f64 = 353.6
+priv const ECHO_HIGH_HZ: f64 = 1414.2
+priv const APART: [f64; 9] = [1.36, -0.446, 0.086, -0.482, 1.964, -0.482, 0.086, -0.446, 1.36]
+/// Samples in a line, so that a way of 67 m between two walls is the longest.
+priv const LINE_FRAMES: u64 = 16384
+priv const SHORTEST_LINE: f64 = 32.0
+priv const LONGEST_FADE_S: f64 = 30.0
+priv const SHORTEST_FADE_S: f64 = 0.05
+priv const LOUDEST_ROOM: f64 = 100.0
+/// How long the loudest part of a bang lasts.
+priv const BANG_S: f64 = 0.05
+/// How long the lines are compared with the usual way. No two have echoes that fall together.
+priv const LINES: [f64; 16] = [0.863, 1.216, 0.463, 1.031, 0.602, 1.746, 0.756, 1.369, 0.507, 1.590, 0.941, 0.659, 1.466, 0.561, 1.128, 1.102]
+/// Each line is also heard once before its end, after so many usual ways: the first echoes in a room come from
+/// walls that are nearer than the others.
+priv const EARLY: [f64; 16] = [0.31, 0.83, 0.12, 0.55, 0.22, 0.94, 0.41, 0.17, 0.36, 0.70, 0.62, 0.26, 0.48, 0.15, 0.76, 0.90]
+/// The share of each of the two, so that both together have the power of one.
+priv const HALF_THE_POWER: f32 = 0.70710678
+/// In a new room the lines are changed only when the way between its walls differs by so much, and then within
+/// so many samples.
+priv const OTHER_ROOM: f64 = 0.1
+priv const CHANGE_FRAMES: u64 = 4800
+/// Samples between two steps of what glides, and the part of the way in each: two thirds in 30 ms.
+priv const ROOM_STEP: u64 = 32
+priv const ROOM_GLIDE: f32 = 0.022
+/// So many quiet blocks, and nothing is left in any line.
+priv const QUIET_BLOCKS: u64 = 104
+priv const ROOM_SILENT: f32 = 0.0000001
+
+/// Three factors for four lines each.
+@derive(Copy)
+priv struct Losses {
+    low: [simd<f32, 4>; 4]
+    middle: [simd<f32, 4>; 4]
+    high: [simd<f32, 4>; 4]
+}
+
+priv struct Echo {
+    told: SoundRoom
+    /// The lines, four samples of four lines side by side: line `lane` of group `k` at `4 * (LINE_FRAMES * k + place) + lane`.
+    ring: Vec<f32>
+    at: u64
+    /// How long the lines are, how long they were, and how much of the change is still to come.
+    lengths: [u64; 16]
+    before: [u64; 16]
+    early: [u64; 16]
+    early_before: [u64; 16]
+    changing: u64
+    path: f64
+    keeps: Losses
+    keeps_to: Losses
+    /// How much gets in.
+    takes: SoundBands
+    takes_to: SoundBands
+    low: [simd<f32, 4>; 4]
+    high: [simd<f32, 4>; 4]
+    in_low: f32
+    in_high: f32
+    cut_low: f32
+    cut_high: f32
+    /// Whether anything is in the lines, and for how many blocks it has been too quiet to hear.
+    sounds: bool
+    quiet: u64
+    /// `fades_s.middle` as the distance after which an echo is 60 dB quieter, for sounds from far away.
+    fades_m: f64
+    /// What the room gets of a bang at most, compared with what the listener gets: then the echo begins as loud as
+    /// the bang was in its first 50 ms.
+    after_a_bang: f32
+    /// How far a bang turned it down in the last block.
+    hush: f32
+}
+
+priv fn no_echo() -> Echo {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let none = Losses { low: [zero; 4], middle: [zero; 4], high: [zero; 4] }
+    let nothing = SoundBands { low: 0.0, middle: 0.0, high: 0.0 }
+    Echo {
+        told: SoundRoom {}, ring: Vec.filled(16 * LINE_FRAMES, 0.0f32), at: 0
+        lengths: [32; 16], before: [32; 16], early: [32; 16], early_before: [32; 16], changing: 0, path: 0.0
+        keeps: none, keeps_to: none, takes: nothing, takes_to: nothing
+        low: [zero; 4], high: [zero; 4], in_low: 0.0f32, in_high: 0.0f32
+        cut_low: cut_at(ECHO_LOW_HZ), cut_high: cut_at(ECHO_HIGH_HZ)
+        sounds: false, quiet: 0, fades_m: 0.0, after_a_bang: 0.0f32, hush: 1.0f32
+    }
+}
+
+/// Tells what is around the listener. False when a number isn't finite.
+pub fn SoundMixer.room(mut m: SoundMixer, room: SoundRoom) -> bool {
+    if !std.f64.is_finite(room.path_m) || !room.fades_s.is_finite() || !room.loud.is_finite() { return false }
+    m.echo.told = room
+    m.changed = true
+    let loud = SoundBands { low: between(room.loud.low, 0.0, LOUDEST_ROOM), middle: between(room.loud.middle, 0.0, LOUDEST_ROOM), high: between(room.loud.high, 0.0, LOUDEST_ROOM) }
+    if !(room.path_m > 0.0) || loud.low + loud.middle + loud.high <= 0.0 {
+        m.echo.takes_to = SoundBands { low: 0.0, middle: 0.0, high: 0.0 }
+        return true
+    }
+    let path = between(room.path_m * 48000.0 / SOUND_SPEED, 2.0 * SHORTEST_LINE, LINE_FRAMES.to_f64() / 1.76)
+    if (path - m.echo.path).abs() > OTHER_ROOM * m.echo.path && m.echo.changing == 0 {
+        m.echo.before = m.echo.lengths
+        m.echo.early_before = m.echo.early
+        for i in 0u64..16 {
+            m.echo.lengths[i] = most_of(path * LINES[i], SHORTEST_LINE).to_u64()
+            m.echo.early[i] = most_of(path * EARLY[i], 1.0).to_u64()
+        }
+        m.echo.path = path
+        m.echo.changing = if m.echo.sounds { CHANGE_FRAMES } else { 0 }
+    }
+    let fades = SoundBands {
+        low: between(room.fades_s.low, SHORTEST_FADE_S, LONGEST_FADE_S), middle: between(room.fades_s.middle, SHORTEST_FADE_S, LONGEST_FADE_S)
+        high: between(room.fades_s.high, SHORTEST_FADE_S, LONGEST_FADE_S)
+    }
+    m.echo.fades_m = fades.middle * SOUND_SPEED
+    m.echo.after_a_bang = std.f64.sqrt(fades.middle / (13.8 * BANG_S * most_of(loud.middle, 0.000001))).to_f32()
+    let pure = taken_apart(fades)
+    for k in 0u64..4 {
+        let low: [f32; 4] = [0.0f32; 4]
+        let middle: [f32; 4] = [0.0f32; 4]
+        let high: [f32; 4] = [0.0f32; 4]
+        for lane in 0u64..4 {
+            let long = m.echo.lengths[4 * k + lane].to_f64()
+            low[lane] = kept_after(long, pure.low)
+            middle[lane] = kept_after(long, pure.middle)
+            high[lane] = kept_after(long, pure.high)
+        }
+        m.echo.keeps_to.low[k] = std.simd.f32x4.from_array(low)
+        m.echo.keeps_to.middle[k] = std.simd.f32x4.from_array(middle)
+        m.echo.keeps_to.high[k] = std.simd.f32x4.from_array(high)
+    }
+    m.echo.takes_to = SoundBands {
+        low: takes_in(loud.low, m.echo.path, fades.low), middle: takes_in(loud.middle, m.echo.path, fades.middle), high: takes_in(loud.high, m.echo.path, fades.high)
+    }
+    if !m.echo.sounds {
+        m.echo.keeps = m.echo.keeps_to
+        m.echo.takes = m.echo.takes_to
+    }
+    true
+}
+
+/// The times to give to the three factors of a line, so that its echo fades in these.
+priv fn taken_apart(fades: SoundBands) -> SoundBands {
+    let (low, middle, high) = (1.0 / fades.low, 1.0 / fades.middle, 1.0 / fades.high)
+    SoundBands {
+        low: 1.0 / apart(low, APART[0] * low + APART[1] * middle + APART[2] * high)
+        middle: 1.0 / apart(middle, APART[3] * low + APART[4] * middle + APART[5] * high)
+        high: 1.0 / apart(high, APART[6] * low + APART[7] * middle + APART[8] * high)
+    }
+}
+
+/// How fast a part has to fade. One that fades more slowly than its neighbours only gets half of the difference:
+/// with all of it the tones at its edge would ring longer than anything that was told.
+priv fn apart(told: f64, pure: f64) -> f64 {
+    if pure > told { pure } else { most_of(0.5 * (told + pure), 0.5 * told) }
+}
+
+/// What is left of the strength after so many samples.
+priv fn kept_after(frames: f64, fades_s: f64) -> f32 {
+    two_to(-9.965784284662087 * frames / (fades_s * 48000.0)).to_f32()
+}
+
+/// How much has to go in, so that what comes out, left and right together, has `loud` times the power.
+priv fn takes_in(loud: f64, path: f64, fades_s: f64) -> f64 {
+    let kept = two_to(-2.0 * 9.965784284662087 * path / (fades_s * 48000.0))
+    // On each side a line is heard with half its power in the middle and half at its end, round after round.
+    std.f64.sqrt(loud * (1.0 - kept) / (1.0 + kept))
+}
+
+/// How much of a sound from here gets into the echo. In a room it is almost the same everywhere; what comes from
+/// farther away has lost a little on its way (Barron and Lee, 1988).
+fn SoundMixer.into_room(m: SoundMixer, at: SoundVec, reach: f64) -> f32 {
+    if m.echo.takes_to.middle <= 0.0 { return 0.0f32 }
+    let d = length_of(way_from(at, m.listener.at))
+    if reach > 0.0 && d >= reach { return 0.0f32 }
+    let x = 6.907755278982137 * d / m.echo.fades_m
+    let near = 1.0 / (1.0 + x + 0.5 * x * x)
+    (if reach > 0.0 { near * (1.0 - d / reach) } else { near }).to_f32()
+}
+
+@inline
+priv fn four_of(ring: Vec<f32>, k: u64, at: u64, lengths: [u64; 16]) -> simd<f32, 4> {
+    // One line of each group, so that the groups are mixed on the next way round.
+    let mask = LINE_FRAMES - 1
+    let size = 4 * LINE_FRAMES
+    std.simd.f32x4.from_array([
+        ring[4 * ((at + LINE_FRAMES - lengths[k]) & mask) + k]
+        ring[size + 4 * ((at + LINE_FRAMES - lengths[4 + k]) & mask) + k]
+        ring[2 * size + 4 * ((at + LINE_FRAMES - lengths[8 + k]) & mask) + k]
+        ring[3 * size + 4 * ((at + LINE_FRAMES - lengths[12 + k]) & mask) + k]
+    ])
+}
+
+/// Lets the echo go on for a block, with `desk.room` as what is new, and adds it to the mix. False when all is quiet.
+fn SoundMixer.mix_room(mut m: SoundMixer) -> bool {
+    let loudest: f32 = 0.0
+    for k in 0u64..BLOCK_FRAMES { loudest = loudest.max(m.desk.room[k].abs()) }
+    if !m.echo.sounds {
+        if loudest < ROOM_SILENT || m.echo.takes_to.middle <= 0.0 {
+            if loudest > 0.0f32 { for k in 0u64..BLOCK_FRAMES { m.desk.room[k] = 0.0f32 } }
+            return false
+        }
+        m.echo.sounds = true
+        m.echo.quiet = 0
+    }
+    let hush = m.echo.hush
+    let hush_rise = (m.blasts.hush - hush) / BLOCK_FRAMES.to_f32()
+    m.echo.hush = m.blasts.hush
+    let part: u64 = 0
+    while part < BLOCK_FRAMES {
+        let glide = std.simd.f32x4.splat(ROOM_GLIDE)
+        for k in 0u64..4 {
+            m.echo.keeps.low[k] = m.echo.keeps.low[k] + (m.echo.keeps_to.low[k] - m.echo.keeps.low[k]) * glide
+            m.echo.keeps.middle[k] = m.echo.keeps.middle[k] + (m.echo.keeps_to.middle[k] - m.echo.keeps.middle[k]) * glide
+            m.echo.keeps.high[k] = m.echo.keeps.high[k] + (m.echo.keeps_to.high[k] - m.echo.keeps.high[k]) * glide
+        }
+        m.echo.takes = m.echo.takes.plus(m.echo.takes_to.plus(m.echo.takes.scaled(-1.0)).scaled(ROOM_GLIDE.to_f64()))
+        loudest = loudest.max(m.go_round(part, hush, hush_rise))
+        part = part + ROOM_STEP
+    }
+    if loudest >= ROOM_SILENT {
+        m.echo.quiet = 0
+        return true
+    }
+    m.echo.quiet = m.echo.quiet + 1
+    if m.echo.quiet < QUIET_BLOCKS { return true }
+    // The rest would get so close to 0 that it takes a processor a hundred times as long.
+    for i in 0u64..m.echo.ring.len() { m.echo.ring[i] = 0.0f32 }
+    let zero = std.simd.f32x4.splat(0.0f32)
+    m.echo.low = [zero; 4]
+    m.echo.high = [zero; 4]
+    m.echo.in_low = 0.0f32
+    m.echo.in_high = 0.0f32
+    m.echo.changing = 0
+    m.echo.keeps = m.echo.keeps_to
+    m.echo.takes = m.echo.takes_to
+    m.echo.sounds = false
+    true
+}
+
+/// `ROOM_STEP` samples from `part` on. Returns the loudest that came out of a line.
+priv fn SoundMixer.go_round(mut m: SoundMixer, part: u64, hush: f32, hush_rise: f32) -> f32 {
+    let cut_low = std.simd.f32x4.splat(m.echo.cut_low)
+    let cut_high = std.simd.f32x4.splat(m.echo.cut_high)
+    let half = std.simd.f32x4.splat(0.5f32)
+    // Which lines count as negative for what goes in, and for what comes out.
+    let signs: [simd<f32, 4>; 4] = [
+        std.simd.f32x4.from_array([0.25f32, -0.25f32, 0.25f32, 0.25f32]), std.simd.f32x4.from_array([-0.25f32, 0.25f32, 0.25f32, -0.25f32])
+        std.simd.f32x4.from_array([0.25f32, 0.25f32, -0.25f32, -0.25f32]), std.simd.f32x4.from_array([-0.25f32, -0.25f32, -0.25f32, 0.25f32])
+    ]
+    let middle = m.echo.keeps.middle
+    let more_low: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0f32); 4]
+    let more_high = more_low
+    for k in 0u64..4 {
+        more_low[k] = m.echo.keeps.low[k] - middle[k]
+        more_high[k] = m.echo.keeps.high[k] - middle[k]
+    }
+    let takes = m.echo.takes.middle.to_f32()
+    let takes_low = m.echo.takes.low.to_f32() - takes
+    let takes_high = m.echo.takes.high.to_f32() - takes
+    let peak = std.simd.f32x4.splat(0.0f32)
+    let mask = LINE_FRAMES - 1
+    for f in part..(part + ROOM_STEP) {
+        let x = m.desk.room[f]
+        m.desk.room[f] = 0.0f32
+        m.echo.in_low = m.echo.in_low + (x - m.echo.in_low) * m.echo.cut_low
+        m.echo.in_high = m.echo.in_high + (x - m.echo.in_high) * m.echo.cut_high
+        let new = std.simd.f32x4.splat(x * takes + m.echo.in_low * takes_low + (x - m.echo.in_high) * takes_high)
+        let at = m.echo.at
+        let lines: [simd<f32, 4>; 4] = [peak; 4]
+        let sum = std.simd.f32x4.splat(0.0f32)
+        let out = sum
+        for k in 0u64..4 {
+            let v = four_of(m.echo.ring, k, at, m.echo.lengths)
+            let early = four_of(m.echo.ring, k, at, m.echo.early)
+            if m.echo.changing > 0 {
+                let still = std.simd.f32x4.splat(m.echo.changing.to_f32() / CHANGE_FRAMES.to_f32())
+                v = v + (four_of(m.echo.ring, k, at, m.echo.before) - v) * still
+                early = early + (four_of(m.echo.ring, k, at, m.echo.early_before) - early) * still
+            }
+            m.echo.low[k] = m.echo.low[k] + (v - m.echo.low[k]) * cut_low
+            m.echo.high[k] = m.echo.high[k] + (v - m.echo.high[k]) * cut_high
+            let y = v * middle[k] + m.echo.low[k] * more_low[k] + (v - m.echo.high[k]) * more_high[k]
+            lines[k] = y
+            sum = sum + y
+            let heard = y + early
+            out = if k % 2 == 0 { out + heard } else { out - heard }
+            peak = std.simd.f32x4.max(peak, std.simd.f32x4.abs(y))
+        }
+        sum = sum * half
+        for k in 0u64..4 {
+            std.simd.f32x4.store_slice(lines[k] - sum + new * signs[k], mut m.echo.ring, 4 * (LINE_FRAMES * k + at))
+        }
+        let o = out.to_array()
+        let turned = (hush + hush_rise * f.to_f32()) * HALF_THE_POWER
+        m.mix_left[f] = m.mix_left[f] + (o[0] + o[1] + o[2] + o[3]) * turned
+        m.mix_right[f] = m.mix_right[f] + (o[0] - o[1] + o[2] - o[3]) * turned
+        m.echo.at = (at + 1) & mask
+        if m.echo.changing > 0 { m.echo.changing = m.echo.changing - 1 }
+    }
+    std.simd.f32x4.reduce_max(peak)
+}

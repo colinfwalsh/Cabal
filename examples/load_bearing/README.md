@@ -8,6 +8,7 @@ build/cabal_cli play load_bearing.game.json --project examples/load_bearing
 python3 examples/load_bearing/make_look.py                              # draws its pictures and models again, about a minute
 python3 examples/load_bearing/build.py build/cabal_cli                  # builds the game again
 python3 examples/load_bearing/play.py build/cabal_cli --pictures build/demo-second   # plays it like a person and draws 18 pictures
+python3 examples/load_bearing/play.py build/cabal_cli --sounds build/sound/shots        # writes what one hears in each shot as a WAV file, and plays nothing
 python3 scripts/check_demo.py build/cabal_cli                           # how far it is from finished, about 70 seconds
 ```
 
@@ -62,17 +63,20 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
 - **163 crates,** five racks and nine lamps on chains stand in the hall. Up to about 600 more can fall in a heap beside them before a tick with one thread takes more than 4 ms: with 600 the slowest takes 3.9 ms, and 1,000 take 4.7 ms (median) to 5.3 ms (slowest). Release build, 14-core Apple silicon Mac, best of 15 runs, with a load of 22 to 52 from other programs.
 - **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 0.6 ms, but 18 % of its ticks take more than 4 ms, 0.2 % more than 12 ms and the slowest 14.0 ms (same computer, best of 3 runs, with a load of 11). The slow ones begin 4 seconds after the charge, when the mill comes down, and last for about ten seconds, until the pieces lie still. `scripts/check_demo.py` prints the numbers for your computer.
 - **Everything one sees is made here.** `make_look.py` draws the bricks, boards, gravel, plaster, trees, clouds and hills from formulas and seeded generators, and every run gives the same bytes. Nothing was downloaded, and no image generator was used.
-- **What is still poor:** when the mill has come down, its dust hides the ruin until the shot ends. Close to a charge the dust is a large even area, and it hides the post that breaks. The text beside a hash can still change after the hash is taken: "all but the corner fell" becomes "everything fell" when the corner follows some seconds later. The windows of the upper floors are plain holes. A tree is a picture on a card, which shows when the mill's shadow falls straight across it. The hammer floats without hands. Dust flows through the mill's walls. In a tall window the camera sees as much from top to bottom as in a wide one, so the mill is cut off at its sides. The lines of the run before stay in the picture until the game ends.
+- **Everything one hears is made here too.** Bricks, beams, steel, charges, steps and the walls that rise have no recordings: the engine calculates their sound from what they are made of and how hard they meet, and the hall echoes as long as it has a roof. What it can't know comes from `make_sounds.py`, which calculates ten short sounds: the wind in the trees, the bell, the horn, the door, the lamps and their switch, the fuse, and the hammer on iron and wood.
+- **What is still poor:** there is no music, and it is silent for the two seconds in which time runs backwards. A blow with the hammer that first meets the bricks beside a shutter sounds of brick, also where the shutter is what one sees. When the mill has come down, its dust hides the ruin until the shot ends. Close to a charge the dust is a large even area, and it hides the post that breaks. The text beside a hash can still change after the hash is taken: "all but the corner fell" becomes "everything fell" when the corner follows some seconds later. The windows of the upper floors are plain holes. A tree is a picture on a card, which shows when the mill's shadow falls straight across it. The hammer floats without hands. Dust flows through the mill's walls. In a tall window the camera sees as much from top to bottom as in a wide one, so the mill is cut off at its sides. The lines of the run before stay in the picture until the game ends.
 
 | File | What it is |
 | --- | --- |
-| `load_bearing.game.json` | the game: 663 entities and 343 rules. The mill is in it as a recipe, not as voxels |
+| `load_bearing.game.json` | the game: 663 entities and 367 rules. The mill is in it as a recipe, not as voxels |
 | `build.py` | builds the game through the API and saves it. The mill's walls, floors and tower come from [examples/mill](../mill/README.md), by import; its posts, its corner and its steel are its own |
 | `look.py` | what the game looks like, as data: its materials, the hour, the air, and what stands around the yard |
 | `views.py` | the ways of the second camera, as places and times. Each becomes a clip of the entity `Crane` |
+| `sounds.py` | what one hears beside the physics: what the things are made of that have no voxels, and the rules that start and stop the sounds |
+| `make_sounds.py` | calculates `sounds/`, the same bytes each time. `build.py` calls it |
 | `make_look.py` | draws `textures/` and `models/`. A change of a picture needs `build.py` afterwards, because the game knows its pictures by their hash |
 | `cabal.project.json` | the project's list of its pictures and models, written by the engine |
-| `play.py` | plays the game like a person, with inputs and buttons only. `--write` turns that into the play tests, `--pictures` and `--frames` draw it |
+| `play.py` | plays the game like a person, with inputs and buttons only. `--write` turns that into the play tests, `--pictures` and `--frames` draw it, `--sounds` writes what one hears |
 | `tests/story.test.json` | the course: each shot goes on where the one above it ended |
 | `agent.py`, `rescue.py`, `tests/rescue_*.test.json` and others | [the program that saves the mill](RESCUE.md) |
 
@@ -89,6 +93,8 @@ The entity `Story` holds the state as data: which part of the game it is, the go
 | the loads in colour | `sense_load` writes how loaded the mill is near each gauge, and rules colour the gauges |
 | back in time | `keep_moment` before each charge, `go_back` with `carry` for what the story should remember, and `replay`; `backwards_sec` shows for two seconds how the mill rises again |
 | two collapses in one picture | `outline_last_run` when a charge goes off: what fell in the run before is drawn as lines over this one |
+| the lamps hum, the fuse burns, the wind blows | `play_sound` at a place or at the thing itself, with `looping` for what goes on, and `stop_sound` when the power fails or the charge is put out. After going back, what sounded at that moment sounds again |
+| the steps, and what falls | data only: `step_sound` for the player, `sound_material` for doors, crates and chains |
 | the hashes | `take_hash`, at the earliest five seconds after the mill gave way, when less than 6 m of its middle are joined to the ground and no loose piece is left where the tower was |
 | the colours on the board | the same `sense_load`, at the sixteen posts, whenever the board opens |
 | what fell | checks of the `height` that is still joined to the ground, and a trigger at the top of the corner that no loose piece touches any more |
