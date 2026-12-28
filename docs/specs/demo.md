@@ -40,7 +40,7 @@ About five minutes. The shots in **bold** are new, the others get people, light 
 | Ways, crowds, behavior trees, blackboards | 3, 6 | a mesh of one level that doesn't follow what breaks |
 | Sky, haze, sunbeams, dust, the eye | all | software renderer and GPU, whose pictures are less than 0.6 % apart |
 | Textures, normal maps, glass, cut-outs, recipes for materials | all | software renderer and shaders |
-| Ground from noise, particles | 1, after it | a table of heights that nothing collides with, and particles that nobody sees |
+| Ground from noise, particles | 1, after it | [Valley](../../examples/valley/README.md) has walkable hills, planted trees, a fenced road and a kiln with smoke and sparks. Leaves fall in the wind. The mill site is empty |
 | Sound with voices, hits, slides and rubble, walls that muffle, echo | all | in the game; music is missing |
 | Interface, own font, pictures, focus, gamepad | all | text and buttons only |
 | Prefabs, springs, clips | 3, 5 | one clip |

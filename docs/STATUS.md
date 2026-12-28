@@ -18,7 +18,8 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Input | keys, mouse and gamepad set a game's inputs, by a mapping in the game file | touch, more than one gamepad, changing the keys while playing |
 | [Interface in the game](specs/interface.md) | text with values of the game, bars, pictures, buttons and menus, laid out alike at every size; mouse, keys and gamepad in `cabal play`; `ui.tree` and `ui.press` for agents, checks for play tests | a look at it on a display, fields to type in, lists that scroll, scripts such as Arabic and Hindi |
 | Navigation | ways for people over floors, stairs, rubble and buildings of voxels, on several levels, which follow what breaks; people who make room for each other; a one-level mesh and crowds of points | walkers of several sizes in one game, ladders, jumps, ground on things that move |
-| Ground | hills from a recipe or a picture with 16 bits, up to 4 million cells; rivers, roads, yards, hills, holes; undo, saving and rewinding; everything collides with it and people walk on it | ways over it; what stands still doesn't follow a change |
+| Ground | hills from a recipe or a 16-bit picture, up to 4 million cells, rivers, roads, yards, holes and four materials. Bodies and walkers meet the surface. Patches change detail with distance. Undo, saving and rewinding keep the ground | automatic paths over hills, moving stationary objects with an edit, measuring the ground on a GPU |
+| [Valley](../examples/valley/README.md) | planted prefabs with collision, wind from the tick, trees that fall after a hard strike, smoke in haze, sparks and leaves, and a flight that hands control to a walker | trunks have box colliders and crowns have none. Visible emitters and wind require a fresh scene each tick in the player |
 | Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest in [a heap of rubble that has all their mass](specs/rubble.md); characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them, with chips and dust where something broke | the GPU draws no chips, and the darkest dust is too light there |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
@@ -28,7 +29,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Check | Covers |
 | --- | --- |
-| 2120 unit and property tests | every package |
+| 2180 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 717 answers of six sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
