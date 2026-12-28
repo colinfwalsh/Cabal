@@ -40,6 +40,8 @@ priv struct GroundCoat {
     /// Or a built-in one.
     recipe: u64 = NO_SURFACE_SLOT
     mean: SurfaceSample
+    /// Colour and normal textures that can be read together.
+    pair: Option<(u32, u32)> = .None
 }
 
 /// The ground as one picture shows it. Its heights are in `MeshLibrary.ground`.
@@ -96,7 +98,7 @@ priv fn ground_coat(library: MeshLibrary, mut surfaces: SurfaceCache, material: 
     if library.material_named(material) is .Some(number) {
         let own = library.store.materials[number.to_u64()].repeat_m
         let c = voxel_coat(library, number, .Some(own ?? GROUND_REPEAT), RgbColor.new(1.0, 1.0, 1.0), .None, .None)
-        return GroundCoat { coat: .Some(c), mean: mean_of_coat(library, c) }
+        return GroundCoat { coat: .Some(c), mean: mean_of_coat(library, c), pair: ground_pair(library.store.materials[number.to_u64()], library.store.textures) }
     }
     let recipe = recipe_slot(mut surfaces, material)
     let mean = if recipe != NO_SURFACE_SLOT { surfaces.recipes[recipe].mean } else { bare_ground() }
@@ -289,15 +291,18 @@ priv struct GroundPoint {
 
 /// The point of the ground above or below `at`, for a sample `width` metres wide. Someone who looks along `seen` has
 /// that width across the view, and more of it on ground that they see from the side. `wall` is the side to which a wall
-/// of a hole looks.
-priv fn ground_point(p: RayScene, library: MeshLibrary, at: Vec3r, width: f64, seen: Option<Vec3r>, wall: Option<u64>) -> GroundPoint {
+/// of a hole looks. If `layers` is false, the caller only uses position and normals.
+@inline(always)
+priv fn ground_point(p: RayScene, library: MeshLibrary, at: Vec3r, width: f64, seen: Option<Vec3r>, wall: Option<u64>, layers: bool = true) -> GroundPoint {
     let world = ground_place(p.ground, at)
     let stand = library.ground.ground.stand(world.x, world.z)
     let wide = width
     if seen is .Some(dir) {
         if stand is .Some((_, face)) { wide /= std.f64.sqrt(std.f64.max(-vector3(face).dot(dir) / dir.length(), 0.05)) }
     }
-    let look = library.ground.look(world.x, world.z, wide)
+    let look = if layers { library.ground.look(world.x, world.z, wide) } else {
+        cabal_ground.GroundLook { normal: library.ground.smooth(world.x, world.z, wide), shares: std.simd.f32x4.splat(0.0), tone: 0.0 }
+    }
     if wall is .Some(side) {
         let n = side_normal(side)
         return GroundPoint { position: at, face: n, smooth: n, shares: look.shares, tone: look.tone.to_f64() }
@@ -419,10 +424,64 @@ priv fn laid_layer(p: RayScene, library: MeshLibrary, coat: GroundCoat, side: u6
         return (VoxelPoint { s, emissive: RgbColor {}, normal: n }, 0.5)
     }
     let m: view SurfaceMaterial = library.store.materials[c.material.to_u64()]
-    let read = read_material(m, library.store.textures, lay_on_side(side, world, right, down, c.repeat_m))
+    let place = lay_on_side(side, world, right, down, c.repeat_m)
+    let read = if coat.pair is .Some((color, normal)) {
+        read_ground_pair(m, library.store.textures[color.to_u64()], library.store.textures[normal.to_u64()], place)
+    } else { read_material(m, library.store.textures, place) }
     let (s, emissive) = coated_sample(c, m, read)
     let normal = if m.normal_map.is_some() { lean_normal(n, right_on_side(side), 1.0, read.lean) } else { n }
     (VoxelPoint { s, emissive, normal }, if m.color_map.is_some() { read.alpha } else { 0.5 })
+}
+
+/// When these are the only two maps and agree down to their last level, each probe can find the texels just once.
+/// Check once per layer. Other samplers, transforms and combinations of maps use the general reader.
+priv fn ground_pair(m: SurfaceMaterial, textures: [Texture]) -> Option<(u32, u32)> {
+    let .Some(c) = m.color_map else { return .None }
+    let .Some(n) = m.normal_map else { return .None }
+    if m.metal_map.is_some() || m.occlusion_map.is_some() || m.emissive_map.is_some() { return .None }
+    if (c != TextureUse { texture: c.texture } || n != TextureUse { texture: n.texture }) { return .None }
+    let color: view Texture = textures[c.texture.to_u64()]
+    let normal: view Texture = textures[n.texture.to_u64()]
+    if (color.role != .Color && color.role != .ColorAlpha) || normal.role != .Normal || color.levels != normal.levels { return .None }
+    .Some((c.texture, n.texture))
+}
+
+/// Keep the probe positions, order of sums and rounding of `sample_as`. The two inlined reads share the address
+/// calculations, including the wrap at the edges. A single probe without a blend needs just one level.
+priv fn read_ground_pair(m: SurfaceMaterial, color: Texture, normal: Texture, place: TexturePlace) -> MappedSurface {
+    let use = TextureUse { texture: 0 }
+    let plan = plan_use(use, color, place)
+    let (u0, v0) = map_coordinates(use, place)
+    let large = color.levels[plan.level]
+    let small = color.levels[if plan.blend > 0.0 { plan.level + 1 } else { plan.level }]
+    let blend = std.simd.f32x4.splat(plan.blend)
+    let start = 0.5 - 0.5 * plan.probes.to_f64()
+    let colors = color.bytes.view_of()
+    let normals = normal.bytes.view_of()
+    let c = std.simd.f32x4.splat(0.0)
+    let n = std.simd.f32x4.splat(0.0)
+    for i in 0..plan.probes {
+        let along = start + i.to_f64()
+        let u = u0 + along * plan.u_step
+        let v = v0 + along * plan.v_step
+        let a = blended_texels(.Color, colors, large, TextureSampler {}, u, v)
+        let b = blended_texels(.Normal, normals, large, TextureSampler {}, u, v)
+        if plan.blend > 0.0 {
+            let far_a = blended_texels(.Color, colors, small, TextureSampler {}, u, v)
+            let far_b = blended_texels(.Normal, normals, small, TextureSampler {}, u, v)
+            c = c + a + (far_a - a) * blend
+            n = n + b + (far_b - b) * blend
+        } else {
+            c = c + a
+            n = n + b
+        }
+    }
+    let scale = std.simd.f32x4.splat(1.0f32 / plan.probes.to_f32())
+    let out = unmapped(m)
+    apply_color(mut out, m, c * scale)
+    let lost = apply_normal(mut out, m, n * scale)
+    if lost > 0.0 { out.roughness = roughness_with_spread(out.roughness, 1.0 - lost) }
+    out
 }
 
 /// `weights` make 1 together.
@@ -454,10 +513,13 @@ priv fn step_on_ground(dir: Vec3r, z: f64, face: Vec3r, turn: Vec3r) -> Vec3r {
 priv fn ground_hit(f: PreparedFrame, library: MeshLibrary, front: Front, i: u64, dir: Vec3r) -> SurfaceHit {
     let p: view RayScene = f.rays
     let z = 1.0 / front.inv_depth
-    let (to_right, to_below) = pixel_turns(f.camera, f.projection)
     let wall: Option<u64> = if front.triangle >= GROUND_WALL { .Some((front.triangle & 7).to_u64()) } else { .None }
-    let at = ground_point(p, library, dir.scale(z), z * f.projection.tan_y / f.projection.half_h, .Some(dir), wall)
-    let point = ground_look(p, library, at, step_on_ground(dir, z, at.smooth, to_right), step_on_ground(dir, z, at.smooth, to_below))
+    let layers = !p.ground.coats.is_empty()
+    let at = ground_point(p, library, dir.scale(z), z * f.projection.tan_y / f.projection.half_h, .Some(dir), wall, layers)
+    let point = if layers {
+        let (to_right, to_below) = pixel_turns(f.camera, f.projection)
+        ground_look(p, library, at, step_on_ground(dir, z, at.smooth, to_right), step_on_ground(dir, z, at.smooth, to_below))
+    } else { VoxelPoint { s: bare_ground(), emissive: RgbColor {}, normal: at.smooth } }
     SurfaceHit {
         pixel: i
         item: p.ground.item
@@ -478,7 +540,7 @@ priv fn ground_hit(f: PreparedFrame, library: MeshLibrary, front: Front, i: u64,
 /// The ground where a ray met it.
 priv fn ground_path_surface(p: RayScene, library: MeshLibrary, hit: PathHit, origin: Vec3r, dir: Vec3r, footprint: f64, turns: Option<(Vec3r, Vec3r)>) -> PathSurface {
     let wall: Option<u64> = if hit.triangle >= GROUND_WALL.to_u64() { .Some(hit.triangle & 7) } else { .None }
-    let at = ground_point(p, library, origin.add(dir.scale(hit.t)), footprint, .None, wall)
+    let at = ground_point(p, library, origin.add(dir.scale(hit.t)), footprint, .None, wall, !p.ground.coats.is_empty())
     let (right, down) = if turns is .Some(t) {
         (step_on_ground(dir, hit.t, at.smooth, t.0), step_on_ground(dir, hit.t, at.smooth, t.1))
     } else { even_steps(at.smooth, footprint) }
@@ -578,6 +640,6 @@ priv fn ground_below(p: RayScene, library: MeshLibrary, front: Front, dir: Vec3r
         let n = side_normal((front.triangle & 7).to_u64())
         return (at, n, n)
     }
-    let point = ground_point(p, library, at, 0.0, .None, .None)
+    let point = ground_point(p, library, at, 0.0, .None, .None, false)
     (point.position, point.smooth, point.face)
 }
