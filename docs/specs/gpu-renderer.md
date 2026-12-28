@@ -64,6 +64,20 @@ There is no compute pass that writes the bent vertices to a buffer. One would pa
 
 There are no coarser versions for the distance yet. 144 mills in one picture, 61,000 clusters, take 8 to 22 ms.
 
+## Ground
+
+[The ground](../ARCHITECTURE.md#ground) stays on the GPU as a table (`gpu_ground.blood`): the heights, the normals and layers in up to 16 sizes, and for each corner the height from which on it sees the sun. A picture sends a list of the patches that the camera and each shadow map see, 8 bytes for each, and the vertex shader finds the corners in the table. Their fineness is that of the software renderer, with quads about 8 pixels wide instead of 12. A corner on the edge of a patch that has moved wholly to the coarser ground goes to its neighbour, so that no crack is left.
+
+| 1 km² with a cell per metre, hills of 30 m, seen from 25 m above them at 1920 × 1080 | |
+| --- | --- |
+| Sent once | 19.1 MB |
+| Sent for each picture | 38 KB, of which 33 KB are for the three shadow maps of the sun |
+| Sent when the sun moves | 4.0 MB |
+| Triangles for the camera | 74,000 |
+| Triangles for the three shadow maps together | 527,000 |
+
+The shade of hills on the ground comes from the table and reaches as far as the ground does. Other things get it from the shadow maps alone, so far things stand in the sun behind a hill. The ground has never been drawn on a GPU. `scripts/check_ground_shader.py` runs its shaders on the processor: they find the corners, looks, shade and layers that the software renderer finds, and the edges of neighbouring patches are the same to the bit.
+
 ## Rays through voxels, a measurement
 
 Bounced light and reflections are planned as rays through the bricks. `GpuTracer` measures whether a compute shader is fast enough for that. No picture uses it. The shader walks from chunk to chunk, brick to brick and voxel to voxel, without ray-tracing hardware. After 1,023 steps it gives up and says so; the longest ray through the mill took 363.

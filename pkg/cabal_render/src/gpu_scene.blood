@@ -74,6 +74,9 @@ pub struct GpuFrame {
     pub counts: u64 = NO_RESOURCE
     /// Triangles in one instance of each draw of the camera.
     pub draw_triangles: Vec<u64> = []
+    /// Triangles of the ground that the camera's pass is given, and all shadow maps together.
+    pub ground_triangles: u64 = 0
+    pub ground_shadow_triangles: u64 = 0
     /// When voxels are shown: the last of its eight numbers is how many faces the camera's draw has.
     pub voxel_counts: u64 = NO_RESOURCE
     /// When the exposure follows the picture: four floating-point numbers. The first is what the eye multiplied light
@@ -91,6 +94,7 @@ pub struct GpuScene {
     priv assets: GpuAssets
     priv instances: GpuInstances
     priv voxels: GpuVoxels
+    priv ground: GpuGround
     priv dust: GpuDust
     priv lights: GpuTable
     priv interface: GpuInterface
@@ -107,6 +111,7 @@ pub fn GpuScene.new() -> GpuScene {
         assets: new_gpu_assets()
         instances: new_gpu_instances()
         voxels: new_gpu_voxels()
+        ground: new_gpu_ground()
         dust: GpuDust {}
         lights: new_table("lights", LIGHT_WORDS, MAX_GPU_LIGHTS, MAX_GPU_LIGHTS)
         interface: new_gpu_interface()
@@ -120,6 +125,7 @@ priv fn GpuScene.start_over(mut g: GpuScene) {
     let old = [
         a.vertices.id, a.indices.id, a.meshes.id, a.materials.id, a.skins.id, a.color_id, a.surface_id, a.shader_id
         i.table.id, i.poses.id, i.members.id, i.batches.id, i.draws.id, i.pairs.id, g.lights.id
+        g.ground.table.id, g.ground.corners.id
     ]
     for id in old { give_up_number(mut g.numbers, id) }
     for id in voxel_table_ids(g.voxels) { give_up_number(mut g.numbers, id) }
@@ -132,6 +138,7 @@ priv fn GpuScene.start_over(mut g: GpuScene) {
     g.assets = new_gpu_assets()
     g.instances = new_gpu_instances()
     g.voxels = new_gpu_voxels()
+    g.ground = new_gpu_ground()
     g.lights = new_table("lights", LIGHT_WORDS, MAX_GPU_LIGHTS, MAX_GPU_LIGHTS)
     g.reach_of = .None
 }
@@ -176,6 +183,7 @@ pub fn GpuScene.show(mut g: GpuScene, scene: SoftScene, library: MeshLibrary, de
     }
     arrange_draws(mut g.instances, mut g.numbers, g.assets, library)
     show_volumes(mut g.voxels, mut g.numbers, mut g.assets, scene, library, repaint)
+    show_gpu_ground(mut g.ground, mut g.numbers, mut g.assets, library, repaint)
 }
 
 /// Replaces the instance at `place` in the list of the scene shown last, without comparing the others.
@@ -253,8 +261,10 @@ priv fn GpuScene.set_lights(
     camera: CameraFrame,
     p: Projection,
     shadows: bool, is_hazy: bool,
+    nearest: f64, farthest: f64,
 ) -> u64 {
     let count: u64 = 0
+    let suns: Vec<(u64, Vec3r)> = []
     let maps: u64 = 0
     for i in 0..lights.len() {
         let light = match prepare_light(lights[i], camera) {
@@ -291,10 +301,11 @@ priv fn GpuScene.set_lights(
             x_rest, y_rest, z_rest, bits(light.cos_outer)
             maps.to_u32(), map_count.to_u32(), 0, 0
         ])
+        if light.kind == SoftLightKind.Directional { suns.push((count, light.axis)) }
         count += 1
         if map_count == 0 { continue }
         let rows: Vec<f32> = []
-        push_shadow_maps(mut rows, light, camera, p, g.nearest, g.farthest, is_hazy)
+        push_shadow_maps(mut rows, light, camera, p, nearest, farthest, is_hazy)
         let is_far = light.kind == SoftLightKind.Directional
         let eye = if is_far { light.axis } else { light.position }
         for k in 0..map_count {
@@ -302,6 +313,7 @@ priv fn GpuScene.set_lights(
         }
         maps += map_count
     }
+    find_ground_sun(mut g.ground, suns)
     count
 }
 
@@ -573,6 +585,13 @@ priv fn SceneSlots.uses(s: SceneSlots, list: FrameList, pipelines: [u64], view_a
 /// What some pipelines need, for passes that other files add.
 priv fn slots_used(s: SceneSlots, list: FrameList, pipelines: [u64]) -> Vec<PassUse> { s.uses(list, pipelines, 0) }
 
+/// The same, with some other buffers in their slots.
+priv fn slots_with(s: SceneSlots, list: FrameList, pipelines: [u64], view_at: u64, buffers: [(u32, u64)]) -> Vec<PassUse> {
+    let own = SceneSlots { buffers: s.buffers.clone(), textures: s.textures.clone() }
+    for (slot, resource) in buffers { own.buffers[slot.to_u64()] = resource }
+    own.uses(list, pipelines, view_at)
+}
+
 /// One triangle over the whole target.
 priv fn cover_draw(pipeline: u64) -> PassDraw { PassDraw { pipeline, count: 3 } }
 
@@ -601,7 +620,7 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
     f.warnings = g.complaints()
 
     let known = if g.reach_of is .Some(of) { of.0 == scene.camera && of.1 == width && of.2 == height } else { false }
-    let casters = g.instances.casters + g.voxels.casters
+    let casters = g.instances.casters + g.voxels.casters + (if g.ground.print != 0 { 1u64 } else { 0 })
     let shadows = options.post.shadows_enabled && options.view == SoftViewMode.Shaded && casters > 0
     if shadows && (g.instances.moved || g.voxels.moved || !known) {
         let (nearest, farthest) = sphere_reach(g.instances.spheres, camera, p)
@@ -615,11 +634,13 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
     let views: Vec<u32> = []
     push_view(mut views, camera_rows(camera, p), true, Vec3r.new(0.0, 0.0, 0.0), 1.0, p.width)
     let (sky, lights) = lights_under_sky(scene)
-    let light_count = g.set_lights(mut views, mut f.warnings, lights, camera, p, shadows && g.nearest <= g.farthest, scene.air.is_some())
+    let ground = ground_before(g.ground, views, camera, p)
+    let (nearest, farthest) = if ground is .Some(l) { (std.f64.min(g.nearest, l.nearest), std.f64.max(g.farthest, l.farthest)) } else { (g.nearest, g.farthest) }
+    let light_count = g.set_lights(mut views, mut f.warnings, lights, camera, p, shadows && nearest <= farthest, scene.air.is_some(), nearest, farthest)
     let maps = views.len() / VIEW_WORDS - 1
 
-    // Two sides of a part are two draws, and the sky and the voxels are one each.
-    let room = MAX_PASS_WORK - std.num.min(g.instances.camera_draws.len() + 2, MAX_PASS_WORK)
+    // Two sides of a part are two draws, the sky and the voxels are one each, and the ground has up to three.
+    let room = MAX_PASS_WORK - std.num.min(g.instances.camera_draws.len() + 5, MAX_PASS_WORK)
     let most_glass = if options.view == SoftViewMode.Shaded { std.num.min(room / 2, MAX_GPU_GLASS) } else { 0u64 }
     let (glass, too_much) = glass_in_view(g.instances, camera, p, most_glass)
     if too_much > 0 && options.view == SoftViewMode.Shaded { f.warnings.push("the $too_much farthest see-through parts are not drawn: a picture can have $MAX_GPU_GLASS, fewer beside many other groups") }
@@ -660,7 +681,17 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
     s.buffers[AT_POSES.to_u64()] = poses
     if voxels { s.buffers[AT_BUILT.to_u64()] = add_table(mut g.voxels.built, mut g.numbers, mut f.list) }
     if !glass.is_empty() { s.buffers[AT_GLASS.to_u64()] = f.list.constants("glass", glass_words(i, glass)) }
-    add_shadow_maps(mut f.list, mut s, pipes, i, g.voxels, there.indices, maps)
+    let ground_pipes: Option<GroundPipelines> = .None
+    if std.mem.replace(mut ground, .None) is .Some(l) {
+        add_ground(mut l, mut g.ground, mut g.numbers, mut f.list, views, camera)
+        ground_pipes = .Some(add_ground_pipelines(mut f.list, g.ground.has_holes, maps > 0, wanted.places && !wanted.screen))
+        for v in 0..l.views.len() {
+            let triangles = triangles_of_ground(l, v)
+            if v == 0 { f.ground_triangles = triangles } else { f.ground_shadow_triangles += triangles }
+        }
+        ground = .Some(move l)
+    }
+    add_shadow_maps(mut f.list, mut s, pipes, i, g.voxels, there.indices, maps, ground, ground_pipes)
     add_air(mut f.list, mut s, scene, sky, lights, g.voxels.inside, camera, p, options.view)
 
     let hdr = f.list.texture("light", picture_shape(.Rgba16Float, p))
@@ -681,14 +712,14 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
         used.push(v.surface)
         work.push(voxel_draw(v.surface, s, 0))
     }
+    if pipes.glass is .Some(pipeline) { used.push(pipeline) }
+    let bound = s.uses(f.list, used, 0)
+    if ground is .Some(l) && ground_pipes is .Some(q) { draw_ground(l, s, f.list, 0, q.surface, q.surface_holes, .Clockwise, mut bound, mut work) }
     work.push(sky)
-    if pipes.glass is .Some(pipeline) {
-        used.push(pipeline)
-        work.append_move(move glass_work(i, glass, pipeline, there.indices))
-    }
+    if pipes.glass is .Some(pipeline) { work.append_move(move glass_work(i, glass, pipeline, there.indices)) }
     f.list.passes.push(FramePass {
         name: "scene", kind: .Draw
-        uses: s.uses(f.list, used, 0)
+        uses: move bound
         colors: [PassTarget { resource: samples, start: .Clear([0.0, 0.0, 0.0, 1.0]), resolve: hdr }]
         depth: .Some(PassTarget { resource: sample_depth, start: .Clear([0.0, 0.0, 0.0, 0.0]) })
         draws: move work
@@ -745,9 +776,11 @@ pub fn GpuScene.frame(mut g: GpuScene, scene: SoftScene, width: u32, height: u32
             named.push(v.ids)
             named_work.push(voxel_draw(v.ids, s, 0))
         }
+        let bound = s.uses(f.list, named, 0)
+        if ground is .Some(l) && ground_pipes is .Some(q) { draw_ground(l, s, f.list, 0, q.ids, q.ids_holes, .Clockwise, mut bound, mut named_work) }
         f.list.passes.push(FramePass {
             name: "ids", kind: .Draw
-            uses: s.uses(f.list, named, 0)
+            uses: move bound
             colors: [
                 PassTarget { resource: ids, start: .Clear([0.0, 0.0, 0.0, 0.0]) }
                 PassTarget { resource: depth, start: .Clear([0.0, 0.0, 0.0, 0.0]) }
@@ -828,7 +861,7 @@ priv fn camera_work(i: GpuInstances, solid: u64, with_holes: u64, indices: u64, 
 }
 
 /// One pass for each shadow map. Shaders want a texture also when there is none.
-priv fn add_shadow_maps(mut list: FrameList, mut s: SceneSlots, pipes: ScenePipelines, i: GpuInstances, v: GpuVoxels, indices: u64, maps: u64) {
+priv fn add_shadow_maps(mut list: FrameList, mut s: SceneSlots, pipes: ScenePipelines, i: GpuInstances, v: GpuVoxels, indices: u64, maps: u64, ground: Option<GroundList>, ground_pipes: Option<GroundPipelines>) {
     let side = if maps == 0 { 1u32 } else { GPU_SHADOW_SIDE.to_u32() }
     let layers = std.num.max(maps, 1)
     let texture = list.texture("shadow maps", TextureShape { format: .Depth32, width: side, height: side, layers: layers.to_u32() })
@@ -854,9 +887,11 @@ priv fn add_shadow_maps(mut list: FrameList, mut s: SceneSlots, pipes: ScenePipe
                 work.push(voxel_draw(p.shadow, s, 1 + k))
             }
         }
+        let bound = s.uses(list, used, 1 + k)
+        if maps > 0 && ground is .Some(l) && ground_pipes is .Some(q) { draw_ground(l, s, list, 1 + k, q.shadow, q.shadow_holes, .Nothing, mut bound, mut work) }
         list.passes.push(FramePass {
             name: "shadow map $k", kind: .Draw
-            uses: s.uses(list, used, 1 + k)
+            uses: move bound
             depth: .Some(PassTarget { resource: texture, layer: k.to_u32(), start: .Clear([0.0, 0.0, 0.0, 0.0]) })
             draws: move work
         })
@@ -878,6 +913,7 @@ priv fn GpuScene.complaints(g: GpuScene) -> Vec<str> {
         }
     }
     for what in g.voxels.complaints { out.push(what.clone()) }
+    for what in ground_complaints(g.ground) { out.push(what.clone()) }
     for what in texture_complaints(g.assets.textures) { out.push(what.clone()) }
     out
 }
@@ -892,7 +928,7 @@ pub fn shader_row_checks() -> str {
         ("Extra", EXTRA_WORDS * 4), ("TextureRow", TEXTURE_WORDS * 4), ("SurfaceRow", SURFACE_WORDS * 4)
         ("Cluster", CLUSTER_WORDS * 4), ("Volume", VOLUME_WORDS * 4), ("Look", LOOK_WORDS * 4)
         ("AirHead", AIR_HEAD_WORDS * 4), ("AirBox", AIR_BOX_WORDS * 4), ("AirRay", AIR_RAY_WORDS * 4), ("EyeHead", EYE_HEAD_WORDS * 4)
-        ("GlareStep", GLARE_STEP_WORDS * 4)
+        ("GlareStep", GLARE_STEP_WORDS * 4), ("GroundHead", GROUND_HEAD_WORDS * 4), ("GroundPiece", GROUND_PIECE_WORDS * 4)
     ]
     for r in rows { out = "${out}static_assert(sizeof(${r.0}) == ${r.1}, \"rows of another length\");\n" }
     out

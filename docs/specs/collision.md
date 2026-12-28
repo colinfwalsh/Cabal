@@ -1,6 +1,6 @@
 # Spec: collision shapes and terrain
 
-**Status:** proposed. The trees that the broad phase keeps between ticks are done, and so are bodies made of voxels, which stand still or move: see [Bodies](../ARCHITECTURE.md#voxels). **Why:** levels made of single boxes, spheres and capsules limit what agents can build.
+**Status:** proposed, except for the heights: they are [the ground](../ARCHITECTURE.md#ground). The trees that the broad phase keeps between ticks are done, and so are bodies made of voxels, which stand still or move: see [Bodies](../ARCHITECTURE.md#voxels). **Why:** levels made of single boxes, spheres and capsules limit what agents can build.
 
 ## Decisions
 
@@ -13,7 +13,7 @@
 1. `Compound`: up to 64 children with own offsets and one mass.
 2. `ConvexHull`: up to 64 points, hull built at import.
 3. `TriangleMesh`: static, with a tree over its triangles. Contacts on inner edges are removed, so a ball rolls smoothly over a flat mesh.
-4. `HeightField`: made from the terrain; also a source for the navigation mesh and the renderers.
+4. `HeightField`: done as `Shape.Ground`. Still open: a source for the navigation mesh.
 5. Character controller: slides, steps, stays on slopes, follows moving ground.
 
 ## Checks

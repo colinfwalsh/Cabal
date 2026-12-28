@@ -71,11 +71,11 @@ The same calls give the same bits on every supported machine. This rests on a fe
 - Everything is visited in a fixed order: entity order, or insertion order.
 - Arithmetic is IEEE 754, with double precision for everything that is stored about an entity. The physics solver works in single precision, four contacts at a time, relative to where each body was at the start of the tick. Blood doesn't fuse or reorder arithmetic, and its `sin`, `pow` and the like are its own code and not the system's.
 
-`scripts/check_determinism.py` plays five sessions and compares 645 answers with stored ones: one through every subsystem, the course of the demo, one with textures, one with sky and haze, and one of people who leave a house. `scripts/check.sh same` does so with 1 and with 8 threads. Then `scripts/check_saves.py` saves a collapse and an evacuation in the middle, loads them into another engine and compares how both go on. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
+`scripts/check_determinism.py` plays six sessions and compares 717 answers with stored ones: one through every subsystem, the course of the demo, one with textures, one with sky and haze, one of people who leave a house, and one of things that roll down hills. `scripts/check.sh same` does so with 1 and with 8 threads. Then `scripts/check_saves.py` saves a collapse, an evacuation and a roll down hills in the middle, loads them into another engine and compares how both go on. CI runs it on macOS arm64, Linux arm64 and Linux x86-64.
 
-The last 67 answers are about the people who leave a house while rubble closes their door. The 27 before the ones about sky and haze are about textures and materials. The 34 before them are the course of [load_bearing](../examples/load_bearing/README.md), played by two engines at the same time. The 83 before them are about the interface. The 21 before those are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
+The last 72 answers are about the ground. The 67 before them are about the people who leave a house while rubble closes their door. The 27 before the ones about sky and haze are about textures and materials. The 34 before them are the course of [load_bearing](../examples/load_bearing/README.md), played by two engines at the same time. The 83 before them are about the interface. The 21 before those are about sound, with the hashes of the samples, and the 155 before those about buildings of voxels, 36 of them about [the mill example](../examples/mill/README.md) and 26 about pictures. The tests of the voxel package also compare the hashes of 200 edits, the loose parts and 200 rays with stored values, and CI runs them on the same three platforms.
 
-Two limits. A saved game contains what physics remembers only if the game has voxels. Without them a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
+Two limits. A saved game contains what physics remembers only if the game has voxels or ground. Without them a loaded game is deterministic in itself but may drift from the session it was saved from. And a new engine version may change results, which is why recordings carry the engine version.
 
 ### Judging pictures
 
@@ -123,7 +123,7 @@ Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engi
 | Transaction (`tx.*`) | the whole engine state, in memory | trying things; `sim.expect` with `rewind` |
 | Rewind (`sim.keep_states`, `sim.rewind`) | the whole engine state at every nth tick of the last 900, up to 256 MB | going back and playing on from there |
 | Moment (rule actions `keep_moment`, `go_back`) | the whole engine state, up to 8 with 32 MB each | a game that goes back in time by its own rules, and shows it with `backwards_sec` |
-| Scene (`scene.save`) | entities, rules, controls, clips, trees, emitters, navigation, terrain, voxels | `*.game.json` files |
+| Scene (`scene.save`) | entities, rules, controls, clips, trees, emitters, navigation, ground, voxels | `*.game.json` files |
 | Recording (`sim.start_recording`) | a start state and every accepted call, with the hashes of the world and of physics after each `sim.step`, `sim.expect` and `sim.rewind` | bug reports, regression tests |
 
 Agents and leases aren't rolled back with a transaction or a rewind: they describe who is working, not the game. Events are: their numbers are used again, so an agent that follows `sim.events` goes on from the `last_event_seq` in the answer.
@@ -218,6 +218,20 @@ The interface of a game comes last, over the finished picture: `cabal_ui` makes 
 - **A picture lies between the last two ticks,** and on a display with 60 pictures a second it shows the last one as it is. Jumps aren't smoothed: what a call moved, what is new, and everything after a rewind is at its new place at once.
 - **What moved is known from the tick.** Nobody compares all instances for a picture.
 - **Sound never holds a tick.** After each one the loop puts what it said on the line and goes on, also for ticks that an agent stepped. When no tick has passed for a tenth of a second because the game stands still, the sound fades out where it is, and the next tick lets it go on from there.
+
+## Ground
+
+`cabal_ground` makes the hills of a game. It knows no other package of the engine but the noise, and it is a library like `cabal_voxel`: `cabal_physics` reads it, and `cabal_runtime` keeps it.
+
+- **The game holds a recipe, not heights** (`recipe.blood`): waves of noise with a seed or a picture of heights, then up to 512 named changes in order (`flat`, `hill`, `river`, `road`, `hole`, `paint`), then up to four materials by height, slope and patches. The table of heights is worked out when a game is opened. It isn't in the file, in undo or in a snapshot of physics, so whoever restores one hands it in again (`load_ground`).
+- **A change costs what it touches:** `Ground.become` compares two recipes and calculates only the area where they differ. Undo goes the same way.
+- **Contacts come from the surface, not from triangles** (`meet.blood`). An edge between two triangles pushes only in a direction that the surface has there, so nothing that slides over it is caught. Tests compare a slide over triangles with one over a plane.
+- **Queries walk over the cells** (`rays.blood`) and skip what lies lower than the ray with a pyramid of the highest places.
+- **An entity stands for the ground** through a collider of the shape `Ground`, so friction, layers, touches and rules work as with any other. `ground.set` makes that entity.
+- **An edit moves what lies there:** loose bodies that would be inside the new ground are lifted onto it. Things that don't move stay.
+- **Pictures draw patches** (`patches.blood`): squares of 8 × 8 quads whose cells double with the distance. Between two sizes a corner glides from the one height to the other, so there is no crack and no jump. A pixel then takes its face, normal and layers from the full table (`picture.blood`, `soft_ground.blood`), not from the triangle.
+- **Where layers meet, the higher surface shows.** The alpha of a colour texture is that height, so stones stick out of grass. Steep places are laid out in three directions. A slow light and dark hides the repeats.
+- **The sun has a table** (`sun.blood`): how high the shade reaches over each corner. Pixels, haze and dust read it. Other lights ask a ray.
 
 ## Voxels
 

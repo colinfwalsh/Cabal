@@ -40,7 +40,7 @@ Full coverage means using every component, action, check and trigger and every g
 | Ways, crowds, behavior trees, blackboards | 3, 6 | the ways change with the rubble. People find the cart entry when the main door is blocked |
 | Sky, haze, sunbeams, dust, the eye | all | software renderer and GPU, whose pictures are less than 0.6 % apart |
 | Textures, normal maps, glass, cut-outs, recipes for materials | all | software renderer and shaders |
-| Ground from noise, particles | 1, after it | a table of heights that nothing collides with, and particles that nobody sees |
+| Ground from noise, particles | 1, after it | [Valley](../../examples/valley/README.md) has walkable hills, planted trees, a fenced road and a kiln with smoke and sparks. Leaves fall in the wind. The mill site is empty |
 | Sound with voices, hits, slides and rubble, walls that muffle, echo | all | in the game; music is missing |
 | Interface, own font, pictures, focus, gamepad | all | text, buttons, gamepad controls and the pictures of the test worlds |
 | Prefabs, springs, clips | 3, 5 | clips for the doors, lamps, machines, hammer, horn, clock and cameras |

@@ -43,7 +43,7 @@ A texture gets the name of its file without the ending, unless you give a `name`
 | Field | Default | |
 | --- | --- | --- |
 | `color`, `alpha` | white, 1 | multiply the colour picture |
-| `color_texture` | none | colour, with alpha if the picture has it |
+| `color_texture` | none | colour, with alpha if the picture has it. On the ground of `ground.set` alpha is the height of the surface: where two materials meet, the higher one shows |
 | `normal_texture`, `normal_strength` | none, 1 | bumps. Green points up, as in glTF and OpenGL. If bumps look like dents, turn the green channel over |
 | `roughness_texture` | none | roughness in green, metal in blue, as in glTF |
 | `roughness`, `metallic` | 0.9 without a picture and 1 with one, 0 | multiply that picture. For metal say `"metallic": 1` |

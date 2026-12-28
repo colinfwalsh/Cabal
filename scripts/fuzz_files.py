@@ -31,6 +31,15 @@ from fuzz_engine import Dead, Engine, Report  # noqa: E402
 ROOT = os.path.dirname(HERE)
 CASES_PER_ENGINE = 60
 SLOTS = ["color_texture", "normal_texture", "roughness_texture", "occlusion_texture", "glow_texture"]
+# One of each change, so that `hurt` finds them all.
+GROUND = {"width": 64, "depth": 48, "seed": 5, "waves": [{"kind": "ridges", "height": 6, "length": 30}], "changes": [
+    {"name": "yard", "flat": {"x": 5, "z": 3, "width": 12, "depth": 9, "turn": 20, "edge": 4, "material": "wall"}},
+    {"name": "hill", "hill": {"x": -14, "z": 8, "radius": 9, "height": 4}},
+    {"name": "brook", "river": {"points": [{"x": -30, "z": -20}, {"x": 0, "z": -9}, {"x": 30, "z": -15}], "width": 3, "depth": 1}},
+    {"name": "lane", "road": {"points": [{"x": -30, "z": 20}, {"x": 5, "z": 3}], "width": 4}},
+    {"name": "cellar", "hole": {"x": 5, "z": 3, "width": 3, "depth": 2}},
+    {"name": "gravel", "paint": {"x": 20, "z": 9, "width": 6, "depth": 6, "material": "wall"}}],
+    "layers": [{"material": "wall", "least_slope": 30}, {"material": "moss", "patches": 8, "share": 0.4}]}
 # Values that a file may hold where the engine expects another.
 ODD = [0, 1, -1, 2, 3, 5, 2**31, 2**32 - 1, 2**32, 2**53, 2**63, 2**64 - 1, 2**64, 1e308, -1e308, 1e-300, 0.5, None, "", "t", "MASK",
        "data:image/png;base64,", "data:;base64,AAAA", "data:x", "../x.png", [], {}, True, [1e308] * 4, [0] * 9]
@@ -263,13 +272,17 @@ def game_case(run, rnd):
     run.must("render.set_air", {"like": "hazy_evening", "haze": {"boxes": [
         {"low": {"x": -2, "y": 0, "z": -2}, "high": {"x": 3, "y": 2, "z": 2}, "density": 0.2}]}})
     run.must("render.set_post_fx", {"config": {"eye": {}}})
+    run.must("ground.set", {"ground": GROUND})
+    run.must("world.spawn", {"name": "Ball", "position": {"x": 14, "y": 6, "z": -4}, "components": {
+        "collider": {"shape": {"Sphere": {"radius": 0.4}}}, "rigid_body": {"mass": 3}}})
+    run.must("sim.step", {"ticks": 40})
     run.must("project.save_game", {"path": "game.json"})
     with open(os.path.join(run.project, "game.json"), "rb") as file:
         text = file.read()
     if rnd.random() < 0.1:
         text = damage(rnd, text)
     else:
-        text = json.dumps(hurt(rnd, json.loads(text), ("surfaces", "air", "post_fx"))).encode()
+        text = json.dumps(hurt(rnd, json.loads(text), ("surfaces", "air", "post_fx", "ground", "physics"))).encode()
     run.file("hurt.json", text)
     loaded = offer(run, "project.load_game", {"path": "hurt.json"})
     if loaded:
@@ -284,7 +297,18 @@ def game_case(run, rnd):
     return loaded
 
 
-CASES = [("texture", texture_case)] * 3 + [("model", model_case)] * 3 + [("figure", figure_case)] * 3 + [("sound", sound_case)] * 2 + [("image", image_case), ("font", font_case), ("game", game_case)]
+def heights_case(run, rnd):
+    """A picture of heights with 16 bits, which has a corner on each point of the ground's cells."""
+    width, height = rnd.choice([2, 9, 17, 33]), rnd.choice([2, 9, 17, 33])
+    good = lambda r: make_files.png(r, width, height, 0, 16)
+    run.file("heights.png", one_of(rnd, good, make_files.odd_png))
+    if not offer(run, "project.import_heights", {"path": "heights.png", "low": -4, "high": rnd.choice([12, -4, 2000])}):
+        return False
+    run.must("ground.remove", {})
+    return True
+
+
+CASES = [("texture", texture_case)] * 3 + [("model", model_case)] * 3 + [("figure", figure_case)] * 3 + [("sound", sound_case)] * 2 + [("image", image_case), ("font", font_case), ("game", game_case)] + [("heights", heights_case)] * 2
 
 
 # --- Running, keeping and repeating ---
