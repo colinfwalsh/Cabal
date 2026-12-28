@@ -504,9 +504,9 @@ def evacuation_session():
 
 def play_all(binary, threads):
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        # Two of them need the folder of the mill, where its textures are, and the last one that of the figure.
+        # The figures need their projects for joints and clips, even when there is no picture.
         parts = [pool.submit(play, binary, threads, *what)
-                 for what in ((session(),), (course_session(),), (surface_session(), ("--project", MILL)),
+                 for what in ((session(),), (course_session(), ("--project", LOAD_BEARING)), (surface_session(), ("--project", MILL)),
                               (air_session(), ("--project", MILL)),
                               (evacuation_session(), ("--project", evacuation.WALKER)))]
         return [answer for part in parts for answer in part.result()]
@@ -515,14 +515,18 @@ def play_all(binary, threads):
 def play(binary, threads, calls, options=()):
     lines = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n"
                     for i, (m, p) in enumerate(calls))
+    # The full course now animates forty people through both collapses. This limit
+    # catches a hung process on a busy host. check_demo.py measures tick times.
     done = run_with_input([binary, "serve", *options, *(["--threads", str(threads)] if threads else [])], lines,
-                          text=True, timeout=120)
+                          text=True, timeout=360 if LOAD_BEARING in options else 120)
     answers = [json.loads(line) for line in done.stdout.splitlines()]
     if len(answers) != len(calls):
         sys.exit(f"the engine answered {len(answers)} of {len(calls)} calls\n{done.stderr[-2000:]}")
     for (method, _), answer in zip(calls, answers):
         if "error" in answer:
             sys.exit(f"{method} was refused: {json.dumps(answer['error'])[:600]}")
+        if LOAD_BEARING in options and method == "sim.expect" and not answer["result"]["ok"]:
+            sys.exit(f"Load-bearing failed a play test: {json.dumps(answer['result'])[:600]}")
     return [(method, json.dumps(without_sizes(method, answer["result"])))
             for (method, _), answer in zip(calls, answers)]
 
