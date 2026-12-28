@@ -181,6 +181,8 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- Load-bearing now uses the same fracture pattern for a rescue trial and its live proof. Waiting one more tick for an answer could leave the mill standing with different damage. The rule action `explode` accepts an optional `fracture_seed` in place of the tick. Existing rules and `voxel.explode` keep their original behaviour.
+
 - Load-bearing measures the loads once per tick even if L or the final attack coincides with the regular measurement. The door now sounds when it moves, after the last worker comes in. At A1 the camera moves outside before the first debris hits, keeping the microphone in the same place through the impact. That changes four stored answers in shot 6. The collapse itself has the same hash.
 
 - `audio.listen` and `project.listen` no longer end the program when a rule takes the game back (`go_back`) while something rings.

@@ -789,9 +789,12 @@ def rules(voxels, ground_floor):
         *(rule(f"count: {name}", "tick", [add_data("after", 1, "self")], each="tag:charge",
                when=[state(name), of_self("kept", False), data("charges", ">", 0), data("pause", "<=", 120)]) for name in CHOOSING),
         rule("burn", "tick", [add_data("fuse", -1, "self")], each="tag:charge", when=[of_self("lit", True)]),
-        rule("bang", "tick", [{"action": "outline_last_run"}, BANG, set_data("lit", False, "self"), set_data("fuse", FUSE, "self"),
+        # A test world and its live proof fire at different ticks. Draw their fractures
+        # from the charge positions alone. All other shots still use the tick as well.
+        *(rule(name, "tick", [{"action": "outline_last_run"}, blast, set_data("lit", False, "self"), set_data("fuse", FUSE, "self"),
                               put("self", "mesh_renderer", visible=False)],
-             each="tag:charge", when=[data("fuse", "<=", 0, of="self")]),
+               each="tag:charge", when=[data("fuse", "<=", 0, of="self"), data("steel", op, "proof")])
+          for name, op, blast in (("bang", "!=", BANG), ("bang in the proof", "==", dict(BANG, fracture_seed=0)))),
         # When the mill is down: nothing in the middle reaches 6 m any more, three quarters have come off, and the tower
         # has sunk. The corner alone is a fifth. Or it stopped halfway for 15 s. A wall that has come off can still stand then.
         rule("sinking", "tick", [add_data("sink", 1)], when=[GIVES_WAY, data("state", "!=", "build"), data("state", "!=", "menu")]),

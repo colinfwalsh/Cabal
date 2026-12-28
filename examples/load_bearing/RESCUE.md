@@ -29,7 +29,7 @@ The game needs no program. If none joins within six seconds, the fixed frame goe
 
 If the building changes meanwhile, it begins again, at most twice, and then gives up with a reason. If nothing holds, it says which idea came nearest, and changes nothing.
 
-For a given copy, the program considers the results in candidate order, regardless of how many engines run. The live game keeps ticking while it waits. Starting the final attack on another tick can change the resulting damage, so the last hash check matters even if the building stands.
+For a given copy, the program considers the results in candidate order, regardless of how many engines run. The live game keeps ticking while it waits. The test world and the live game both start the attack on an eight-tick load boundary. Each proof charge uses `fracture_seed: 0` so the points that divide the material into pieces depend on the blast position even when the answer or the player's R comes later. The original demolition and the fixed frame still use the tick and position. If the mill changes or a moving body hits it, the final hash check still matters.
 
 ## The sixteen ideas
 
@@ -68,6 +68,7 @@ The pictures are part of the interface while they are needed. The program remove
 examples/load_bearing/rescue_tests.py build/cabal_cli                        # writes the three play tests again, about 10 seconds
 examples/load_bearing/check_rescue.py build/cabal_cli --seeds 0:3            # random charges with the real program, about 15 seconds each
 examples/load_bearing/check_rescue.py build/cabal_cli --trouble all          # changes, leases, nothing that holds, undo and reuse
+examples/load_bearing/check_rescue.py build/cabal_cli --timing               # same steel, different waits before answering and before R
 examples/load_bearing/check_rescue.py build/cabal_cli --seeds 0:60 --json build/rescue.json
 ```
 
@@ -82,13 +83,19 @@ The check requires an answer in 30 seconds, a standing mill with the same voxel 
 
 ## What came out
 
+With forty people in the yard on a 14-core Mac, **60 of 60** default requests in `--seeds 0:60` held, matched the chosen trial and answered within 30 seconds on the first run. The median answer took 7.49 seconds and the longest 10.28. The one-minute load ranged from 3.8 to 6.1, with five to eight test worlds. The same steel won for each attack as before the fracture fix.
+
+The timing check varies when the answer arrives and when the player presses R. Previously the first blast, 61 ticks into the attack, could throw off extra steel. Seed 28 lost 14 more voxels when the answer came 404 ticks after G instead of 403. Seed 33 lost 34 more by the end at 452 ticks instead of 451. Both attacks had started on load boundaries. With the proof seed, all six waits for each attack matched the trial down to the voxel count and hash.
+
+### Earlier runs
+
+Before fixing the fracture seed, 58 of 60 default requests passed. All stood and answered in time, but seeds 28 and 33 differed from their trials. The same waits reproduced both failures with and without rollback.
+
 On a 14-core Mac, seeds 17, 13, 1 and 50 were tried with four engines (the default at the time) and with eight, alternating the order. The same eight searches took 74.34 seconds in total with a fresh load for every trial, and 71.55 seconds with rollback. Both versions tried the same recipes and chose the same steel. In a separate comparison from identical saved scenes for seeds 17 and 13, all 38 trials also matched on world hashes, voxel hashes and pictures. The median time to prepare a trial after the first load went from 96 ms to 4 ms. Simulating the attacks and drawing the pictures still take most of the time.
 
-With the default pool after the change, all 60 requests in `--seeds 0:60` got answers in time. The median was 7.61 seconds, the longest 11.75. The one-minute load ranged from 3.9 to 7.1 and the pool from four to eight engines. **58 of 60 passed.** All mills stood, but the final hash differed on seeds 28 and 33. The same two mismatches occurred with the original code when the answer was delivered at the same point in the game. For example, with seed 28, answering 403 ticks after the request gave the predicted result. Answering at 404 left 14 fewer voxels.
+Before rollback, with forty millhands in the game, all 60 attacks in `--seeds 0:60 --worlds 8` ended with the same mill as in the chosen test world. **59 met the 30-second limit.** The median was 7.9 seconds. Seed 17 took 32.7 seconds at load 44. Retried on its own, it gave the same result in 20.3 seconds. The one-minute load ranged from 8 to 48. This check starts each attack after construction, with the workers in the yard.
 
-Before the change, with forty millhands in the game, all 60 attacks in `--seeds 0:60 --worlds 8` ended with the same mill as in the chosen test world. **59 met the 30-second limit.** The median was 7.9 seconds. Seed 17 took 32.7 seconds at load 44. Retried on its own, it gave the same result in 20.3 seconds. The one-minute load ranged from 8 to 48. This check starts each attack after construction, with the workers in the yard.
-
-A separate run before the change with the default four test worlds at load 24 to 432 had 30 answers on time, 20 late matches and ten requests that ended before an answer arrived. The recorded tests check the exchange with the program independently of its speed.
+A separate run before rollback with the default four test worlds at load 24 to 432 had 30 answers on time, 20 late matches and ten requests that ended before an answer arrived. The recorded tests check the exchange with the program independently of its speed.
 
 Before the forty workers joined the demo, the program faced 60 random attacks with 1 to 16 charges (`--seeds 0:60`) on a Mac with 14 cores and other programs running (load 9 to 29), with four test worlds at once.
 

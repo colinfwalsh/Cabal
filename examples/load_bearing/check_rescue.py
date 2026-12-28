@@ -216,12 +216,62 @@ def trouble(played, binary, worlds, only=None):
     return bad
 
 
+def check_timing(played, binary, places):
+    """Play a chosen reinforcement against the same attack with different waits for the answer."""
+    bad = 0
+    for seed, first, chosen, early in (
+        (28, "Columns, blown posts", "Thinner", 403),
+        (33, "Thin, + most loaded", "Without the lesser half", 451),
+    ):
+        charges = choice(seed, places)
+        played.ruin(charges)
+        problems = played.press("help")
+        assert not problems, problems
+        wanted = agent.find(played.call, "tag:help wanted")[0]["entity_u64"]
+        how = agent.data_of(played.call, wanted)["how"]
+        scene = played.call("scene.save", name="rescue", voxels=True, moments=False, quick=True)["scene"]
+        world = agent.World(binary, HERE)
+        try:
+            world.reset(scene)
+            plan = agent.Plan(world.call, how)
+            initial = next(i for i in agent.first_round(plan) if i.name == first)
+            idea = next(i for i in agent.next_round(plan, agent.Result(initial)) if i.name == chosen)
+            # Inspect the result before the cutaway for the picture changes it.
+            trial = agent.try_out(world, scene, how, plan, idea, lambda: True, picture=None)
+            count = world.call("voxel.describe", entity_id=plan.building)["voxels"]
+            assert trial.good() and trial.recipe
+        finally:
+            world.end()
+        print(f"Seed {seed}, {chosen}, trial {trial.hash}, {count} voxels", flush=True)
+        # One tick later used to change the damage. Cross two load boundaries,
+        # then let the player wait a full period after the steel goes in.
+        for ticks, pause in ((1, 0), (early, 0), (early + 1, 0), (early + 8, 0), (early + 9, 0), (early, 8)):
+            played.ruin(charges)
+            problems = played.press("help")
+            played.call("world.set_data", entity_id=wanted, key="who", value=played.name)
+            problems += played.step(ticks)
+            assert played.data("Help")["stage"] == "asking"
+            played.call("world.set_data", entity_id=plan.building, key=how["recipe_key"], value=trial.recipe)
+            played.call("world.set_data", entity_id=wanted, key="answer", value="build")
+            problems += played.until(lambda: played.data("Help")["stage"] == "ready", 1000, "steel never finished")
+            if pause:
+                problems += played.step(pause)
+            problems += played.press(how["attack_input"])
+            problems += played.until(lambda: played.data("Help")["stage"] == "over", agent.LONGEST, "attack never finished")
+            mill = played.call("voxel.describe", entity_id=plan.building, hash=True)
+            ok = not problems and played.data("Help")["result"] == "holds" and mill["hash"] == trial.hash and mill["voxels"] == count
+            bad += not ok
+            print(f"{'ok' if ok else 'BAD'} answer +{ticks}, ready +{pause}, {mill['hash']}, {mill['voxels']} voxels", *problems, flush=True)
+    return bad
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary")
     parser.add_argument("--game", default=os.path.join(HERE, "load_bearing.game.json"))
     parser.add_argument("--seeds", default="0:3", help="FROM:TO")
     parser.add_argument("--worlds", type=int)
+    parser.add_argument("--timing", action="store_true", help="compare the trial with answers delivered at different ticks")
     parser.add_argument("--trouble", choices=["all", "once", "always", "lease", "nothing", "undo", "reuse"], help="disturbs the program instead, in all of these ways or in one")
     parser.add_argument("--json", help="writes every result into this file")
     given = parser.parse_args()
@@ -233,6 +283,11 @@ def main():
         played.world.end()
         sys.exit(1 if bad else 0)
     places = sorted(one["name"].split()[-1] for one in agent.find(played.call, "tag:charge"))
+    if given.timing:
+        try:
+            sys.exit(1 if check_timing(played, binary, places) else 0)
+        finally:
+            played.world.end()
     out, bad = [], 0
     for seed in range(*map(int, given.seeds.split(":"))):
         charges = choice(seed, places)

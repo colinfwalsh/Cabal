@@ -21,7 +21,7 @@ BUILD_TICKS = 300
 PATIENCE = 60 * 60  # Ticks until the game goes on without an answer.
 SILENT = 60 * 10
 NOBODY = 60 * 6  # So long somebody can still join.
-LOAD_TICKS = 8  # The engine looks at each load once in so many ticks, so an attack that begins with them is always the same.
+LOAD_TICKS = 8  # Align the load checks. The proof's blast rule separately fixes the fracture seed.
 TRIES = 16
 SEEN = 60 * 2  # So long the pictures stay after the answer, with the one that was taken marked.
 
@@ -145,7 +145,8 @@ def rules(game, steel_goes_in):
              when=[state("steel"), asks("stage", "building"), asks("waited", BUILD_TICKS + 60, ">=")]),
         # The numbers of the fixed beams say nothing here.
         rule("help: it is in", topic("ready"), [helps("stage", "ready"), game.show("Steel", False)], when=[asks("stage", "building")]),
-        rule("help: get ready", pressed("back"), [game.set_data("state", "set"), game.show("Why", False)], when=[state("ready"), asks("stage", "ready"), *game.people.NOBODY_NEAR]),
+        rule("help: get ready", pressed("back"), [game.set_data("state", "set"), game.set_data("steel", "proof"), game.show("Why", False)],
+             when=[state("ready"), asks("stage", "ready"), *game.people.NOBODY_NEAR]),
         rule("help: go", {"event": "every", "ticks": LOAD_TICKS}, go("attack"), when=[state("set"), *game.people.NOBODY_NEAR]),
         rule("help: attack", topic("attack"), [helps("stage", "attack")]),
         rule("help: quiet", "tick", [helps("stage", "quiet")], when=[state("attack"), asks("stage", "attack"), data("quiet", ">", 0)]),
