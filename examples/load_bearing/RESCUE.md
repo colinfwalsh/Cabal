@@ -79,7 +79,11 @@ examples/load_bearing/check_rescue.py build/cabal_cli --trouble all          # c
 
 ## What came out
 
-60 random attacks with 1 to 16 charges (`--seeds 0:60`), on a Mac with 14 cores and other programs running (load 9 to 29), with 4 test worlds at once:
+With forty workers in the game, all 60 attacks in `--seeds 0:60 --worlds 8` ended with the same mill as in the chosen test world. **59 met the 30-second limit.** The median was 7.9 seconds. Seed 17 took 32.7 seconds at load 44. Retried on its own, it gave the same result in 20.3 seconds. The Mac had 14 cores and the one-minute load ranged from 8 to 48. This check starts each attack after construction, with the workers in the yard.
+
+An earlier run with the default four test worlds at load 24 to 432 had 30 answers on time, 20 late matches and ten requests that ended before an answer arrived. The recorded tests check the exchange with the program independently of its speed.
+
+Before the forty workers joined the demo, the program faced 60 random attacks with 1 to 16 charges (`--seeds 0:60`) on a Mac with 14 cores and other programs running (load 9 to 29), with four test worlds at once.
 
 | | |
 | --- | --- |
