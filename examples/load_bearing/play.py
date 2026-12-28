@@ -243,7 +243,7 @@ def weight(p):
 def one_charge(p):
     p.look(0, 8, 0)
     p.hold("loads", 1)
-    p.step(420)
+    p.step(450)
     p.picture("4a-loads")
     p.hold("loads", 0)
     p.step(2)
