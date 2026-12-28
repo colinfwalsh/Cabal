@@ -474,7 +474,7 @@ static int run(int count, char** args) {
                 of_pixels = uint(its_answer->pixels.size() * sizeof(float4) / sizeof(LitPixel));
                 mirrored = compared_mirrors(its_answer->mirrors, (const uint*)packed);
                 if ((glow != nullptr) != !its_answer->glow.empty()) { bad = "only one of both has light from the air"; }
-                else if (glow != nullptr) { 
+                else if (glow != nullptr) {
                     glowing = compared_glow(*(const GlowPlan*)glow_plan, (const uint*)glow, its_answer->glow);
                     placed = compared_places(((const GlowPlan*)glow_plan)->slots, (const AirPlace*)places, (const AirGlow*)glows, its_answer->places);
                     shown = compared_samples(*(const GlowPlan*)glow_plan, (const uint*)glow, its_answer->samples);

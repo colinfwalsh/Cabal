@@ -28,6 +28,7 @@ DEMO = os.path.join(HOME, "examples", "load_bearing")
 HASH_EVERY = 60
 MOST_MEMORY = 3e9  # Bytes.
 REWINDS = 100
+HEAP_SECONDS = 10
 STARTS = ("menu", "enter", "racks", "fire", "fallen", "ready")  # Where random players begin.
 PLAYER_TICKS = 400
 AXES, KEYS = ("side", "ahead", "yaw", "pitch"), ("strike", "loads", "board", "back", "help")
@@ -40,6 +41,8 @@ class Refused(Exception):
 
 
 class Engine:
+    no_count = None  # Why the memory in use can't be counted, once that is known.
+
     def __init__(self, binary, threads=1):
         self.log = tempfile.TemporaryFile(mode="w+")
         self.process = subprocess.Popen([binary, "serve", "--threads", str(threads)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -70,9 +73,16 @@ class Engine:
         """Bytes that the engine has in use, None where nothing can count them, and bytes that the system has given it.
         The second number also grows when the allocator only spreads the same blocks over more pages."""
         given = int(subprocess.run(["ps", "-o", "rss=", "-p", str(self.process.pid)], capture_output=True, text=True).stdout) * 1024
-        if not shutil.which("heap"):  # A tool of macOS.
+        if Engine.no_count:
             return None, given
-        said = subprocess.run(["heap", "-s", str(self.process.pid)], capture_output=True, text=True).stdout
+        if not shutil.which("heap"):
+            Engine.no_count = "that needs the tool `heap` of macOS"
+            return None, given
+        try:
+            said = subprocess.run(["heap", "-s", str(self.process.pid)], capture_output=True, text=True, timeout=HEAP_SECONDS).stdout
+        except subprocess.TimeoutExpired:  # On some Macs it never answers. It wouldn't the next time either.
+            Engine.no_count = f"`heap` gave no answer within {HEAP_SECONDS} s"
+            return None, given
         used = re.search(r"All zones: \d+ nodes \((\d+) bytes\)", said)
         return int(used[1]) if used else None, given
 
@@ -292,7 +302,7 @@ def main():
         if used and used_last:
             line("", used_last <= used * 1.01, f"in use after the last of them: {used_last / 1e6:,.1f} MB, {used_last / used - 1:+.2%} against after the first")
         else:
-            line("Memory", None, "what is in use after the rewinds: that needs the tool `heap` of macOS")
+            line("Memory", None, f"what is in use after the rewinds: {Engine.no_count or '`heap` said nothing that this script understands'}")
         line("", "report", f"given by the system: {given_first / 1e6:,.0f} MB after the first rewind, {given_last / 1e6:,.0f} MB after the last")
         line("", "report", f"a rewind takes {again['times'][REWINDS // 2] * 1000:.1f} ms, at most {again['times'][-1] * 1000:.1f} ms")
 

@@ -38,6 +38,7 @@ types() { blood check; }
 lint() {
   blood lint >"$LOGS/lint.log" 2>&1 || { cat "$LOGS/lint.log"; return 1; }
   if grep -E "(warning|error) lint" "$LOGS/lint.log"; then return 1; fi
+  python3 scripts/file_types.py
 }
 
 test_package() {
@@ -72,14 +73,16 @@ need_cli() { [ -x "$OUT/cabal_cli" ] || { echo "build/cabal_cli is missing: run 
 
 shaders() { scripts/check_shaders.sh "$OUT/cabal_bench"; }
 
-# All but the first compare shaders with the software renderer, without a GPU.
+# All but the first and the last compare shaders with the software renderer, without a GPU.
 smoke() {
-  need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench" &&
+  need_cli && python3 scripts/smoke_test.py "$OUT/cabal_cli" && python3 scripts/check_unknown_fields.py "$OUT/cabal_cli" &&
+    python3 scripts/check_interface_shader.py "$OUT/cabal_ui_bench" &&
     python3 scripts/check_texture_shader.py "$OUT/cabal_bench" && python3 scripts/check_skin_shader.py "$OUT/cabal_bench" &&
     python3 scripts/check_air_shader.py "$OUT/cabal_bench" && python3 scripts/check_chip_shader.py "$OUT/cabal_bench" &&
     python3 scripts/check_ray_shader.py "$OUT/cabal_bench" && python3 scripts/check_light_shader.py "$OUT/cabal_bench" &&
     python3 scripts/check_cell_shader.py "$OUT/cabal_bench" && python3 scripts/check_probe_shader.py "$OUT/cabal_bench" &&
-    python3 scripts/check_mirror_shader.py "$OUT/cabal_bench" && python3 scripts/check_light_frame.py "$OUT/cabal_bench"
+    python3 scripts/check_mirror_shader.py "$OUT/cabal_bench" && python3 scripts/check_light_frame.py "$OUT/cabal_bench" &&
+    python3 scripts/check_collapse_sound.py "$OUT/cabal_cli"
 }
 
 # The number of threads must not change a bit, nor must saving and loading.
