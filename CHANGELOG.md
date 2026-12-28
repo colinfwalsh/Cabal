@@ -181,7 +181,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
-- Load-bearing measures the loads once per tick even if L or the final attack coincides with the regular measurement. The door now sounds when it moves, after the last worker comes in.
+- Load-bearing measures the loads once per tick even if L or the final attack coincides with the regular measurement. The door now sounds when it moves, after the last worker comes in. At A1 the camera moves outside before the first debris hits, keeping the microphone in the same place through the impact. That changes four stored answers in shot 6. The collapse itself has the same hash.
 
 - `audio.listen` and `project.listen` no longer end the program when a rule takes the game back (`go_back`) while something rings.
 - A prefab could hold an `ui` that `world.spawn` refuses, or its copies more elements than a game may have. The game could then be saved, but not loaded.

@@ -758,9 +758,14 @@ def rules(voxels, ground_floor):
             {"action": "keep_moment", "moment": "last charge"}, {"action": "raise", "topic": "a charge"}], when=people.NOBODY_NEAR) for place in PLACES),
         # It is seen from near by. Then either everything comes down, or the corner, or the mill stands.
         rule("see the charge", topic("a charge"), view("charge", beside="self"), each="tag:charge", when=[of_self("newest", True), *STILL]),
+        # At the loft, move outside half a second after the blast. Otherwise the first debris lands
+        # right at the microphone and the cut to the yard in the middle of that hit loses its tail.
+        rule("watch the loft", "tick", view("corner"), when=[data("last", "==", "A1"), data("pause", "==", FUSE + 30),
+             data("view", "==", "charge"), data("state", "!=", "attack"), data("state", "!=", "again"), *STILL]),
         rule("see it stand", "tick", view("stands"), when=[data("pause", "==", 150), data("view", "==", "charge"), data("state", "!=", "attack")]),
         rule("see it fall", "tick", view("falls"), when=[data("sink", "==", 1), data("charges", ">", 0), data("state", "!=", "again"), *STILL]),
-        rule("see the corner fall", topic("the corner"), view("corner"), when=[data("sink", "==", 0), data("charges", ">", 0), data("state", "!=", "again"), *STILL]),
+        rule("see the corner fall", topic("the corner"), view("corner"), when=[data("sink", "==", 0), data("charges", ">", 0), data("state", "!=", "again"),
+             data("view", "!=", "corner"), *STILL]),
         *(rule(f"the first is {place}", button(f"Fire {place}"), [set_data("first_post", place)], when=[state("fire"), *people.NOBODY_NEAR]) for place in PLACES),
         *(rule(f"the other is {place}", button(f"Fire {place}"), [set_data("third_post", place)], when=[data("second", "!=", "-"), *people.NOBODY_NEAR]) for place in PLACES),
         rule("pause", "tick", [add_data("pause", 1)], when=[data("charges", ">", 0)]),
