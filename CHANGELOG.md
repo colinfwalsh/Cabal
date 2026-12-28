@@ -112,6 +112,8 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Changed
 
+- **The recorded mill shift uses the new rubble simulation.** The player studies the loads for 450 ticks before setting the first charge. At 440 ticks the corner no longer fell on the alternate run. The 721 stored answers now cover the combined terrain, rubble, sound and shift changes, including the new collapse hashes and pictures of flying debris.
+
 - **Forty people work in [Load-bearing](examples/load_bearing/README.md).** They react to a blow at the wall, fall with the racks, hear the horn and leave through the main door or the cart entry. The charges unlock when everyone is clear. The shift comes back if the mill holds. The horn and presses come from Millhands. Both games check only people and the player in the danger zone.
 - **The recorded course and its stored answers changed.** The figures, tools, ways, sounds and rules are part of the game. The recording now waits for the last worker at the door, pulls the lever, tries the locked board and checks the fall among the racks. This moves the charges to different ticks and changes the collapse hashes. Replay and timing checks load the project's figures so that their joints and clips are available.
 
