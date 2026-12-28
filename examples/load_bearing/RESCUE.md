@@ -20,16 +20,16 @@ The game needs no program. If none joins within six seconds, the fixed frame goe
 `agent.py` is plain Python with nothing but the standard library, and no language model. It uses only methods that `engine.describe` lists, so any other program can take its place.
 
 1. It finds the entity with the tag `help wanted`. Its data say which building it is about, which entities go off, and where a recipe goes.
-2. It copies the game with `scene.save` and starts engines of its own with the copy: as many as there are cores that nothing else uses, minus two, each with one thread and a low priority (`nice`).
+2. It copies the game with `scene.save`. Each worker starts its own low-priority engine with one thread. The default pool takes the core count minus the one-minute load and two cores for the game. It rounds down, caps this estimate at sixteen and takes at least a third of the core count rounded down, with a minimum of one. `--worlds` sets the pool size explicitly.
 3. In a copy it measures the building: `voxel.describe` and `voxel.check` say where posts stand and what they carry. Nothing about this mill is written into the program, neither places nor numbers.
-4. It tries sixteen ideas. In each test world the steel goes in and the charges go off, by the game's own rules and at the same ticks. A picture of the end goes into the game with `ui.give_image`.
+4. It tries sixteen ideas. Each worker loads the copy once. Before the probes or a trial it calls `tx.begin` in its private engine. Before the next trial it calls `tx.rollback` to remove the probes, steel, damage and changes made for the picture. Each candidate still builds the steel, runs the attack under the game's own rules and draws its own picture. The program sends the picture to the game with `ui.give_image`.
 5. In a second round it makes the best one lighter. If none was good enough, it tries stronger ones.
 6. It takes the lightest that stands with at least 10 % to spare, before the charges go off and after. It claims a lease on the building and writes the recipe in one `tx.batch`, with `expect`: the building must still have the hash of the copy, and the question must still be open. The game then builds the steel over 300 ticks.
 7. When the charges have gone off, it compares the hash of the mill with the one in its test world, and the end says whether they are the same.
 
 If the building changes meanwhile, it begins again, at most twice, and then gives up with a reason. If nothing holds, it says which idea came nearest, and changes nothing.
 
-How many test worlds work at once changes only how long it takes, never what it finds.
+For a given copy, the program considers the results in candidate order, regardless of how many engines run. The live game keeps ticking while it waits. Starting the final attack on another tick can change the resulting damage, so the last hash check matters even if the building stands.
 
 ## The sixteen ideas
 
@@ -67,7 +67,8 @@ The pictures are part of the interface while they are needed. The program remove
 ```sh
 examples/load_bearing/rescue_tests.py build/cabal_cli                        # writes the three play tests again, about 10 seconds
 examples/load_bearing/check_rescue.py build/cabal_cli --seeds 0:3            # random charges with the real program, about 15 seconds each
-examples/load_bearing/check_rescue.py build/cabal_cli --trouble all          # changes, leases, nothing that holds, undo: about a minute
+examples/load_bearing/check_rescue.py build/cabal_cli --trouble all          # changes, leases, nothing that holds, undo and reuse
+examples/load_bearing/check_rescue.py build/cabal_cli --seeds 0:60 --json build/rescue.json
 ```
 
 | File | What it is |
@@ -77,11 +78,17 @@ examples/load_bearing/check_rescue.py build/cabal_cli --trouble all          # c
 | `rescue_tests.py` | writes the play tests `tests/rescue_*.test.json`. They play recorded answers, so they need no program |
 | `check_rescue.py` | lets the program answer random attacks and compares each end with the test world |
 
+The check requires an answer in 30 seconds, a standing mill with the same voxel hash as the test world, and no reported errors. It counts late and missing answers separately. The JSON includes the load at the start and end, pool size, time spent examining the copy, cumulative times at the ends of the rounds and each trial's load, build, attack and picture times. Trials overlap, so adding their times gives more than the elapsed time.
+
 ## What came out
 
-With forty workers in the game, all 60 attacks in `--seeds 0:60 --worlds 8` ended with the same mill as in the chosen test world. **59 met the 30-second limit.** The median was 7.9 seconds. Seed 17 took 32.7 seconds at load 44. Retried on its own, it gave the same result in 20.3 seconds. The Mac had 14 cores and the one-minute load ranged from 8 to 48. This check starts each attack after construction, with the workers in the yard.
+On a 14-core Mac, seeds 17, 13, 1 and 50 were tried with four engines (the default at the time) and with eight, alternating the order. The same eight searches took 74.34 seconds in total with a fresh load for every trial, and 71.55 seconds with rollback. Both versions tried the same recipes and chose the same steel. In a separate comparison from identical saved scenes for seeds 17 and 13, all 38 trials also matched on world hashes, voxel hashes and pictures. The median time to prepare a trial after the first load went from 96 ms to 4 ms. Simulating the attacks and drawing the pictures still take most of the time.
 
-An earlier run with the default four test worlds at load 24 to 432 had 30 answers on time, 20 late matches and ten requests that ended before an answer arrived. The recorded tests check the exchange with the program independently of its speed.
+With the default pool after the change, all 60 requests in `--seeds 0:60` got answers in time. The median was 7.61 seconds, the longest 11.75. The one-minute load ranged from 3.9 to 7.1 and the pool from four to eight engines. **58 of 60 passed.** All mills stood, but the final hash differed on seeds 28 and 33. The same two mismatches occurred with the original code when the answer was delivered at the same point in the game. For example, with seed 28, answering 403 ticks after the request gave the predicted result. Answering at 404 left 14 fewer voxels.
+
+Before the change, with forty millhands in the game, all 60 attacks in `--seeds 0:60 --worlds 8` ended with the same mill as in the chosen test world. **59 met the 30-second limit.** The median was 7.9 seconds. Seed 17 took 32.7 seconds at load 44. Retried on its own, it gave the same result in 20.3 seconds. The one-minute load ranged from 8 to 48. This check starts each attack after construction, with the workers in the yard.
+
+A separate run before the change with the default four test worlds at load 24 to 432 had 30 answers on time, 20 late matches and ten requests that ended before an answer arrived. The recorded tests check the exchange with the program independently of its speed.
 
 Before the forty workers joined the demo, the program faced 60 random attacks with 1 to 16 charges (`--seeds 0:60`) on a Mac with 14 cores and other programs running (load 9 to 29), with four test worlds at once.
 

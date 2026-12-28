@@ -188,7 +188,24 @@ def trouble(played, binary, worlds, only=None):
         played.call("tx.rollback")
         return changed and world() == start and building() == before, end
 
-    for case in (once, always, lease, nothing, undo):
+    def reuse():
+        """A worker returns to the original copy after adding a probe and putting in steel."""
+        world = agent.World(binary, HERE)
+        try:
+            world.reset(played.built)
+            start = world.call("world.snapshot_hash")
+            steel = agent.data_of(world.call, mill)["steel"]
+            world.call("voxel.edit", entity_id=mill, recipe=steel)
+            world.call("world.spawn", name="Probe")
+            world.call("sim.step", ticks=2)
+            changed = world.call("world.snapshot_hash") != start
+            world.reset(played.built)
+            restored = world.call("world.snapshot_hash") == start
+            return changed and restored, {"failed": [], "says": f"changed {changed}, restored {restored}"}
+        finally:
+            world.end()
+
+    for case in (once, always, lease, nothing, undo, reuse):
         if only in (None, case.__name__):
             played.ruin(charges)
             before = building()
@@ -205,7 +222,7 @@ def main():
     parser.add_argument("--game", default=os.path.join(HERE, "load_bearing.game.json"))
     parser.add_argument("--seeds", default="0:3", help="FROM:TO")
     parser.add_argument("--worlds", type=int)
-    parser.add_argument("--trouble", choices=["all", "once", "always", "lease", "nothing", "undo"], help="disturbs the program instead, in all of these ways or in one")
+    parser.add_argument("--trouble", choices=["all", "once", "always", "lease", "nothing", "undo", "reuse"], help="disturbs the program instead, in all of these ways or in one")
     parser.add_argument("--json", help="writes every result into this file")
     given = parser.parse_args()
     binary = os.path.abspath(given.binary)
@@ -219,26 +236,36 @@ def main():
     out, bad = [], 0
     for seed in range(*map(int, given.seeds.split(":"))):
         charges = choice(seed, places)
+        load = os.getloadavg()[0]
         report, end = rescue(played, binary, charges, given.worlds)
         results, rounds = report.get("results", []), report.get("rounds", [])
         best = agent.lightest(results)
-        good = end["stage"] == "over" and end["result"] == "holds" and report.get("same") and report["seconds"] <= LIMIT and not end["problems"] and not end["failed"]
+        seconds = report.get("seconds")
+        good = end["stage"] == "over" and end["result"] == "holds" and report.get("same") and seconds is not None and seconds <= LIMIT and not end["problems"] and not end["failed"]
         bad += not good
         first = agent.lightest(results[:16]) if len(rounds) < 2 else rounds[0]["best"]
-        out.append({"seed": seed, "charges": charges, "good": bool(good), "seconds": report.get("seconds"), "worlds": report.get("worlds"), "load": os.getloadavg()[0],
+        out.append({"seed": seed, "charges": charges, "good": bool(good), "seconds": seconds, "worlds": report.get("worlds"), "load": os.getloadavg()[0],
+                    "load_start": load, "same": report.get("same"), "looked": report.get("looked"), "round_seconds": [r["seconds"] for r in rounds],
                     "tons": best and best.tons, "reserve": best and best.reserve, "idea": best and best.idea.name, "first": first if isinstance(first, str) else first and first.idea.name,
                     "first_tons": rounds and rounds[0]["tons"], "stands_without": any(one.good() and one.idea.shape is None for one in results),
-                    "tries": [{"idea": one.idea.name, "holds": one.holds, "tons": one.tons, "reserve": one.reserve, "error": one.error, "seconds": one.seconds, "ticks": one.ticks} for one in results], **end})
-        print(f"{seed:3} {len(charges):2} charges: {'ok  ' if good else 'BAD '} {report.get('seconds', 0):5.1f} s, {best.line() if best else 'nothing holds'}, {best and best.idea.name}"
+                    "tries": [{"idea": one.idea.name, "holds": one.holds, "tons": one.tons, "reserve": one.reserve, "error": one.error,
+                               "hash": one.hash, "seconds": one.seconds, "ticks": one.ticks} for one in results], **end})
+        answer = "no answer" if seconds is None else f"{seconds:5.1f} s, " + (f"{best.line()}, {best.idea.name}" if best else "nothing holds")
+        print(f"{seed:3} {len(charges):2} charges: {'ok  ' if good else 'BAD '} {answer}"
               f"{'' if good else ' ' + json.dumps(end)}", flush=True)
         if given.json:
             with open(given.json, "w") as file:
                 json.dump(out, file, indent=1)
     played.call("scene.load", scene=played.built)
     fixed = fixed_frame(played)
-    tons = [one["tons"] or 0 for one in out]
-    print(f"{len(out) - bad} of {len(out)} hold and end as in the test world; {sum(tons) / len(tons):.1f} t of steel on average, the fixed frame has {fixed:.1f} t; "
-          f"longest answer {max(one['seconds'] or 0 for one in out):.1f} s; round one was enough in {sum(one['first'] == one['idea'] for one in out)}")
+    times = [one["seconds"] for one in out if one["seconds"] is not None]
+    tons = [one["tons"] for one in out if one["tons"] is not None]
+    first_won = sum(one["idea"] is not None and one["first"] == one["idea"] for one in out)
+    print(f"{len(out) - bad} of {len(out)} hold and match within {LIMIT} s, {sum(t > LIMIT for t in times)} late, {len(out) - len(times)} missing")
+    if times:
+        print(f"Longest answer {max(times):.1f} s")
+    if tons:
+        print(f"{sum(tons) / len(tons):.1f} t of steel on average, the fixed frame has {fixed:.1f} t. Round one won in {first_won} of {len(tons)} choices")
     played.world.end()
     sys.exit(1 if bad else 0)
 
