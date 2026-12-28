@@ -6,13 +6,13 @@ import make_sounds
 
 # What a thing is made of that has no voxels, by its tag. These are names of the engine's own sounds.
 MADE_OF = {"crate": "timber", "fence": "timber", "door": "timber", "clock": "cast iron", "lamp": "steel", "link": "steel", "hook": "steel",
-           "shutter south": "steel", "shutter north": "steel", "shutter west": "steel", "shutter east": "steel"}
+           **{iron: "steel" for iron in ("shutter south", "shutter north", "shutter west", "shutter east", "gate south", "gate east")}}
 SCENERY = {"Field": "soil", "Beams": "timber", "Cart": "timber", "Barrel": "timber", "Millstone": "concrete"}  # By the first word of its name.
 STEPS = {"player": 2}  # Who has steps, and how heavy they are.
 
 # The wind sits in the trees around the yard, and never twice at the same pitch, so nobody hears that it repeats itself.
 WIND = [((-38, 7, 22), 0.94), ((-29, 5, -40), 1.09), ((9, 7, -66), 0.87), ((34, 7, -12), 1.0), ((24, 9, 41), 1.17)]
-OVER_THE_DOOR = {"inside": (0, 3.6, -9.2), "outside": (0, 4.4, -10.7)}
+OVER_THE_DOOR = (0, 4.4, -10.7)
 SWITCH = (-1.9, 1.5, -9.2)
 BELL = (0, 25, 0)
 
@@ -50,7 +50,6 @@ def rules(game):
     """The rules of `game`, the module that builds it. None of them changes anything but what is heard, except `told`."""
     rule, data, topic, at = game.rule, game.data, game.topic, game.at
     lit = [game.of_self("newest", True), game.of_self("lit", True)]
-    iron = [f"shutter {side}" for side in game.PUSHES]
 
     def strikes(name, tag, sound):
         return rule(f"sound: {name}: {tag}", game.pressed("strike"), [play(sound, target="other")],
@@ -60,11 +59,9 @@ def rules(game):
         rule("sound: wind", "start", [play("wind", at=at(*place), pitch=pitch, looping=True) for place, pitch in WIND]),
         rule("sound: the clock strikes", topic("built"), [play("bell", at=at(*BELL))]),
         rule("sound: the clock strikes again", topic("end"), [play("bell", at=at(*BELL))], when=[data("title", "==", "It holds")]),
-        rule("sound: the door shuts", topic("dark"), [play("door shuts", target="name:Door")]),
-        rule("sound: the door opens", topic("out"), [play("door opens", target="name:Door")]),
-        *(rule(f"sound: horn: {when}", topic(when), [play("horn", at=at(*OVER_THE_DOOR[side]))]) for when, side in (("out", "inside"), ("attack", "outside"))),
+        rule("sound: horn", topic("attack"), [play("horn", at=at(*OVER_THE_DOOR))]),  # The one that calls everybody out belongs to them.
         *(strikes("wood", tag, "knock") for tag in ("crate", "rack")),
-        *(strikes("iron", tag, "clang") for tag in iron),
+        *(strikes("iron", tag, "clang") for tag in game.IRON),
         # The lamps, as long as they have current.
         *(rule(f"sound: switch {row + 1}", topic(f"row {row + 1}"), [play("switch", at=at(*SWITCH))]) for row in range(len(game.ROWS))),
         *(rule(f"sound: hum {row + 1}", topic(f"row {row + 1}"), [play("hum", target="self", looping=True, reach=12)], each="tag:lamp",

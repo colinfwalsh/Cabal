@@ -24,13 +24,19 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
 
+## The shift in Load-bearing
+
+[Load-bearing](../examples/load_bearing/README.md) has forty people at work in the hall. The horn opens the cart entry, the charges wait until everyone is clear, and after a successful reinforcement the shift goes back inside. [The evacuation check](../examples/load_bearing/check_shift.py) drops brickwork across the main door, puts two people beside the lever, and checks that all forty take the cart entry. In the recorded course both ways are open. The presses run here and in [Millhands](../examples/millhands/README.md). The winches and hoists run in Millhands alone.
+
+The [one-thread measurements](../examples/load_bearing/README.md) met the 4 ms work median and 2 GB memory budgets. The worst collapse tick still exceeds 12 ms. All [60 rescue trials](../examples/load_bearing/RESCUE.md) with the default pool held and matched their predictions within 30 seconds at load 3.8 to 6.1. At higher loads earlier runs missed the deadline. The rescue proof now repeats the same fracture pattern across different waits for the answer.
+
 ## What is tested, and how
 
 | Check | Covers |
 | --- | --- |
 | 2122 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_determinism.py` | 649 answers of five sessions checked against the same file with 1 and 8 threads, computed sounds and hazy pictures included. 38 cover the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
 | `check_saves.py` | 16 moments of a collapse and 8 of an evacuation: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |

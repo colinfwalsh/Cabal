@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Writes the sounds of the yard that the engine can't know from its physics: the wind in the trees, the horn, the door on
-its rail, the switch and the hum of the lamps, the fuse, the hammer and the bell of the tower clock. Every sample is
-computed.
+"""Writes the sounds of the yard that the engine can't know from its physics: the wind in the trees, the door on its rail,
+the switch and the hum of the lamps, the fuse, the hammer and the bell of the tower clock. Every sample is computed. The
+horn and the presses come with the people, from examples/millhands.
 
     examples/load_bearing/make_sounds.py [FOLDER]
 """
@@ -123,7 +123,7 @@ def bell(rng, seconds=5.5):
 
 
 # The door opens and shuts as long as its clips in build.py take. Every second sample is enough for what has no high tones.
-SOUNDS = {"wind": (wind, 2), "horn": (theirs.horn, 1), "door shuts": (lambda rng: door(rng, 0.8), 1), "door opens": (lambda rng: door(rng, 1.2), 1),
+SOUNDS = {"wind": (wind, 2), "door shuts": (lambda rng: door(rng, 0.8), 1), "door opens": (lambda rng: door(rng, 1.2), 1),
           "switch": (switch, 1), "hum": (hum, 2), "fuse": (fuse, 1), "knock": (knock, 1), "clang": (clang, 1), "bell": (bell, 2)}
 
 

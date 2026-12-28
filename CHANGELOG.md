@@ -109,6 +109,9 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Changed
 
+- **Forty people work in [Load-bearing](examples/load_bearing/README.md).** They react to a blow at the wall, fall with the racks, hear the horn and leave through the main door or the cart entry. The charges unlock when everyone is clear. The shift comes back if the mill holds. The horn and presses come from Millhands. Both games check only people and the player in the danger zone.
+- **The recorded course and its stored answers changed.** The figures, tools, ways, sounds and rules are part of the game. The recording now waits for the last worker at the door, pulls the lever, tries the locked board and checks the fall among the racks. This moves the charges to different ticks and changes the collapse hashes. Replay and timing checks load the project's figures so that their joints and clips are available.
+
 - A play test and `sim.expect` fail when something goes wrong in the game, such as a rule whose action can't happen. The answer names the tick, the rule and the sentence. `expect_problems` lists words of the problems that have to occur. `problems` in the answers of `sim.step` and `sim.expect` begins with the tick and has the problems of that run, also those that occurred before.
 - `motor_speed` and `motor_max_force` work on a ball joint. They did nothing there before, without a word.
 - Rays, balls that are swept and overlaps no longer look at every body. They use the boxes that the last tick sorted, and find what was added, moved or removed since. In a world of 1,000 bodies a ray costs about 0.25 µs, not 4.4, and everything that asks the world gains: `physics.raycast`, feet, characters, aims. The answers are the same, bit for bit. Worlds of fewer than 24 bodies are asked as before.
@@ -181,6 +184,10 @@ The first version meant for others. If you used an earlier state of the reposito
 - `logic.list_rules` shows of every rule only what belongs to it, in the form that `logic.add_rule` takes, so a rule can be read, changed and sent back. It used to list every field of every action, and sending that back was refused.
 
 ### Fixed
+
+- Load-bearing now uses the same fracture pattern for a rescue trial and its live proof. Waiting one more tick for an answer could leave the mill standing with different damage. The rule action `explode` accepts an optional `fracture_seed` in place of the tick. Existing rules and `voxel.explode` keep their original behaviour.
+
+- Load-bearing measures the loads once per tick even if L or the final attack coincides with the regular measurement. The door now sounds when it moves, after the last worker comes in. At A1 the camera moves outside before the first debris hits, keeping the microphone in the same place through the impact. That changes four stored answers in shot 6. The collapse itself has the same hash.
 
 - `audio.listen` and `project.listen` no longer end the program when a rule takes the game back (`go_back`) while something rings.
 - A prefab could hold an `ui` that `world.spawn` refuses, or its copies more elements than a game may have. The game could then be saved, but not loaded.

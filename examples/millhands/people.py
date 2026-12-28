@@ -573,7 +573,7 @@ def working(shift, ids):
         *carrying(shift),
         # A figure that pulls or turns moves what it has in its hands: the clip of the iron starts when its own does.
         *(rule(f"pull {n}", topic("pull"), [{"action": "play_clip", "target": f"name:Lever {n}", "clip": f"lever {n}"}], when=[own("unit", n)]) for n in range(1, len(shift.levers) + 1)),
-        *(rule(f"press {n}", topic("pressed"), [{"action": "play_sound", "clip": "press", "at": at(x, 0.95, shift.lever_z + figures.LEVER["pivot"][2] + 0.75), "volume": 0.5, "pitch": pitch, "max_distance": 40}],
+        *(rule(f"press {n}", topic("pressed"), [{"action": "play_sound", "clip": "press", "at": at(x, 0.95, shift.lever_z + figures.LEVER["pivot"][2] + 0.75), "volume": shift.press_volume, "pitch": pitch, "max_distance": 40}],
                when=[own("unit", n)]) for n, (x, pitch) in enumerate(zip(shift.levers, (1, 0.94, 1.05, 0.97, 1.09, 0.91)), 1)),
         *(rule(f"crank {n} {way}", topic("crank"),
                [{"action": "play_clip", "target": f"name:Crank {n}", "clip": f"crank {n} {way}"}, *keep("my:load", run=100)],
@@ -822,6 +822,7 @@ class Shift:
     waiting         everybody waits in the yard at first, beyond the first of the gates, until `clear_on` calls them in: for a
                     building that rises during the game
     levers, lever_z, shaft      a press for each x, one person each, and the height, z and length of the shaft that drives them
+    press_volume    volume of a press one metre away
     hatches, winch_z            a winch below each hatch, two people each, who stand at `winch_z`
     talks           three people stand together around each
     sweeps          three places for each person with a broom, who goes round them
@@ -849,10 +850,12 @@ class Shift:
     """
 
     def __init__(self, seed, outside, gates, horns, carts=(), racks=(), begin=None, waiting=False, levers=(), lever_z=0, shaft=(3.15, 0, 18), hatches=(), winch_z=0, talks=(), sweeps=(),
-                 foreman=None, heard_from=(0, 5, 0), horn_on=pressed("horn"), clear_on=pressed("clear"), with_horn=(), after_horn=(), middle=(0, 0, 0), walls=10, danger=17.5, door=None, falls=None, zone_group=None, lever=None, racks_stand=False, racks_tip=None, cellar=0):
+                 foreman=None, heard_from=(0, 5, 0), horn_on=pressed("horn"), clear_on=pressed("clear"), with_horn=(), after_horn=(), middle=(0, 0, 0), walls=10, danger=17.5, door=None, falls=None, zone_group=None, lever=None, racks_stand=False, racks_tip=None, cellar=0,
+                 press_volume=0.5):
         self.rng = random.Random(seed)
         self.outside, self.gates, self.horns, self.carts, self.racks, self.begin, self.waiting = outside, gates, horns, carts, racks, begin, waiting
         self.levers, self.lever_z, self.shaft, self.hatches, self.winch_z = levers, lever_z, shaft, hatches, winch_z
+        self.press_volume = press_volume
         self.talks, self.sweeps, self.foreman, self.heard_from, self.horn_on, self.clear_on = talks, sweeps, foreman, heard_from, horn_on, clear_on
         self.with_horn, self.after_horn, self.middle, self.walls, self.danger, self.door, self.falls = with_horn, after_horn, middle, walls, danger, door, falls
         self.zone_group, self.lever, self.racks_stand, self.racks_tip, self.cellar = zone_group, lever, racks_stand, racks_tip, cellar
@@ -1033,9 +1036,9 @@ class Shift:
         out += tipping(self) if self.racks_tip else []
         return out + counting(self)
 
-    def prepare(self, call, folder):
+    def prepare(self, call, folder, sounds=("horn", "press")):
         """The figures, the sounds and the machine of their movements. `folder` is that of the game: figures and sounds are
-        copied there, because a game only reads its own files."""
+        copied there, because a game only reads its own files. `sounds` are those that it plays, see make_sounds.py."""
         os.makedirs(os.path.join(folder, "figures"), exist_ok=True)
         os.makedirs(os.path.join(folder, "sounds"), exist_ok=True)
         for name, _, _ in figures.PEOPLE:
@@ -1045,7 +1048,7 @@ class Shift:
         call("animator.set_machine", machine=MACHINE)
         call("material.set", name="horn glass", color={"r": 0.30, "g": 0.03, "b": 0.02}, roughness=0.2)
         call("material.set", name="horn glass lit", color={"r": 1, "g": 0.2, "b": 0.1}, glow={"r": 6, "g": 0.12, "b": 0.04})
-        for name, seconds in script("make_sounds", "make_sounds.py").main(os.path.join(folder, "sounds")).items():
+        for name, seconds in script("make_sounds", "make_sounds.py").main(os.path.join(folder, "sounds"), sounds).items():
             call("audio.set_clip", name=name, path=f"sounds/{name}.wav", seconds=seconds)
 
     def stand_racks(self, engine):
