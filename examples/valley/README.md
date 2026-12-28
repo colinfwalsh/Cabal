@@ -26,6 +26,7 @@ To measure the terrain alone, run the following commands from the checkout.
 build/cabal_bench grounds --only storm --threads 8 --json
 build/cabal_bench grounds --only view --threads 8 --runs 7
 python3 scripts/check_ground_shader.py build/cabal_bench
+python3 examples/valley/cost.py build/cabal_cli > build/valley-cost.json
 ```
 
-The view benchmark compares a camera and a sun in an empty scene with the same scene over hills. It times the software renderer and separately builds a command list on the CPU. No graphics driver receives the list.
+The view benchmark compares a camera and a sun in an empty scene with the same scene over hills. It times the software renderer and separately builds a command list on the CPU. No graphics driver receives the list. For the player cost, `cost.py` alternates the full flight with the same project over an invisible plane. It compares the medians of four runs per scene in `--no-gpu` mode. The temporary projects leave the example untouched.
