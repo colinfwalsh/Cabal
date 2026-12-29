@@ -1,6 +1,6 @@
 # Spec: effects, air and light
 
-**Status:** in every screenshot, what breaks throws chips and gives off dust. A game can have a sky, haze with sunbeams, and an eye that gets used to the dark, and an agent can ask in numbers what a picture is like. [`examples/mill/first_light.game.json`](../../examples/mill/README.md#first-light) shows all of it. The shaders for a GPU, and with them for `cabal play`, are written and have never run on one. Clouds, rain, wind, wet ground, smoke, sparks and water don't exist yet.
+**Status:** in every screenshot, what breaks throws chips and gives off dust. A game can have a sky, haze with sunbeams, and an eye that gets used to the dark, and an agent can ask in numbers what a picture is like. [`examples/mill/first_light.game.json`](../../examples/mill/README.md#first-light) shows all of it. On a GPU, and so in `cabal play`, all but the chips is drawn, [near the software's](gpu-renderer.md#checks). Clouds, rain, wind, wet ground, smoke, sparks and water don't exist yet.
 
 ## Decisions
 
@@ -34,7 +34,7 @@ A material's `look` says what it gives off: `dust` and `chips` from 0 to 1, `dus
 
 `soft_chips.blood`. Up to 64 for each record, fewer for small breaks. They fly along a curve with drag, turn on the way, hop once and lie there until they shrink and are gone. They are lit like the scene and leave a dark spot where they lie.
 
-**A chip lies on what is below it in the picture.** A ray finds that out anew for each picture, from at most 2.5 m above the ground that the record knows. If the rubble under a chip moves on, the chip lies on the next thing down. It never hangs in the air, but it can change its height from one picture to the next. One that would be inside of something isn't drawn.
+**A chip lies on what is below it in the picture.** A ray finds that out anew for each picture, from at most 2.5 m above the ground that the record knows. If the rubble under a chip moves on, the chip lies on the next thing down. It never hangs in the air, but it can change its height from one picture to the next. One that would be inside of something isn't drawn, be it voxels or a simple shape. Inside of a model made of triangles it lies at the bottom.
 
 **A wall stops a chip.** It springs back up to 60 % of the rest of its way, most of them less, and falls down there. The record knows how far the way was open when it broke, so chips stay where they are when that wall falls later.
 
@@ -164,24 +164,26 @@ A sky adds 4 to 5 %. An eye adds about 1.5 ms at 1280 × 720 with one thread. Wi
 
 ## On the GPU
 
-Everything below is written, planned and checked on the processor, and Apple's compiler accepts the shaders in CI. **On a GPU only the dust has run,** in small pictures that were [close to the software's](gpu-renderer.md#checks) and on a hidden screen, and that was its earlier version: torn dust that rolls outwards has only been checked on the processor. Sky, haze and the eye haven't run.
+Everything below has run on an M4 Max, in small pictures that are [near the software's](gpu-renderer.md#checks) and in whole games, except for what came later: chips, torn dust that rolls outwards along the ground, the glare of the eye, and the way its brightness is counted now. Those four have only been checked on the processor, as all these shaders are, and Apple's compiler accepts them in CI.
 
 **The air** (`gpu_air.blood`, `air_shaders.blood`). One pass computes the light on 32 steps of a ray for each corner of a square of 8 × 8 pixels: the sun with its shadow maps, lamps, sky, boxes and the shadow of dust. The passes that draw surfaces and the background read it. Three more passes count the brightness of the picture and set the eye, and with `glare` a few small ones scatter its light. Its past comes from the processor and its new state goes back there, so the window and a single picture follow the same rules as in software.
 
 `scripts/check_air_shader.py`, a part of `scripts/check.sh smoke`, compiles the text of these shaders as C++, runs them over four scenes and compares them with the software renderer. The light of the sky on surfaces and in mirrors, what haze leaves of a lamp, the eye and its glare agree to 5 or 6 digits. The light in the air differs by 0.2 to 3 % on average: a step of these rays can reach through a wall, where the software ends them at the surface. The light that a low sun's sky sends into open air differs by 11 % on average. About 20 mistakes made on purpose in the text were found.
 
-**The dust** (`gpu_dust.blood`). It places the balls with the code of the software renderer and plans three passes: the light on each ball, all balls in a small picture, and the small picture over the scene. The small picture has half the width and height, with more dust a third or a quarter. If the balls then still cover more than four whole pictures, the smallest are left out, and the last ones fade. In the mill at 1280 × 720 the boxes around the balls cover 1 to 6 whole pictures from outside and 5 to 33 from the yard. That needs half the size from outside and a third in the thickest dust, and no ball is left out. For each pixel of the small picture the shader adds up the balls at 24 distances and tears the sum with the same billows as the software. `scripts/check_air_shader.py` compares it in four scenes of dust: the light on the balls agrees to 5 digits, and the picture is off by less than 0.001 on average and by 0.09 at the worst pixel, where a white wall is 1.
+**The dust** (`gpu_dust.blood`). It places the balls with the code of the software renderer and plans three passes: the light on each ball, all balls in a small picture, and the small picture over the scene. The small picture has half the width and height, with more dust a third or a quarter. If the balls then still cover more than four whole pictures, the smallest are left out, and the last ones fade. In the mill at 1280 × 720 the boxes around the balls cover 1 to 6 whole pictures from outside and 5 to 33 from the yard. That needs half the size from outside and a third in the thickest dust, and no ball is left out. For each pixel of the small picture the shader adds up the balls at 24 distances and tears the sum with the same billows as the software. In six scenes, `scripts/check_air_shader.py` compares the shader on the processor with the software renderer. It measures each difference as a fraction of the mean software value for that scene. For the light on the balls the largest difference was under 0.00002. For the colour of pixels with dust the difference averaged under 0.001 in each scene and peaked at 0.007.
+
+**The chips** (`gpu_chips.blood`, `chip_shaders.blood`). The processor sends one row for each record and nothing for a chip. A pass places all of them: it throws the same dice as the software, follows the same curves, and reads what a chip comes to rest on from a map of the ground, which is the scene seen from above. A picture has at most four such maps, each for records whose ground differs by at most half a metre; chips of further records lie on the ground that the record knows. Then chips are drawn into the shadow maps and the scene like everything else. In software, chips took 6.5 to 16.5 ms of a processor for each picture of the falling mill at 640 × 360. The [small house comparisons](gpu-renderer.md#checks) passed on an M4 Max. The cost of the chip passes during the mill collapse remains unmeasured.
+
+`scripts/check_chip_shader.py` runs them on the processor over three scenes with 5,248 chips. Dice, places in the air, sides, colours, corners and the choice of the chips that throw shadows are the software's. Two of three records in the first scene have walls around them, and chips stop there as in software. Of 2,261 chips that lie on something, 21 lie more than 3 mm elsewhere, by up to 1.4 m. Of 19 mistakes made on purpose in the lines about walls and falling, 14 were found; the other 5 can't change a picture.
 
 **What differs from the software on purpose or for now:**
 
 - **No light that walls send back, and nothing holds back the light of the sky.** So a closed room isn't dark on the GPU, and "first light" won't look there as it does in a screenshot. This is the largest gap.
 - Light doesn't go astray in dust: its shadow is one number between that of a wide cloud and that of a narrow beam, so a narrow beam gets through too much.
 - Dust in haze is lit by the simpler formulas for dust in clear air. The light of the sky and of the sun on a ball is known at four points, that of a lamp at up to 40, and a roof above it doesn't hold back light of the sky.
-- No chips. They would need a list of small boxes for each picture, about 16,000 at most, with their places from the processor, and one more draw call; the rays that let them lie on rubble cost the processor time in every picture.
+- Below a roof, chips lie on the ground and not on the rubble there: the map that they come to rest on is seen from above. They have no dark spot below them, only the shadows of the lights. Glass is drawn over them, and in software they are drawn over glass.
 
-**What it would cost is an estimate, not a measurement.** At 1280 × 720 there are 14,651 rays and 469,000 steps, with 4 to 9 million reads of shadow maps, about 7.5 million tests of boxes at most and 15 million of lamps at most. That should take 0.3 to 0.5 ms on a GPU of the M1 class, so the budget of 0.5 ms is realistic and tight. The rays need 9.6 MB.
-
-The next thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends with a larger picture of dust.
+**What it costs.** In `first_light` at 1920 × 1080 the haze takes 3.2 ms of an M4 Max, [more than anything else in the picture](gpu-renderer.md#checks). The estimate before it ran was 0.3 to 0.5 ms at 1280 × 720 on a GPU of the M1 class, so the budget of 0.5 ms is missed by far.
 
 ## Limits
 
@@ -191,6 +193,7 @@ The next thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends 
 | Chips and balls of dust of one record | 64 and 8 |
 | Pixels looked at for chips in one software picture | 4 whole pictures |
 | Balls on the GPU, and in one tile of the picture | 2,048 and 256 |
+| Chips in one picture of the GPU, and maps of the ground for them | 16,384 and 4 |
 | Dust that a material may give | 60 seconds |
 | Boxes of denser air | 16 |
 | Suns and lamps that light the air | the brightest 4 and 16 |
@@ -235,5 +238,5 @@ The next thing to run is the stage `small` of `scripts/gpu_runs.py`, which ends 
 | Looking doesn't change the game, and the same state gives the same picture | `picture_answer_tests.blood` |
 | Air in undo, rewind, hash and saved games; each word has its numbers | `air_state_tests.blood` |
 | Beams are found, and clouds of dust and edges of windows aren't taken for them | `picture_report_tests.blood` |
-| The shaders calculate what the software does | `scripts/check_air_shader.py`, `gpu_air_tests.blood` |
+| The shaders calculate what the software does | `scripts/check_air_shader.py`, `scripts/check_chip_shader.py`, `gpu_air_tests.blood`, `gpu_chips_tests.blood` |
 | A room gets brighter and a beam stands in it when its wall breaks | `examples/mill/tests/mill.test.json` |

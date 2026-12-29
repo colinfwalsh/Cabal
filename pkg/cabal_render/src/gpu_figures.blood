@@ -1,0 +1,283 @@
+namespace cabal_render
+
+// Figures whose joints move, for the GPU's rays. A ray meets a mesh through a tree of boxes, and in every pose both the
+// triangles and the boxes are elsewhere. Sending them would take megabytes for each picture, so kernels make them from
+// what the GPU has: they bend the triangles with the matrices that also bend the picture's, and fit the boxes of the
+// mesh's own tree around them. What they write lies behind the rows of all meshes in the tables of `gpu_ray_world.blood`
+// and `gpu_ray_looks.blood`. So for a ray a figure is a mesh like any other. `bend_shaders.blood` has the kernels.
+//
+// The software refits the same tree in the same way, see `refitted`.
+
+/// No place in `SoftScene.instances`.
+priv const NO_INSTANCE: u64 = std.u64.MAX
+/// `DrawItem.figure` of what isn't a figure in a pose, and of a figure for which there is no room.
+priv const NO_FIGURE: u64 = std.u64.MAX
+priv const LEFT_OUT: u64 = std.u64.MAX - 1
+
+/// How many triangles the GPU bends for the rays of a picture. Rays don't meet the figures beyond.
+pub const MAX_GPU_BENT_TRIANGLES: u64 = 1_048_576
+
+/// Words of a row of `BentFigure` in the shaders, of `BendPlan` and of `BentBox`.
+priv const BENT_FIGURE_WORDS: u64 = 16
+priv const BEND_PLAN_WORDS: u64 = 24
+priv const BENT_BOX_WORDS: u64 = 6
+/// So many triangles side by side have a box of their own, and so many of these boxes again one.
+priv const BENT_RUN: u64 = 8
+/// How often at most. `BENT_RUN` to this power is less than `MAX_GPU_BENT_TRIANGLES`, and once more isn't.
+priv const MAX_RUN_LEVELS: u64 = 6
+/// Batches of threads for triangles or nodes. A figure begins a new one, and has a matrix at least.
+priv const MAX_BEND_BATCHES: u64 = MAX_GPU_BENT_TRIANGLES * 2 / BATCH_SIZE + MAX_GPU_POSE_LINKS
+
+/// The kernels have numbers from here on.
+priv const FIRST_BEND_PIPELINE: u64 = 112
+
+/// A figure in a pose. `triangle` and `node` count from the first bent ones.
+@derive(Copy)
+priv struct GpuFigure {
+    mesh: u64
+    triangle: u64
+    node: u64
+    /// Rows of its mesh as it was modelled, of its first matrix and of its first corner.
+    skin: u64
+    pose: u64
+    index: u64
+    triangle_batch: u64
+    node_batch: u64
+}
+
+priv struct GpuFigures {
+    all: Vec<GpuFigure> = []
+    triangle_count: u64 = 0
+    node_count: u64 = 0
+    /// Triangles of the largest one.
+    most: u64 = 0
+    rows: GpuTable
+    /// The figure of each batch of threads.
+    triangle_batches: GpuTable
+    node_batches: GpuTable
+    triangle_batch_count: u64 = 0
+    node_batch_count: u64 = 0
+    /// For each node of a mesh with joints the triangles under it, from the first to behind the last, as the tree has them.
+    ranges: GpuTable
+    range_count: u64 = 0
+    /// Of each mesh of the library the row of its first node there, or `NO_ROW`.
+    range_rows: Vec<u32> = []
+    /// `MeshLibrary.replacements` when they were made.
+    replacements: u64 = 0
+    /// How many figures light passes by, because there's no room for them.
+    left_out: u64 = 0
+    /// Whether the GPU has bent them since they changed.
+    is_bent: bool = false
+}
+
+/// Where the tables lie in a frame that the vertex shaders bend a mesh with, and their rows.
+@derive(Copy)
+priv struct BendSources {
+    indices: u64
+    skins: u64
+    poses: u64
+    index_rows: u64
+    skin_rows: u64
+    pose_rows: u64
+}
+
+priv fn new_gpu_figures() -> GpuFigures {
+    GpuFigures {
+        rows: new_table("bent figures", BENT_FIGURE_WORDS, 1, MAX_GPU_POSE_LINKS)
+        triangle_batches: new_table("batches of bent triangles", 1, 1, MAX_BEND_BATCHES)
+        node_batches: new_table("batches of bent nodes", 1, 1, MAX_BEND_BATCHES)
+        ranges: new_table("triangles under nodes", 2, 1, MAX_GPU_RAY_TRIANGLES * 2)
+    }
+}
+
+/// Finds the figures in a pose among things that stand as in their files. Each gets its number and the box that its pose
+/// can reach. `instances` and `assets` are what the GPU draws them with.
+priv fn follow_figures(mut f: GpuFigures, mut numbers: GpuNumbers, mut items: Vec<DrawItem>, instances: GpuInstances, assets: GpuAssets, library: MeshLibrary) {
+    if f.replacements != library.replacements {
+        f.replacements = library.replacements
+        f.range_rows.clear()
+        f.range_count = 0
+    }
+    while f.range_rows.len() < library.meshes.len() { f.range_rows.push(NO_ROW) }
+    f.all.clear()
+    f.triangle_count = 0
+    f.node_count = 0
+    f.most = 0
+    f.triangle_batch_count = 0
+    f.node_batch_count = 0
+    f.left_out = 0
+    f.is_bent = false
+    for item in mut items {
+        item.figure = NO_FIGURE
+        item.reach = .None
+        if item.instance >= instances.order.len() { continue }
+        let run = instances.pose_of[instances.order[item.instance]]
+        let mesh: view SoftMesh = library.meshes[item.mesh]
+        // One that the GPU couldn't pose stands as in its file, in the picture too.
+        if run.length == 0 || mesh.bvh.order.len() == 0 { continue }
+        let made = new_figure(f, instances, assets, mesh, item.mesh, run)
+        let .Some(figure) = made else {
+            item.figure = LEFT_OUT
+            f.left_out += 1
+            continue
+        }
+        if !follow_ranges(mut f, mut numbers, mesh, item.mesh) {
+            item.figure = LEFT_OUT
+            f.left_out += 1
+            continue
+        }
+        item.figure = f.all.len()
+        item.reach = .Some(reach_of(run))
+        f.all.push(figure)
+        f.triangle_count += mesh.bvh.order.len()
+        f.node_count += mesh.bvh.nodes.len()
+        f.most = std.num.max(f.most, mesh.bvh.order.len())
+        f.triangle_batch_count += bend_batches(mesh.bvh.order.len())
+        f.node_batch_count += bend_batches(mesh.bvh.nodes.len())
+    }
+}
+
+/// The next figure, or `None` if there is no room for it.
+priv fn new_figure(f: GpuFigures, instances: GpuInstances, assets: GpuAssets, mesh: SoftMesh, index: u64, run: PoseRun) -> Option<GpuFigure> {
+    if f.triangle_count + mesh.bvh.order.len() > MAX_GPU_BENT_TRIANGLES || !(run.low.x <= run.high.x) { return .None }
+    if index >= assets.plain.len() || assets.plain[index] == NO_ROW { return .None }
+    let slot: view GpuMeshSlot = assets.slots[assets.plain[index].to_u64()]
+    if slot.skin.is_empty() { return .None }
+    .Some(GpuFigure {
+        mesh: index, triangle: f.triangle_count, node: f.node_count
+        skin: slot.skin[0].from, pose: run.first, index: slot.first_index
+        triangle_batch: f.triangle_batch_count, node_batch: f.node_batch_count
+    })
+}
+
+/// The box around the bent mesh, a little wider: the shaders calculate less exactly.
+priv fn reach_of(run: PoseRun) -> Aabb {
+    let far = 0.0f64
+    for x in [run.low.x, run.low.y, run.low.z, run.high.x, run.high.y, run.high.z] { far = std.f64.max(far, x.abs()) }
+    let more = far * 1.0e-5
+    Aabb {
+        min_x: run.low.x - more, min_y: run.low.y - more, min_z: run.low.z - more
+        max_x: run.high.x + more, max_y: run.high.y + more, max_z: run.high.z + more
+    }
+}
+
+/// How many groups of threads `rows` take, each of which works for one figure.
+priv fn bend_batches(rows: u64) -> u64 { (rows + BATCH_SIZE - 1) / BATCH_SIZE }
+
+/// Which triangles lie under each node of a tree. Those of one node are neighbours in the order of the leaves.
+priv fn triangles_under(tree: Bvh) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.filled(tree.nodes.len(), (0, 0))
+    // Children lie behind their parents.
+    for k in 0..tree.nodes.len() {
+        let at = tree.nodes.len() - 1 - k
+        let n = tree.nodes[at]
+        if n.count > 0 {
+            out[at] = (n.first, n.first + n.count)
+            continue
+        }
+        let (a, b) = (out[n.first.to_u64()], out[n.first.to_u64() + 1])
+        out[at] = (std.num.min(a.0, b.0), std.num.max(a.1, b.1))
+    }
+    out
+}
+
+/// Adds these ranges for a mesh that has none yet. False when there is no room.
+priv fn follow_ranges(mut f: GpuFigures, mut numbers: GpuNumbers, mesh: SoftMesh, index: u64) -> bool {
+    if f.range_rows[index] != NO_ROW { return true }
+    let count = mesh.bvh.nodes.len()
+    if !reserve_rows(mut f.ranges, mut numbers, f.range_count + count) { return false }
+    let under = triangles_under(mesh.bvh)
+    for k in 0..count { set_row(mut f.ranges, f.range_count + k, [under[k].0, under[k].1]) }
+    f.range_rows[index] = f.range_count.to_u32()
+    f.range_count += count
+    true
+}
+
+/// Writes the rows that the kernels read, once the ray world and its looks have the meshes of all figures.
+priv fn write_figures(mut f: GpuFigures, mut numbers: GpuNumbers, w: GpuRayWorld, l: GpuRayLooks, library: MeshLibrary) {
+    // There is room: `new_figure` and the limit for matrices see to that.
+    let _ = reserve_rows(mut f.rows, mut numbers, f.all.len())
+    let _ = reserve_rows(mut f.triangle_batches, mut numbers, f.triangle_batch_count)
+    let _ = reserve_rows(mut f.node_batches, mut numbers, f.node_batch_count)
+    for k in 0..f.all.len() {
+        let one = f.all[k]
+        let tree: view Bvh = library.meshes[one.mesh].bvh
+        set_row(mut f.rows, k, [
+            one.triangle.to_u32(), tree.order.len().to_u32(), w.starts[one.mesh], one.skin.to_u32()
+            one.pose.to_u32(), one.index.to_u32(), l.mesh_rows[one.mesh].0, one.node.to_u32()
+            tree.nodes.len().to_u32(), w.roots[one.mesh], f.range_rows[one.mesh], one.triangle_batch.to_u32()
+            one.node_batch.to_u32(), 0, 0, 0
+        ])
+        for b in 0..bend_batches(tree.order.len()) { set_row(mut f.triangle_batches, one.triangle_batch + b, [k.to_u32()]) }
+        for b in 0..bend_batches(tree.nodes.len()) { set_row(mut f.node_batches, one.node_batch + b, [k.to_u32()]) }
+    }
+}
+
+/// How often runs of boxes are joined: a longer run than the largest figure would be of no use.
+priv fn run_levels(f: GpuFigures) -> u64 {
+    let (levels, length): (u64, u64) = (0, BENT_RUN)
+    while levels < MAX_RUN_LEVELS && length <= f.most {
+        levels += 1
+        length *= BENT_RUN
+    }
+    levels
+}
+
+/// Boxes of level `level`, from 1 on.
+priv fn runs_of_level(f: GpuFigures, level: u64) -> u64 {
+    let length: u64 = 1
+    for _ in 0..level { length *= BENT_RUN }
+    (f.triangle_count + length - 1) / length
+}
+
+/// `BendPlan` in the shaders, and how many boxes of runs there are.
+priv fn bend_plan(f: GpuFigures, w: GpuRayWorld, l: GpuRayLooks, from: BendSources) -> (Vec<u32>, u64) {
+    let levels = run_levels(f)
+    let out: Vec<u32> = [
+        w.triangle_count.to_u32(), f.triangle_count.to_u32(), w.mesh_node_count.to_u32(), f.node_count.to_u32()
+        l.triangle_count.to_u32(), levels.to_u32(), f.all.len().to_u32(), from.skin_rows.to_u32()
+        from.pose_rows.to_u32(), from.index_rows.to_u32(), table_rows(w.triangles).to_u32(), table_rows(w.mesh_nodes).to_u32()
+        table_rows(l.triangles).to_u32(), table_rows(f.ranges).to_u32(), f.triangle_batch_count.to_u32(), f.node_batch_count.to_u32()
+    ]
+    let runs: u64 = 0
+    for level in 1..=MAX_RUN_LEVELS {
+        out.push(runs.to_u32())
+        if level <= levels { runs += runs_of_level(f, level) }
+    }
+    out.push(runs.to_u32())
+    out.push(0)
+    (out, runs)
+}
+
+/// Adds the passes that bend the figures, if they changed since the last picture. `k` has the tables that rays read.
+priv fn add_bend_passes(mut list: FrameList, mut f: GpuFigures, mut numbers: GpuNumbers, k: LightKernels, w: GpuRayWorld, l: GpuRayLooks, from: BendSources) {
+    if f.is_bent || f.all.is_empty() { return }
+    f.is_bent = true
+    let (plan, runs) = bend_plan(f, w, l, from)
+    let bend = LightKernels {
+        world: [], looks: []
+        plan: LightUse { slot: 20, resource: list.constants("plan of bending", plan), min_bytes: BEND_PLAN_WORDS * 4 }
+        rounds: k.rounds, next_id: FIRST_BEND_PIPELINE
+    }
+    let figures = LightUse { slot: 1, resource: add_table(mut f.rows, mut numbers, mut list), min_bytes: BENT_FIGURE_WORDS * 4 }
+    let triangle_batches = LightUse { slot: 2, resource: add_table(mut f.triangle_batches, mut numbers, mut list), min_bytes: 4 }
+    let node_batches = LightUse { slot: 2, resource: add_table(mut f.node_batches, mut numbers, mut list), min_bytes: 4 }
+    let ranges = LightUse { slot: 9, resource: add_table(mut f.ranges, mut numbers, mut list), min_bytes: 8 }
+    let triangles = LightNumbers { resource: k.world[5].resource, row_bytes: RAY_TRIANGLE_WORDS * 4 }
+    let nodes = LightNumbers { resource: k.world[4].resource, row_bytes: RAY_NODE_WORDS * 4 }
+    let looks = LightNumbers { resource: k.looks[3].resource, row_bytes: TRIANGLE_LOOK_WORDS * 4 }
+    let boxes = light_rows(mut list, "boxes of bent triangles", std.num.max(runs, 1), BENT_BOX_WORDS)
+    let plain: Vec<LightUse> = [bend.plan]
+    add_kernel(mut bend, mut list, "bend_triangles", f.triangle_batch_count * BATCH_SIZE, 0, plain, [
+        figures, triangle_batches, write_rows(triangles, 3), write_rows(looks, 4)
+        LightUse { slot: 5, resource: from.indices, min_bytes: 4 }
+        LightUse { slot: 6, resource: from.skins, min_bytes: SKIN_WORDS * 4 }
+        LightUse { slot: 7, resource: from.poses, min_bytes: POSE_WORDS * 4 }
+    ])
+    let levels = run_levels(f)
+    if levels > 0 { add_kernel(mut bend, mut list, "join_triangles", runs_of_level(f, 1), 0, plain, [read_rows(triangles, 3), write_rows(boxes, 8)]) }
+    if levels > 1 { add_kernel(mut bend, mut list, "join_runs", runs_of_level(f, 2), levels - 1, plain, [write_rows(boxes, 8)]) }
+    add_kernel(mut bend, mut list, "bend_nodes", f.node_batch_count * BATCH_SIZE, 0, plain, [
+        figures, node_batches, read_rows(triangles, 3), write_rows(nodes, 4), read_rows(boxes, 8), ranges
+    ])
+}

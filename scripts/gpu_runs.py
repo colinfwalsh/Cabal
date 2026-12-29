@@ -67,12 +67,16 @@ def runs(stage):
             # Before any game in which something breaks.
             test("a small picture of dust", LAYERS),
             test("a larger picture of dust", LAYERS),
+            test("a small picture of chips", LAYERS),
+            test("a larger picture of chips", LAYERS),
             test("a small picture of a figure", LAYERS),
             test("a larger picture of a figure", LAYERS),
             *[test(name, LAYERS) for name in (
                 "a small interface", "a small picture of haze", "a small picture of a sky", "a small picture for an eye",
-                "a small picture of textured models", "a small picture of textured voxels", "a larger interface",
-                "a larger picture of haze", "lamps in fog", "voxels in haze", "a larger picture of a sky")],
+                "an eye that looks at", "a small picture of textured models", "a small picture of textured voxels",
+                "a larger interface", "a larger picture of haze", "lamps in fog", "voxels in haze", "a larger picture of a sky",
+                "a small picture of bounced light", "a larger picture of bounced light", "a closed room is as dark", "voxels with bounced light",
+                "mirrors with indirect light", "haze with indirect light", "posed figures with indirect light")],
         ]
     if stage == "sizes":
         return [test(f"{n} things that stay", {}) for n in ("a thousand", "ten thousand", "a hundred thousand")]

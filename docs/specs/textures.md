@@ -1,6 +1,6 @@
 # Spec: textures and materials
 
-**Status:** done in the software renderer. The GPU's side is written and its arithmetic is checked on the processor, but it has never run on a GPU. **Why:** a wall should look like brick, on the building and on every piece that breaks off, and a model should look as its maker painted it.
+**Status:** done in the software renderer. The GPU draws them too, [near the software's](gpu-renderer.md#checks). **Why:** a wall should look like brick, on the building and on every piece that breaks off, and a model should look as its maker painted it.
 
 Make a game? Go to [the chapter for you](#using-textures). [The textured mill](../../examples/mill/README.md) shows brick, planks and iron.
 
@@ -147,9 +147,9 @@ A face of a voxel is inside exactly if the voxel that once lay before it was sol
 
 ### On the GPU
 
-Written, but never run on a GPU.
+Small pictures from an M4 Max are [near the software's](gpu-renderer.md#checks): 0.54 % off for models and 1.24 % for voxels, where the textures themselves change 19 and 18 %. The mill with textures, coming down at 1920 × 1080, takes 4.2 ms of GPU time.
 
-- **Textures are plain buffers,** and the shader reads and mixes the texels itself with the arithmetic above. The sampler of the hardware would be faster, but no two makers filter alike, and nothing could be checked without a GPU. A slanted, bumpy surface can cost 64 texels for each picture. Whether that is fast enough is open.
+- **Textures are plain buffers,** and the shader reads and mixes the texels itself with the arithmetic above. The sampler of the hardware would be faster, but no two makers filter alike, and nothing could be checked without a GPU. A slanted, bumpy surface can cost 64 texels for each picture. In the mill it is fast enough; a wall that fills the picture at a slant hasn't been measured.
 - Only textures of materials that are shown are sent. A gap that a removed one leaves is closed before the buffer grows.
 - Surfaces with holes have pipelines of their own, because a shader that can drop pixels makes the hardware draw hidden surfaces too.
 - Glass is sorted by object, not by pixel. Objects that reach into each other can come out in the wrong order.
@@ -188,8 +188,8 @@ Measured on a Mac with an M-series processor while other programs ran (load aver
 
 ## Open
 
-- **On a GPU.** Nothing here has run on one. Apple's compiler accepts the shaders in CI; on machines without it clang++ reads them with a stand-in for Metal's library.
-- **Skins, animation, compressed textures.** Not begun.
+- **GPU coverage.** The [Metal checks](gpu-renderer.md#checks) cover small pictures of textured models, textured voxels and posed figures. They do not cover every material and animation combination.
+- **Compressed textures** remain unsupported.
 - **Pictures and `tx.batch`.** Files are read after a batch. A picture taken in the same batch as the first `material.set` that needs a texture doesn't have it yet, and says so.
 - **Clear coat, transmission and the other extensions** are drawn as plain materials, with a warning.
 - **Two models with the same picture** keep it twice.
