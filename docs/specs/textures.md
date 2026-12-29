@@ -188,8 +188,8 @@ Measured on a Mac with an M-series processor while other programs ran (load aver
 
 ## Open
 
-- **On a GPU.** Nothing here has run on one. Apple's compiler accepts the shaders in CI; on machines without it clang++ reads them with a stand-in for Metal's library.
-- **Skins, animation, compressed textures.** Not begun.
+- **GPU coverage.** The [Metal checks](gpu-renderer.md#checks) cover small pictures of textured models, textured voxels and posed figures. They do not cover every material and animation combination.
+- **Compressed textures** remain unsupported.
 - **Pictures and `tx.batch`.** Files are read after a batch. A picture taken in the same batch as the first `material.set` that needs a texture doesn't have it yet, and says so.
 - **Clear coat, transmission and the other extensions** are drawn as plain materials, with a warning.
 - **Two models with the same picture** keep it twice.

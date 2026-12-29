@@ -75,7 +75,8 @@ def runs(stage):
                 "a small interface", "a small picture of haze", "a small picture of a sky", "a small picture for an eye",
                 "an eye that looks at", "a small picture of textured models", "a small picture of textured voxels",
                 "a larger interface", "a larger picture of haze", "lamps in fog", "voxels in haze", "a larger picture of a sky",
-                "a small picture of bounced light", "a larger picture of bounced light", "a closed room is as dark", "voxels with bounced light")],
+                "a small picture of bounced light", "a larger picture of bounced light", "a closed room is as dark", "voxels with bounced light",
+                "mirrors with indirect light", "haze with indirect light", "posed figures with indirect light")],
         ]
     if stage == "sizes":
         return [test(f"{n} things that stay", {}) for n in ("a thousand", "ten thousand", "a hundred thousand")]

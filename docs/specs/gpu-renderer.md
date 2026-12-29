@@ -4,7 +4,7 @@
 
 ## Decisions
 
-1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. The light that walls hold back, bounced light and mirrors [are there](#bounced-light-in-a-frame), but have not run on a GPU yet. The tests of pictures that have run compare with the software renderer's `IndirectLight.Open`, which has none of it.
+1. **One scene, two renderers.** Both take the `SoftScene` that `render_extract.blood` builds. A GPU picture must look like the software picture of the same scene, which makes the software renderer the reference for tests. [Bounced light](#bounced-light-in-a-frame) is checked against the software renderer in traced mode. The same scene with `IndirectLight.Open` measures how much the effect changes the picture.
 2. **A thin driver below, everything else in Blood.** What a frame does is flat data, a [list of passes](#a-frame-is-a-list), which Blood builds and checks. `cabal_metal` holds the driver, one Objective-C file that runs such a list with Metal 4, and the shaders. Blood allows native code only from a program's `main`, so the command line draws with the GPU and the engine and its servers never do.
 3. **The simulation never waits for the GPU and never reads from it.** Drawing can't change a result, so determinism is untouched.
 4. **`render.screenshot` always uses the software renderer.** It works on servers, and its pixels are the same everywhere. GPU pixels differ between devices, so they are compared with a tolerance and never hashed.
@@ -161,7 +161,7 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 
 ## Bounced light in a frame
 
-`GpuScene.frame` lists these kernels in 65 passes before the picture, 96 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. **None of it has run on a GPU, and how long it takes isn't known.**
+`GpuScene.frame` lists these kernels in 65 passes before the picture, 96 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. [Small pictures on Metal](#checks) verify the result. The cost at full resolution remains unmeasured.
 
 - **When a picture has it:** with `SoftRenderOptions.indirect = .Traced`, which is the default, with shadows, and after a call of `GpuScene.place_light`. Without it, surfaces have the light of the sky as if nothing stood in its way.
 - **`place_light` is a call of its own** because it needs the meshes, which belong to the engine. A window draws on while a long call holds the engine. Its light then finds things where they were placed last; the camera and the lamps are up to date.
@@ -237,7 +237,7 @@ The shader reads 4 × 4 texels around a point and compares each with the depth t
 
 Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked.
 
-The chips of what broke are placed by one pass of the GPU, on up to four maps of the ground of 1024 × 1024 that are drawn before it, and then drawn like everything else. The placement maps include terrain and its holes. They clip surfaces above the landing range so a roof cannot catch chips falling below it. These passes have only been checked on the processor and haven't run on a GPU.
+The chips of what broke are placed by one pass of the GPU, on up to four maps of the ground of 1024 × 1024 that are drawn before it, and then drawn like everything else. The placement maps include terrain and its holes. They clip surfaces above the landing range so a roof cannot catch chips falling below it. The house test [compares the chip spray on Metal](#checks) with the software renderer. The terrain placement maps still need a hardware test.
 
 [Loose rubble](rubble.md) uses ordinary box instances for its fragments and flying chips. The volume row carries a loose flag in word 18. The shader uses it to shade the broken material without wall patterns, with the same facets as in software. Only the CPU recorder and shader checks have exercised these changes.
 
@@ -276,6 +276,25 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 On 2026-12-25 the small picture of a figure was stopped in the same way, on a computer with 40 programs waiting for a processor. The first of its two pictures had come back from the GPU, 0.53 % off as before, and the log has no GPU error. The time had gone into the software renderer's pictures. `scripts/gpu_runs.py` now runs all tests with `--release`, where that part takes 2 seconds instead of 9.
 
 `scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
+
+**Bounced light, 2026-12-29.** The guarded small tests compared Metal to software on an M4 Max. The room with a hole differed by 1.101% at 64 × 64 and 0.268% at 320 × 180. At 320 × 180 the closed room matched the software colours exactly and the voxel room differed by 0.240%. All four agreed on entity IDs at more than 99.98% of pixels.
+
+Three more 320 × 180 checks exercise indirect light in a mirror scene, in haze behind a hole and around animated figures. The figures use a metal floor to make their reflections visible. Each test also renders with open-sky lighting so a missing lighting pass cannot pass on a faint effect.
+
+| Scene | Mean difference from software | Change from open-sky lighting in software | Pixels with matching entity IDs |
+| --- | ---: | ---: | ---: |
+| Mirrors | 0.153% | 2.926% | 100% |
+| Hazy room | 0.357% | 63.041% | 99.997% |
+| Posed figures | 0.494% | 6.499% | 100% |
+
+**Exposure and fragments, 2026-12-29.** With Metal validation on an M4 Max, the 402 × 235 wall returned exposure 0.647645 against 0.647334 in software, within the 0.2% limit. The earlier zero came from reading window history after drawing a single offscreen picture. The test now reads the picture's own exposure.
+
+The original house comparison missed the chips at 64 × 64. At that resolution the software renderer culls almost every fragment, just as Metal does. Rendering a reference at four times the resolution changes which fragments are visible. The test now uses a one-metre material size in both pictures. A CPU test checks for visible chips at native resolution. The GPU test also measures the effect of adding chips on the GPU itself. A missing pass fails even if unrelated edge differences cancel.
+
+| House | GPU effect | Software effect | Mean difference with chips |
+| --- | ---: | ---: | ---: |
+| 64 × 64 | 0.668% | 0.665% | 1.133% |
+| 320 × 180 | 0.366% | 0.381% | 0.555% |
 
 **The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. That was the dust of that day; its shader has changed since and hasn't run again. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%.
 
@@ -325,7 +344,7 @@ Each game ended with the same hash as without the GPU.
 | Dust, and the light behind it | 0.3 | 0.6 |
 | All others together | 0.8 | 1.0 |
 
-The eye takes up to 2.6 ms for a single number. It counts with one thread for each row of the picture, far fewer than the GPU could run at once. That is the next thing to make faster.
+The earlier eye pass took up to 2.6 ms for a single number with one thread per row. The current pass counts squares of pixels. Its time at this resolution remains unmeasured.
 
 At a load of 12 to 14 the times on the GPU were the same, but the processor's weren't: in two of five collapses the simulation got so little of it that the slowest hundredth took 55 and 72 ms and the game fell up to 0.65 s behind. The other three stayed below 14 ms. All five ended with the same hash, so the work was the same. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms.
 
