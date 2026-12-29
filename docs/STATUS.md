@@ -85,7 +85,7 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 
 | Check | Covers |
 | --- | --- |
-| 2,277 unit and property tests | every Blood package |
+| 2,279 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
@@ -149,7 +149,7 @@ The same commands compared release builds 79abb33 and cf1e202. Both kept all 31 
 
 The physics hash now takes the same bytes in 256 KiB batches. The runtime test measures total bytes allocated inside a restore, including temporary buffers for both hashes. With 5,000 awake boxes the total fell from 4,583,160 to 2,925,688 bytes (36% less), still in 27 allocations. With 1,000 awake the change was from 2,183,160 to 2,061,688 bytes.
 
-The commands above compared one-thread release builds before (`98d5e5d`) and after this change. Each run measured 100 restores per scene per build. The second run reversed the build order. Times include the pipe round trip.
+The commands above compared one-thread release builds of `98d5e5d` with and without the physics hash change in isolation. Each run measured 100 restores per scene per build. The second run reversed the build order. Times include the pipe round trip.
 
 | Scene | Median before, ms | Median after, ms | Worst before, ms | Worst after, ms |
 | --- | ---: | ---: | ---: | ---: |
@@ -160,6 +160,8 @@ The commands above compared one-thread release builds before (`98d5e5d`) and aft
 Both hashes matched. Both builds kept all 31 checkpoints for 15 seconds with the same charged bytes and live heap change. Only the 5,000-box median improved in both runs. With `--ticks`, the paired changes in ordinary tick time were −0.26% and −0.44% for 1,000 and 5,000 awake respectively. Capture times rose 0.32% in both scenes. All restores stayed within 16.7 ms on this 14-core M4 Max at one-minute load averages of 2.1–2.8. The earlier misses under heavy load remain open.
 
 In two separate trials we alternated builds on each restore and measured CPU time in the CLI process using macOS `proc_pid_rusage`. The 5,000-box CPU medians fell from 1.595 and 1.639 ms to 1.546 and 1.575 ms. In the mill they fell from 1.634 and 1.659 ms to 1.609 and 1.638 ms. These measurements include the server’s RPC work. For the slowest call in each trial and scene, wall time exceeded CLI CPU time by less than 0.05 ms. These runs tell us little about delays on a busy host.
+
+A final run compared the combined solver and hash changes against the same solver with the previous hash. All 300 restores with the new hash matched both reference hashes and stayed below 16.7 ms. The slowest took 0.894 ms for 1,000 boxes, 1.811 ms for 5,000 boxes and 2.942 ms for the mill.
 
 ## Speed
 
