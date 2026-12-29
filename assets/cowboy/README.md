@@ -65,29 +65,42 @@ referenced vertices along X, Y and Z in metres. It reads the actual positions
 even if the accessor declares different bounds. A failure names the file and,
 for bad geometry, the zero-based primitive and offending vertex, corner or
 triangle. Other files still get checked. Unsupported layouts also return a
-nonzero exit status. The second command plants defects in memory.
+nonzero exit status. The second command plants defects in memory. It shrinks
+and stretches each axis of each real model by 20% in separate tests.
 
 The [recipe](build_cowboy_assets.mjs) builds the models with Z up and exports
-them with Y up before staging the scene. The table gives the recipe dimensions
-used in the check, in metres. A dash means the checker has no target on that
-axis. The [content research](../../docs/research/characters-and-content.md#how-an-agent-judges-its-content)
-proposes a 10% tolerance for scale.
+them with Y up before staging the scene. Blender X, Z and negative Y become
+glTF X, Y and Z respectively. The table gives the 24 recipe targets in metres,
+rounded for display. The checker uses the 10% tolerance proposed in the
+[content research](../../docs/research/characters-and-content.md#how-an-agent-judges-its-content).
 
 | Model | X | Y | Z | Recipe evidence |
 | --- | ---: | ---: | ---: | --- |
-| Desert mesa | — | 4.80 | — | `Mesa_Butte` profile from 0 to 4.8 with radial wobble |
+| Desert mesa | 12.90403 | 4.80 | 12.47761 | `Mesa_Butte` profile from 0 to 4.8 with radial wobble |
 | Emerald bottle | 0.0864 | 0.376 | 0.0864 | Label radius 0.0432 and top of wax seal |
-| Revolver | 0.050 | — | — | Widest part is `Rev_RecoilShield`, nominal diameter twice its 0.025 radius |
+| Revolver | 0.050 | 0.17924 | 0.36176 | Recoil shield diameter, front sight to butt cap, muzzle crown to butt cap |
 | Ruby bottle | 0.136 | 0.332 | 0.136 | Glass radius 0.068 and top of stopper |
-| Saguaro cactus | — | 3.20 | 0.44 | Trunk height and maximum radius 0.22 |
+| Saguaro cactus | 1.425 | 3.20 | 0.44 | Vertical arm centres and radii, trunk height and maximum radius 0.22 |
 | Saloon barrel | 0.62 | 0.90 | 0.62 | Body radius 0.31 and top of profile |
 | Timber fence | 4.60 | 1.02 | 0.28 | Top rail length, outer post heights and bracket depth |
 | Whiskey bottle | 0.0984 | 0.345 | 0.0984 | Label radius 0.0492 and top of cork |
 
-The 18-sided recoil shield spans about 0.04924 m across X. Its nominal
-diameter gives a scale check only. The fence shelf sits at 1.00 m and the
-outer posts extend 0.02 m higher. Bottle heights include the closures and
-use the profile coordinates instead of the rounded comments.
+The mesa targets use all 28 angular samples on each of the 11 rings.
+`mesa_dimensions` applies the 0.12 wobble from `buildLatheObject` before
+taking the difference between the largest and smallest projections on each
+horizontal axis. The cactus width runs from the outer edge of the left
+vertical arm (−0.62 − 0.115) to that of the right arm (0.58 + 0.11).
+
+For the revolver, `revolver_dimensions` projects the front sight and butt cap
+half-sizes at their rotations of 0.22 and 0.46 radians about X. The cap sets
+both the bottom and the rear. The muzzle extends half its 0.009 m depth beyond
+its centre at 0.242 m. These are nominal spans before bevelling. Faceting
+also makes the recoil shield and cactus arms slightly narrower than their
+nominal diameters.
+
+The fence shelf sits at 1.00 m and the outer posts extend 0.02 m higher.
+Bottle heights include the closures and use the profile coordinates instead
+of the rounded comments.
 
 The checker handles one scene, one static root mesh node and one embedded
 buffer. It applies the linear part of the column-major matrix or the node's

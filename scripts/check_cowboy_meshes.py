@@ -20,13 +20,38 @@ MAX_INDICES = 3 * MAX_VERTICES
 MAX_STRIDE = 252
 MAX_FLOAT = 3.4028234663852886e38
 
+
+def mesa_dimensions():
+    """Project Mesa_Butte's 11 rings as sampled by buildLatheObject."""
+    radii = (6.2, 5.2, 4.4, 4.0, 3.3, 3.1, 2.7, 2.6, 2.45, 2.38, 2.25)
+    xs, zs = [], []
+    for i, radius in enumerate(radii):
+        for segment in range(28):
+            a = math.tau * segment / 28
+            wobble = .12 * math.sin(3*a + 1.1*i) * math.cos(2*a - .7*i)
+            r = radius * (1 + wobble)
+            xs.append(r * math.cos(a))
+            zs.append(-r * math.sin(a))  # Blender Y becomes glTF -Z.
+    return {"X": max(xs) - min(xs), "Y": 4.8, "Z": max(zs) - min(zs)}
+
+
+def revolver_dimensions():
+    """Nominal outer spans before addBox bevels the sight and butt cap."""
+    # Both boxes rotate about Blender X. Project their half-sizes onto Blender Z and Y.
+    sight_top = .049 + .010 * math.sin(.22) + .008 * math.cos(.22)
+    cap_bottom = -.106 - .021 * math.sin(.46) - .0055 * math.cos(.46)
+    cap_back = -.094 - .021 * math.cos(.46) - .0055 * math.sin(.46)
+    muzzle_front = .242 + .009 / 2
+    return {"X": 2 * .025, "Y": sight_top - cap_bottom, "Z": muzzle_front - cap_back}
+
+
 # Metres from build_cowboy_assets.mjs, before staging the scene. See assets/cowboy/README.md.
 DIMENSIONS = {
-    "desert_mesa.glb": {"Y": 4.8},
+    "desert_mesa.glb": mesa_dimensions(),
     "emerald_bottle.glb": {"X": .0864, "Y": .376, "Z": .0864},
-    "revolver.glb": {"X": .050},  # Nominal diameter of the recoil shield.
+    "revolver.glb": revolver_dimensions(),
     "ruby_bottle.glb": {"X": .136, "Y": .332, "Z": .136},
-    "saguaro_cactus.glb": {"Y": 3.2, "Z": .44},
+    "saguaro_cactus.glb": {"X": (.58 + .11) - (-.62 - .115), "Y": 3.2, "Z": .44},
     "saloon_barrel.glb": {"X": .62, "Y": .90, "Z": .62},
     "timber_fence.glb": {"X": 4.60, "Y": 1.02, "Z": .28},
     "whiskey_bottle.glb": {"X": .0984, "Y": .345, "Z": .0984},

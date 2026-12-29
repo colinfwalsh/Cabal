@@ -66,6 +66,22 @@ class GeometryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Y span"):
                 check.check_scale((1, height, 0), {"Y": 1})
 
+    def test_each_model_rejects_distortion_on_each_axis(self):
+        for name, targets in check.DIMENSIONS.items():
+            data = check.read_file(check.FOLDER / name, check.MAX_FILE_BYTES)
+            check.check_scale(check.measure(data)[2], targets)
+            doc, binary = check.unpack(data)
+            node = doc["nodes"][0]
+            original = node.get("scale", [1, 1, 1])
+            for i, axis in enumerate("XYZ"):
+                for factor in (.8, 1.2):
+                    with self.subTest(model=name, axis=axis, factor=factor):
+                        node["scale"] = original.copy()
+                        node["scale"][i] *= factor
+                        size = check.measure(glb(doc, bytes(binary)))[2]
+                        with self.assertRaisesRegex(ValueError, f"{axis} span"):
+                            check.check_scale(size, targets)
+
     def test_unused_position_does_not_change_size_but_must_be_finite(self):
         for value in (50, math.nan, math.inf, -math.inf):
             self.doc, self.binary = triangle(((0, 0, 0), (1, 0, 0), (0, 2, 0), (value, 0, 0)))

@@ -29,7 +29,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 The High Noon Cabal Mac build checks [nine inputs](../assets/cowboy/README.md) against the recipe, the project's MIT notice and recorded SHA-256 hashes before replacing a bundle. The tests cover missing files, changed bytes and assets outside the manifest. The licence record relies on the project declaration. Individual authorship and separate rights for each asset remain unverified. Other games and the browser version have no such packaging check.
 
-CI also checks the [geometry and scale](../assets/cowboy/README.md#geometry-and-scale) of the eight static models. All 4,316 position entries were finite and all 5,328 triangles had valid indices and nonzero area. The 19 dimensions with recipe targets were within 10%. The mesa's X and Z spans, the revolver's Y and Z spans and the cactus's X span have no targets. The check covers single-node meshes and leaves seams, winding and placement untested.
+CI also checks the [geometry and scale](../assets/cowboy/README.md#geometry-and-scale) of the eight static models. All 4,316 position entries were finite and all 5,328 triangles had valid indices and nonzero area. All 24 dimensions were within 10% of their recipe targets. The tests caught both a 20% stretch and a 20% shrink on each axis of each model. The check covers single-node meshes and leaves seams, winding and placement untested.
 
 ## The twelve targets
 
@@ -87,7 +87,7 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 | --- | --- |
 | 2,273 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
-| `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
+| `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 15 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 721 answers of six sessions checked against the same file with 1 and 8 threads, computed sounds and hazy pictures included. 38 cover the course of [load_bearing](../examples/load_bearing/README.md) |
