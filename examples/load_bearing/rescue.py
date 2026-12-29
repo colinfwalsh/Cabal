@@ -21,7 +21,7 @@ BUILD_TICKS = 300
 PATIENCE = 60 * 60  # Ticks until the game goes on without an answer.
 SILENT = 60 * 10
 NOBODY = 60 * 6  # So long somebody can still join.
-LOAD_TICKS = 8  # The engine looks at each load once in so many ticks, so an attack that begins with them is always the same.
+LOAD_TICKS = 8  # Align the load checks. The proof's blast rule separately fixes the fracture seed.
 TRIES = 16
 SEEN = 60 * 2  # So long the pictures stay after the answer, with the one that was taken marked.
 
@@ -129,7 +129,7 @@ def rules(game, steel_goes_in):
              when=[state("asking"), asks("open", True), asks("answer", "build")]),
         rule("help: no steel in", "tick", [*go("ready"), game.set_data("goal", "Press R: no steel is needed. Every charge goes off again."), helps("stage", "ready")],
              when=[state("steel"), data("steel", "==", "none"), asks("waited", SEEN, ">=")]),
-        rule("help: no steel", "tick", [*go("steel"), game.set_data("steel", "none"), helps("open", False), helps("stage", "building"), helps("waited", 0), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"}, *game.own_eyes()],
+        rule("help: no steel", "tick", [*go("steel"), game.set_data("steel", "none"), helps("open", False), helps("stage", "building"), helps("waited", 0), {"action": "raise", "topic": "lamps"}, {"action": "raise", "topic": "shutters"}, {"action": "raise", "topic": "gates"}, *game.own_eyes()],
              when=[state("asking"), asks("open", True), asks("answer", "none needed")]),
         *(rule(f"help: {answer}", "tick", [helps("open", False), helps("stage", "gave up"), game.set_data("goal", "Press R: the fixed frame goes in instead."),
                                            game.set_data("hint", "Nothing about the mill has changed")],
@@ -145,8 +145,9 @@ def rules(game, steel_goes_in):
              when=[state("steel"), asks("stage", "building"), asks("waited", BUILD_TICKS + 60, ">=")]),
         # The numbers of the fixed beams say nothing here.
         rule("help: it is in", topic("ready"), [helps("stage", "ready"), game.show("Steel", False)], when=[asks("stage", "building")]),
-        rule("help: get ready", pressed("back"), [game.set_data("state", "set"), game.show("Why", False)], when=[state("ready"), asks("stage", "ready")]),
-        rule("help: go", {"event": "every", "ticks": LOAD_TICKS}, go("attack"), when=[state("set")]),
+        rule("help: get ready", pressed("back"), [game.set_data("state", "set"), game.set_data("steel", "proof"), game.show("Why", False)],
+             when=[state("ready"), asks("stage", "ready"), *game.people.NOBODY_NEAR]),
+        rule("help: go", {"event": "every", "ticks": LOAD_TICKS}, go("attack"), when=[state("set"), *game.people.NOBODY_NEAR]),
         rule("help: attack", topic("attack"), [helps("stage", "attack")]),
         rule("help: quiet", "tick", [helps("stage", "quiet")], when=[state("attack"), asks("stage", "attack"), data("quiet", ">", 0)]),
         rule("help: without steel", topic("end"), [game.set_data("text", "All of your charges went off once more, and the mill stands without any steel.")],

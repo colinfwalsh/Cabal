@@ -1,0 +1,623 @@
+namespace cabal_ground
+
+// Where balls, capsules and boxes touch the ground.
+//
+// The ground is made of triangles, and a body that slides over them must not catch on the edges between two that are level
+// with each other. So nothing here is a contact of a body with *a triangle*. A contact is a place where the distance between
+// the body and the whole ground is least among all places around it. Between two level triangles there is no such place on
+// their edge, and an edge or a corner counts only for directions that lie between the faces around it.
+
+/// A place where a body touches the ground or is about to.
+@derive(Copy, Eq, Show)
+pub struct GroundTouch {
+    /// The place on the ground.
+    pub at: P3
+    /// From the ground to the body, with the length 1.
+    pub normal: P3
+    /// How far apart they are along the normal. Less than 0 is how deep the body is in the ground.
+    pub gap: f64
+    /// Names the part of the body, so that the next tick finds it again.
+    pub feature: u32
+}
+
+/// Where a body goes in the coming tick.
+@derive(Copy)
+pub struct GroundMotion {
+    pub by: P3
+    /// The axis of its turning, as long as the angle.
+    pub spin: P3
+    pub centre: P3
+}
+
+/// Where a place on the body goes.
+@inline(always)
+fn GroundMotion.at(m: GroundMotion, p: P3) -> P3 { m.by.add(m.spin.cross(p.sub(m.centre))) }
+
+/// How far the body has come when a place on it that is `gap` above the ground arrives there. `.None` if it is there already,
+/// or doesn't arrive in this tick.
+@inline(always)
+fn GroundMotion.before_arrival(m: GroundMotion, t: GroundTouch, gap: f64) -> Option<P3> {
+    if gap <= 0.0 { return .None }
+    let way = m.at(t.at.add(t.normal.scale(gap)))
+    let toward = -way.dot(t.normal)
+    if toward <= gap { .None } else { .Some(way.scale(gap / toward)) }
+}
+
+/// Features of the parts of a body. The corners of a box have their numbers from 1 to 8, and the ends of a capsule 1 and 2.
+priv const EDGE_FEATURE: u32 = 16
+priv const PEAK_FEATURE: u32 = 32
+priv const WAY_FEATURE: u32 = 64
+
+/// How far a direction may lie outside of those that an edge or a corner has.
+priv const CONE: f64 = 1e-6
+/// The same where a face of a box lies on the ground, as the sine of about 6 degrees. Such a box touches both ends of an edge
+/// and the corner behind it, also while one of them is a hair higher than the others. If only the nearest counted, the box
+/// would rock from one to the next and never rest.
+priv const LIES_ON: f64 = 0.1
+/// What a body may pass above ground that falls away, in metres, and still count as arriving there.
+priv const ARRIVES: f64 = 0.002
+
+/// A ball, or a corner of a box as a ball without a size.
+@derive(Copy)
+priv struct Ball {
+    c: P3
+    radius: f64
+    /// How far from its surface the ground is of interest.
+    reach: f64
+    /// Where it goes in the coming tick.
+    way: P3
+    feature: u32
+    /// A corner of a box meets faces and walls. Edges and corners of the ground meet the edges and faces of the box.
+    round: bool
+}
+
+/// Cells and corners around a place.
+@derive(Copy)
+struct Cells {
+    c0: u64
+    r0: u64
+    /// The last ones.
+    c1: u64
+    r1: u64
+    /// The place itself, in cells from the corner of the table.
+    low_c: f64
+    low_r: f64
+    high_c: f64
+    high_r: f64
+}
+
+/// Those of the edges and the corner in `marks` that lie in the place, seen from above.
+@inline(always)
+fn Cells.near(w: Cells, marks: u8, c: u64, r: u64) -> u8 {
+    let (x, z) = (c.to_f64(), r.to_f64())
+    let (on_c, on_r) = (x >= w.low_c && x <= w.high_c, z >= w.low_r && z <= w.high_r)
+    let (in_c, in_r) = (x <= w.high_c && x + 1.0 >= w.low_c, z <= w.high_r && z + 1.0 >= w.low_r)
+    let there: u8 = 0
+    if on_r && in_c { there |= RIDGE_X }
+    if on_c && in_r { there |= RIDGE_Z }
+    // The one that runs across a cell joins places whose columns and rows have the same sum.
+    if in_c && in_r && x + z + 1.0 >= w.low_c + w.low_r && x + z + 1.0 <= w.high_c + w.high_r { there |= RIDGE_ACROSS }
+    if on_c && on_r { there |= PEAK }
+    marks & there
+}
+
+/// The cells in an area, or `.None` if it lies beside the table.
+@inline(always)
+fn Ground.cells_in(g: Ground, low_x: f64, low_z: f64, high_x: f64, high_z: f64) -> Option<Cells> {
+    let inverse = 1.0 / g.grid.cell
+    let (a, b) = ((low_x - g.grid.low_x) * inverse, (high_x - g.grid.low_x) * inverse)
+    let (d, e) = ((low_z - g.grid.low_z) * inverse, (high_z - g.grid.low_z) * inverse)
+    if !(b >= 0.0 && e >= 0.0 && a <= g.grid.cols.to_f64() && d <= g.grid.rows.to_f64()) || g.is_none() { return .None }
+    .Some(Cells {
+        c0: std.num.min(a.to_u64(), g.grid.cols - 1), r0: std.num.min(d.to_u64(), g.grid.rows - 1)
+        c1: std.num.min(b.to_u64(), g.grid.cols - 1), r1: std.num.min(e.to_u64(), g.grid.rows - 1)
+        low_c: a, low_r: d, high_c: b, high_r: e
+    })
+}
+
+/// Finds where a ball touches the ground, or comes within `reach` of it. `way` is where the ball goes in the coming tick: a
+/// place that it will pass by is left out, and if the way is longer than `reach`, the first place on it that it meets is
+/// added.
+pub fn Ground.meet_ball(g: Ground, c: P3, radius: f64, reach: f64, way: P3, feature: u32, mut out: Vec<GroundTouch>) {
+    let before = out.len()
+    g.meet_probe(Ball { c, radius, reach, way, feature, round: true }, mut out)
+    g.meet_ahead(c, radius, reach, way, feature, before, mut out)
+}
+
+/// Adds what a fast ball or corner meets on its way.
+priv fn Ground.meet_ahead(g: Ground, c: P3, radius: f64, reach: f64, way: P3, feature: u32, before: u64, mut out: Vec<GroundTouch>) {
+    if way.length() <= reach { return }
+    // What it touches already holds it. So it goes along that, and may meet something else there: a ball that rolls over
+    // level ground comes to a slope.
+    let (start, left) = (c, way)
+    for i in before..out.len() {
+        let t = out[i]
+        if t.gap < CLEARANCE { start = start.add(t.normal.scale(CLEARANCE - t.gap)) }
+        let into = left.dot(t.normal)
+        if into < 0.0 { left = left.sub(t.normal.scale(into)) }
+    }
+    let length = left.length()
+    if length <= reach { return }
+    let end = start.add(left)
+    let under = GroundArea { low_x: std.f64.min(start.x, end.x), low_z: std.f64.min(start.z, end.z), high_x: std.f64.max(start.x, end.x), high_z: std.f64.max(start.z, end.z) }
+    if std.f64.min(start.y, end.y) - radius > g.highest(under.grow(radius)) { return }
+    if g.cast_ball(start, left.scale(1.0 / length), radius, length) is .Some(hit) {
+        let there = start.add(left.scale(hit.distance / length))
+        let gap = c.sub(there).dot(hit.normal)
+        for i in before..out.len() { if out[i].normal.dot(hit.normal) > 1.0 - 1e-6 { return } }
+        if way.dot(hit.normal) >= 0.0 { return }
+        out.push(GroundTouch { at: hit.point, normal: hit.normal, gap, feature: feature | WAY_FEATURE })
+    }
+}
+
+/// How far a ball is held above what it touches while its way is looked at, in metres.
+priv const CLEARANCE: f64 = 0.002
+
+priv fn Ground.meet_probe(g: Ground, b: Ball, mut out: Vec<GroundTouch>) {
+    let far = b.radius + b.reach
+    let .Some(w) = g.cells_in(b.c.x - far, b.c.z - far, b.c.x + far, b.c.z + far) else { return }
+    let line = g.grid.cols + 1
+    let cell = g.grid.cell
+    let lowest = b.c.y - far
+    // The ground right below, if there is any.
+    let floor = g.height(b.c.x, b.c.z)
+    let inside = if floor is .Some(h) { b.c.y < h } else { false }
+    // Of the faces that the centre lies behind, only the nearest one can push it out the short way.
+    let shallow = GroundTouch { at: b.c, normal: P3 { x: 0.0, y: 1.0, z: 0.0 }, gap: -std.f64.INFINITY, feature: b.feature }
+    let first = out.len()
+    let open = floor is .None
+    for r in w.r0..w.r1 + 1 {
+        for c in w.c0..w.c1 + 1 {
+            let at = r * line + c
+            let marks = g.marks[at]
+            if (marks & (NO_GROUND | AT_WALL)) != 0 { open = true }
+            if (marks & NO_GROUND) != 0 { continue }
+            let (h00, h10) = (g.heights[at].to_f64(), g.heights[at + 1].to_f64())
+            let (h01, h11) = (g.heights[at + line].to_f64(), g.heights[at + line + 1].to_f64())
+            if std.f64.max(std.f64.max(h00, h10), std.f64.max(h01, h11)) < lowest { continue }
+            let (x, z) = (b.c.x - g.grid.x_of(c), b.c.z - g.grid.z_of(r))
+            for upper in [false, true] {
+                let s = if upper { Slab { h: h10 + h01 - h11, dx: h11 - h01, dz: h11 - h10 } } else { Slab { h: h00, dx: h10 - h00, dz: h01 - h00 } }
+                let n = s.normal(cell)
+                let above = (b.c.y - s.at(x / cell, z / cell)) * n.y
+                if above > far { continue }
+                if above < 0.0 && !inside { continue }
+                // The foot may lie a little beside its triangle, because edges that hardly bend don't count as edges.
+                let more = 1e-9 + 2e-4 * std.f64.abs(above) / cell
+                if !in_half((x - above * n.x) / cell, (z - above * n.z) / cell, upper, more) { continue }
+                let touch = GroundTouch { at: b.c.sub(n.scale(above)), normal: n, gap: above - b.radius, feature: b.feature }
+                if above < 0.0 {
+                    if touch.gap > shallow.gap { shallow = touch }
+                } else if g.arrives(b, touch) {
+                    push_touch(mut out, first, touch)
+                }
+            }
+        }
+    }
+    if inside {
+        if shallow.gap == -std.f64.INFINITY {
+            if g.spot(b.c.x, b.c.z) is .Some(s) {
+                let above = (b.c.y - s.height) * s.normal.y
+                shallow = GroundTouch { at: b.c.sub(s.normal.scale(above)), normal: s.normal, gap: above - b.radius, feature: b.feature }
+            }
+        }
+        if open { g.shorter_way_out(b, w, mut shallow) }
+        push_touch(mut out, first, shallow)
+        return
+    }
+    if open { g.meet_walls(b, w, first, mut out) }
+    if !b.round { return }
+    for r in w.r0..w.r1 + 2 {
+        for c in w.c0..w.c1 + 2 {
+            let marks = w.near(g.marks[r * line + c], c, r)
+            if marks == 0 { continue }
+            if (marks & RIDGE_X) != 0 { g.meet_ridge(b, g.ridge(c, r, RIDGE_X), first, mut out) }
+            if (marks & RIDGE_Z) != 0 { g.meet_ridge(b, g.ridge(c, r, RIDGE_Z), first, mut out) }
+            if (marks & RIDGE_ACROSS) != 0 { g.meet_ridge(b, g.ridge(c, r, RIDGE_ACROSS), first, mut out) }
+            if (marks & PEAK) != 0 { g.meet_peak(b, c, r, first, mut out) }
+        }
+    }
+}
+
+/// Adds a touch unless the same one is there already.
+priv fn push_touch(mut out: Vec<GroundTouch>, first: u64, t: GroundTouch) {
+    for i in first..out.len() {
+        let o = out[i]
+        let d = o.at.sub(t.at)
+        if o.normal.dot(t.normal) > 1.0 - 1e-6 && d.dot(d) < 1e-4 {
+            if t.gap < o.gap { out[i] = t }
+            return
+        }
+    }
+    out.push(t)
+}
+
+/// Whether the ground is still there when a ball arrives at the level of a face. Without this, a body that passes over the
+/// top of a slope would bounce off the air behind it.
+@inline(always)
+priv fn Ground.arrives(g: Ground, b: Ball, t: GroundTouch) -> bool {
+    let toward = -b.way.dot(t.normal)
+    if t.gap <= 0.0 || toward <= t.gap { return true }
+    // The foot moves along the face, while the ball comes down to it.
+    let p = t.at.add(b.way.scale(t.gap / toward)).add(t.normal.scale(t.gap))
+    if g.height(p.x, p.z) is .Some(h) { p.y <= h + ARRIVES } else { false }
+}
+
+/// Whether a ball on its way comes nearer to an edge or a corner than its radius. `q` is from there to its centre, and
+/// both directions have no part along the edge.
+@inline(always)
+priv fn comes_near(q: P3, way: P3, radius: f64) -> bool {
+    let square = way.dot(way)
+    if square < 1e-18 { return false }
+    let share = std.f64.clamp(-q.dot(way) / square, 0.0, 1.0)
+    let p = q.add(way.scale(share))
+    p.dot(p) < radius * radius
+}
+
+// --- Edges ---
+
+/// An edge that bulges.
+@derive(Copy)
+struct Ridge {
+    from: P3
+    along: P3
+    /// From the edge into the two faces beside it, and along them. Below an edge above a hole that is down.
+    left: P3
+    right: P3
+}
+
+const DOWN: P3 = P3 { x: 0.0, y: -1.0, z: 0.0 }
+
+/// One of the edges that begin at a corner.
+fn Ground.ridge(g: Ground, c: u64, r: u64, kind: u8) -> Ridge {
+    let s = g.grid.cell
+    if kind == RIDGE_ACROSS {
+        let from = g.place(c + 1, r)
+        return Ridge {
+            from, along: P3 { x: -s, y: g.corner(c, r + 1) - from.y, z: s }
+            left: P3 { x: -s, y: g.corner(c, r) - from.y, z: 0.0 }, right: P3 { x: 0.0, y: g.corner(c + 1, r + 1) - from.y, z: s }
+        }
+    }
+    let from = g.place(c, r)
+    let here = g.has_cell(c.to_i64(), r.to_i64())
+    if kind == RIDGE_X {
+        let below = g.has_cell(c.to_i64(), r.to_i64() - 1)
+        Ridge {
+            from, along: P3 { x: s, y: g.corner(c + 1, r) - from.y, z: 0.0 }
+            left: if here { P3 { x: 0.0, y: g.corner(c, r + 1) - from.y, z: s } } else { DOWN }
+            right: if below { P3 { x: s, y: g.corner(c + 1, r - 1) - from.y, z: -s } } else { DOWN }
+        }
+    } else {
+        let before = g.has_cell(c.to_i64() - 1, r.to_i64())
+        Ridge {
+            from, along: P3 { x: 0.0, y: g.corner(c, r + 1) - from.y, z: s }
+            left: if here { P3 { x: s, y: g.corner(c + 1, r) - from.y, z: 0.0 } } else { DOWN }
+            right: if before { P3 { x: -s, y: g.corner(c - 1, r + 1) - from.y, z: s } } else { DOWN }
+        }
+    }
+}
+
+/// Whether a direction that is square to an edge lies between the directions of the faces beside it, or not much more than
+/// `slack` metres outside of them at the distance of a cell.
+@inline(always)
+fn Ridge.has(e: Ridge, n: P3, slack: f64) -> bool { n.dot(e.left) <= slack && n.dot(e.right) <= slack }
+
+priv fn Ground.meet_ridge(g: Ground, b: Ball, e: Ridge, first: u64, mut out: Vec<GroundTouch>) {
+    let q = b.c.sub(e.from)
+    let square = e.along.dot(e.along)
+    let share = q.dot(e.along) / square
+    if share < 0.0 || share > 1.0 { return }
+    let away = q.sub(e.along.scale(share))
+    let distance = away.length()
+    if distance > b.radius + b.reach || distance < 1e-9 { return }
+    let n = away.scale(1.0 / distance)
+    if !e.has(n, CONE) { return }
+    let gap = distance - b.radius
+    if gap > 0.0 && -b.way.dot(n) > gap && !comes_near(away, b.way.sub(e.along.scale(b.way.dot(e.along) / square)), b.radius) { return }
+    push_touch(mut out, first, GroundTouch { at: b.c.sub(away), normal: n, gap, feature: b.feature })
+}
+
+// --- Corners ---
+
+/// Whether a direction away from a corner lies between those of the faces around it, give or take `slack` metres at the
+/// distance of a cell.
+fn Ground.peak_has(g: Ground, c: u64, r: u64, n: P3, slack: f64) -> bool {
+    let (ci, ri) = (c.to_i64(), r.to_i64())
+    let s = g.grid.cell
+    let h = g.corner(c, r)
+    let (east, west) = (g.has_cell(ci, ri), g.has_cell(ci - 1, ri))
+    let (south_east, south_west) = (g.has_cell(ci, ri - 1), g.has_cell(ci - 1, ri - 1))
+    // An edge of the ground is there if one of the cells beside it is.
+    if (east || south_east) && n.x * s + n.y * (g.corner(c + 1, r) - h) > slack { return false }
+    if (west || south_west) && -n.x * s + n.y * (g.corner(c - 1, r) - h) > slack { return false }
+    if (east || west) && n.z * s + n.y * (g.corner(c, r + 1) - h) > slack { return false }
+    if (south_east || south_west) && -n.z * s + n.y * (g.corner(c, r - 1) - h) > slack { return false }
+    if west && (n.z - n.x) * s + n.y * (g.corner(c - 1, r + 1) - h) > slack { return false }
+    if south_east && (n.x - n.z) * s + n.y * (g.corner(c + 1, r - 1) - h) > slack { return false }
+    // Where a cell is missing, an edge goes straight down.
+    if !(east && west && south_east && south_west) && -n.y > slack { return false }
+    true
+}
+
+priv fn Ground.meet_peak(g: Ground, b: Ball, c: u64, r: u64, first: u64, mut out: Vec<GroundTouch>) {
+    let p = g.place(c, r)
+    let away = b.c.sub(p)
+    let square = away.dot(away)
+    let far = b.radius + b.reach
+    if square > far * far || square < 1e-18 { return }
+    let distance = std.f64.sqrt(square)
+    let n = away.scale(1.0 / distance)
+    if !g.peak_has(c, r, n, CONE) { return }
+    let gap = distance - b.radius
+    if gap > 0.0 && -b.way.dot(n) > gap && !comes_near(away, b.way, b.radius) { return }
+    push_touch(mut out, first, GroundTouch { at: p, normal: n, gap, feature: b.feature })
+}
+
+// --- Walls of holes ---
+
+/// Walls that a ball in a hole or beside the ground touches.
+priv fn Ground.meet_walls(g: Ground, b: Ball, w: Cells, first: u64, mut out: Vec<GroundTouch>) {
+    let far = b.radius + b.reach
+    for r in w.r0..w.r1 + 2 {
+        for c in w.c0..w.c1 + 2 {
+            let (ci, ri) = (c.to_i64(), r.to_i64())
+            let here = g.has_cell(ci, ri)
+            for sideways in [false, true] {
+                let other = if sideways { g.has_cell(ci - 1, ri) } else { g.has_cell(ci, ri - 1) }
+                if here == other { continue }
+                let toward = if here { -1.0 } else { 1.0 }
+                let n = if sideways { P3 { x: toward, y: 0.0, z: 0.0 } } else { P3 { x: 0.0, y: 0.0, z: toward } }
+                let a = g.place(c, r)
+                let away = b.c.sub(a).dot(n)
+                if away < 0.0 || away > far { continue }
+                let on = b.c.sub(n.scale(away))
+                let end = if sideways { g.place(c, r + 1) } else { g.place(c + 1, r) }
+                if !below_edge(a, end, on) { continue }
+                push_touch(mut out, first, GroundTouch { at: on, normal: n, gap: away - b.radius, feature: b.feature })
+            }
+            if !b.round || !g.at_wall(ci, ri) || b.c.y > g.corner(c, r) { continue }
+            // The edge that goes down from a corner that points into the hole.
+            let p = g.place(c, r)
+            let away = P3 { x: b.c.x - p.x, y: 0.0, z: b.c.z - p.z }
+            let distance = away.length()
+            if distance > far || distance < 1e-9 { continue }
+            let n = away.scale(1.0 / distance)
+            let (east, west) = (here, g.has_cell(ci - 1, ri))
+            let (south_east, south_west) = (g.has_cell(ci, ri - 1), g.has_cell(ci - 1, ri - 1))
+            if (east != south_east && n.x > CONE) || (west != south_west && -n.x > CONE) || (east != west && n.z > CONE) || (south_east != south_west && -n.z > CONE) { continue }
+            // With ground all around it there is no such edge, and with one cell or three it points one way.
+            let at = P3 { x: p.x, y: b.c.y, z: p.z }
+            push_touch(mut out, first, GroundTouch { at, normal: n, gap: distance - b.radius, feature: b.feature })
+        }
+    }
+}
+
+/// A ball whose centre is in the ground near a wall leaves through the wall if that is nearer than the top.
+priv fn Ground.shorter_way_out(g: Ground, b: Ball, w: Cells, mut shallow: GroundTouch) {
+    for r in w.r0..w.r1 + 2 {
+        for c in w.c0..w.c1 + 2 {
+            let (ci, ri) = (c.to_i64(), r.to_i64())
+            let here = g.has_cell(ci, ri)
+            for sideways in [false, true] {
+                let other = if sideways { g.has_cell(ci - 1, ri) } else { g.has_cell(ci, ri - 1) }
+                if here == other { continue }
+                let toward = if here { -1.0 } else { 1.0 }
+                let n = if sideways { P3 { x: toward, y: 0.0, z: 0.0 } } else { P3 { x: 0.0, y: 0.0, z: toward } }
+                let a = g.place(c, r)
+                let depth = b.c.sub(a).dot(n)
+                if depth >= 0.0 || depth - b.radius <= shallow.gap { continue }
+                let on = b.c.sub(n.scale(depth))
+                let end = if sideways { g.place(c, r + 1) } else { g.place(c + 1, r) }
+                if !below_edge(a, end, on) { continue }
+                shallow = GroundTouch { at: on, normal: n, gap: depth - b.radius, feature: b.feature }
+            }
+        }
+    }
+}
+
+/// The nearest place of the ground to a ball that touches it, or `.None` if it doesn't.
+pub fn Ground.nearest(g: Ground, c: P3, radius: f64) -> Option<GroundTouch> {
+    if g.is_none() || c.y - radius > g.highest(GroundArea { low_x: c.x, low_z: c.z, high_x: c.x, high_z: c.z }.grow(radius)) { return .None }
+    let touches: Vec<GroundTouch> = []
+    g.meet_probe(Ball { c, radius, reach: 0.0, way: P3 { x: 0.0, y: 0.0, z: 0.0 }, feature: 0, round: true }, mut touches)
+    let best: Option<GroundTouch> = .None
+    for t in touches {
+        if best is .Some(b) { if t.gap >= b.gap { continue } }
+        best = .Some(t)
+    }
+    best
+}
+
+// --- Capsules ---
+
+/// Finds where a capsule touches the ground. `p` and `q` are the middles of its two ends.
+pub fn Ground.meet_capsule(g: Ground, p: P3, q: P3, radius: f64, reach: f64, m: GroundMotion, mut out: Vec<GroundTouch>) {
+    g.meet_ball(p, radius, reach, m.at(p), 1, mut out)
+    g.meet_ball(q, radius, reach, m.at(q), 2, mut out)
+    let far = radius + reach
+    let axis = q.sub(p)
+    // An upright capsule touches the ground with its ends.
+    if std.f64.abs(axis.x) + std.f64.abs(axis.z) < 0.05 * std.f64.abs(axis.y) { return }
+    let .Some(w) = g.cells_in(std.f64.min(p.x, q.x) - far, std.f64.min(p.z, q.z) - far, std.f64.max(p.x, q.x) + far, std.f64.max(p.z, q.z) + far) else { return }
+    let line = g.grid.cols + 1
+    let lowest = std.f64.min(p.y, q.y) - far
+    let first = out.len()
+    for r in w.r0..w.r1 + 2 {
+        for c in w.c0..w.c1 + 2 {
+            let at = r * line + c
+            let marks = w.near(g.marks[at], c, r)
+            if marks == 0 { continue }
+            for kind in [RIDGE_X, RIDGE_Z, RIDGE_ACROSS] {
+                if (marks & kind) == 0 { continue }
+                let e = g.ridge(c, r, kind)
+                if std.f64.max(e.from.y, e.from.y + e.along.y) < lowest { continue }
+                if cross_over(e, p, axis, CONE) is .Some(over) {
+                    let gap = over.gap - radius
+                    if gap > reach { continue }
+                    if m.before_arrival(over, gap) is .Some(way) { if cross_over(e, p.add(way), axis, CONE) is .None { continue } }
+                    push_touch(mut out, first, GroundTouch { at: over.at, normal: over.normal, gap, feature: EDGE_FEATURE })
+                }
+            }
+            if (marks & PEAK) == 0 { continue }
+            let top = g.place(c, r)
+            if top.y < lowest { continue }
+            let share = top.sub(p).dot(axis) / axis.dot(axis)
+            if share <= 0.0 || share >= 1.0 { continue }
+            let away = p.add(axis.scale(share)).sub(top)
+            let distance = away.length()
+            if distance > far || distance < 1e-9 { continue }
+            let n = away.scale(1.0 / distance)
+            if !g.peak_has(c, r, n, CONE) { continue }
+            let touch = GroundTouch { at: top, normal: n, gap: distance - radius, feature: PEAK_FEATURE }
+            if m.before_arrival(touch, touch.gap) is .Some(way) {
+                let then = top.sub(p.add(way)).dot(axis) / axis.dot(axis)
+                if then <= 0.0 || then >= 1.0 { continue }
+            }
+            push_touch(mut out, first, touch)
+        }
+    }
+}
+
+/// Where a line from `p` along `axis` crosses over an edge of the ground: how far above it is, square to both. `.None` if
+/// that place lies beyond an end of one of them, or in a direction that the edge doesn't have.
+priv fn cross_over(e: Ridge, p: P3, axis: P3, slack: f64) -> Option<GroundTouch> {
+    let across = axis.cross(e.along)
+    let square = across.dot(across)
+    if square < 1e-8 * axis.dot(axis) * e.along.dot(e.along) { return .None }
+    let between = p.sub(e.from)
+    // Where the two lines are nearest to each other.
+    let share = -between.cross(e.along).dot(across) / square
+    let along = -between.cross(axis).dot(across) / square
+    if !(share > 0.0 && share < 1.0 && along > 0.0 && along < 1.0) { return .None }
+    let size = std.f64.sqrt(square)
+    let n = across.scale(1.0 / size)
+    if !e.has(n, slack) {
+        n = n.scale(-1.0)
+        if !e.has(n, slack) { return .None }
+    }
+    .Some(GroundTouch { at: e.from.add(e.along.scale(along)), normal: n, gap: between.dot(n), feature: EDGE_FEATURE })
+}
+
+// --- Boxes ---
+
+/// A box that stands anyhow.
+@derive(Copy)
+pub struct GroundBox {
+    pub centre: P3
+    /// Its three axes, each as long as half of its side.
+    pub axes: [P3; 3]
+}
+
+/// The corner with a number from 0 to 7. Its lowest bit is the side along the first axis.
+@inline(always)
+fn GroundBox.corner(b: GroundBox, i: u64) -> P3 {
+    let p = b.centre
+    p = if (i & 1) != 0 { p.add(b.axes[0]) } else { p.sub(b.axes[0]) }
+    p = if (i & 2) != 0 { p.add(b.axes[1]) } else { p.sub(b.axes[1]) }
+    if (i & 4) != 0 { p.add(b.axes[2]) } else { p.sub(b.axes[2]) }
+}
+
+/// Finds where a box touches the ground.
+pub fn Ground.meet_box(g: Ground, b: GroundBox, reach: f64, m: GroundMotion, mut out: Vec<GroundTouch>) {
+    let half = P3 {
+        x: std.f64.abs(b.axes[0].x) + std.f64.abs(b.axes[1].x) + std.f64.abs(b.axes[2].x)
+        y: std.f64.abs(b.axes[0].y) + std.f64.abs(b.axes[1].y) + std.f64.abs(b.axes[2].y)
+        z: std.f64.abs(b.axes[0].z) + std.f64.abs(b.axes[1].z) + std.f64.abs(b.axes[2].z)
+    }
+    // The way of the corner that goes farthest.
+    let turn = m.spin.length() * half.length()
+    let more = P3 { x: std.f64.abs(m.by.x) + turn + reach, y: std.f64.abs(m.by.y) + turn + reach, z: std.f64.abs(m.by.z) + turn + reach }
+    let high = g.highest(GroundArea { low_x: b.centre.x - half.x - more.x, low_z: b.centre.z - half.z - more.z, high_x: b.centre.x + half.x + more.x, high_z: b.centre.z + half.z + more.z })
+    if b.centre.y - half.y - more.y > high { return }
+    for i in 0u64..8 {
+        let p = b.corner(i)
+        let way = m.at(p)
+        if p.y + std.f64.min(way.y, 0.0) - reach > high { continue }
+        let before = out.len()
+        g.meet_probe(Ball { c: p, radius: 0.0, reach, way, feature: i.to_u32() + 1, round: false }, mut out)
+        g.meet_ahead(p, 0.0, reach, way, i.to_u32() + 1, before, mut out)
+    }
+    g.meet_box_top(b, half, reach, m, mut out)
+}
+
+/// Edges and corners of the ground against the edges and faces of a box.
+priv fn Ground.meet_box_top(g: Ground, b: GroundBox, half: P3, reach: f64, m: GroundMotion, mut out: Vec<GroundTouch>) {
+    let .Some(w) = g.cells_in(b.centre.x - half.x - reach, b.centre.z - half.z - reach, b.centre.x + half.x + reach, b.centre.z + half.z + reach) else { return }
+    let line = g.grid.cols + 1
+    let lowest = b.centre.y - half.y - reach
+    let first = out.len()
+    let ready = false
+    let sides: [f64; 3] = [0.0; 3]
+    let units: [P3; 3] = b.axes
+    for r in w.r0..w.r1 + 2 {
+        for c in w.c0..w.c1 + 2 {
+            let at = r * line + c
+            let marks = w.near(g.marks[at], c, r)
+            if marks == 0 { continue }
+            if !ready {
+                ready = true
+                for k in 0u64..3 {
+                    sides[k] = b.axes[k].length()
+                    units[k] = if sides[k] > 0.0 { b.axes[k].scale(1.0 / sides[k]) } else { P3 { x: 0.0, y: 0.0, z: 0.0 } }
+                }
+            }
+            for kind in [RIDGE_X, RIDGE_Z, RIDGE_ACROSS] {
+                if (marks & kind) == 0 { continue }
+                let e = g.ridge(c, r, kind)
+                if std.f64.max(e.from.y, e.from.y + e.along.y) < lowest { continue }
+                box_on_ridge(b, units, sides, e, LIES_ON * g.grid.cell, reach, m, first, mut out)
+            }
+            if (marks & PEAK) != 0 && g.heights[at].to_f64() >= lowest { g.box_on_peak(b, units, sides, c, r, reach, m, first, mut out) }
+        }
+    }
+}
+
+/// The twelve edges of a box against an edge of the ground.
+priv fn box_on_ridge(b: GroundBox, units: [P3; 3], sides: [f64; 3], e: Ridge, slack: f64, reach: f64, m: GroundMotion, first: u64, mut out: Vec<GroundTouch>) {
+    // Quick answer for an edge that lies beside the box.
+    let middle = e.from.add(e.along.scale(0.5)).sub(b.centre)
+    for k in 0u64..3 {
+        if std.f64.abs(middle.dot(units[k])) > sides[k] + 0.5 * std.f64.abs(e.along.dot(units[k])) + reach { return }
+    }
+    for k in 0u64..3 {
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3)
+        let axis = b.axes[k].scale(2.0)
+        for corner in 0u64..4 {
+            let (a, d) = (if (corner & 1) != 0 { 1.0f64 } else { -1.0f64 }, if (corner & 2) != 0 { 1.0f64 } else { -1.0f64 })
+            let from = b.centre.add(b.axes[i].scale(a)).add(b.axes[j].scale(d)).sub(b.axes[k])
+            let .Some(over) = cross_over(e, from, axis, slack) else { continue }
+            // The ground must lie in a direction that this edge of the box has.
+            if over.normal.dot(units[i]) * a > LIES_ON || over.normal.dot(units[j]) * d > LIES_ON { continue }
+            if over.gap > reach || over.gap < -std.f64.min(sides[i], sides[j]) { continue }
+            if m.before_arrival(over, over.gap) is .Some(way) { if cross_over(e, from.add(way), axis, slack) is .None { continue } }
+            push_touch(mut out, first, GroundTouch { feature: EDGE_FEATURE, ..over })
+        }
+    }
+}
+
+/// A corner of the ground against the faces of a box.
+priv fn Ground.box_on_peak(g: Ground, b: GroundBox, units: [P3; 3], sides: [f64; 3], c: u64, r: u64, reach: f64, m: GroundMotion, first: u64, mut out: Vec<GroundTouch>) {
+    let p = g.place(c, r)
+    let q = p.sub(b.centre)
+    let at: [f64; 3] = [q.dot(units[0]), q.dot(units[1]), q.dot(units[2])]
+    for k in 0u64..3 { if std.f64.abs(at[k]) > sides[k] + reach { return } }
+    let best = GroundTouch { at: p, normal: P3 { x: 0.0, y: 1.0, z: 0.0 }, gap: -std.f64.INFINITY, feature: PEAK_FEATURE }
+    for k in 0u64..3 {
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3)
+        // Only right in front of a face, and otherwise the edges of the box are nearer.
+        if std.f64.abs(at[i]) > sides[i] || std.f64.abs(at[j]) > sides[j] { continue }
+        for side in [-1.0f64, 1.0f64] {
+            let gap = at[k] * side - sides[k]
+            if gap <= best.gap || gap > reach || gap < -sides[k] { continue }
+            let n = units[k].scale(-side)
+            if !g.peak_has(c, r, n, LIES_ON * g.grid.cell) { continue }
+            let touch = GroundTouch { at: p, normal: n, gap, feature: PEAK_FEATURE }
+            if m.before_arrival(touch, gap) is .Some(way) {
+                let then = q.sub(way)
+                if std.f64.abs(then.dot(units[i])) > sides[i] || std.f64.abs(then.dot(units[j])) > sides[j] { continue }
+            }
+            best = touch
+        }
+    }
+    if best.gap > -std.f64.INFINITY { push_touch(mut out, first, best) }
+}

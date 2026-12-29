@@ -1,6 +1,6 @@
 # The demo, second version
 
-[Load-bearing](../../examples/load_bearing/README.md) can be played through today, in plain colours and without people. This is the plan for the version that shows the whole engine. What the first version does stays, and its tests go on passing.
+[Load-bearing](../../examples/load_bearing/README.md) has seven playable shots. Forty people work in the mill, leave at the horn and return if it holds. The running game can ask a program for steel with G. The ten-shot course below shows how the playable actions fit together.
 
 **The rule:** the player does everything that happens, the engine calculates it at that moment, and the same input gives the same hash. No shot is a film.
 
@@ -8,16 +8,16 @@
 
 ## The course
 
-About five minutes. The shots in **bold** are new, the others get people, light and sound.
+The shot numbers below describe the ten-shot course. In the game today, shots 2 and 3 include the shift, first light, the racks and the horn.
 
 | Shot | What you do | What happens |
 | --- | --- | --- |
 | **1 The valley** | nothing yet | first light over hills, haze in the river bed, birds. The camera comes down to an empty yard |
 | 2 It is built | press Start | the mill rises wall by wall |
-| **3 The shift** | walk in with forty people | they carry crates, turn the winch, sweep and talk. A line shaft drives the machines, a hoist lifts sacks |
+| **3 The shift** | walk in with forty people | they carry crates, pull the levers of six presses, sweep and talk. A line shaft turns above the presses. The winches and hoists run in [Millhands](../../examples/millhands/README.md) |
 | 4 First light | strike the wall | the sun falls through your hole into the dust, and your eyes get used to it. Those nearby look up |
 | 5 Weight | strike a rack | the racks topple. Whoever is hit falls and gets up again |
-| **6 The horn** | pull the lever | everybody leaves by the nearest way. Rubble blocks the main door, so they take the other. The charges are locked until the last one is out |
+| **6 The horn** | pull the lever | the cart entry opens. Everybody leaves by the nearest way. If rubble blocks the main door, they take the other. The charges stay locked until everybody is clear |
 | 7 Load-bearing | choose posts, set off charges | the mill comes down, and its dust rolls through the yard |
 | 8 Back, and another way | press R | time runs back, the same collapse has the same hash, another post gives another one |
 | **9 The agent** | press G | a program joins the running game through its public interface. Sixteen small pictures show sixteen test worlds in which it sets off your charges against sixteen ways to put in steel. It says why it takes one, and builds it |
@@ -29,22 +29,22 @@ About five minutes. The shots in **bold** are new, the others get people, light 
 
 ## Which part of the engine is seen where
 
-"All features" shall be something that a script can count: every kind of component, action, check and trigger, and every group of methods in `engine.describe` is used by the game, by its agent or by its tests. `scripts/check_demo.py` lists what is missing. On December 26 the game used 21 of 34 actions, textures, haze and a sky, and no figures yet.
+Full coverage means using every component, action, check and trigger and every group of methods in `engine.describe` in the game, its agent or its tests. Today the game uses 29 kinds of action, including carrying, letting go and finding a way out. `scripts/check_demo.py` plays the course, compares hashes, checks the return to work, measures time and memory, and runs random players. It does not count feature coverage.
 
 | Part | Shot | Today |
 | --- | --- | --- |
 | Voxels, recipes, charges, loads, slices | 2, 4, 7 to 10 | in the game |
 | Moments, replay, hashes, lines of the last run | 8 | in the game |
-| Bodies, stacks, joints with motors and limits | 3, 5, 7 | lamps on chains only |
-| Figures, state machines, hands that reach, falls | 3, 5, 6, 10 | works in [Walker](../../examples/walker/README.md) |
-| Ways, crowds, behavior trees, blackboards | 3, 6 | a mesh of one level that doesn't follow what breaks |
+| Bodies, stacks, joints with motors and limits | 3, 5, 7 | lamps on chains, racks that tip and loose crates. Clips turn the shaft and move the presses |
+| Figures, state machines, hands that reach, falls | 3, 5, 6, 10 | forty figures from eight models, with hands that carry and pull levers, and falls among the racks |
+| Ways, crowds, behavior trees, blackboards | 3, 6 | the ways change with the rubble. People find the cart entry when the main door is blocked |
 | Sky, haze, sunbeams, dust, the eye | all | software renderer and GPU, whose pictures are less than 0.6 % apart |
 | Textures, normal maps, glass, cut-outs, recipes for materials | all | software renderer and shaders |
-| Ground from noise, particles | 1, after it | a table of heights that nothing collides with, and particles that nobody sees |
+| Ground from noise, particles | 1, after it | [Valley](../../examples/valley/README.md) has walkable hills, planted trees, a fenced road and a kiln with smoke and sparks. Leaves fall in the wind. The mill site is empty |
 | Sound with voices, hits, slides and rubble, walls that muffle, echo | all | in the game; music is missing |
-| Interface, own font, pictures, focus, gamepad | all | text and buttons only |
-| Prefabs, springs, clips | 3, 5 | one clip |
-| Agents: leases, watches, capsules, tasks, expectations, undo | 9 | works, not in a game |
+| Interface, own font, pictures, focus, gamepad | all | text, buttons, gamepad controls and the pictures of the test worlds |
+| Prefabs, springs, clips | 3, 5 | clips for the doors, lamps, machines, hammer, horn, clock and cameras |
+| Agents: leases, watches, capsules, tasks, expectations, undo | 9 | [a program saves the mill](../../examples/load_bearing/RESCUE.md) using test worlds, watches, a lease and a checked transaction |
 | Packets, delay, rolling back | two players | methods without a match |
 | Project, recording, film, play tests, export | the end | works, except for a program to download |
 
@@ -56,7 +56,7 @@ Each leaves a demo that can be played, and passes `scripts/check.sh`.
 | --- | --- | --- |
 | D1 | **Rubble that stays and rests** | half of the mill's mass or more lies there afterwards, and everything rests within 15 seconds |
 | D2 | **Looks:** textures, light, dust, glare | pictures of all shots by day, in haze and at dusk, from the software renderer |
-| D3 | **People,** in a scene of their own | forty people work and find their way out, also when the door is blocked |
+| D3 | **People** in both games | [the shift check](../../examples/load_bearing/check_shift.py) sees 31 workers use the main door and nine the cart entry. After a lintel falls into the main door, all forty take the cart entry |
 | D4 | **The same on the GPU:** haze, sky, eye, textures, figures, chips, glare, light that bounces through the bricks, dark closed rooms | each effect is as near to the software renderer as the plain picture is, and the collapse takes at most 8 ms of GPU time at 1920 × 1080 on an M4 Max |
 | D5 | **The valley:** ground that is seen, collided with and walked on, trees and fences as prefabs, smoke, leaves and sparks as particles | the player can walk from the hill to the mill, and nothing outside the wall falls through the ground |
 | D6 | **The agent:** test worlds beside the running game, their pictures on the screen, steel, a recorded session | it finds steel that holds for 60 random choices of posts, in at most 30 seconds each, while the game goes on at 60 pictures a second. The program is a script without a language model, so that anybody can run it, and any agent can take its place |
@@ -76,7 +76,7 @@ On an M4 Max at 1920 × 1080, with 60 pictures a second:
 - **Memory:** at most 2 GB, with the moments kept for going back.
 - **The start:** at most 2 seconds until the first picture.
 
-`check_demo.py` measures each of them, and the end of the demo shows them for the computer that it runs on.
+`check_demo.py` measures time per tick and memory without drawing. It reports the best time for each tick across the requested runs. Picture time, startup and memory with graphics need separate measurements.
 
 ## What it won't claim
 

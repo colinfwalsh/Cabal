@@ -1,15 +1,16 @@
 # Load-bearing
 
-A game of seven shots. On a September evening a brick mill rises around you, you break light into it, topple what stands in it, look at what each of its parts carries, and bring it down with charges at posts that you choose. Then you go back in time and see the same collapse again, choose another post for another collapse, and in the end the mill gets steel and survives the same charges. A line at the bottom says what to do next. Nothing goes on because time has passed, only because you did something.
+Forty people come to work in a brick mill that rises around you. Break a hole for the light, topple the racks and sound the horn. When everyone is clear, pick a post to blow up. Go back in time to see the same collapse, try a different post, then see whether steel can save the mill and bring everyone back to work.
 
 ```sh
-build/cabal_cli test --project examples/load_bearing                    # plays all of it, about 20 seconds
+build/cabal_cli test --project examples/load_bearing                    # plays the recorded tests
 build/cabal_cli play load_bearing.game.json --project examples/load_bearing
 python3 examples/load_bearing/make_look.py                              # draws its pictures and models again, about a minute
 python3 examples/load_bearing/build.py build/cabal_cli                  # builds the game again
-python3 examples/load_bearing/play.py build/cabal_cli --pictures build/demo-second   # plays it like a person and draws 18 pictures
+python3 examples/load_bearing/play.py build/cabal_cli --pictures build/demo-second   # plays it like a person and draws the shots
 python3 examples/load_bearing/play.py build/cabal_cli --sounds build/sound/shots        # writes what one hears in each shot as a WAV file, and plays nothing
-python3 scripts/check_demo.py build/cabal_cli                           # how far it is from finished, about 70 seconds
+python3 examples/load_bearing/check_shift.py build/cabal_cli --pictures build/shift    # also drops masonry across the door
+python3 scripts/check_demo.py build/cabal_cli --runs 5 --players 1       # replay, timing, memory and a random player
 ```
 
 The game was made and tested without a window: with the inputs that the keys set, the buttons on the screen, and pictures of the software renderer. Nobody has played it with a mouse yet.
@@ -18,7 +19,7 @@ The game was made and tested without a window: with the inputs that the keys set
 | --- | --- | --- |
 | W A S D | left stick | walk |
 | mouse, arrow keys | right stick | look |
-| left mouse button, E | right trigger | strike with the hammer |
+| left mouse button, E | right trigger | strike with the hammer or pull the horn lever |
 | L, held | left shoulder | show the loads in colour, first from outside, then in the hall |
 | Tab | Y | open and close the board of the sixteen charges |
 | R | X | go back, when the line at the top says so |
@@ -31,14 +32,14 @@ When there is something to see that the player can't see from where they stand, 
 | Shot | What you do | What happens |
 | --- | --- | --- |
 | 1 It is built | press Start | the mill rises around its yard in 20 seconds, wall by wall, and the clock in its tower starts and shows the time of the scene |
-| 2 First light | go in, strike the wall | the door shuts, it is nearly dark, and three or four blows open a hole that the sun falls through |
-| 3 Weight | strike a rack near its top | five racks with crates topple like dominoes, the lamps go on row by row and swing on their chains, the shutters fall and the door opens |
+| 2 First light | go in with the shift, strike the wall | the door shuts behind the last worker. As you open a hole to let the light in, the people nearby flinch |
+| 3 Weight | strike a rack near its top, then pull the lever beside the door | five racks topple. Carriers in their path drop what they hold, fall and get up. The main door opens. The horn opens the cart entry and calls everyone out |
 | 4 Load-bearing | hold L, then set off charges on the board | colours show how much of its strength each part uses: green up to 10 %, yellow, orange above 20 %, red above 40 %. The board has the same colours. A green post changes nothing, the orange one takes the corner of the mill with it, a red one the mill |
 | 5 Back | press R | the game goes back to before the last charge and plays your input again. The hash of the collapse is the same, and lines show where everything was the first time |
 | 6 Another way | press R, choose another post | another collapse, another hash, and a line of text that says what fell |
-| 7 It holds | press R, then R again | the whole mill is back, blue steel goes in beside the five posts that were orange or red, and your charges go off again, all of them. The mill stands, and the screen shows what the steel carries |
+| 7 It holds | press R, then R again | the whole mill is back, blue steel goes in beside the five posts that were orange or red, and your charges go off again, all of them. The mill stands, the screen shows what the steel carries and the shift returns |
 
-If the mill falls with the steel in it, the end says that instead.
+If you leave without pulling the lever, the foreman goes to it. Walk well away from the mill. The board stays locked while anyone, including you, is within the square that reaches 17.5 m from the centre. It closes again if you come back. The same lock guards R before the final attack, including the one with the agent’s steel. If the mill falls with the steel in it, the shift stays outside.
 
 Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), tries sixteen ways to save the mill while you walk about, and builds the lightest that holds.
 
@@ -47,7 +48,7 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
 - **It isn't a film.** In shot 5 the game calculates the collapse again from the same moment and the same input; the screen says "Replay" while it does. The hash is taken from all bodies and voxels when the mill has been falling for five seconds and its tower has sunk, not from a list.
 - **Going back is shown,** but it isn't calculated backwards: pictures that the engine kept run in reverse for two seconds, over a mill that is whole again already.
 - **The corner can fall alone.** A joint of 20 cm separates it from the mill, because what is built together falls together. Carts drive in below it, so its post A1 carries three storeys and a loft full of flour, which stands right above it. Broken off, the corner leans for some seconds before it falls.
-- **What falls depends on the post, how it falls also on the tick.** Each post was blown up as the first one at eight different moments, A1 at 384:
+- **What falls depends on the post, how it falls also on the tick.** In an earlier measurement before the shift joined the game, each post was blown up first at eight different moments, A1 at 384.
 
   | Post | Colour | What fell |
   | --- | --- | --- |
@@ -60,16 +61,17 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
 
   Posts that are already gone change this. The same tick and the same posts always give the same collapse.
 - **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 96 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels. In the end it carried at most 92 % of what breaks it, for a moment up to 185 %. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
-- **163 crates,** five racks and nine lamps on chains stand in the hall. Up to about 600 more can fall in a heap beside them before a tick with one thread takes more than 4 ms: with 600 the slowest takes 3.9 ms, and 1,000 take 4.7 ms (median) to 5.3 ms (slowest). Release build, 14-core Apple silicon Mac, best of 15 runs, with a load of 22 to 52 from other programs.
-- **The collapse takes longer than 4 ms per tick.** With one thread the median of the whole course is 0.6 ms, but 18 % of its ticks take more than 4 ms, 0.2 % more than 12 ms and the slowest 14.0 ms (same computer, best of 3 runs, with a load of 11). The slow ones begin 4 seconds after the charge, when the mill comes down, and last for about ten seconds, until the pieces lie still. `scripts/check_demo.py` prints the numbers for your computer.
+- **The shift** has twelve carriers, six press operators, six sweepers, five groups of three who talk, and a foreman. The hall has two carts, 147 crates, five racks and nine lamps on chains. The line shaft turns above the six presses. The winches and hoists are in [Millhands](../millhands/README.md).
+- **The budget** is a 4 ms median at work, at most 12 ms per tick during the collapse on one thread, and 2 GB including the saved moments. `scripts/check_demo.py` times the calls including hashes. It reports slow ticks and measures memory without drawing. On a 14-core Mac at load 34, the best time per tick over five runs gave a 2.19 ms median at work. During the first collapse and its replay, 652 of 1,719 ticks exceeded 12 ms and the slowest took 30.30 ms. Peak memory with one thread was 298 MB.
 - **Everything one sees is made here.** `make_look.py` draws the bricks, boards, gravel, plaster, trees, clouds and hills from formulas and seeded generators, and every run gives the same bytes. Nothing was downloaded, and no image generator was used.
-- **Everything one hears is made here too.** Bricks, beams, steel, charges, steps and the walls that rise have no recordings: the engine calculates their sound from what they are made of and how hard they meet, and the hall echoes as long as it has a roof. What it can't know comes from `make_sounds.py`, which calculates ten short sounds: the wind in the trees, the bell, the horn, the door, the lamps and their switch, the fuse, and the hammer on iron and wood.
+- **Everything one hears is made here too.** Bricks, beams, steel, charges, steps and the walls that rise have no recordings: the engine calculates their sound from what they are made of and how hard they meet, and the hall echoes as long as it has a roof. What it can't know comes from `make_sounds.py`, which makes the wind, bell, sliding door, lamps, switch, fuse and hammer blows. Millhands supplies the horn and presses.
 - **What is still poor:** there is no music, and it is silent for the two seconds in which time runs backwards. A blow with the hammer that first meets the bricks beside a shutter sounds of brick, also where the shutter is what one sees. When the mill has come down, its dust hides the ruin until the shot ends. Close to a charge the dust is a large even area, and it hides the post that breaks. The text beside a hash can still change after the hash is taken: "all but the corner fell" becomes "everything fell" when the corner follows some seconds later. The windows of the upper floors are plain holes. A tree is a picture on a card, which shows when the mill's shadow falls straight across it. The hammer floats without hands. Dust flows through the mill's walls. In a tall window the camera sees as much from top to bottom as in a wide one, so the mill is cut off at its sides. The lines of the run before stay in the picture until the game ends.
 
 | File | What it is |
 | --- | --- |
-| `load_bearing.game.json` | the game: 663 entities and 367 rules. The mill is in it as a recipe, not as voxels |
+| `load_bearing.game.json` | 1,056 entities and 595 rules. The mill starts as a recipe |
 | `build.py` | builds the game through the API and saves it. The mill's walls, floors and tower come from [examples/mill](../mill/README.md), by import; its posts, its corner and its steel are its own |
+| [people.py](../millhands/people.py) | the shared shift, its tools, figures, movements and ways out. `SHIFT` in `build.py` places them in this hall |
 | `look.py` | what the game looks like, as data: its materials, the hour, the air, and what stands around the yard |
 | `views.py` | the ways of the second camera, as places and times. Each becomes a clip of the entity `Crane` |
 | `sounds.py` | what one hears beside the physics: what the things are made of that have no voxels, and the rules that start and stop the sounds |
@@ -94,7 +96,7 @@ The entity `Story` holds the state as data: which part of the game it is, the go
 | back in time | `keep_moment` before each charge, `go_back` with `carry` for what the story should remember, and `replay`; `backwards_sec` shows for two seconds how the mill rises again |
 | two collapses in one picture | `outline_last_run` when a charge goes off: what fell in the run before is drawn as lines over this one |
 | the lamps hum, the fuse burns, the wind blows | `play_sound` at a place or at the thing itself, with `looping` for what goes on, and `stop_sound` when the power fails or the charge is put out. After going back, what sounded at that moment sounds again |
-| the steps, and what falls | data only: `step_sound` for the player, `sound_material` for doors, crates and chains |
+| the steps, and what falls | `step_sound` for the player and the millhand animation machine, `sound_material` for doors, crates and chains |
 | the hashes | `take_hash`, at the earliest five seconds after the mill gave way, when less than 6 m of its middle are joined to the ground and no loose piece is left where the tower was |
 | the colours on the board | the same `sense_load`, at the sixteen posts, whenever the board opens |
 | what fell | checks of the `height` that is still joined to the ground, and a trigger at the top of the corner that no loose piece touches any more |
@@ -102,6 +104,8 @@ The entity `Story` holds the state as data: which part of the game it is, the go
 
 ## The tests
 
-Each shot has one to three tests that play the recorded inputs and check what is there at the end. Together they are the whole course of about 8,200 ticks, and `scripts/check_determinism.py` compares their hashes on three platforms. Between them stand four tests that look at one tick only and say that nothing on the screen is covered or cut off at 16:9 and 9:16.
+Each shot has one to three tests that play the recorded inputs and check what is there at the end. Together they are the whole course of 9,558 ticks, and `scripts/check_determinism.py` compares their hashes on three platforms. Between them stand four tests that look at one tick only and say that nothing on the screen is covered or cut off at 16:9 and 9:16.
+
+In the recording D4 demonstrates a green post, B2 brings down the mill, and A1 takes just the corner on the other run. `check_shift.py` tries B2 as the very first charge. It also checks the sound at the racks and lever, the tilted racks, both ways out, and the lock when you approach an open board. In the second evacuation it drops an unsupported brick lintel outside the door and places two workers together beside the lever. The engine calculates the fall, rubble and detours. The tipping rule makes people in the path of the racks fall even when a rack leans too slowly to knock anybody over. They can slip past loose objects to get free. The normal course leaves both exits available.
 
 After a change that alters a collapse, run `play.py --write`: the person in it looks where things are and walks there, so it usually finds its way through again. Look at the pictures afterwards. If the tests then say that all but the corner fell in shot 4, the collapse went the other of its two ways (see the table above): let the person in `play.py` hold L a little longer or shorter.

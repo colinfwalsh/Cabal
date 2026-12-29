@@ -29,6 +29,7 @@ from build import GAME, Engine  # noqa: E402
 
 TESTS = os.path.join(HERE, "tests", "story.test.json")
 VOXELS = 1019040
+LEVER = (-1.9, 0.8, -9.1)  # It sounds the horn.
 STEP = 4.5 / 60  # Metres that a person walks in a tick.
 TURN = 2  # Degrees that a held arrow key turns in a tick, at the input 1.
 LIES = 360  # Ticks after its hash was taken, when nothing of the mill moves any more.
@@ -164,8 +165,14 @@ class Person:
         self.step(24)
 
     def set_off(self, post):
-        if self.story("open") == "no":
+        for _ in range(60):  # It is locked until everybody is far enough away.
+            if self.story("open") != "no":
+                break
             self.tap("board")
+            if self.story("open") == "no":
+                self.step(30)
+        if self.story("open") == "no":
+            sys.exit(f"tick {self.tick}: the charge at {post} is still locked: {self.story('hint')}")
         self.press(f"Fire {post}")
 
     def wait_for(self, state, ticks=2500):
@@ -174,6 +181,31 @@ class Person:
             if self.tick >= until:
                 sys.exit(f"tick {self.tick}: still '{self.story('state')}' after {ticks} ticks, not '{state}'")
             self.step(5)
+
+    def wait_until(self, name, key, value, ticks=2500):
+        until = self.tick + ticks
+        while (now := self.call("world.get_data", entity_id=self.id(name), key=key)["data"][key]) != value:
+            if self.tick >= until:
+                sys.exit(f"tick {self.tick}: {key} of {name} is still {now} after {ticks} ticks, not {value}")
+            self.step(5)
+
+    def pull_the_lever(self):
+        """From near by, and again from elsewhere if somebody stands in front of it. The foreman would do it later."""
+        for x, z in ((-0.9, -7.6), (-2.6, -7.4), (-1.9, -7.0)) * 3:
+            self.get_to(x, z)
+            self.strike(*LEVER)
+            if self.call("world.get_data", entity_id=self.id("Shift"), key="state")["data"]["state"] != "work":
+                return
+        sys.exit(f"tick {self.tick}: no hand reaches the lever")
+
+    def get_to(self, x, z):
+        """Walks there, also when people are in the way."""
+        for _ in range(8):
+            self.walk(x, z)
+            here = self.place()
+            if math.hypot(x - here[0], z - here[2]) < 1:
+                return
+        sys.exit(f"tick {self.tick}: no way to {x}, {z}, only to {here}")
 
 
 def check(what, of=None, **more):
@@ -202,7 +234,9 @@ def first_light(p):
     p.walk(0, -14)
     p.walk(0, -4)
     p.wait_for("dark")
-    p.walk(-8, -6)
+    p.wait_until("Door", "shut", True)  # Behind the last of the forty.
+    p.step(60)
+    p.get_to(-7.9, -6)  # From here the first collapse takes the whole mill and the third only the corner. A step further it can be otherwise.
     p.look(-9.7, 1.6, -6)
     p.step(30)
     p.picture("2a-dark")
@@ -222,28 +256,45 @@ def first_light(p):
 
 
 def weight(p):
-    p.walk(1.5, -6.3)
+    p.get_to(1.5, -6.3)
     p.look(3.9, 1.4, 0)
     p.step(90)
     p.picture("3a-racks")
-    p.walk(3.9, -5.6)
+    p.get_to(3.9, -5.6)
     p.look(3.9, 1.95, -3.6)
     p.step(5)
     p.tap("strike")
     p.step(80)
     p.picture("3b-toppling")
+
+
+def horn(p):
     p.wait_for("out", 600)
     p.step(120)
-    p.walk(0, -6.5)
-    p.walk(0, -16)
+    p.pull_the_lever()
+    p.picture("3c-horn")
+    p.get_to(0, -8)
+    p.get_to(0, -16)
     p.back_away(-6, -37, 9)
     p.wait_for("loads")
+
+
+def too_early(p):
+    p.look(0, 8, 0)
+    p.hold("loads", 1)
+    p.step(40)
+    p.hold("loads", 0)
+    p.wait_for("fire", 60)
+    p.tap("board")
+    p.picture("3d-locked")
+    if p.story("open") != "no" or "locked" not in p.story("hint"):
+        sys.exit(f"the charges aren't locked: {p.story('hint')}")
 
 
 def one_charge(p):
     p.look(0, 8, 0)
     p.hold("loads", 1)
-    p.step(420)
+    p.step(450)
     p.picture("4a-loads")
     p.hold("loads", 0)
     p.step(2)
@@ -254,7 +305,10 @@ def one_charge(p):
 
 
 def sinks(p, ticks):
+    until = p.tick + 1500
     while p.story("sink") < ticks:
+        if p.tick >= until:
+            sys.exit(f"tick {p.tick}: the mill is still standing after the charge at {p.story('last')}")
         p.step(5)
 
 
@@ -317,6 +371,10 @@ def it_holds(p):
     p.picture("7b-holds")
 
 
+def far_away(op="=="):
+    return check("data", "name:Shift", key="near", op=op, value=0)
+
+
 def readable(where):
     """Nothing of the interface is cut off or covered, neither in a wide picture nor in a tall one. This looks at one
     tick, because laying out the interface four times takes longer than the tick."""
@@ -330,10 +388,15 @@ SHOTS = [
     readable("the goal and the numbers"),
     ("2: blows with the hammer let light fall in", first_light, [
         story("state", "racks"), check("voxels", "name:Mill", op="<=", value=VOXELS - 500), check("position", "name:Door", axis="x", op="<", value=0.01)]),
-    ("3: one blow topples the row of racks, and the door opens", weight, [
+    ("3: the racks tip among the workers", weight, [
+        check("animating", "tag:person", name="down"), check("data", "name:Shift", key="state", value="work")]),
+    ("3: the horn calls everybody out through the door and cart entry", horn, [
         story("state", "loads"), check("position", "name:Rack top 1", axis="y", op="<", value=1.3),
-        check("position", "name:Rack top 5", axis="y", op="<", value=1.3), check("position", "name:Door", axis="x", op=">", value=2.6)]),
-    ("4: one charge at the edge leaves the mill standing", one_charge, [story("state", "fire"), tower(">", 20), story("corner", "stands"), check("data", "name:Story", key="charges", op="==", value=1)]),
+        check("position", "name:Rack top 5", axis="y", op="<", value=1.3), check("position", "name:Door", axis="x", op=">", value=2.6),
+        check("data", "name:Shift", key="state", op="!=", value="work"), check("data", "name:Gate south 1", key="loose", value=True)]),
+    ("3: the charges are locked as long as somebody is near", too_early, [
+        story("state", "fire"), story("open", "no"), story("hint", "The charges are locked: not everybody is out yet"), check("ui_visible", "name:Board", negate=True), far_away("!=")]),
+    ("4: one charge at the edge leaves the mill standing", one_charge, [story("state", "fire"), tower(">", 20), story("corner", "stands"), check("data", "name:Story", key="charges", op="==", value=1), far_away()]),
     ("4: one at a post in the middle makes it give way", another_charge, [story("state", "falling"), tower("<", 20)]),
     ("4: the mill comes down, and its hash is taken", to_the_ground, [
         story("state", "fallen"), tower("<", 6), story("first", "-", "!="), story("first_did", "everything fell"), check("voxels", "name:Mill", op="<", value=VOXELS // 8)]),
@@ -347,7 +410,8 @@ SHOTS = [
     ("6: another collapse, another hash: only the corner fell", to_the_ground_again, [
         story("state", "ruin"), tower(">", 20), story("corner", "fell"), story("third_did", "only the corner fell"), check("data", "name:Story", key="third", value_of="first", negate=True)]),
     ("7: with steel in it, the mill holds against the same charges", it_holds, [
-        story("state", "end"), story("title", "It holds"), tower(">", 20), check("ui_visible", "name:End"), check("ui_visible", "name:Again")]),
+        story("state", "end"), story("title", "It holds"), tower(">", 20), check("ui_visible", "name:End"), check("ui_visible", "name:Again"),
+        check("data", "name:Shift", key="state", value="work")]),
     readable("the end"),
 ]
 
@@ -377,6 +441,9 @@ def main():
         if play:
             play(person)
         print(f"{name}: tick {begin} to {person.tick}, {time.time() - began:.1f} s", flush=True)
+        seen = person.call("sim.expect", checks=checks, mode="together", within_ticks=0)
+        if not seen["ok"]:
+            sys.exit(f"{name}: " + "; ".join(f"{one['check']}: {one['actual']}" for one in seen["checks"] if not one["passed"]))
         if person.heard:
             file = f"{len([one for one in tests if one['expect']['within_ticks']]) + 1:02}-{play.__name__}.wav"
             print(f"    {file}: {person.write_heard(os.path.join(given.sounds, file))}", flush=True)

@@ -26,7 +26,7 @@ import time
 HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 DEMO = os.path.join(HOME, "examples", "load_bearing")
 HASH_EVERY = 60
-MOST_MEMORY = 3e9  # Bytes.
+MOST_MEMORY = 2e9  # Bytes, with the moments for going back.
 REWINDS = 100
 HEAP_SECONDS = 10
 STARTS = ("menu", "enter", "racks", "fire", "fallen", "ready")  # Where random players begin.
@@ -45,7 +45,7 @@ class Engine:
 
     def __init__(self, binary, threads=1):
         self.log = tempfile.TemporaryFile(mode="w+")
-        self.process = subprocess.Popen([binary, "serve", "--threads", str(threads)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.process = subprocess.Popen([binary, "serve", "--project", DEMO, "--threads", str(threads)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.log, text=True)
         self.peak = 0
 
@@ -155,6 +155,11 @@ def whole_course(binary, course, threads, saves=None):
             found["towers"][ends[tick]] = {op: tower(engine, op, height)["ok"] for op, height in (("<", 6), (">", 20))}
     found["story"] = {key: engine.story(key) for key in ("title", "first", "second", "third", "third_did")}
     found["stands"] = tower(engine, ">", 20, 600)
+    found["returned"] = engine.call("sim.expect", mode="together", within_ticks=2400, checks=[
+        {"check": "data", "of": "name:Shift", "key": "inside", "value": 40},
+        {"check": "data", "of": "tag:person", "key": "mode", "op": "!=", "value": "work", "negate": True},
+        {"check": "animating", "of": "tag:person", "name": "lever"},
+        {"check": "holding", "of": "tag:person"}])
     engine.end()
     found["log"], found["peak"] = engine.said(), engine.peak
     return found
@@ -270,6 +275,13 @@ def main():
     line("", "report", "slowest: " + ", ".join(f"{ms:.1f} ms in shot {course.shot(tick)} (tick {tick})" for ms, tick in ordinary[:-6:-1]))
     line("", "report", "ticks in which the game goes back: " + ", ".join(f"{best[tick - 1]:.1f} ms in shot {course.shot(tick)}" for tick in sorted(back)))
     line("", "report", "medians of the runs: " + ", ".join(f"{ms:.2f} ms" for ms in medians))
+    # The shift is in by the first blow. Stop counting work at the blow on the rack.
+    blows = [one["tick"] for one in course.inputs if one.get("name") == "strike" and one["value"]]
+    working = sorted(best[blows[0]:next(tick for tick in blows if course.shot(tick) == "3")])
+    charge = max(one["tick"] for one in course.inputs if one.get("press", "").startswith("name:Fire ") and course.shot(one["tick"]) == "4")
+    falling = [ms for ms, tick in ordinary if tick > charge and course.shot(tick) in ("4", "5")]
+    line("Shift", "report", f"work median {working[len(working) // 2]:.2f} ms, {sum(ms > 4 for ms in working)} of {len(working)} above 4 ms")
+    line("Collapse", "report", f"first fall and replay worst {max(falling):.2f} ms, {sum(ms > 12 for ms in falling)} of {len(falling)} above 12 ms")
     line("Frame times", None, "pictures on the graphics processor, on mains power, five runs in a row")
 
     with tempfile.TemporaryDirectory() as saves:
@@ -291,6 +303,7 @@ def main():
         line("", one["towers"]["6"][">"] and one["story"]["third_did"] == "only the corner fell",
              "after shot 6 more than 20 m of it hold, and only the corner fell")
         line("", told["title"] == "It holds" and one["stands"]["ok"], f"shot 7 ends with '{told['title']}', and 600 ticks later more than 20 m hold")
+        line("Shift", one["returned"]["ok"] and eight["returned"]["ok"], "all 40 back inside and working within 50 seconds, with 1 and 8 threads")
 
         said = [what for found in (one, eight) for what in found["problems"] + found["log"].strip().splitlines()]
         line("Log", not said, f"{len(said)} errors and warnings{': ' + str(said[0])[:300] if said else ''}")

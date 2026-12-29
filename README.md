@@ -68,7 +68,7 @@ build/cabal_cli screenshot orb_run.game.json shot.png --width 640 --height 400 -
 build/cabal_cli describe --category physics            # methods with their parameters
 ```
 
-[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into. [examples/mill](examples/mill/README.md) is a mill that charges bring down, and a script that makes it survive them by following the engine's advice. [examples/load_bearing](examples/load_bearing/README.md) is a game of seven shots around that mill, from its first brick to the steel that holds it. [examples/walker](examples/walker/README.md) is a person who walks over stairs, a ramp and rubble, and the place to start a character of your own. [examples/millhands](examples/millhands/README.md) is forty people at work in the mill, who find their way out when the horn sounds.
+[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into. [examples/mill](examples/mill/README.md) is a mill that charges bring down, and a script that makes it survive them by following the engine's advice. [examples/load_bearing](examples/load_bearing/README.md) takes you through a shift at that mill. Topple the racks, sound the horn and watch forty people find their way out. Once everyone is clear, choose a post to blow up, rewind the collapse and try to save the mill with steel. [examples/walker](examples/walker/README.md) is a person who walks over stairs, a ramp and rubble, and the place to start a character of your own. [examples/millhands](examples/millhands/README.md) is forty people at work in the mill, who find their way out when the horn sounds.
 
 | Command | What it does |
 | --- | --- |
@@ -114,12 +114,13 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 | `pkg/cabal_play` | a person's game while it runs: ticks against the clock, input, the free camera, what a picture shows between two ticks |
 | `pkg/cabal_media` | clips, springs, audio analysis; the engine uses the first two |
 | `pkg/cabal_ai` | navigation mesh, ground of several levels and ways over it, crowds, behavior trees |
-| `pkg/cabal_vfx` | particles, terrain, inverse kinematics |
+| `pkg/cabal_vfx` | particles, inverse kinematics |
 | `pkg/cabal_anim` | skeletons, clips and poses |
 | `pkg/cabal_net` | rollback, replication, packet simulation, build packaging |
 | `pkg/cabal_assets` | content-addressed assets and their dependencies |
 | `pkg/cabal_loom` | leases, messages and work sharing between agents |
 | `pkg/cabal_voxel` | destructible voxel worlds |
+| `pkg/cabal_ground` | hills, rivers, roads and yards from a recipe, and what touches them |
 | `pkg/cabal_sound` | a mixer for recordings and for hits computed from physics |
 | `pkg/cabal_ui` | the interface of games: fonts, layout, and drawing it in software |
 | `pkg/cabal_speakers` | plays what the mixer makes on the sound card of a Mac |

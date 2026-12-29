@@ -9,8 +9,8 @@ other program can take its place.
 
 It knows nothing about this mill. The game says what it needs (see rescue.py): which building, which entities go off, and
 where a recipe goes. Where the posts are and what they carry it measures in a copy of the game. A test world is such a
-copy in an engine of its own: the steel goes in and the charges go off by the game's own rules. The engine is
-deterministic, so what holds there holds here, down to the last voxel.
+copy in an engine of its own. The steel goes in and the charges go off by the game's own rules. The live game may
+receive the answer on a different tick, so the program checks the result down to the last voxel.
 """
 
 import argparse
@@ -85,6 +85,17 @@ class World:
         self.process = subprocess.Popen(["nice", "-n", "10", binary, "serve", "--threads", "1", "--project", project],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.count = 0
+        self.original = None
+
+    def reset(self, scene):
+        """One private engine per worker. Undo the probes or previous trial before trying the next idea."""
+        if self.original is not None:
+            self.call("tx.rollback")
+        # A search hands every trial the same immutable copy. A different copy must be loaded in full.
+        if self.original is not scene:
+            self.call("scene.load", scene=scene)
+        self.call("tx.begin")
+        self.original = scene
 
     def call(self, method, **params):
         self.count += 1
@@ -432,7 +443,7 @@ def try_out(world, copy, how, plan, idea, is_wanted, picture=PICTURE):
             raise Gone()
         return data_of(call, wanted)
 
-    call("scene.load", scene=copy)
+    world.reset(copy)
     lap("load")
     wanted = find(call, "tag:help wanted")[0]["entity_u64"]
     before = call("voxel.describe", entity_id=plan.building)
@@ -616,7 +627,7 @@ class Rescuer:
         self.workers.wanted = question
 
         def examine(world):
-            world.call("scene.load", scene=copy)
+            world.reset(copy)
             copied = world.call("voxel.describe", entity_id=building, hash=True)["hash"]
             return copied, Plan(world.call, how)
 

@@ -11,8 +11,9 @@ priv const RUBBLE_HALF: f64 = 0.05
 const RUBBLE_CELL: u64 = 40
 /// Voxels of rubble that one tick lays, and that one tick lets fall again.
 pub const MAX_VOXEL_RUBBLE_PER_TICK: u64 = 2048
-/// Different columns that one tick looks at for that. They cost the most: each asks which bodies are over it.
-priv const RUBBLE_COLUMNS_AT_ONCE: u64 = 4096
+/// How often one tick may ask what is in a cell before it lays no more. That is what takes the time, because each question
+/// goes to all bodies that reach over the cell.
+priv const RUBBLE_ASKS_AT_ONCE: u64 = 8000
 /// How often one tick looks at a column, whether it is another one or not.
 priv const RUBBLE_LOOKS_AT_ONCE: u64 = 8192
 /// Columns that a lot of rubble looks at when it lands, beside two for each voxel. Each time it finds no room it may
@@ -254,7 +255,7 @@ priv struct Pour {
 
 /// Whether this tick has done enough. All other rubble waits in the air.
 priv fn Pour.is_full(pour: Pour) -> bool {
-    pour.laid >= MAX_VOXEL_RUBBLE_PER_TICK || pour.looks >= RUBBLE_LOOKS_AT_ONCE || pour.seen.all.len() >= RUBBLE_COLUMNS_AT_ONCE
+    pour.laid >= MAX_VOXEL_RUBBLE_PER_TICK || pour.looks >= RUBBLE_LOOKS_AT_ONCE || pour.seen.asked >= RUBBLE_ASKS_AT_ONCE
 }
 
 /// A column of the world that a lot has found.
@@ -275,8 +276,10 @@ priv struct PourColumn {
 priv struct SeenColumns {
     places: Map<u64, u32> = Map.new()
     all: Vec<SeenColumn> = []
-    /// The bodies over the columns, by their numbers in the ground.
-    over: Vec<u32> = []
+    /// The bodies over the columns.
+    over: Vec<cabal_physics.PourOver> = []
+    /// How often somebody has asked what is in a cell.
+    asked: u64 = 0
 }
 
 @derive(Copy)
@@ -293,6 +296,8 @@ priv struct SeenColumn {
     state: cabal_physics.PourCell = .Free
     /// The last lot that has found it.
     lot: u32 = 0
+    /// Lots that land here and have tried less often than this find no room, as far as one before them has seen.
+    crowded: u32 = 0
 }
 
 @inline
@@ -511,21 +516,18 @@ priv fn Engine.find_landing(engine: Engine, mut pour: Pour, mut f: FallingRubble
 /// one beside it, and if there is none, the rubble comes out on top. None if there is no way out.
 priv fn Engine.start_from(engine: Engine, ground: cabal_physics.PourGround, mut seen: SeenColumns, x: i32, y: i32, z: i32) -> Option<PourColumn> {
     for ring in 0i32..RUBBLE_ASIDE + 1 {
-        let best: Option<(u64, i32, i32)> = .None
+        let ways: Vec<(u64, i32, i32)> = []
         for dz in -ring..ring + 1 {
             for dx in -ring..ring + 1 {
                 if std.num.max(dx.abs(), dz.abs()) != ring { continue }
                 // Among equally near ones any will do, but not always the one on the same side.
-                let one = ((dx * dx + dz * dz).to_u64() << 32 | (stirred(column_key(x + dx, z + dz)) & 0xffff_ffff), x + dx, z + dz)
-                if best is .Some(b) && b.0 <= one.0 { continue }
-                let at = seen.place(ground, x + dx, z + dz)
-                if !(seen.level(engine, ground, at, x + dx, y, z + dz, 0) is .Some(_)) { continue }
-                best = .Some(one)
+                ways.push(((dx * dx + dz * dz).to_u64() << 32 | (stirred(column_key(x + dx, z + dz)) & 0xffff_ffff), x + dx, z + dz))
             }
         }
-        if best is .Some((_, bx, bz)) {
+        ways.sort()
+        for (_, bx, bz) in ways {
             let at = seen.place(ground, bx, bz)
-            if seen.level(engine, ground, at, bx, y, bz, RUBBLE_CLIMB) is .Some((level, state)) {
+            if seen.level(engine, ground, at, bx, y, bz, 0) is .Some((level, state)) {
                 return .Some(PourColumn { x: bx, z: bz, level, state, seen: at })
             }
         }
@@ -555,8 +557,9 @@ priv fn SeenColumns.forget(mut s: SeenColumns) {
     s.over.clear()
 }
 
-priv fn SeenColumns.look(s: SeenColumns, engine: Engine, ground: cabal_physics.PourGround, at: u32, x: i32, y: i32, z: i32) -> cabal_physics.PourCell {
+priv fn SeenColumns.look(mut s: SeenColumns, engine: Engine, ground: cabal_physics.PourGround, at: u32, x: i32, y: i32, z: i32) -> cabal_physics.PourCell {
     let c = s.all[at.to_u64()]
+    s.asked += 1
     ground.cell_in(engine.voxels, s.over, c.first, c.end, cell_middle(x, y, z), RUBBLE_HALF)
 }
 
@@ -634,6 +637,9 @@ priv fn Engine.pour_out(mut engine: Engine, mut pour: Pour, f: FallingRubble) ->
         add_rubble(mut engine.game.rubble.drifted, f.material, units)
         return 0
     }
+    // Often a whole shower comes down on something that still moves. If each lot looked all around, that alone would take
+    // a millisecond.
+    if pour.seen.all[start.seen.to_u64()].crowded > f.tries { return units }
     let (x0, z0) = (start.x, start.z)
     let columns: Vec<PourColumn> = [start]
     pour.lot += 1
@@ -641,7 +647,8 @@ priv fn Engine.pour_out(mut engine: Engine, mut pour: Pour, f: FallingRubble) ->
     let queue: Vec<(i64, u32)> = []
     push_cost(mut queue, (pour_cost(x0, z0, x0, z0, start.level), 0u32))
     let cells: Vec<(i32, i32, i32)> = []
-    let most = pour.looks + std.num.min(RUBBLE_LOOKS_OF_A_LOT << f.tries, RUBBLE_COLUMNS_AT_ONCE / 4) + 2 * (units / RUBBLE_CELL)
+    let begun = pour.looks
+    let most = pour.looks + std.num.min(RUBBLE_LOOKS_OF_A_LOT << f.tries, RUBBLE_LOOKS_AT_ONCE / 8) + 2 * (units / RUBBLE_CELL)
     while units >= RUBBLE_CELL && !pour.is_full() && pour.looks < most {
         let .Some((_, at)) = pop_cost(mut queue) else { break }
         pour.looks += 1
@@ -662,7 +669,8 @@ priv fn Engine.pour_out(mut engine: Engine, mut pour: Pour, f: FallingRubble) ->
                 push_cost(mut queue, (pour_cost(x0, z0, c.x, c.z, level), at))
             }
         }
-        if !c.opened {
+        // The last voxel needs no way on, and most lots have only one or two.
+        if !c.opened && units >= RUBBLE_CELL {
             columns[at.to_u64()].opened = true
             for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
                 let (x, z) = (c.x + dx, c.z + dz)
@@ -675,6 +683,14 @@ priv fn Engine.pour_out(mut engine: Engine, mut pour: Pour, f: FallingRubble) ->
                 columns.push(PourColumn { x, z, level, state, seen: place })
                 if found is .Some(_) { push_cost(mut queue, (pour_cost(x0, z0, x, z, level), next)) }
             }
+        }
+    }
+    if cells.is_empty() && units >= RUBBLE_CELL && !pour.is_full() {
+        // The first quarter of what it has opened lies closest to it, and who starts there would mostly look at the same.
+        let near = std.num.min(columns.len(), (pour.looks - begun) / 4 + 1)
+        for c in columns[0..near] {
+            let crowded = pour.seen.all[c.seen.to_u64()].crowded
+            pour.seen.all[c.seen.to_u64()].crowded = std.num.max(crowded, f.tries + 1)
         }
     }
     if engine.ears is .Some(_) { hear_landing(mut engine, f, cells) }

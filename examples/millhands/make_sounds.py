@@ -79,12 +79,12 @@ def press(rng, seconds=0.5):
 SOUNDS = {"horn": horn, "door": door, "press": press}
 
 
-def main(folder):
-    """Writes the files and says how long each of them is."""
+def main(folder, names=tuple(SOUNDS)):
+    """Writes the files with these names and says how long each of them is."""
     os.makedirs(folder, exist_ok=True)
     seconds = {}
-    for name, sound in SOUNDS.items():
-        samples = sound(random.Random(SEED))
+    for name in names:
+        samples = SOUNDS[name](random.Random(SEED))
         most = max(abs(value) for value in samples)
         with wave.open(os.path.join(folder, f"{name}.wav"), "wb") as file:
             file.setnchannels(1)

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Checks that a game saved in the middle of a collapse or of an evacuation goes on as if nobody had saved it.
+"""Checks that a game saved in the middle of a collapse, an evacuation or a roll down a hill goes on as if nobody had.
 
     scripts/check_saves.py build/cabal_cli                          eight moments of each, about 20 seconds
     scripts/check_saves.py build/cabal_cli --side east --ticks 215 255    these moments, counted from the key
 
 The mill of examples/mill falls to the west or to the east. In evacuation.py twelve people leave a house when the horn
-sounds, and rubble closes the door that they are walking to. At each moment the game is saved and loaded into a second engine,
+sounds, and rubble closes the door that they are walking to. On the hills of check_determinism.py things roll. At each moment the game is saved and loaded into a second engine,
 which has one thread where the first one has two. Saved again there, it must give the same file, and both must have the
 same hash at once and after 1, 31 and 181 more ticks. A state that the file leaves out shows only in those ticks.
 """
@@ -16,11 +16,12 @@ import os
 import subprocess
 import sys
 
+import check_determinism
 import evacuation
 
 MILL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "mill", "mill.game.json")
 MOMENTS = {"west": (150, 215, 240, 270, 330, 420, 510, 640), "east": (160, 215, 255, 300, 350, 400, 520, 700),
-           "horn": (5, 60, 131, 150, 180, 260, 420, 700)}
+           "horn": (5, 60, 131, 150, 180, 260, 420, 700), "hills": (40, 90, 160, 300, 500, 800)}
 
 
 class Engine:
@@ -56,13 +57,14 @@ def trouble(binary, game, side, tick):
     """What went wrong at this moment, or None."""
     try:
         with Engine(binary, 2) as first, Engine(binary, 1) as second:
-            if side == "horn":
-                for method, params in evacuation.calls():
+            if side in ("horn", "hills"):
+                for method, params in evacuation.calls() if side == "horn" else check_determinism.on_hills():
                     first.call(method, **params)
             else:
                 first.call("scene.load", scene=game)
             first.call("sim.step", ticks=30)
-            first.call("sim.set_input", name=side, value=1)
+            if side != "hills":
+                first.call("sim.set_input", name=side, value=1)
             if side == "horn" and tick > evacuation.BLAST_AFTER:
                 first.call("sim.step", ticks=evacuation.BLAST_AFTER)
                 first.call("sim.set_input", name="blast", value=1)
@@ -95,14 +97,14 @@ def main():
     given = parser.parse_args()
     with open(MILL, encoding="utf-8") as file:
         game = json.load(file)
-    moments = [(side, tick) for side in ([given.side] if given.side else ["west", "east", "horn"]) for tick in given.ticks or MOMENTS[side]]
+    moments = [(side, tick) for side in ([given.side] if given.side else ["west", "east", "horn", "hills"]) for tick in given.ticks or MOMENTS[side]]
     with concurrent.futures.ThreadPoolExecutor(given.workers) as pool:
         found = list(pool.map(lambda moment: trouble(os.path.abspath(given.binary), game, *moment), moments))
     for (side, tick), what in zip(moments, found):
         if what:
             print(f"{side}, tick {tick}: {what}")
     bad = sum(what is not None for what in found)
-    print(f"{len(moments) - bad} of {len(moments)} saves in the middle of a collapse or an evacuation go on the same")
+    print(f"{len(moments) - bad} of {len(moments)} saves in the middle of a collapse, an evacuation or a roll down a hill go on the same")
     return 1 if bad else 0
 
 

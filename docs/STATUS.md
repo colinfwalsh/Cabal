@@ -10,7 +10,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
-| Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping, capsules on legs that walk over steps and rubble | compound shapes, convex hulls, triangle meshes, height fields, vehicles |
+| Physics | boxes, spheres, capsules, planes, five kinds of joints, continuous collision, sleeping, capsules on legs that walk over steps and rubble | compound shapes, convex hulls, triangle meshes, vehicles |
 | Rendering | software renderer for screenshots: metal/roughness, shadows, light that bounces and that walls hold back, mirrors, bloom, a sky, haze with sunbeams, an eye that gets used to the dark and in which light scatters | proof that a person can play in a window: [`cabal play`](specs/gpu-renderer.md#the-player) for Macs draws games on the GPU, but [nobody has seen its window yet](#a-game-in-a-window). The bounced light and the mirrors on the GPU, so closed rooms are bright there; chips on the GPU; clouds and weather |
 | Models | `.glb` geometry, materials and textures (PNG and JPEG), and materials that an agent makes from pictures of the project; drawn in software: see [the spec](specs/textures.md) | textures and glass have run on [one GPU](specs/gpu-renderer.md#checks), an M4 Max. Morph targets, compressed textures, other formats |
 | Animation | clips, eases and springs on properties, inverse kinematics; models with joints and clips from `.glb`, drawn in software; state machines with mixes, layers, markers and smooth transitions; entities that hang on a joint; feet that stay where they stand, on stairs, slopes and rubble; hands that take, carry and hold things; figures that fall as bodies on joints and get up | many figures at once on a GPU: one has been drawn there, [as in software](specs/gpu-renderer.md#figures) |
@@ -18,25 +18,33 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Input | keys, mouse and gamepad set a game's inputs, by a mapping in the game file | touch, more than one gamepad, changing the keys while playing |
 | [Interface in the game](specs/interface.md) | text with values of the game, bars, pictures, buttons and menus, laid out alike at every size; mouse, keys and gamepad in `cabal play`; `ui.tree` and `ui.press` for agents, checks for play tests | a look at it on a display, fields to type in, lists that scroll, scripts such as Arabic and Hindi |
 | Navigation | ways for people over floors, stairs, rubble and buildings of voxels, on several levels, which follow what breaks; people who make room for each other; a one-level mesh and crowds of points | walkers of several sizes in one game, ladders, jumps, ground on things that move |
-| Terrain | height map with materials | collision, navigation and drawing |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest in [a heap of rubble that has all their mass](specs/rubble.md); characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show them, with chips and dust where something broke | the GPU draws no chips, and the darkest dust is too light there |
+| Ground | hills from a recipe or a 16-bit picture, up to 4 million cells, rivers, roads, yards, holes and four materials. Bodies and walkers meet the surface. Patches change detail with distance. Undo, saving and rewinding keep the ground | automatic paths over hills, moving stationary objects with an edit, measuring the ground on a GPU |
+| [Valley](../examples/valley/README.md) | planted prefabs with collision, wind from the tick, trees that fall after a hard strike, smoke in haze, sparks and leaves, and a flight that hands control to a walker | trunks have box colliders and crowns have none. Visible emitters and wind require a fresh scene each tick in the player |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest in [a heap of rubble that has all their mass](specs/rubble.md); characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show loose rubble with broken surfaces, scattered pieces and flying chips, plus dust and chips where something broke | GPU frame code includes loose rubble and its flying chips, checked on the CPU only. The separate spray of chips from a break is missing on the GPU and the darkest dust is too light there |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
+
+## The shift in Load-bearing
+
+[Load-bearing](../examples/load_bearing/README.md) has forty people at work in the hall. The horn opens the cart entry, the charges wait until everyone is clear, and after a successful reinforcement the shift goes back inside. [The evacuation check](../examples/load_bearing/check_shift.py) drops brickwork across the main door, puts two people beside the lever, and checks that all forty take the cart entry. In the recorded course both ways are open. The presses run here and in [Millhands](../examples/millhands/README.md). The winches and hoists run in Millhands alone.
+
+The [one-thread measurements](../examples/load_bearing/README.md) met the 4 ms work median and 2 GB memory budgets. The worst collapse tick still exceeds 12 ms. All [60 rescue trials](../examples/load_bearing/RESCUE.md) with the default pool held and matched their predictions within 30 seconds at load 3.8 to 6.1. At higher loads earlier runs missed the deadline. The rescue proof now repeats the same fracture pattern across different waits for the answer.
 
 ## What is tested, and how
 
 | Check | Covers |
 | --- | --- |
-| 2122 unit and property tests | every package |
+| 2204 unit and property tests | every package |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
-| `check_determinism.py` | 645 answers of five sessions, identical to the last bit with 1 and 8 threads on macOS arm64, Linux arm64 and Linux x86-64, computed sounds and hazy pictures included. 34 are the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_determinism.py` | 721 answers of six sessions checked against the same file with 1 and 8 threads, computed sounds and hazy pictures included. 38 cover the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
-| `check_saves.py` | 16 moments of a collapse and 8 of an evacuation: saved there and loaded into another engine, the game goes on with the same hashes |
+| `check_saves.py` | 16 moments of a collapse, 8 of an evacuation and 6 of a roll down hills: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
 | `check_air_shader.py` | the text of the shaders for haze, sky and eye, run on the processor and compared with the software renderer |
 | `check_collapse_sound.py` | fifteen collapses, heard from the yard or as the game's camera hears them: from the first piece that falls to the last large hit no 50 ms are more than 12 dB quieter than the half second around them, unless [next to nothing lands](specs/sound.md#a-collapse) |
-| `fuzz_files.py` | damaged pictures, models, figures with joints and clips, sounds, fonts and saved games: no crash, and a refused file changes nothing |
+| `check_ground_shader.py` | the same for the shaders of the ground: corners of patches, cracks between them, looks, shade and layers |
+| `fuzz_files.py` | damaged pictures, heights, models, figures with joints and clips, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
 
@@ -307,7 +315,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 
 ## Known limits
 
-- A loaded game without voxels is deterministic, but not a bit-exact continuation of the session that saved it: solver caches are saved only in games with voxels.
+- A loaded game without voxels and ground is deterministic, but not a bit-exact continuation of the session that saved it: solver caches are saved only in games that have one of the two.
 - A fast body can pass through another moving body unless it has `ccd`.
 - Long chains stretch when they swing or carry a weight, a ball with restitution 1 loses height, and a rare collision adds a little energy: see [the numbers](#correctness).
 - A body can't rest on others that are far lighter. A plate on four boxes holds with 100 times their mass; with 1,000 times it sinks in by 2 cm, or 12 cm after a fall of 4 m, and with 8,000 times it goes through them to the ground.
@@ -317,7 +325,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 - A wall whose joints have all given way can stay up: its pieces stand on one another, held by friction, as long as each bears what it carries.
 - The smallest piece that a building leaves has 64 voxels, a cube of 40 cm if they are 10 cm wide. The rest is rubble.
 - A piece that starts deep inside other voxels, such as one that something else moved there, can shake and not come to rest.
-- Rubble can take long to come to rest: small stacks and leaning walls topple late, and what they hit cracks. When a collapse rests depends on the tick in which it began: in 254 of 256 runs of [the mill](../examples/mill/README.md) after 12.5 to 23 s, half of them within 13.9 s, three of four within 14.9 s, nine of ten within 16.4 s. What comes late are real falls: a wall that leans almost in balance needs seconds to topple. In the other two runs a pier rocked on its foot for 32 s.
+- Rubble can take a long time to come to rest. Small stacks and leaning walls topple late, and what they hit cracks. In 256 collapses of [the mill](../examples/mill/README.md) starting after 1 to 128 ticks on each side, 106 in the west and 96 in the east rested within 15 s. Half rested within 13.8 s and the last after 29.4 s. All kept their mass.
 - Loose rubble is fixed: nothing pushes it aside. It gives way where too little holds it together and falls when its support goes, but a heavy piece that lands on a heap doesn't sink into it.
 - A beam that lies on its side breaks at two thirds of what it bears upright, because the two calculations differ. And a piece that is crushed doesn't crumble: it cracks in two, which lose a few voxels at the edges of the crack and stand on each other.
 - `voxel.check` can call a building overloaded that stands. All 162 simple rooms of the tests get the right answer, but of 2,000 random ones with other spans, two floors or a post in the middle, 41 to 43 get a wrong one. The search for a balance ends before it has found one, and the collapse finds it after some joints have worn. None that is called sound gives way.

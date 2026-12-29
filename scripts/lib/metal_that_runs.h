@@ -44,6 +44,9 @@ PAIRS(float, 3)
 PAIRS(float, 4)
 static float3 min(float3 a, float b) { return min(a, (float3){b, b, b}); }
 static float3 max(float3 a, float b) { return max(a, (float3){b, b, b}); }
+static float4 max(float4 a, float b) { return max(a, (float4){b, b, b, b}); }
+static uint2 min(uint2 a, uint b) { return min(a, (uint2){b, b}); }
+static uint2 max(uint2 a, uint b) { return max(a, (uint2){b, b}); }
 
 static float clamp(float x, float low, float high) { return min(max(x, low), high); }
 static uint clamp(uint x, uint low, uint high) { return min(max(x, low), high); }

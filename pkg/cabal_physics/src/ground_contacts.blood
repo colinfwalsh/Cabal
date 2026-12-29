@@ -1,0 +1,502 @@
+namespace cabal_physics
+
+// Bodies on the ground of a game: the table of its heights, what touches it, and what casts and queries find there.
+//
+// The ground is a body without sides like a plane, so it counts as one wherever a plane does. `cabal_ground` finds the
+// places where a ball, a capsule or a box touches it. This file makes contacts of them.
+
+/// The heights that bodies with the shape `Ground` stand for. They come from the recipe in the game file, so files and
+/// snapshots of a world leave them out, and whoever restores one hands them in again.
+pub struct GroundTable {
+    ground: cabal_ground.Ground = cabal_ground.Ground.none()
+}
+
+/// Written as a single zero, because it can be worked out from the recipe.
+impl std.Json for GroundTable {
+    fn to_json(_x: GroundTable, mut out: [u8], mut at: u64) {
+        std.Json.to_json(0u8, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> GroundTable fails { std.json.Bad } {
+        let _: u8 = std.Json.from_json(bytes, mut at)?
+        GroundTable {}
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> GroundTable fails { std.json.Bad } {
+        let _: u8 = std.Json.from_json_at(bytes, mut at, depth)?
+        GroundTable {}
+    }
+    fn absent() -> GroundTable fails { std.json.Bad } {
+        GroundTable {}
+    }
+}
+
+/// The ground that bodies with the shape `Ground` stand for.
+pub fn PhysicsWorld.ground(pw: PhysicsWorld) -> view cabal_ground.Ground { pw.ground.ground }
+
+/// Puts other ground into the world, of which only `changed` differs from what was there. Bodies in that area wake, and
+/// all others sleep on. Returns the old ground.
+pub fn PhysicsWorld.set_ground(mut pw: PhysicsWorld, move ground: cabal_ground.Ground, changed: cabal_ground.GroundArea) -> cabal_ground.Ground {
+    let old = std.mem.replace(mut pw.ground.ground, ground)
+    pw.ground_changed(changed)
+    old
+}
+
+/// Takes the ground out of the world to change it. `set_ground` puts it back.
+pub fn PhysicsWorld.take_ground(mut pw: PhysicsWorld) -> cabal_ground.Ground {
+    std.mem.replace(mut pw.ground.ground, cabal_ground.Ground.none())
+}
+
+priv fn PhysicsWorld.ground_changed(mut pw: PhysicsWorld, changed: cabal_ground.GroundArea) {
+    let print = pw.ground.ground.print
+    let any = false
+    for i in 0..pw.bodies.len() {
+        if pw.bodies[i].shape is .Ground { print: old } {
+            any = true
+            if old != print { pw.bodies[i].shape = Shape.Ground { print } }
+        }
+    }
+    if !any || changed.is_empty() { return }
+    // Above the old ground and the new one, whatever their heights: a body that rests on a box there loses its hold too.
+    let area = changed.grow(SPECULATIVE_MARGIN)
+    for i in 0..pw.bodies.len() {
+        let b = pw.bodies[i].bounds
+        if !(pw.bodies[i].shape is .Ground { .. }) && is_over(b, area) {
+            // What it touched there may be gone.
+            pw.bodies[i].reshaped = true
+            wake_slot(mut pw, i)
+        }
+    }
+    // A pair is looked up when a body leaves its box in the tree. Here the ground came to the body.
+    if pw.scratch.ready {
+        for slot in 0..pw.scratch.proxies.len() {
+            let fat = pw.scratch.proxies[slot].fat
+            if (pw.scratch.proxies[slot].flags & (IS_PLANE | IS_FIXED)) == 0 && is_over(Aabb3f { min: fat.lo.double(), max: fat.hi.double() }, area) {
+                stir(mut pw.scratch, slot)
+            }
+        }
+    }
+}
+
+priv fn is_over(b: Aabb3f, a: cabal_ground.GroundArea) -> bool {
+    b.min.x <= a.high_x && b.max.x >= a.low_x && b.min.z <= a.high_z && b.max.z >= a.low_z
+}
+
+/// Whether a box reaches down to the highest place of the ground below it.
+@inline
+priv fn box_meets_ground(b: Box3, g: cabal_ground.Ground) -> bool {
+    b.lo.y.to_f64() <= g.highest(cabal_ground.GroundArea {
+        low_x: b.lo.x.to_f64(), low_z: b.lo.z.to_f64(), high_x: b.hi.x.to_f64(), high_z: b.hi.z.to_f64()
+    })
+}
+
+/// Whether one of the two bodies of a pair is the ground.
+@inline(always)
+priv fn has_ground(s: Scratch, pair: u64) -> bool {
+    ((s.proxies[first_of(pair)].flags | s.proxies[second_of(pair)].flags) & IS_GROUND) != 0
+}
+
+@inline(always)
+fn Vec3f.placed(v: Vec3f) -> cabal_ground.P3 { cabal_ground.P3 { x: v.x, y: v.y, z: v.z } }
+
+@inline(always)
+priv fn vec_of(p: cabal_ground.P3) -> Vec3f { Vec3f { x: p.x, y: p.y, z: p.z } }
+
+/// Places that belong together because the ground leans the same way there, or almost.
+@derive(Copy)
+struct GroundPatch {
+    first: Vec3f
+    sum: Vec3f
+    count: u32
+    /// The least distance of any of its places.
+    gap: f64
+}
+
+/// Working memory for contacts with the ground.
+struct GroundRoom {
+    touches: Vec<cabal_ground.GroundTouch> = []
+    patches: Vec<GroundPatch> = []
+    /// The patch of each touch.
+    of: Vec<u32> = []
+    points: Vec<PatchPoint> = []
+    /// Points for which a contact of four has no room.
+    rest: Vec<PatchPoint> = []
+    records: Vec<ContactRecord> = []
+}
+
+/// Directions this close together share a contact, which then pushes along their middle. Over gentle ground a box needs
+/// one contact instead of one for each corner.
+priv const SAME_LEAN: f64 = 0.9976
+/// The most directions in which the ground pushes a body at the same time.
+priv const MAX_LEANS: u64 = 4
+
+/// Finds where a body touches the ground now or may do so in the coming step.
+priv fn touch_ground(g: cabal_ground.Ground, m: Mover, reach: f64, dt: f64, mut out: Vec<cabal_ground.GroundTouch>) {
+    out.clear()
+    let way = m.v.scale(dt).placed()
+    match m.shape {
+        .Sphere { radius } => g.meet_ball(m.x.placed(), radius, reach, way, 1, mut out)
+        .Capsule { radius, half_height } => {
+            let half = capsule_half_axis(m.q, half_height)
+            let motion = cabal_ground.GroundMotion { by: way, spin: m.w.scale(dt).placed(), centre: m.x.placed() }
+            g.meet_capsule(m.x.sub(half).placed(), m.x.add(half).placed(), radius, reach, motion, mut out)
+        }
+        .Box { half_extents: h } => {
+            let motion = cabal_ground.GroundMotion { by: way, spin: m.w.scale(dt).placed(), centre: m.x.placed() }
+            let turned = m.q.to_mat()
+            let axes = [turned.c0.scale(h.x).placed(), turned.c1.scale(h.y).placed(), turned.c2.scale(h.z).placed()]
+            g.meet_box(cabal_ground.GroundBox { centre: m.x.placed(), axes }, reach, motion, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// How far around a body the ground is of interest in a step. Beyond half of a cell a fast body looks along its way.
+priv fn ground_reach(g: cabal_ground.Ground, m: Mover, dt: f64) -> f64 {
+    SPECULATIVE_MARGIN + swing(m, dt) + min_f64(m.v.length() * dt, 0.5 * g.grid.cell)
+}
+
+/// Finds the contacts of a body with the ground and writes them to `room.records`, without the names of the two and
+/// without impulses. The ground is body B if `below` is true, and body A otherwise.
+priv fn meet_ground(g: cabal_ground.Ground, m: Mover, below: bool, dt: f64, mut room: GroundRoom) {
+    room.records.clear()
+    touch_ground(g, m, ground_reach(g, m, dt), dt, mut room.touches)
+    if room.touches.is_empty() { return }
+    room.patches.clear()
+    room.of.clear()
+    for i in 0..room.touches.len() {
+        let t = room.touches[i]
+        let n = vec_of(t.normal)
+        let p: u64 = 0
+        while p < room.patches.len() && room.patches[p].first.dot(n) < SAME_LEAN { p += 1 }
+        if p == room.patches.len() {
+            room.patches.push(GroundPatch { first: n, sum: n, count: 1, gap: t.gap })
+        } else {
+            room.patches[p].sum = room.patches[p].sum.add(n)
+            room.patches[p].count += 1
+            room.patches[p].gap = min_f64(room.patches[p].gap, t.gap)
+        }
+        room.of.push(p.to_u32())
+    }
+    while room.patches.len() - gone_patches(room.patches) > MAX_LEANS {
+        let last: u64 = 0
+        let most = -std.f64.INFINITY
+        for p in 0..room.patches.len() {
+            if room.patches[p].count > 0 && room.patches[p].gap > most {
+                most = room.patches[p].gap
+                last = p
+            }
+        }
+        room.patches[last].count = 0
+    }
+    let part: u32 = 0
+    for p in 0..room.patches.len() {
+        if room.patches[p].count == 0 { continue }
+        let n = if room.patches[p].count == 1 { room.patches[p].first } else { room.patches[p].sum.normalize_or_zero() }
+        room.points.clear()
+        for i in 0..room.touches.len() {
+            if room.of[i].to_u64() != p { continue }
+            let t = room.touches[i]
+            // The distance along the shared direction, and the place where that meets the ground.
+            let gap = t.gap / vec_of(t.normal).dot(n)
+            let on_body = vec_of(t.at).add(vec_of(t.normal).scale(t.gap)).sub(m.x)
+            let on_ground = on_body.sub(n.scale(gap))
+            room.points.push(PatchPoint {
+                on_a: if below { on_body } else { on_ground },
+                on_b: if below { on_ground } else { on_body },
+                separation: gap,
+                feature: t.feature,
+            })
+        }
+        if room.points.len() > 4 { leave_far(m, n, below, dt, mut room.points) }
+        room.rest.clear()
+        if room.points.len() > 4 {
+            room.rest.append_copy(room.points)
+            keep_four(n, mut room.points)
+            leave_out(mut room.rest, room.points)
+            keep_four(n, mut room.rest)
+        }
+        room.records.push(ground_record(m, n, below, part, room.points))
+        part += 1
+        // A box on a bump can lie on a corner of the ground and on two edges behind it. With the corner left out it would
+        // rock over it for ever.
+        if room.rest.is_empty() { continue }
+        room.records.push(ground_record(m, n, below, part, room.rest))
+        part += 1
+    }
+}
+
+/// Drops the points that come no nearer to the ground in this step than `GROUND_NEAR` above the lowest. Where the ground is
+/// bent, a corner that hangs in the air would otherwise take the place of an edge that the body lies on, only because it is
+/// farther out, and the body would rock for ever.
+priv fn leave_far(m: Mover, n: Vec3f, below: bool, dt: f64, mut points: Vec<PatchPoint>) {
+    let least = std.f64.INFINITY
+    for p in points { least = min_f64(least, arrival(m, n, below, dt, p)) }
+    let most = max_f64(least, 0.0) + GROUND_NEAR
+    let kept: u64 = 0
+    for i in 0..points.len() {
+        if arrival(m, n, below, dt, points[i]) > most { continue }
+        points[kept] = points[i]
+        kept += 1
+    }
+    points.truncate(kept)
+}
+
+/// Takes the points out of `points` that are in `taken` too. Both have them in the same order.
+priv fn leave_out(mut points: Vec<PatchPoint>, taken: Vec<PatchPoint>) {
+    let (kept, next) = (0u64, 0u64)
+    for i in 0..points.len() {
+        if next < taken.len() && points[i] == taken[next] {
+            next += 1
+            continue
+        }
+        points[kept] = points[i]
+        kept += 1
+    }
+    points.truncate(kept)
+}
+
+/// How far a point is from the ground at the end of the step if nothing stops it.
+priv fn arrival(m: Mover, n: Vec3f, below: bool, dt: f64, p: PatchPoint) -> f64 {
+    let at = if below { p.on_a } else { p.on_b }
+    p.separation + min_f64(m.v.add(m.w.cross(at)).dot(n) * dt, 0.0)
+}
+
+priv const GROUND_NEAR: f64 = 0.005
+
+priv fn gone_patches(patches: Vec<GroundPatch>) -> u64 {
+    let n: u64 = 0
+    for p in patches { if p.count == 0 { n += 1 } }
+    n
+}
+
+/// Features of the ground's edges and corners. The rest belong to a corner of a box, an end of a capsule or a ball, which
+/// stay the same however far the body slides.
+priv const GROUND_PLACES: u32 = 16 | 32
+priv const GROUND_PROBES: u32 = 15
+
+priv fn ground_record(m: Mover, n: Vec3f, below: bool, part: u32, patch: Vec<PatchPoint>) -> ContactRecord {
+    let normal = if below { n.neg() } else { n }
+    let radius = core_margin(m.shape)
+    let (radius_a, radius_b) = if below { (radius, 0.0f64) } else { (0.0f64, radius) }
+    let points = ContactPoints.NONE
+    for k in 0..patch.len() {
+        let of_body = (patch[k].feature & GROUND_PLACES) == 0
+        points.at[k] = ContactPoint {
+            core_a: patch[k].on_a.sub(normal.scale(radius_a)).single(),
+            core_b: patch[k].on_b.add(normal.scale(radius_b)).single(),
+            separation: patch[k].separation.to_f32(),
+            feature: if of_body { SHAPE_CORNER_FEATURE | (patch[k].feature & GROUND_PROBES) } else { patch[k].feature },
+        }
+    }
+    let turn = m.q.single()
+    let still = Quatf.IDENTITY.single()
+    ContactRecord {
+        entity_a: 0,
+        entity_b: 0,
+        child_a: part,
+        child_b: ONLY_CHILD,
+        count: patch.len().to_u32(),
+        touched: false,
+        normal: normal.single(),
+        radius_a: radius_a.to_f32(),
+        radius_b: radius_b.to_f32(),
+        offset: Vec3f.ZERO.single(),
+        spin_a: if below { turn } else { still },
+        spin_b: if below { still } else { turn },
+        points,
+    }
+}
+
+/// Finds the contacts of a body with the ground, of which `from..to` in the list are those of the last step. Returns how
+/// many the pair has now, and leaves in `part` what has to change.
+priv fn update_ground_pair(
+    pw: PhysicsWorld,
+    voxels: cabal_voxel.VoxelWorld,
+    s: Scratch,
+    pair: u64,
+    from: u64,
+    to: u64,
+    dt: f64,
+    mut part: Part,
+    mut room: PartRoom,
+) -> u64 {
+    let (ia, ib) = (first_of(pair), second_of(pair))
+    let below = (s.proxies[ib].flags & IS_GROUND) != 0
+    let m = mover_at(pw, s, if below { ia } else { ib })
+    let same_shapes = !pw.bodies[ia].reshaped && !pw.bodies[ib].reshaped
+    let turn = pw.bodies[if below { ib } else { ia }].rotation.single()
+    if same_shapes && from < to && ground_holds(pw.ground.ground, pw.contacts[from], m, turn, below, dt) {
+        return to - from
+    }
+    if m.grid != NONE {
+        meet_ground_volume(pw.ground.ground, voxels, s.grids, m, below, dt, mut room.volume)
+        place_records(from_ground(pw.ground.ground, m.x, below), turn, below, mut room.volume.records)
+        return keep_records(pw, s, ia, ib, same_shapes, from, to, mut part, mut room.volume.records)
+    }
+    meet_ground(pw.ground.ground, m, below, dt, mut room.ground)
+    place_records(from_ground(pw.ground.ground, m.x, below), turn, below, mut room.ground.records)
+    keep_records(pw, s, ia, ib, same_shapes, from, to, mut part, mut room.ground.records)
+}
+
+/// From the centre of A to that of B, for a contact of a body at `x` with the ground, whose centre is that of its table.
+fn from_ground(g: cabal_ground.Ground, x: Vec3f, below: bool) -> V3 {
+    let half = 0.5 * g.grid.cell
+    let centre = Vec3f { x: g.grid.low_x + half * g.grid.cols.to_f64(), y: 0.0, z: g.grid.low_z + half * g.grid.rows.to_f64() }
+    (if below { centre.sub(x) } else { x.sub(centre) }).single()
+}
+
+/// Notes in contacts with the ground where the two bodies were when they were found.
+priv fn place_records(offset: V3, turn: Q4, below: bool, mut records: Vec<ContactRecord>) {
+    for r in mut records {
+        r.offset = offset
+        if below { r.spin_b = turn } else { r.spin_a = turn }
+    }
+}
+
+/// Whether all contacts of a body with the ground still hold, because it has hardly moved since they were found. The test
+/// is that of `still_holds`, but narrower: a point that was left out because others lay lower must not get below them.
+priv fn ground_holds(g: cabal_ground.Ground, r: ContactRecord, m: Mover, ground_turn: Q4, below: bool, dt: f64) -> bool {
+    let round = core_margin(m.shape)
+    let most = if round > 0.0 { min_f64(GROUND_HOLDS, ROUND_HOLDS * round) } else { GROUND_HOLDS }
+    if m.grid != NONE || !(m.v.length() * dt + swing(m, dt) <= most) { return false }
+    let offset = from_ground(g, m.x, below)
+    // Farther out the single numbers are too coarse for this.
+    if !(offset.length() < 2_000.0f32) || (if below { r.spin_b } else { r.spin_a }) != ground_turn { return false }
+    let turn = m.q.single().mul((if below { r.spin_a } else { r.spin_b }).conjugate())
+    let turned = 2.0f32 * V3 { x: turn.x, y: turn.y, z: turn.z }.length()
+    offset.sub(r.offset).length() + turned * m.reach.to_f32() <= most.to_f32() && turn.w > 0.9f32
+}
+
+/// How far a body may have moved on the ground since its contacts were found, in metres. For a ball also as a share of its
+/// radius, because the direction to an edge turns while it rolls over it.
+priv const GROUND_HOLDS: f64 = 0.004
+priv const ROUND_HOLDS: f64 = 0.02
+
+/// Gives contacts that were just found the names of their bodies and the impulses of the last step.
+priv fn keep_records(
+    pw: PhysicsWorld,
+    s: Scratch,
+    ia: u64,
+    ib: u64,
+    same_shapes: bool,
+    from: u64,
+    to: u64,
+    mut part: Part,
+    mut records: Vec<ContactRecord>,
+) -> u64 {
+    let count = records.len()
+    if count == 0 { return 0 }
+    let touched = false
+    for i in from..to {
+        touched = touched || pw.contacts[i].touched
+    }
+    for i in 0..count {
+        records[i].entity_a = s.ids[ia]
+        records[i].entity_b = s.ids[ib]
+        records[i].touched = touched
+    }
+    if same_shapes && from < to {
+        carry_impulses(mut records, pw.contacts, from, to)
+    }
+    part.fresh.append_copy(records)
+    for i in 0..count {
+        part.places.push(if count == to - from { (from + i).to_u32() } else { NONE })
+    }
+    if count != to - from {
+        for i in from..to {
+            part.outdated.push(i.to_u32())
+        }
+    }
+    count
+}
+
+/// Whether a body touches the ground or is about to. That wakes it when the ground is new.
+priv fn ground_disturbs(g: cabal_ground.Ground, voxels: cabal_voxel.VoxelWorld, grids: Vec<Grid>, m: Mover, dt: f64, mut room: PartRoom) -> bool {
+    if m.grid != NONE {
+        meet_ground_volume(g, voxels, grids, m, true, dt, mut room.volume)
+        return any_near(room.volume.records, m, dt)
+    }
+    meet_ground(g, m, true, dt, mut room.ground)
+    any_near(room.ground.records, m, dt)
+}
+
+/// Whether body A of these contacts with the ground touches it, or will at the end of the step.
+priv fn any_near(records: Vec<ContactRecord>, m: Mover, dt: f64) -> bool {
+    for r in records {
+        for k in 0..r.count.to_u64() {
+            let p = r.points.at[k]
+            let v = m.v.add(m.w.cross(p.core_a.double()))
+            let gap = p.separation.to_f64()
+            if gap < WAKE_DISTANCE || gap - v.dot(r.normal.double()) * dt < 0.0 { return true }
+        }
+    }
+    false
+}
+
+/// Where a body is deepest in the ground: a point on the ground, the direction out of it, and the depth.
+priv fn deepest_in_ground(
+    g: cabal_ground.Ground,
+    voxels: cabal_voxel.VoxelWorld,
+    grids: Vec<Grid>,
+    m: Mover,
+    mut room: PartRoom,
+) -> Option<(Vec3f, Vec3f, f64)> {
+    if m.grid != NONE { return volume_in_ground(g, voxels, grids, m, mut room.volume) }
+    touch_ground(g, Mover { v: Vec3f.ZERO, w: Vec3f.ZERO, ..m }, 0.0, 0.0, mut room.ground.touches)
+    let best: Option<cabal_ground.GroundTouch> = .None
+    for t in room.ground.touches {
+        let deeper = if best is .Some(b) { t.gap < b.gap } else { t.gap <= 0.0 }
+        if deeper { best = .Some(t) }
+    }
+    let .Some(t) = best else { return .None }
+    .Some((vec_of(t.at), vec_of(t.normal), -t.gap))
+}
+
+/// What a trigger sees of a pair with the ground.
+priv fn detect_ground(pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, s: Scratch, ia: u64, ib: u64, mut room: PartRoom) -> Option<Contact> {
+    let below = (s.proxies[ib].flags & IS_GROUND) != 0
+    let body = if below { ia } else { ib }
+    let .Some((point, normal, depth)) = deepest_in_ground(pw.ground.ground, voxels, s.grids, still(s.grids, pw.bodies[body]), mut room) else { return .None }
+    .Some(Contact {
+        entity_a: s.ids[ia]
+        entity_b: s.ids[ib]
+        point
+        normal: if below { normal.neg() } else { normal }
+        penetration: depth
+        impulse: 0.0
+        is_trigger: true
+    })
+}
+
+/// Finds how far a body can go and turn until it is too deep in the ground, as `cut_turn_at` does for others.
+priv fn cut_turn_at_ground(pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, from: Mover, slot: u64, core: f64, mut s: Scratch) {
+    let allowed = if from.grid == NONE { 0.5 * core } else { 0.2 * s.grids[from.grid.to_u64()].size }
+    let b = pw.bodies[slot]
+    let at_end = depth_on_way(pw, voxels, from, b, 1.0, mut s)
+    if at_end <= allowed { return }
+    let at_start = depth_on_way(pw, voxels, from, b, 0.0, mut s)
+    if at_end <= at_start { return }
+    let most = max_f64(allowed, at_start)
+    let (lo, hi): (f64, f64) = (0.0, 1.0)
+    for _i in 0..TURN_CUTS {
+        let share = 0.5 * (lo + hi)
+        if depth_on_way(pw, voxels, from, b, share, mut s) > most { hi = share } else { lo = share }
+    }
+    s.cuts.push(PathCut { slot, share: lo })
+}
+
+/// How deep a body is in the ground after a share of its path.
+priv fn depth_on_way(pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, from: Mover, to: BodyState, share: f64, mut s: Scratch) -> f64 {
+    let there = Mover { x: from.x.add(to.position.sub(from.x).scale(share)), q: blend(from.q, to.rotation, share), ..from }
+    if deepest_in_ground(pw.ground.ground, voxels, s.grids, there, mut s.room) is .Some((_point, _normal, depth)) { depth } else { 0.0 }
+}
+
+/// Casts a ball at the ground, or a ray if the radius is 0.
+priv fn cast_at_ground(g: cabal_ground.Ground, id: u64, origin: Vec3f, dir: Vec3f, radius: f64, max_dist: f64) -> Option<RaycastHit> {
+    let (from, way) = (origin.placed(), dir.placed())
+    let hit = if radius > 0.0 { g.cast_ball(from, way, radius, max_dist) } else { g.ray(from, way, max_dist) }
+    if hit is .Some(h) {
+        .Some(RaycastHit { entity_id: id, distance: h.distance, point: vec_of(h.point), normal: vec_of(h.normal) })
+    } else {
+        .None
+    }
+}

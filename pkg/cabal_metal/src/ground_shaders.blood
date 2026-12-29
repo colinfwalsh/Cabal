@@ -1,0 +1,466 @@
+namespace cabal_metal
+
+// The shaders for the ground. `gpu_ground.blood` in `pkg/cabal_render` describes the tables and the draws. Where the
+// corners of the patches lie is said in `drawn_height` of `pkg/cabal_ground/src/patches.blood`, which look a place gets
+// in `look` of `picture.blood`, how much sun in `sun.blood`, and how layers are laid and mixed in `soft_ground.blood` of
+// `pkg/cabal_render`: change both or neither. `scripts/check_ground_shader.py` compares them.
+//
+// Two things differ. A corner on the edge of a patch that has moved wholly to the coarser ground goes to its neighbour,
+// because the software closes such edges with its rounding and a GPU doesn't. And other things get the shade of the hills
+// from the shadow maps alone, which end a few hundred metres away.
+
+priv const GROUND_SHADERS: str = """
+// -------------------------------------------------------------------------------------------- ground
+
+struct GroundLayer {
+    float4 tint;            // w: roughness instead of the material's, or -1
+    float4 from;            // the camera's place, less whole repeats; w: metres until the picture repeats
+    uint surface, recipe;   // rows, or NONE
+    float metallic;         // instead of the material's, or -1
+    uint spare;
+};
+
+struct GroundHead {
+    float4 low;             // xz: the first corner, relative to the camera; y and w: the camera's height in two parts
+    float4 size;            // metres of a cell, cells per metre, height relative to the camera above which all is in the sun
+    uint4 counts;           // columns and rows of cells, sizes of the table of looks, layers
+    uint4 places;           // where in the table the sun and the holes are, or NONE; its words; pieces in the list
+    float4 toward;          // the sun of the table
+    uint4 more;             // which light is the sun of the table, or NONE
+    float4 steps[10];       // for each fineness from where to where it turns into the next one
+    uint4 looks[16];        // for each size of the table of looks: its place, columns, rows
+    GroundLayer layers[4];
+};
+
+struct GroundPiece {
+    uint at;                // column and row of the first corner
+    uint what;              // fineness of a patch, or GROUND_WALL and the side of a wall
+};
+
+struct GroundPoint {
+    float4 clip [[position]];
+    float3 world [[centroid_perspective]];
+    float3 middle;          // as `world`, for the way to the neighbouring pixels
+    uint wall [[flat]];     // 0, or the side of a wall and 1
+};
+
+struct GroundCorner {
+    float3 world;
+    uint wall;
+};
+
+// A height of the table, relative to the camera.
+static float ground_level(const device uint* table, constant GroundHead& g, uint k) {
+    #pragma METAL fp math_mode(safe)
+    float high = as_type<float>(table[min(k, g.places.z - 1)]) - g.low.y;
+    return high - g.low.w;
+}
+
+// A corner of the grid, relative to the camera.
+static float3 ground_place(const device uint* table, constant GroundHead& g, uint2 at) {
+    float y = ground_level(table, g, at.y * (g.counts.x + 1) + at.x);
+    return float3(g.low.x + float(at.x) * g.size.x, y, g.low.z + float(at.y) * g.size.x);
+}
+
+static GroundCorner wall_corner(uint vid, uint side, uint2 cell, constant GroundHead& g, const device uint* table) {
+    uint k = min(vid, 5u);
+    bool second = k >= 2 && k <= 4;
+    uint n = side == 1 ? (second ? 0 : 2) : side == 0 ? (second ? 3 : 1) : side == 5 ? (second ? 1 : 0) : (second ? 2 : 3);
+    GroundCorner out;
+    out.world = ground_place(table, g, min(cell + uint2(n & 1, n >> 1), g.counts.xy));
+    if ((k & 1) != 0) { out.world.y -= GROUND_WALL_DEPTH; }
+    out.wall = side + 1;
+    return out;
+}
+
+static GroundCorner ground_corner(uint vid, uint iid, constant GroundHead& g, const device GroundPiece* pieces, const device uint* table) {
+    GroundPiece piece = pieces[min(iid, g.places.w - 1)];
+    uint2 first = uint2(piece.at & 0xffff, piece.at >> 16);
+    if ((piece.what & GROUND_WALL) != 0) { return wall_corner(vid, piece.what & 7, first, g, table); }
+    uint fine = min(piece.what, 9u);
+    uint2 k = min(uint2(vid % (GROUND_PATCH + 1), vid / (GROUND_PATCH + 1)), GROUND_PATCH);
+    uint2 full = first + (k << fine);
+    uint2 odd = k & 1;
+    GroundCorner out;
+    out.world = ground_place(table, g, min(full, g.counts.xy));
+    out.wall = 0;
+    if ((odd.x | odd.y) == 0) { return out; }
+    float way = length(out.world);
+    float2 turn = g.steps[fine].xy;
+    if (way <= turn.x) { return out; }
+    float sunk = min((way - turn.x) / (turn.y - turn.x), 1.0);
+    uint2 before = min(full - (odd << fine), g.counts.xy);
+    uint2 after = min(before + (2u << fine), g.counts.xy);
+    float3 a = ground_place(table, g, before);
+    if (sunk > 0.9999) {
+        sunk = 1.0;
+        // Beside a coarser patch the edge has to be one line, so the two corners become one.
+        if (k.x == 0 || k.y == 0 || k.x == GROUND_PATCH || k.y == GROUND_PATCH) {
+            out.world = a;
+            return out;
+        }
+    }
+    float3 d = ground_place(table, g, after);
+    float b = ground_place(table, g, uint2(after.x, before.y)).y;
+    float c = ground_place(table, g, uint2(before.x, after.y)).y;
+    float2 part = float2(min(full, g.counts.xy) - before) / float2(max(after - before, uint2(1)));
+    float there = part.x + part.y > 1.0 ? d.y + (c - d.y) * (1.0 - part.x) + (b - d.y) * (1.0 - part.y)
+                                        : a.y + (b - a.y) * part.x + (c - a.y) * part.y;
+    out.world.y += (there - out.world.y) * sunk;
+    return out;
+}
+
+vertex GroundPoint ground_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                 constant View& view [[buffer(8)]],
+                                 const device GroundPiece* pieces [[buffer(16)]],
+                                 constant GroundHead& g [[buffer(28)]],
+                                 const device uint* table [[buffer(29)]]) {
+    GroundCorner c = ground_corner(vid, iid, g, pieces, table);
+    GroundPoint out;
+    out.clip = project(view, c.world);
+    out.world = c.world;
+    out.middle = c.world;
+    out.wall = c.wall;
+    return out;
+}
+
+vertex float4 ground_shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                   constant View& view [[buffer(8)]],
+                                   const device GroundPiece* pieces [[buffer(16)]],
+                                   constant GroundHead& g [[buffer(28)]],
+                                   const device uint* table [[buffer(29)]]) {
+    return project(view, ground_corner(vid, iid, g, pieces, table).world);
+}
+
+vertex IdSurface ground_id_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                  constant View& view [[buffer(8)]],
+                                  const device GroundPiece* pieces [[buffer(16)]],
+                                  constant GroundHead& g [[buffer(28)]],
+                                  const device uint* table [[buffer(29)]]) {
+    float4 clip = project(view, ground_corner(vid, iid, g, pieces, table).world);
+    return IdSurface { clip, clip.w, GROUND_ID - 1 };
+}
+
+// A place on the grid: the cell, and where in it.
+struct GroundCell {
+    uint2 cell;
+    float2 part;
+};
+
+static GroundCell ground_cell(constant GroundHead& g, float3 world) {
+    float2 at = clamp((world.xz - g.low.xz) * g.size.y, float2(0.0), float2(g.counts.xy));
+    GroundCell out;
+    out.cell = min(uint2(at), max(g.counts.xy, 1u) - 1);
+    out.part = at - float2(out.cell);
+    return out;
+}
+
+static bool in_ground_hole(constant GroundHead& g, const device uint* table, float3 world) {
+    if (g.places.y == NONE) { return false; }
+    uint2 cell = ground_cell(g, world).cell;
+    uint k = cell.y * g.counts.x + cell.x;
+    return (table[min(g.places.y + k / 32, g.places.z - 1)] >> (k % 32) & 1) != 0;
+}
+
+// The true ground at a place, where the drawn one may be coarser.
+struct GroundThere {
+    float height;           // relative to the camera
+    float3 face;
+    float sun;              // how much of the sun the hills leave
+};
+
+static GroundThere ground_there(constant GroundHead& g, const device uint* table, float3 world, bool is_wall) {
+    GroundCell c = ground_cell(g, world);
+    uint line = g.counts.x + 1;
+    uint k = c.cell.y * line + c.cell.x;
+    float h10 = ground_level(table, g, k + 1);
+    float h01 = ground_level(table, g, k + line);
+    float dx, dz;
+    GroundThere out;
+    if (c.part.x + c.part.y > 1.0) {
+        float h11 = ground_level(table, g, k + line + 1);
+        dx = h11 - h01;
+        dz = h11 - h10;
+        out.height = h11 - dx * (1.0 - c.part.x) - dz * (1.0 - c.part.y);
+    } else {
+        float h00 = ground_level(table, g, k);
+        dx = h10 - h00;
+        dz = h01 - h00;
+        out.height = h00 + dx * c.part.x + dz * c.part.y;
+    }
+    out.face = normalize(float3(-dx * g.size.y, 1.0, -dz * g.size.y));
+    out.sun = 1.0;
+    // In a hole the shadow maps say what its edge hides, and this only what the hills do.
+    float y = is_wall ? max(world.y, out.height) : out.height;
+    if (g.places.x == NONE || y >= g.size.z) { return out; }
+    uint s = g.places.x + k;
+    float near_line = mix(ground_level(table, g, s), ground_level(table, g, s + 1), c.part.x);
+    float far_line = mix(ground_level(table, g, s + line), ground_level(table, g, s + line + 1), c.part.x);
+    out.sun = saturate(1.0 + (y - mix(near_line, far_line, c.part.y)) / GROUND_SOFT_EDGE);
+    return out;
+}
+
+// What the table of looks has: the normal, the shares of the layers, and how light or dark the ground is.
+struct GroundMix {
+    float2 slope;
+    float4 shares;
+    float tone;
+};
+
+static GroundMix ground_mix_at(const device uint* table, constant GroundHead& g, uint4 look, uint2 at) {
+    uint k = look.x + (min(at.y, look.z - 1) * look.y + min(at.x, look.y - 1)) * 2;
+    uint slope = table[min(k, g.places.z - 1)];
+    uint parts = table[min(k + 1, g.places.z - 1)];
+    GroundMix out;
+    out.slope = float2(float(int(slope << 16) >> 16), float(int(slope) >> 16));
+    out.shares = float4(float(parts & 255), float(parts >> 8 & 255), float(parts >> 16 & 255), float(parts >> 24));
+    out.tone = 0.0;
+    return out;
+}
+
+static GroundMix ground_mixed(GroundMix a, GroundMix b, float part) {
+    GroundMix out;
+    out.slope = mix(a.slope, b.slope, part);
+    out.shares = mix(a.shares, b.shares, part);
+    out.tone = 0.0;
+    return out;
+}
+
+static GroundMix ground_mix_in(const device uint* table, constant GroundHead& g, uint size, float2 at) {
+    uint4 look = g.looks[min(size, 15u)];
+    float2 c = clamp(at, float2(0.0), float2(look.yz) - 1.0);
+    uint2 k = min(uint2(c), max(look.yz, 2u) - 2);
+    float2 part = c - float2(k);
+    GroundMix near_row = ground_mixed(ground_mix_at(table, g, look, k), ground_mix_at(table, g, look, k + uint2(1, 0)), part.x);
+    GroundMix far_row = ground_mixed(ground_mix_at(table, g, look, k + uint2(0, 1)), ground_mix_at(table, g, look, k + uint2(1, 1)), part.x);
+    return ground_mixed(near_row, far_row, part.y);
+}
+
+// The look of a place for a pixel that is `width` metres wide there.
+static GroundMix ground_mix(const device uint* table, constant GroundHead& g, float3 world, float width, thread float3& normal) {
+    float2 at = (world.xz - g.low.xz) * g.size.y;
+    float wide = width * g.size.y;
+    uint last = clamp(g.counts.z, 1u, 16u) - 1;
+    uint size = 0;
+    for (uint k = 0; k < 16; k++) {
+        if (!(wide >= 2.0) || size >= last) { break; }
+        wide *= 0.5;
+        at *= 0.5;
+        size++;
+    }
+    GroundMix out = ground_mix_in(table, g, size, at);
+    if (wide > 1.0 && size < last) { out = ground_mixed(out, ground_mix_in(table, g, size + 1, at * 0.5), wide - 1.0); }
+    float2 n = out.slope / 32767.0;
+    normal = float3(n.x, sqrt(max(1.0 - n.x * n.x - n.y * n.y, 1e-6)), n.y);
+    float sum = max(out.shares.x + out.shares.y + out.shares.z + out.shares.w, 1.0);
+    out.tone = saturate((sum - GROUND_LEAST_SHARES) / GROUND_TONE_RANGE);
+    out.shares /= sum;
+    return out;
+}
+
+// How much of a picture is laid from above, along x and along z.
+static float3 ground_sides(float3 n) {
+    float top = saturate((n.y - GROUND_STEEP) / (GROUND_LEVEL - GROUND_STEEP));
+    float x = n.x * n.x;
+    float z = n.z * n.z;
+    float along_x = saturate((x - z) / (x + z + 1e-12) * 2.0 + 0.5);
+    return float3(top, (1.0 - top) * along_x, (1.0 - top) * (1.0 - along_x));
+}
+
+struct GroundSkin {
+    float3 color;
+    float roughness, metallic, ao;
+    float3 glow, normal;
+    float height;           // of the layer's surface, from 0 to 1
+};
+
+static void add_ground(thread GroundSkin& sum, GroundSkin s, float w) {
+    sum.color += s.color * w;
+    sum.roughness += s.roughness * w;
+    sum.metallic += s.metallic * w;
+    sum.ao += s.ao * w;
+    sum.glow += s.glow * w;
+    sum.normal += s.normal * w;
+    sum.height += s.height * w;
+}
+
+static GroundSkin no_ground() {
+    return GroundSkin { float3(0.0), 0.0, 0.0, 0.0, float3(0.0), float3(0.0), 0.0 };
+}
+
+static void set_ground_normal(thread GroundSkin& s, float3 n) {
+    float size = length(s.normal);
+    s.normal = size > 1e-9 ? s.normal / size : n;
+}
+
+// Where a pixel lies on the ground, and what it needs to read pictures.
+struct GroundSpot {
+    float3 at, normal, right, down;
+    float footprint;
+};
+
+static GroundSkin laid_ground(constant GroundLayer& l, uint side, thread const GroundSpot& p, constant Frame& f, const device Material* materials,
+                              TextureData data, const device SurfaceRow* surfaces, texture2d_array<float> recipe_color,
+                              texture2d_array<float> recipe_surface) {
+    float3 inside = l.from.xyz + p.at;
+    GroundSkin out = GroundSkin { float3(GROUND_BARE_R, GROUND_BARE_G, GROUND_BARE_B), GROUND_BARE_ROUGHNESS, 0.0, 1.0, float3(0.0), p.normal, 0.5 };
+    if (l.surface != NONE) {
+        const device SurfaceRow& surface = surfaces[min(l.surface, f.surfaces - 1)];
+        Mapped m = read_material(data, surface, lay_on_side(side, inside, p.right, p.down, l.from.w));
+        out.color = m.base * l.tint.rgb;
+        out.roughness = l.tint.w >= 0.0 ? l.tint.w : m.roughness;
+        out.metallic = l.metallic >= 0.0 ? l.metallic : m.metallic;
+        out.ao = m.ao;
+        out.glow = m.glow;
+        if ((surface.flags & UNLIT) != 0) {
+            out.glow = out.color;
+            out.color = float3(0.0);
+            out.roughness = 1.0;
+            out.metallic = 1.0;
+            out.ao = 1.0;
+        }
+        if (surface.normal.texture != NONE) { out.normal = lean_normal(p.normal, right_on_side(side), 1.0, m.lean); }
+        if (surface.color.texture != NONE) { out.height = m.alpha; }
+    } else if (l.recipe != NONE) {
+        const device Material& m = materials[min(l.recipe, f.materials - 1)];
+        Skin s = Skin { m.base.rgb, m.base.w, m.emissive.w, m.ao };
+        if (m.layer != NONE) { add_detail(s, m.layer, along_side(side, inside), p.footprint, recipe_color, recipe_surface); }
+        out.color = s.color;
+        out.roughness = s.roughness;
+        out.metallic = s.metallic;
+        out.ao = s.ao;
+    }
+    return out;
+}
+
+// One layer, on steep ground from up to three sides.
+static GroundSkin ground_layer(constant GroundLayer& l, float3 sides, thread const GroundSpot& p, constant Frame& f, const device Material* materials,
+                               TextureData data, const device SurfaceRow* surfaces, texture2d_array<float> recipe_color,
+                               texture2d_array<float> recipe_surface) {
+    if (sides.x >= 1.0) { return laid_ground(l, 3, p, f, materials, data, surfaces, recipe_color, recipe_surface); }
+    GroundSkin out = no_ground();
+    for (uint k = 0; k < 3; k++) {
+        if (!(sides[k] > 0.0)) { continue; }
+        uint side = k == 0 ? 3 : k == 1 ? (p.normal.x > 0.0 ? 1 : 0) : (p.normal.z > 0.0 ? 5 : 4);
+        add_ground(out, laid_ground(l, side, p, f, materials, data, surfaces, recipe_color, recipe_surface), sides[k]);
+    }
+    set_ground_normal(out, p.normal);
+    return out;
+}
+
+// The layers with a share here. The one whose surface is highest wins, so stones stick out of the grass.
+static GroundSkin ground_layers(constant GroundHead& g, float4 shares, thread const GroundSpot& p, constant Frame& f, const device Material* materials,
+                                TextureData data, const device SurfaceRow* surfaces, texture2d_array<float> recipe_color,
+                                texture2d_array<float> recipe_surface) {
+    float3 sides = ground_sides(p.normal);
+    uint count = min(g.counts.w, 4u);
+    for (uint l = 0; l < count; l++) {
+        if (shares[l] > 1.0 - GROUND_LEAST_SHARE) { return ground_layer(g.layers[l], sides, p, f, materials, data, surfaces, recipe_color, recipe_surface); }
+    }
+    float far_part = saturate((length(p.right) + length(p.down)) * 2.0);
+    GroundSkin seen[4] = { no_ground(), no_ground(), no_ground(), no_ground() };
+    float4 scores = float4(0.0);
+    float best = 0.0;
+    for (uint l = 0; l < count; l++) {
+        if (shares[l] < GROUND_LEAST_SHARE) { continue; }
+        seen[l] = ground_layer(g.layers[l], sides, p, f, materials, data, surfaces, recipe_color, recipe_surface);
+        scores[l] = shares[l] * (0.15 + seen[l].height);
+        best = max(best, scores[l]);
+    }
+    float4 weights = max(scores - best * (1.0 - GROUND_LAYER_BAND) * (1.0 - far_part), 0.0);
+    float sum = max(weights.x + weights.y + weights.z + weights.w, 1e-9);
+    GroundSkin out = no_ground();
+    for (uint l = 0; l < count; l++) {
+        if (weights[l] > 0.0) { add_ground(out, seen[l], weights[l] / sum); }
+    }
+    set_ground_normal(out, p.normal);
+    return out;
+}
+
+static float4 ground_pixel(GroundPoint in, constant GroundHead& g, const device uint* table, constant Frame& f, const device Material* materials,
+                           constant Light* lights, constant View* views, const device uint* texels, const device TextureRow* textures,
+                           const device SurfaceRow* surfaces, const device uint* air, const device AirRay* rays,
+                           texture2d_array<float> recipe_color, texture2d_array<float> recipe_surface, depth2d_array<float> shadow_maps) {
+    GroundSpot p;
+    p.right = dfdx(in.middle);
+    p.down = dfdy(in.middle);
+    p.footprint = dot(in.world, f.forward.xyz) * f.flags.w;
+    GroundThere there = ground_there(g, table, in.world, in.wall != 0);
+    p.at = float3(in.world.x, there.height, in.world.z);
+    float3 face = there.face;
+    if (in.wall != 0) {
+        uint side = min(in.wall - 1, 5u);
+        face = float3(0.0);
+        face[side >> 1] = (side & 1) != 0 ? 1.0 : -1.0;
+        p.at = in.world;
+    }
+    // Seen at a flat angle a pixel covers more of the ground.
+    float flat_part = max(-dot(there.face, in.world) / max(length(in.world), 1e-9), 0.05);
+    GroundMix look = ground_mix(table, g, in.world, p.footprint / sqrt(flat_part), p.normal);
+    if (in.wall != 0) { p.normal = face; }
+    GroundSkin s;
+    if (g.counts.w == 0) {
+        s = GroundSkin { float3(GROUND_BARE_R, GROUND_BARE_G, GROUND_BARE_B), GROUND_BARE_ROUGHNESS, 0.0, 1.0, float3(0.0), p.normal, 0.5 };
+    } else {
+        s = ground_layers(g, look.shares, p, f, materials, TextureData { texels, textures, f.texels, f.textures }, surfaces, recipe_color, recipe_surface);
+        // Light places are drier and so warmer, dark ones cooler.
+        s.color *= 1.0 + float3(0.55, 0.42, 0.2) * (2.0 * look.tone - 1.0);
+    }
+    if (f.view == 2) { return float4(s.normal * 0.5 + 0.5, 1.0); }
+    if (f.view == 1) { return float4(s.color + s.glow, 1.0); }
+    Lobes l = lobes(s.normal, -normalize(in.world), s.color, s.metallic, s.roughness);
+    return with_nearness(shade(l, in.world, face, s.ao, f, lights, views, shadow_maps, air, g.more.x, there.sun) + s.glow, f, in.world, air, rays, in.clip.xy);
+}
+
+fragment float4 ground_fragment(GroundPoint in [[stage_in]],
+                                constant Frame& f [[buffer(3)]],
+                                const device Material* materials [[buffer(5)]],
+                                constant Light* lights [[buffer(6)]],
+                                constant View* views [[buffer(7)]],
+                                const device uint* texels [[buffer(9)]],
+                                const device TextureRow* textures [[buffer(10)]],
+                                const device SurfaceRow* surfaces [[buffer(11)]],
+                                const device uint* air [[buffer(27)]],
+                                constant GroundHead& g [[buffer(28)]],
+                                const device uint* table [[buffer(29)]],
+                                const device AirRay* rays [[buffer(30)]],
+                                texture2d_array<float> recipe_color [[texture(0)]],
+                                texture2d_array<float> recipe_surface [[texture(1)]],
+                                depth2d_array<float> shadow_maps [[texture(3)]]) {
+    return ground_pixel(in, g, table, f, materials, lights, views, texels, textures, surfaces, air, rays, recipe_color, recipe_surface, shadow_maps);
+}
+
+fragment float4 torn_ground_fragment(GroundPoint in [[stage_in]],
+                                     constant Frame& f [[buffer(3)]],
+                                     const device Material* materials [[buffer(5)]],
+                                     constant Light* lights [[buffer(6)]],
+                                     constant View* views [[buffer(7)]],
+                                     const device uint* texels [[buffer(9)]],
+                                     const device TextureRow* textures [[buffer(10)]],
+                                     const device SurfaceRow* surfaces [[buffer(11)]],
+                                     const device uint* air [[buffer(27)]],
+                                     constant GroundHead& g [[buffer(28)]],
+                                     const device uint* table [[buffer(29)]],
+                                     const device AirRay* rays [[buffer(30)]],
+                                     texture2d_array<float> recipe_color [[texture(0)]],
+                                     texture2d_array<float> recipe_surface [[texture(1)]],
+                                     depth2d_array<float> shadow_maps [[texture(3)]]) {
+    float4 seen = ground_pixel(in, g, table, f, materials, lights, views, texels, textures, surfaces, air, rays, recipe_color, recipe_surface, shadow_maps);
+    if (in_ground_hole(g, table, in.world)) { discard_fragment(); }
+    return seen;
+}
+
+fragment void torn_ground_shadow_fragment(GroundPoint in [[stage_in]],
+                                          constant GroundHead& g [[buffer(28)]],
+                                          const device uint* table [[buffer(29)]]) {
+    if (in_ground_hole(g, table, in.world)) { discard_fragment(); }
+}
+
+fragment IdPixel torn_ground_id_fragment(GroundPoint in [[stage_in]],
+                                         constant Frame& f [[buffer(3)]],
+                                         constant GroundHead& g [[buffer(28)]],
+                                         const device uint* table [[buffer(29)]]) {
+    if (in_ground_hole(g, table, in.world)) { discard_fragment(); }
+    return IdPixel { GROUND_ID, dot(in.world, f.forward.xyz) };
+}
+"""
