@@ -104,6 +104,15 @@ The entity `Story` holds the state as data: which part of the game it is, the go
 
 ## The tests
 
+To compare a release build with an older one, keep the older CLI as `build/old` and use the same game files for both.
+
+```sh
+python3 scripts/check_demo.py build/cabal_cli --compare build/old --runs 3
+python3 scripts/check_proof.py build/cabal_cli --compare build/old --runs 5
+```
+
+The first command alternates which build runs first in each 60-tick section and checks both hashes at every tick. It reports the best time for each tick across runs, excluding the three rewinds from the ordinary tick timings. The second measures the time to load a game and prove a new rule at tick 600. Both run without a display.
+
 Each shot has one to three tests that play the recorded inputs and check what is there at the end. Together they are the whole course of 9,558 ticks, and `scripts/check_determinism.py` compares their hashes on three platforms. Between them stand four tests that look at one tick only and say that nothing on the screen is covered or cut off at 16:9 and 9:16.
 
 In the recording D4 demonstrates a green post, B2 brings down the mill, and A1 takes just the corner on the other run. `check_shift.py` tries B2 as the very first charge. It also checks the sound at the racks and lever, the tilted racks, both ways out, and the lock when you approach an open board. In the second evacuation it drops an unsupported brick lintel outside the door and places two workers together beside the lever. The engine calculates the fall, rubble and detours. The tipping rule makes people in the path of the racks fall even when a rack leans too slowly to knock anybody over. They can slip past loose objects to get free. The normal course leaves both exits available.
