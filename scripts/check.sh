@@ -9,7 +9,7 @@ set -euo pipefail
 # CI splits `tests` into `packages` (assets and pkg/) and `applications` (apps/).
 # `shaders` compiles the Metal shaders without a graphics processor, where Apple's compiler is installed.
 # `same` checks that this machine computes the same game as every other one, bit for bit.
-# `replay` checks every tick of a three-minute shift with five thread counts.
+# `replay` checks the shot 4 camera and every tick of a three-minute shift with five thread counts.
 #
 #   JOBS=4          test packages at once
 #   FUZZ_SECONDS=40 time for random calls; damaged files get half as much on top
@@ -121,7 +121,9 @@ same() {
 }
 
 replay() {
-  need_cli && python3 scripts/check_demo_replay.py "$OUT/cabal_cli"
+  need_cli
+  python3 scripts/check_demo_posts.py "$OUT/cabal_cli"
+  python3 scripts/check_demo_replay.py "$OUT/cabal_cli"
 }
 
 fuzz() {
