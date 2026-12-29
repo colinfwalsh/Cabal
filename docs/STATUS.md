@@ -297,6 +297,19 @@ All hashes matched across builds and thread counts. Creation alone stayed below 
 
 A later comparison of 733d2b1 and d27b1d6 used 12 pairs per setting. In a fresh process B8b went from 40.72 to 40.32 ms on one thread and from 13.91 to 13.52 ms on eight. The one-thread change reversed in six pairs with a rebuilt control (38.47 to 38.59 ms). Both cold targets remain open. With five runs per process the medians of the fastest ticks were 37.17 and 10.15 ms respectively on d27b1d6.
 
+Within a group of at least 128 pairs with no previous contacts, the worker now remembers up to 128 box tests. Two unrotated boxes moving together without spin can reuse a test when their sizes and relative position match bit for bit. Each pair still gets its own ids and impulses. The worker allocates the table on the first eligible pair and releases it at the end of the group.
+
+The same B8 commands gave these medians over 18 alternating release pairs per setting. Both executables had the same name and equal-length paths because changing the path alone affected one-thread timings on this Mac.
+
+| Threads | Runs per process | af870a2 | With box reuse | Goal |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 38.002 ms | 35.771 ms | 30 ms |
+| 1 | 5 | 36.026 ms | 33.326 ms | 30 ms |
+| 8 | 1 | 13.270 ms | 12.877 ms | 12 ms |
+| 8 | 5 | 9.893 ms | 9.382 ms | 12 ms |
+
+In fresh processes B8b improved in 17 of 18 pairs on one thread and 14 of 18 on eight. Both fresh-process targets remain open. With five runs B8b improved in all 18 pairs at both widths. Median process CPU time for five runs fell from 233 to 219 ms on one thread and from 335 to 319 ms on eight. B8a medians stayed below 0.5 ms. In 12 pairs per setting the pyramid and wall averages changed by less than 1% on one and eight threads. All hashes matched.
+
 ### Solver comparison
 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
