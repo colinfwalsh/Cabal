@@ -88,9 +88,9 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 | Check | Covers |
 | --- | --- |
 | 2,273 unit and property tests | every Blood package |
-| `audit_load_bearing.py` and `test_audit_load_bearing.py` | 68 assets and 14 tests of source records, file integrity and unsafe paths |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 15 tests covering geometry, scale, transforms and malformed files |
+| `audit_load_bearing.py` and `test_audit_load_bearing.py` | 68 assets and 14 tests of source records, file integrity and unsafe paths |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 721 answers of six sessions checked against the same file with 1 and 8 threads, computed sounds and hazy pictures included. 38 cover the course of [load_bearing](../examples/load_bearing/README.md) |
