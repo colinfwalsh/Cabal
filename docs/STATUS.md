@@ -25,17 +25,51 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
 
+## The twelve targets
+
+The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#targets). These are separate tests. Tick times exclude drawing. The [window measurements](#a-game-in-a-window) predate the latest terrain and rubble changes.
+
+| Target | Evidence and remaining gap |
+| --- | --- |
+| 1. Even frames | The complete demo still needs CPU and GPU frame times, with 99% within 16.6 ms, 99.9% within 20 ms, none above 33 ms and no new pipelines after the first frame. The headless check below measures simulation ticks. |
+| 2. Same result everywhere | The recorded course runs for 9,558 ticks. CI checks 721 answers at 1 and 8 threads on three platforms. The 10,800-tick course, other thread counts and both renderers together remain unverified. |
+| 3. Rewind and rollback | [Earlier timings](#speed) fit 15 seconds in 220 MB with 1,000 awake bodies among 5,000 entities. With all 5,000 awake the 256 MB budget holds only 10 seconds. Copying 1,500 boxes and simulating eight ticks took 6.35 ms while landing and 5.91 ms at rest on one thread (B10), within 8 ms. |
+| 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
+| 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
+| 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
+| 7. Solver speed | In five-run checks of 80de07c the [pyramid](#time-per-tick) averaged 7.22 ms on one thread and 3.03 ms on eight (targets 9.5 and 2 ms). The wall averaged 5.46 ms on eight, worst 7.39 ms (targets 4 and 8 ms). |
+| 8. Destruction | The [mill benchmark](#speed) and the full shift have different workloads. The shift has a 12 ms limit on each collapse tick. [Mass is conserved](#known-limits), but 54 of 256 mill collapses took longer than 15 seconds to rest. |
+| 9. Size and start | The release CLI including the player is 15.7 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
+| 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
+| 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. Bounced light runs in software. |
+| 12. Breadth | [Seven example projects and two standalone games](../README.md#example-games) exercise different features. The [platform and feature table](#compared-with-unity-and-unreal) lists unsupported areas including export, multiplayer transport and additional collision shapes. |
+
 ## The shift in Load-bearing
 
 [Load-bearing](../examples/load_bearing/README.md) has forty people at work in the hall. The horn opens the cart entry, the charges wait until everyone is clear, and after a successful reinforcement the shift goes back inside. [The evacuation check](../examples/load_bearing/check_shift.py) drops brickwork across the main door, puts two people beside the lever, and checks that all forty take the cart entry. In the recorded course both ways are open. The presses run here and in [Millhands](../examples/millhands/README.md). The winches and hoists run in Millhands alone.
 
 The [one-thread measurements](../examples/load_bearing/README.md) met the 4 ms work median and 2 GB memory budgets. The worst collapse tick still exceeds 12 ms. All [60 rescue trials](../examples/load_bearing/RESCUE.md) with the default pool held and matched their predictions within 30 seconds at load 3.8 to 6.1. At higher loads earlier runs missed the deadline. The rescue proof now repeats the same fracture pattern across different waits for the answer.
 
+A paired comparison of release builds e2f8b58 and 80de07c used one thread each on a 14-core Mac. `python3 scripts/check_demo.py build/cabal_cli --compare build/old --runs 3` alternated which build went first in each 60-tick section. Both hashes matched at every one of the 9,558 ticks in all three runs. Each tick counts with its best time across the three runs, including the call and its hashes. Host load fell from 43 to 25 at the ends of the runs.
+
+| Time without drawing | Before | After |
+| --- | ---: | ---: |
+| Median tick during the shift | 2.059 ms | 1.928 ms |
+| 99th percentile excluding rewinds | 11.659 ms | 11.292 ms |
+| Median tick during the collapse and replay | 8.635 ms | 8.403 ms |
+| Worst tick during the collapse and replay | 13.476 ms | 13.305 ms |
+| Collapse and replay ticks over 12 ms, out of 1,719 | 54 | 22 |
+
+The 12 ms goal is still open. The best times hide scheduling delays. In a separate single run at load 60, 1,203 collapse ticks exceeded 12 ms and the slowest took 418 ms.
+
+On the integrated release build (80de07c), `scripts/check_demo.py` found the same world and physics hashes at 173 checkpoints with one and eight threads. All 100 rewinds reached the same ending. Median restore time was 4.3 ms, the slowest 49.3 ms, against a 16.7 ms frame budget. Peak memory without graphics was 415 MB with one thread and 315 MB with eight. All 200 random players ran 400 ticks from one of six starting places without a crash, reported problem or fall out of the world. The longer random trials of 10,800 ticks are untested.
+
 ## What is tested, and how
 
 | Check | Covers |
 | --- | --- |
-| 2204 unit and property tests | every package |
+| 2207 unit and property tests | every package |
+| `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 721 answers of six sessions checked against the same file with 1 and 8 threads, computed sounds and hazy pictures included. 38 cover the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
@@ -47,6 +81,19 @@ The [one-thread measurements](../examples/load_bearing/README.md) met the 4 ms w
 | `fuzz_files.py` | damaged pictures, heights, models, figures with joints and clips, sounds, fonts and saved games: no crash, and a refused file changes nothing |
 
 CI runs all of these on macOS arm64, Linux x86-64 and Linux arm64.
+
+## Time from a rule change to proof
+
+`python3 scripts/check_proof.py build/cabal_cli --compare build/old --runs 5` alternates two release builds on one thread. It starts a fresh process, loads the game, installs a rule, waits for its event on tick 600 and checks the final world hash. The smaller case uses 1,000 named entities with transforms and no rigid bodies. CI checks correctness and reports the time because the runner load varies.
+
+| Scene | Median before (e2f8b58) | Median after (80de07c) | Worst after | Goal |
+| --- | --- | --- | --- | --- |
+| Load-bearing, load 23–24 | 963 ms | 602 ms | 606 ms | 3 s |
+| 1,000 resting entities, load 23–24 | 74 ms | 27 ms | 27 ms | 1 s |
+| Load-bearing, load 62–64 | 2.717 s | 2.195 s | 2.623 s | 3 s |
+| 1,000 resting entities, load 62–64 | 174 ms | 62 ms | 139 ms | 1 s |
+
+All five trials per row on the 14-core Mac finished within budget and the hashes agreed. These results measure the API. The player already skipped the two intermediate hashes. Now `sim.expect` also skips them and still returns the final world hash. Rules that only ask whether data matches no longer format that data as a message.
 
 ## Speed
 
