@@ -85,7 +85,7 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 
 | Check | Covers |
 | --- | --- |
-| 2,274 unit and property tests | every Blood package |
+| 2,276 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |

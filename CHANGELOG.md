@@ -8,6 +8,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
 - The physics solver measures each contact block as it starts relaxation, compares four round counts together and skips unused rolling inertia calculations. The [wall and pyramid benchmarks](docs/STATUS.md#solver-comparison) use less CPU time on eight threads.
+- Physics workers claim fixed blocks from ranges and reuse identical box tests within groups of new pairs. The [first tick with 5,000 pieces](docs/STATUS.md#first-tick-with-5000-pieces) runs faster on one and eight threads.
 - `python3 scripts/check_cowboy_meshes.py` checks the geometry of the eight High Noon Cabal models and compares their dimensions with the [model recipe](assets/cowboy/README.md#geometry-and-scale). CI runs it alongside tests with deliberately damaged meshes.
 - The High Noon Cabal Mac build checks [asset origins](assets/cowboy/README.md) before replacing the app and includes the MIT notice in the bundle. Run `scripts/build-cowboy-mac-app.sh --audit-only` to check the files separately.
 - **MCP server** with 19 tools, over stdio and HTTP (revision 2026-07-28): `cabal mcp`.
