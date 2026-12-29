@@ -4,10 +4,11 @@ set -euo pipefail
 # The checks a change must pass, in the order that finds a problem soonest. CI runs the same script.
 #
 #   scripts/check.sh                  everything
-#   scripts/check.sh types tests      only these steps: fetch, types, lint, tests, build, shaders, smoke, same, fuzz
+#   scripts/check.sh types tests      only these steps: fetch, types, lint, tests, build, shaders, smoke, same, replay, fuzz
 #
 # `shaders` compiles the Metal shaders without a graphics processor, where Apple's compiler is installed.
 # `same` checks that this machine computes the same game as every other one, bit for bit.
+# `replay` checks every tick of a three-minute shift with five thread counts.
 #
 #   JOBS=4          test packages at once
 #   FUZZ_SECONDS=40 time for random calls; damaged files get half as much on top
@@ -24,7 +25,7 @@ OUT="$ROOT/build"
 LOGS="$OUT/logs"
 mkdir -p "$LOGS"
 STEPS=("$@")
-[ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build shaders smoke same fuzz)
+[ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build shaders smoke same replay fuzz)
 
 # The Mac apps link against AppKit and Metal.
 APPS=(cabal_cli cabal_bench cabal_voxel_bench cabal_sound_bench cabal_ui_bench cabal_demo_web cabal_cowboy_web)
@@ -98,6 +99,10 @@ same() {
   python3 scripts/check_saves.py "$OUT/cabal_cli"
 }
 
+replay() {
+  need_cli && python3 scripts/check_demo_replay.py "$OUT/cabal_cli"
+}
+
 fuzz() {
   need_cli
   local given=("$OUT/cabal_cli" --out "$OUT/fuzz" --workers "${JOBS:-4}" --seed "${FUZZ_SEED:-1}")
@@ -107,7 +112,7 @@ fuzz() {
 
 for step in "${STEPS[@]}"; do
   case "$step" in
-    fetch | types | lint | tests | build | shaders | smoke | same | fuzz) ;;
+    fetch | types | lint | tests | build | shaders | smoke | same | replay | fuzz) ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
   echo "== $step"

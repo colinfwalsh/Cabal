@@ -68,7 +68,7 @@ Playable, in real time, built by agents through the public API. [The plan for it
 | 4.5 | **Content checks.** CI checks the [geometry and scale](../assets/cowboy/README.md#geometry-and-scale) of eight High Noon models. Extend coverage to the remaining dimensions and other games, and check seams, overlaps and loudness. | [content](research/characters-and-content.md), step 2 |
 | 4.6 | **Surfaces, light, dust and sound** as planned for each shot. For sound: the echo of the hall, walls that muffle, a bang computed from the charge, and more distance between quiet and loud before the main blow | [demo](research/targets-and-demo.md#4-build-order), steps 7, 9 and 11 |
 
-**Done when** `scripts/check_demo.py` passes: frame times, an exact replay on three platforms, pictures, memory, an empty error log, and 200 random players without a crash. A script can't judge whether the demo is exciting. That takes people.
+**Done when** `scripts/check_demo.py` and [the three-minute replay](../scripts/check_demo_replay.py) pass for frame times, exact replay on three platforms, pictures, memory, an empty error log and 200 random players without a crash. The replay covers simulation at all five target thread counts. Running it with each renderer remains open. A script can't judge whether the demo is exciting. That takes people.
 
 The demo needs milestones 1 and 2, and 3.2 to 3.5 without rain. A traveller in a storm can follow as a second demo.
 

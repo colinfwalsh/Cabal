@@ -7,6 +7,7 @@ The first version meant for others. If you used an earlier state of the reposito
 ### Added
 
 - `./install.sh` builds a checkout-local `./cabal` and checks it against Orb Run before replacing an existing build.
+- `scripts/check.sh replay` compares all 10,800 ticks of a Load-bearing shift with a common reference at 1, 2, 4, 8 and 14 threads.
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
 - The physics solver measures each contact block as it starts relaxation, compares four round counts together and skips unused rolling inertia calculations. The [wall and pyramid benchmarks](docs/STATUS.md#solver-comparison) use less CPU time on eight threads.
 - `python3 scripts/check_cowboy_meshes.py` checks the geometry of the eight High Noon Cabal models and compares their dimensions with the [model recipe](assets/cowboy/README.md#geometry-and-scale). CI runs it alongside tests with deliberately damaged meshes.

@@ -11,6 +11,7 @@ python3 examples/load_bearing/play.py build/cabal_cli --pictures build/demo-seco
 python3 examples/load_bearing/play.py build/cabal_cli --sounds build/sound/shots        # writes what one hears in each shot as a WAV file, and plays nothing
 python3 examples/load_bearing/check_shift.py build/cabal_cli --pictures build/shift    # also drops masonry across the door
 python3 scripts/check_demo.py build/cabal_cli --runs 5 --players 1       # replay, timing, memory and a random player
+python3 scripts/check_demo_replay.py ./cabal                            # all 10,800 ticks with 1, 2, 4, 8 and 14 threads
 ```
 
 The game was made and tested without a window: with the inputs that the keys set, the buttons on the screen, and pictures of the software renderer. Nobody has played it with a mouse yet.
@@ -114,6 +115,8 @@ python3 scripts/check_proof.py build/cabal_cli --compare build/old --runs 5
 The first command alternates which build runs first in each 60-tick section and checks both hashes at every tick. It reports the slowest collapse tick and the number over 12 ms in each run, then summarizes each tick's best time across runs. The three rewinds are excluded from the ordinary tick timings. The second command measures the time to load a game and prove a new rule at tick 600. Both run without a display.
 
 Each shot has one to three tests that play the recorded inputs and check what is there at the end. Together they are the whole course of 9,558 ticks, and `scripts/check_determinism.py` compares their hashes on three platforms. Between them stand four tests that look at one tick only and say that nothing on the screen is covered or cut off at 16:9 and 9:16.
+
+`scripts/check_demo_replay.py` continues the shift for 1,242 ticks after the final shot with no further inputs. It records both the elapsed tick and the simulation tick because rewinding changes only the latter. Every 60 ticks it compares a digest of all 60 pairs of world and physics hashes and their tick numbers against [the reference](../../tests/determinism/load_bearing.txt). A failure names the first differing interval. To repeat a single run, pass `--threads 4` or the thread count that failed. After an intentional change, `--write` updates the reference only if all five runs agree.
 
 In the recording D4 demonstrates a green post, B2 brings down the mill, and A1 takes just the corner on the other run. `check_shift.py` tries B2 as the very first charge. It also checks the sound at the racks and lever, the tilted racks, both ways out, and the lock when you approach an open board. In the second evacuation it drops an unsupported brick lintel outside the door and places two workers together beside the lever. The engine calculates the fall, rubble and detours. The tipping rule makes people in the path of the racks fall even when a rack leans too slowly to knock anybody over. They can slip past loose objects to get free. The normal course leaves both exits available.
 
