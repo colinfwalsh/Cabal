@@ -43,7 +43,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
-| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.82 ms on one thread and 2.18 ms on eight (targets 9.5 and 2 ms). The wall averaged 5.07 ms on eight, worst 6.55 ms (targets 4 and 8 ms). |
+| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.51 ms on one thread and 2.14 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.90 ms on eight, worst 6.33 ms (targets 4 and 8 ms). |
 | 8. Destruction | Across three runs of the [full shift](#the-shift-in-load-bearing), one of 5,157 collapse and replay ticks exceeded 12 ms, down from six. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
@@ -85,7 +85,7 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 
 | Check | Covers |
 | --- | --- |
-| 2,273 unit and property tests | every Blood package |
+| 2,274 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
