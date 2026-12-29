@@ -123,6 +123,16 @@ Each shot has one to three tests that play the recorded inputs and check what is
 
 `scripts/check_demo_replay.py` continues the shift for 1,242 ticks after the final shot with no further inputs. It records both the elapsed tick and the simulation tick because rewinding changes only the latter. Every 60 ticks it compares a digest of all 60 pairs of world and physics hashes and their tick numbers against [the reference](../../tests/determinism/load_bearing.txt). A failure names the first differing interval. To repeat a single run, pass `--threads 4` or the thread count that failed. After an intentional change, `--write` updates the reference only if all five runs agree.
 
+To time five consecutive plays, use a release build on mains power.
+
+```sh
+python3 scripts/check_demo_replay.py build/cabal_cli --timing
+```
+
+Each play starts a fresh one-thread process and checks all 10,800 ticks against the same reference. Each report gives the slowest step by course tick, separate peaks for the collapse in shot 4 and its replay in shot 5, and counts of ordinary steps over 12 ms and rewinds over 16.6 ms. These are wall times for individual `sim.step` calls including hashes and RPC overhead. Host load affects them. Drawing a full frame needs a separate measurement.
+
+A replay error stops the check immediately with exit code 1. A timing miss lets all five plays finish and gives exit code 3 if all replays match. Success returns 0. The default CI check ignores timing.
+
 In the recording D4 demonstrates a green post, B2 brings down the mill, and A1 takes just the corner on the other run. `check_shift.py` tries B2 as the very first charge. It also checks the sound at the racks and lever, the tilted racks, both ways out, and the lock when you approach an open board. In the second evacuation it drops an unsupported brick lintel outside the door and places two workers together beside the lever. The engine calculates the fall, rubble and detours. The tipping rule makes people in the path of the racks fall even when a rack leans too slowly to knock anybody over. They can slip past loose objects to get free. The normal course leaves both exits available.
 
 After a change that alters a collapse, run `play.py --write`: the person in it looks where things are and walks there, so it usually finds its way through again. Look at the pictures afterwards. If the tests then say that all but the corner fell in shot 4, the collapse went the other of its two ways (see the table above): let the person in `play.py` hold L a little longer or shorter.
