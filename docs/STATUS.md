@@ -85,7 +85,7 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 
 | Check | Covers |
 | --- | --- |
-| 2,276 unit and property tests | every Blood package |
+| 2,277 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
@@ -320,6 +320,19 @@ The solver now reads adjacent velocity components in pairs when gathering four b
 | 8 | 5 | 10.074 ms | 10.175 ms | 16/30 |
 
 The wall and pyramid also improved on one thread, with median reductions within pairs of 1.2% and 1.4% over 20 pairs each. Eight-thread results varied across batches. The parallel solver already read velocities in pairs after block preparation. All hashes matched. Both fresh-process goals remain open.
+
+### Box reuse and paired velocity loads together
+
+To measure the two changes together, we compared af870a2 directly with 5b61558 in 24 alternating pairs per setting on the same M4 Max. Each process launched as `build/cabal_bench` from its own directory. One-minute host load ranged from 3.5 to 3.9. The table shows median B8b times. All 192 processes agreed on both hashes and the 26,545 contact pairs. Median creation times stayed below 0.5 ms.
+
+| Threads | Runs per process | af870a2 | 5b61558 | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 38.633 ms | 35.842 ms | 24/24 |
+| 1 | 5 | 36.118 ms | 32.678 ms | 24/24 |
+| 8 | 1 | 13.459 ms | 13.072 ms | 20/24 |
+| 8 | 5 | 9.748 ms | 9.357 ms | 24/24 |
+
+No fresh process reached 30 ms on one thread or 12 ms on eight. The eight-thread result met its budget only when taking the fastest of five ticks per process.
 
 ### Solver comparison
 
