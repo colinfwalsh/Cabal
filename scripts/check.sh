@@ -63,6 +63,11 @@ test_assets() {
 }
 
 run_tests() {
+  # After a clean build the first Blood test initializes the workspace selection.
+  # Concurrent first requests supersede each other before any tests run.
+  test_package "$1"
+  shift
+  if (( $# == 0 )); then return; fi
   export LOGS
   export -f test_package
   # shellcheck disable=SC2016
