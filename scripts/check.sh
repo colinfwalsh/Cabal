@@ -6,6 +6,7 @@ set -euo pipefail
 #   scripts/check.sh                  everything
 #   scripts/check.sh types tests      only these steps: fetch, types, lint, tests, build, shaders, smoke, same, replay, fuzz
 #
+# CI splits `tests` into `packages` (assets and pkg/) and `applications` (apps/).
 # `shaders` compiles the Metal shaders without a graphics processor, where Apple's compiler is installed.
 # `same` checks that this machine computes the same game as every other one, bit for bit.
 # `replay` checks every tick of a three-minute shift with five thread counts.
@@ -54,15 +55,30 @@ test_package() {
   fi
 }
 
-tests() {
+test_assets() {
   scripts/build-cowboy-mac-app.sh --audit-only
   python3 scripts/test_audit_assets.py
   python3 scripts/check_cowboy_meshes.py
   python3 scripts/test_cowboy_meshes.py
+}
+
+run_tests() {
   export LOGS
   export -f test_package
   # shellcheck disable=SC2016
-  printf '%s\n' pkg/*/ apps/*/ | xargs -n 1 -P "${JOBS:-4}" bash -c 'test_package "$0"'
+  printf '%s\n' "$@" | xargs -n 1 -P "${JOBS:-4}" bash -c 'test_package "$0"'
+}
+
+packages() {
+  test_assets
+  run_tests pkg/*/
+}
+
+applications() { run_tests apps/*/; }
+
+tests() {
+  test_assets
+  run_tests pkg/*/ apps/*/
 }
 
 # One at a time: builds in one workspace cancel each other.
@@ -112,7 +128,7 @@ fuzz() {
 
 for step in "${STEPS[@]}"; do
   case "$step" in
-    fetch | types | lint | tests | build | shaders | smoke | same | replay | fuzz) ;;
+    fetch | types | lint | tests | packages | applications | build | shaders | smoke | same | replay | fuzz) ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
   echo "== $step"
