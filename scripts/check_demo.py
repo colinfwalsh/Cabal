@@ -207,7 +207,7 @@ def shift_times(course, best, ordinary):
     blows = [one["tick"] for one in course.inputs if one.get("name") == "strike" and one["value"]]
     working = sorted(best[blows[0]:next(tick for tick in blows if course.shot(tick) == "3")])
     charge = max(one["tick"] for one in course.inputs if one.get("press", "").startswith("name:Fire ") and course.shot(one["tick"]) == "4")
-    falling = [ms for ms, tick in ordinary if tick > charge and course.shot(tick) in ("4", "5")]
+    falling = [(ms, tick) for ms, tick in ordinary if tick > charge and course.shot(tick) in ("4", "5")]
     return working, falling
 
 
@@ -244,17 +244,25 @@ def compare_times(binary, previous, course, runs):
         finally:
             for e in engines:
                 e.end()
-        for k in range(2):
-            best[k] = [min(pair) for pair in zip(best[k], times[k])] if run else times[k]
         print(f"Run {run + 1} matched at all {course.ticks} ticks. Host load {os.getloadavg()[0]:.1f}", flush=True)
+        for k, label in enumerate(("Before", "After")):
+            # Keep individual runs visible. A different run can win at each tick.
+            ordinary = [(ms, t) for t, ms in enumerate(times[k], 1) if t not in back]
+            _, collapse = shift_times(course, times[k], ordinary)
+            peak, tick = max(collapse)
+            print(f"  {label}: {sum(ms > 12 for ms, _ in collapse)} of {len(collapse)} above 12 ms, "
+                  f"worst {peak:.3f} ms at course tick {tick} (simulation {hashes[tick - 1][0]})", flush=True)
+            best[k] = [min(pair) for pair in zip(best[k], times[k])] if run else times[k]
 
     for path, samples in zip((previous, binary), best):
         ordinary = sorted((ms, tick) for tick, ms in enumerate(samples, 1) if tick not in back)
         work, falling = shift_times(course, samples, ordinary)
         print(f"{path} best per tick over {runs} runs, in ms")
         print(f"  Work median {work[len(work) // 2]:.3f}, ordinary p99 {ordinary[len(ordinary) * 99 // 100][0]:.3f}")
-        print(f"  Collapse median {falling[len(falling) // 2]:.3f}, worst {max(falling):.3f}, "
-              f"{sum(ms > 12 for ms in falling)} of {len(falling)} above 12 ms")
+        print(f"  Collapse median {falling[len(falling) // 2][0]:.3f}, worst {falling[-1][0]:.3f}, "
+              f"{sum(ms > 12 for ms, _ in falling)} of {len(falling)} above 12 ms")
+        print("  Slowest collapse ticks (course / simulation): " + ", ".join(
+            f"{tick} / {hashes[tick - 1][0]} ({ms:.3f} ms)" for ms, tick in reversed(falling[-5:])))
 
 
 def wild_player(binary, start, seed):
@@ -338,7 +346,7 @@ def main():
     line("", "report", "medians of the runs: " + ", ".join(f"{ms:.2f} ms" for ms in medians))
     working, falling = shift_times(course, best, ordinary)
     line("Shift", "report", f"work median {working[len(working) // 2]:.2f} ms, {sum(ms > 4 for ms in working)} of {len(working)} above 4 ms")
-    line("Collapse", "report", f"first fall and replay worst {max(falling):.2f} ms, {sum(ms > 12 for ms in falling)} of {len(falling)} above 12 ms")
+    line("Collapse", "report", f"first fall and replay worst {falling[-1][0]:.2f} ms, {sum(ms > 12 for ms, _ in falling)} of {len(falling)} above 12 ms")
     line("Frame times", None, "pictures on the graphics processor, on mains power, five runs in a row")
 
     with tempfile.TemporaryDirectory() as saves:

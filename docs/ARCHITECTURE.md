@@ -128,6 +128,10 @@ Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engi
 
 Agents and leases aren't rolled back with a transaction or a rewind: they describe who is working, not the game. Events are: their numbers are used again, so an agent that follows `sim.events` goes on from the `last_event_seq` in the answer.
 
+In memory, `EngineState.world` uses [PackedSnapshot](../pkg/cabal_core/src/packed_snapshot.blood). Each snapshot owns its entity IDs in order, slot generations, free list and prefabs. Each component type has a column of pairs holding a row number and a value. An absent component takes no space. Restore reads the columns directly into the world. A transaction diff expands them into ordinary entity rows. Scene files still use the original rows.
+
+When adding a component, cover capture, restore and expansion in `packed_snapshot.blood` and count the column and its owned data in `state_size.blood`. The rewind budget uses these deterministic sizes so machines drop the same ticks even when their allocators differ.
+
 The rules for stored states (`rewind.blood`):
 
 - They belong to the session. No saved game contains them, and loading, clearing or recording a game starts anew with its first state.
