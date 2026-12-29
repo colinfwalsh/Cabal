@@ -168,6 +168,8 @@ scripts/build-mac-app.sh && open dist/CabalDemo.app
 
 Start the first one from the repository root, where it finds its models in `assets/cowboy`, or set `CABAL_COWBOY_ASSETS`. The browser version draws with its own WebGL2 code, and the Mac versions project triangles on the CPU, so neither shows what a future engine GPU renderer will do.
 
+The High Noon Cabal Mac build uses Python 3 to check the [origins of its eight models and icon](assets/cowboy/README.md). Run `scripts/build-cowboy-mac-app.sh --audit-only` to check those files offline without building the app.
+
 ![High Noon Cabal, offline Blender render of the models](assets/cowboy/hero_cycles.png)
 
 *The picture above is an offline Blender render of the models, not a frame from the game.*

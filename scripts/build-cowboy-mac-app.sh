@@ -8,7 +8,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO_ROOT/scripts/lib/mac-app.sh"
 
-ASSETS_SRC_DIR="$REPO_ROOT/assets/cowboy"
+[[ $# == 0 || ( $# == 1 && $1 == --audit-only ) ]] || die "usage: $0 [--audit-only]"
+PACK=cowboy
+ASSETS_SRC_DIR="$REPO_ROOT/assets/$PACK"
+ICON_FILE=hero_cycles.png
 GLB_FILES=(
     whiskey_bottle.glb
     emerald_bottle.glb
@@ -20,12 +23,14 @@ GLB_FILES=(
     desert_mesa.glb
 )
 
+# Check the same list we install, before begin_app removes the previous bundle.
+python3 "$REPO_ROOT/scripts/audit_assets.py" -- "$PACK" "${GLB_FILES[@]}" "$ICON_FILE"
+if [[ $# == 1 ]]; then
+    exit 0
+fi
+
 find_blood
 VERSION="$(app_version cabal_cowboy_mac)"
-for glb in "${GLB_FILES[@]}"; do
-    [[ -f "$ASSETS_SRC_DIR/$glb" ]] || die "missing required GLB asset: $ASSETS_SRC_DIR/$glb"
-done
-
 begin_app HighNoonCabal
 build_executable cabal_cowboy_mac.main HighNoonCabal
 
@@ -35,7 +40,8 @@ for glb in "${GLB_FILES[@]}"; do
     install -m 0644 "$ASSETS_SRC_DIR/$glb" "$RESOURCES_DIR/cowboy/$glb"
 done
 
-add_icon "$ASSETS_SRC_DIR/hero_cycles.png"
+install -m 0644 "$REPO_ROOT/LICENSE" "$RESOURCES_DIR/LICENSE"
+add_icon "$ASSETS_SRC_DIR/$ICON_FILE"
 write_info_plist HighNoonCabal dev.cabal.highnoon "High Noon Cabal" "High Noon Cabal" "$VERSION"
 sign_app
 finish_app

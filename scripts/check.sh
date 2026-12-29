@@ -54,6 +54,8 @@ test_package() {
 }
 
 tests() {
+  scripts/build-cowboy-mac-app.sh --audit-only
+  python3 scripts/test_audit_assets.py
   export LOGS
   export -f test_package
   # shellcheck disable=SC2016

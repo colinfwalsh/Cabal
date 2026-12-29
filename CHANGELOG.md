@@ -6,6 +6,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Added
 
+- The High Noon Cabal Mac build checks [asset origins](assets/cowboy/README.md) before replacing the app and includes the MIT notice in the bundle. Run `scripts/build-cowboy-mac-app.sh --audit-only` to check the files separately.
 - **MCP server** with 19 tools, over stdio and HTTP (revision 2026-07-28): `cabal mcp`.
 - **HTTP server** for several agents in one world, with a token and named agents: `--http PORT`.
 - **Game rules as data:** triggers, checks and actions, with inputs and events.
@@ -15,6 +16,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Trying things beside a running game:** `scene.save` with `moments: false` and `quick: true` holds the game for a sixth of the time, and an engine that loads the answer goes on with the same bits.
 - **Changes that notice others:** `tx.batch` takes `expect`, checks that must hold before its first call, or nothing changes. `voxel.describe` with `hash` names the voxels of a building, and the check `voxel_hash` compares it.
 - **Rewinding:** `sim.keep_states` keeps the game at every nth tick of the last 900, `sim.rewind` goes back to one of them, `sim.list_states` lists them. Recordings contain it.
+- Rewind and undo snapshots store only the components each entity has. At the default 30-tick interval, [5,000 freely falling boxes](docs/STATUS.md#rewind-memory) now fit all 15 seconds in the existing 256 MiB budget. Saved games keep their format.
 - **Project files:** save and load games below one folder.
 - **`render.screenshot`** from a software renderer, with views for depth, normals and entity ids, and `render.pick`.
 - **`.glb` import** of geometry, materials and textures: colour, normals, roughness and metal, occlusion, emission; cut-outs and glass; `KHR_texture_transform`, `KHR_materials_emissive_strength` and `KHR_materials_unlit`. The software renderer shows all of it. A file that requires another extension is refused, one that only uses it gets a warning. The shaders for the GPU are written, but have never run on one.
@@ -38,6 +40,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - **A person and agents in the same game:** `cabal play GAME.json --http PORT` serves the API while somebody plays.
 - **`sim.set_controls` and `sim.list_controls`:** which key, mouse button or gamepad control sets which input. The mapping is saved in the game file.
 - **`cabal_crew`,** a package that spreads work over several CPU cores and gives the same bits with every number of threads. Pictures and physics use it.
+- The solver skips tracking pushes that need only the usual two rounds and reuses contact result slots. Workers wait longer before sleeping and wake by stage. The [solver measurements](docs/STATUS.md#solver-comparison) include the extra CPU cost on the breaking wall.
+- The [first tick with 5,000 pieces](docs/STATUS.md#first-tick-with-5000-pieces) spends less time sorting pairs, clipping box faces and growing solver buffers. During play, the runtime skips repeated work when matching entities to physics bodies and applying late changes on navigation ground.
 - **`cabal_voxel`,** a library for destructible voxel worlds: edits, undo, a hash, rays, explosions that throw lumps and splinters, and buildings that give way when they lose their supports. The software renderer and the path tracer can draw them. See [the architecture](docs/ARCHITECTURE.md#voxels).
 - **Buildings that agents can break:** `voxel.create` builds an entity from a recipe, `voxel.edit` changes it, `voxel.explode` blows up everything in reach and makes entities of the lumps that come off, and `voxel.describe`, `voxel.slice` and `voxel.raycast` look at the result. `voxel.check` says whether a building carries its own weight, which joints are the weakest, and which step of a recipe helps. With `voxel.set_collapse` on, buildings give way under their weight: joints wear and crack, what is cut off becomes entities of its own, and the topics `voxels_cracked` and `voxels_loose` tell the rules. Rules have an action `explode` and a topic `voxels_broke`. Undo, rewinding, saved games and recordings contain the voxels. An example is [the powder house](examples/powder_house/README.md).
 - **Buildings fall down.** Every entity with voxels is a body: static, or moving if it has a moving `rigid_body`, so a crate or a cart can be built out of voxels. What comes off a building falls, lands and comes to rest, and characters, triggers, rules and `physics.raycast` with its relatives meet voxels like any other body. A hit names the material and the place in the volume.
