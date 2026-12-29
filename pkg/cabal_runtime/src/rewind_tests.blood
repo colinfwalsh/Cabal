@@ -420,8 +420,11 @@ test "the size of a state counts every part of the engine" {
     let engine = Engine.new()
     let size = state_bytes_now(mut engine)
     let long = "0123456789".repeat(100)
+    let spawned = long.len() + std.mem.size_of<cabal_core.EntityId>() + std.mem.size_of<u32>()
+        + std.mem.size_of<(u64, cabal_core.TransformComp)>() + std.mem.size_of<(u64, cabal_core.NameComp)>()
+        + std.mem.size_of<(u64, cabal_core.HierarchyComp)>()
     for (method, params, least) in [
-        ("world.spawn", "{\"name\":\"${long}\"}", 2000u64)
+        ("world.spawn", "{\"name\":\"${long}\"}", spawned)
         ("world.set_data", "{\"entity_id\":0,\"key\":\"k\",\"value\":{\"a\":[{\"b\":\"${long}\"}]}}", 1000u64)
         ("world.set_component", "{\"entity_id\":0,\"component\":\"agent_note\",\"value\":{\"intent\":\"${long}\"}}", 1000u64)
         ("world.register_prefab", "{\"prefab\":{\"name\":\"P\",\"root_components\":{\"name\":{\"name\":\"${long}\"}}}}", 2000u64)
@@ -461,4 +464,107 @@ test "the counted size is close to what a copy really allocates" {
     let counted = state_size(held.state)
     forget_state(mut engine, move held)
     assert counted * 10 > allocated * 7 && counted * 10 < allocated * 12
+}
+
+test "rewind fits 31 checkpoints of 5000 awake boxes, including the real allocations of a copy" {
+    let engine = Engine.new()
+    for i in 0u64..5000 {
+        let id = cabal_core.spawn(mut engine.world, "Box $i")
+        cabal_core.set_transform(mut engine.world, id, cabal_core.TransformComp.from_position(
+            cabal_core.Vec3Data.new((i % 100).to_f64() * 2.0, 1500.0, (i / 100).to_f64() * 2.0)
+        ))?
+        if i < 1000 {
+            cabal_core.set_rigid_body(mut engine.world, id, cabal_core.RigidBodyComp {})?
+            cabal_core.set_collider(mut engine.world, id, cabal_core.ColliderComp {})?
+        }
+    }
+    for count in [1000u64, 5000u64] {
+        if count == 5000 {
+            let ids = cabal_core.list_entities(engine.world)
+            for i in 1000..5000 {
+                cabal_core.set_rigid_body(mut engine.world, ids[i], cabal_core.RigidBodyComp {})?
+                cabal_core.set_collider(mut engine.world, ids[i], cabal_core.ColliderComp {})?
+            }
+        }
+        steps(mut engine, 2)
+        assert engine.physics.bodies.len() == count && engine.physics.sleeping_bodies.is_empty()
+        let start = std.perf.heap_bytes()
+        let held = capture_state(mut engine)
+        let allocated = std.perf.heap_bytes() - start
+        let counted = state_size(held.state)
+        forget_state(mut engine, move held)
+        // The counter includes temporary allocations too, so this is an upper bound for the payload.
+        assert counted * 31 <= MAX_REWIND_BYTES
+        assert allocated * 31 <= MAX_REWIND_BYTES
+        let _ = keep_states(mut engine, 1, false)?
+        let begin = engine.world.tick
+        steps(mut engine, 2)
+        for tick in [begin, begin + 2, begin] {
+            let start_allocs = std.perf.heap_allocs()
+            let start_bytes = std.perf.heap_bytes()
+            let restored = rewind(mut engine, tick, .None, .None)?
+            let many = std.perf.heap_allocs() - start_allocs
+            let bytes = std.perf.heap_bytes() - start_bytes
+            // Reusing the live maps avoids thousands of label list allocations.
+            // Even with both hashes, the restore needs at most one capture worth
+            // of allocations in this scene, plus a little room for the reply.
+            if many >= 100 || bytes > allocated + 65536 {
+                dbg("awake=$count tick=$tick capture=$allocated restore=$bytes allocs=$many")
+            }
+            assert many < 100 && bytes <= allocated + 65536
+            assert restored.discarded_entities.is_empty()
+        }
+        let _ = keep_states(mut engine, 0, false)?
+    }
+}
+
+test "rewind keeps independent edits at both ends of a 901-state history" {
+    let engine = Engine.new()
+    let _ = spawn_with(mut engine, r#"{"name":"falling","components":{"rigid_body":{},"collider":{}}}"#)
+    let _ = ask(mut engine, "sim.keep_states", r#"{"every":1}"#)
+    let first = both_hashes(ask(mut engine, "engine.status", "{}"))
+    steps(mut engine, 449)
+    let edit = r#"{"entity_id":0,"key":"note","value":[{"a":[1,2,"a name too long to fit inline"]}]}"#
+    let _ = ask(mut engine, "world.set_data", edit)
+    let middle = both_hashes(ask(mut engine, "sim.step", r#"{"ticks":1}"#))
+    let _ = ask(mut engine, "world.despawn", r#"{"entity_id":0}"#)
+    let replacement = spawn_with(mut engine, r#"{"name":"replacement"}"#)
+    let last = both_hashes(ask(mut engine, "sim.step", r#"{"ticks":450}"#))
+    assert engine.rewind.states.len() == 901
+    for _ in 0..2 {
+        assert both_hashes(ask(mut engine, "sim.rewind", r#"{"tick":450}"#)) == middle
+        let _ = ask(mut engine, "world.set_data", r#"{"entity_id":0,"key":"note","value":false}"#)
+        assert both_hashes(ask(mut engine, "sim.rewind", r#"{"tick":900}"#)) == last
+        assert both_hashes(ask(mut engine, "sim.rewind", r#"{"tick":0}"#)) == first
+    }
+    steps(mut engine, 449)
+    let _ = ask(mut engine, "world.set_data", edit)
+    assert both_hashes(ask(mut engine, "sim.step", r#"{"ticks":1}"#)) == middle
+    let _ = ask(mut engine, "world.despawn", r#"{"entity_id":0}"#)
+    assert spawn_with(mut engine, r#"{"name":"replacement"}"#) == replacement
+    assert both_hashes(ask(mut engine, "sim.step", r#"{"ticks":450}"#)) == last
+}
+
+test "rewind with the same body count checks generation and restores each link" {
+    let engine = Engine.new()
+    let first = actor(mut engine, "first", 0.0, 10.0)
+    let second = actor(mut engine, "second", 3.0, 12.0)
+    let _ = keep_states(mut engine, 1, false)?
+    let original = rewind(mut engine, 0, .None, .None)?
+    let _ = ask(mut engine, "world.despawn", "{\"entity_id\":$first}")
+    let replacement = actor(mut engine, "replacement", 6.0, 5.0)
+    let _ = ask(mut engine, "world.set_rigid_body", "{\"entity_id\":$second,\"mass\":4}")
+    steps(mut engine, 1)
+    let later = rewind(mut engine, 1, .None, .None)?
+    for _ in 0..3 {
+        let back = rewind(mut engine, 0, .None, .None)?
+        assert back.discarded_entities == [replacement]
+        assert back.world_hash == original.world_hash && back.physics_hash == original.physics_hash
+        assert engine.body_links.contains(first) && !engine.body_links.contains(replacement)
+        let again = rewind(mut engine, 1, .None, .None)?
+        assert again.discarded_entities == [first]
+        assert again.world_hash == later.world_hash && again.physics_hash == later.physics_hash
+        assert engine.body_links.contains(replacement) && !engine.body_links.contains(first)
+    }
+    assert cabal_voxel.mark_holds(engine.voxels) == living_states(engine)
 }

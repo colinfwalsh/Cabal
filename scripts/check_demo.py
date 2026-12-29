@@ -4,6 +4,7 @@ docs/research/targets-and-demo.md that need no graphics processor.
 
     scripts/check_demo.py build/cabal_cli
     scripts/check_demo.py build/cabal_cli --runs 5              # tick times: each tick's best of 5 runs
+    scripts/check_demo.py build/cabal_cli --compare build/old --runs 3  # timings and exact hashes only
     scripts/check_demo.py build/cabal_cli --players 1 --seed 17 # one random player again
 
 It plays the course of the play tests, all seven shots with the recorded inputs, and lets random players loose on it.
@@ -201,6 +202,69 @@ def tick_times(binary, course, runs):
     return best, medians, back
 
 
+def shift_times(course, best, ordinary):
+    # The shift is in by the first blow. Stop counting work at the blow on the rack.
+    blows = [one["tick"] for one in course.inputs if one.get("name") == "strike" and one["value"]]
+    working = sorted(best[blows[0]:next(tick for tick in blows if course.shot(tick) == "3")])
+    charge = max(one["tick"] for one in course.inputs if one.get("press", "").startswith("name:Fire ") and course.shot(one["tick"]) == "4")
+    falling = [(ms, tick) for ms, tick in ordinary if tick > charge and course.shot(tick) in ("4", "5")]
+    return working, falling
+
+
+def compare_times(binary, previous, course, runs):
+    """Alternate short sections of the same recording, checking both hashes after every tick."""
+    best = [[], []]
+    hashes = []
+    back = set()
+    for run in range(runs):
+        engines = []
+        times = [[], []]
+        before = [0, 0]
+        try:
+            for path in (previous, binary):
+                engines.append(Engine(path))
+            play = [course.play(e, 1) for e in engines]
+            for start in range(0, course.ticks, HASH_EVERY):
+                # Switch who goes first in each section and each round. Only one engine steps at once.
+                order = (0, 1) if (start // HASH_EVERY + run) % 2 == 0 else (1, 0)
+                for k in order:
+                    for _ in range(min(HASH_EVERY, course.ticks - start)):
+                        tick, answer, spent = next(play[k])
+                        if answer["problems"]:
+                            raise SystemExit(f"problems in run {run + 1}, tick {tick}: {answer['problems']}")
+                        times[k].append(spent * 1000)
+                        if answer["tick"] != before[k] + 1:
+                            back.add(tick)
+                        before[k] = answer["tick"]
+                        state = (answer["tick"], answer["world_hash"], answer["physics_hash"])
+                        if len(hashes) < tick:
+                            hashes.append(state)
+                        elif hashes[tick - 1] != state:
+                            raise SystemExit(f"state differs in run {run + 1}, shot {course.shot(tick)}, tick {tick}")
+        finally:
+            for e in engines:
+                e.end()
+        print(f"Run {run + 1} matched at all {course.ticks} ticks. Host load {os.getloadavg()[0]:.1f}", flush=True)
+        for k, label in enumerate(("Before", "After")):
+            # Keep individual runs visible. A different run can win at each tick.
+            ordinary = [(ms, t) for t, ms in enumerate(times[k], 1) if t not in back]
+            _, collapse = shift_times(course, times[k], ordinary)
+            peak, tick = max(collapse)
+            print(f"  {label}: {sum(ms > 12 for ms, _ in collapse)} of {len(collapse)} above 12 ms, "
+                  f"worst {peak:.3f} ms at course tick {tick} (simulation {hashes[tick - 1][0]})", flush=True)
+            best[k] = [min(pair) for pair in zip(best[k], times[k])] if run else times[k]
+
+    for path, samples in zip((previous, binary), best):
+        ordinary = sorted((ms, tick) for tick, ms in enumerate(samples, 1) if tick not in back)
+        work, falling = shift_times(course, samples, ordinary)
+        print(f"{path} best per tick over {runs} runs, in ms")
+        print(f"  Work median {work[len(work) // 2]:.3f}, ordinary p99 {ordinary[len(ordinary) * 99 // 100][0]:.3f}")
+        print(f"  Collapse median {falling[len(falling) // 2][0]:.3f}, worst {falling[-1][0]:.3f}, "
+              f"{sum(ms > 12 for ms, _ in falling)} of {len(falling)} above 12 ms")
+        print("  Slowest collapse ticks (course / simulation): " + ", ".join(
+            f"{tick} / {hashes[tick - 1][0]} ({ms:.3f} ms)" for ms, tick in reversed(falling[-5:])))
+
+
 def wild_player(binary, start, seed):
     """Somebody who does anything at all. The same start and seed do the same things."""
     dice, engine = random.Random(seed), Engine(binary)
@@ -257,7 +321,12 @@ def main():
     parser.add_argument("--seed", type=int, default=0, help="the seed of the first one; each has the next number")
     parser.add_argument("--runs", type=int, default=1, help="how often the course is played for the tick times")
     parser.add_argument("--workers", type=int, default=6, help="how many random players at once")
+    parser.add_argument("--compare", help="only compare tick times and hashes with a previous binary")
     given = parser.parse_args()
+    if given.runs < 1:
+        parser.error("--runs must be positive")
+    if given.compare:
+        return compare_times(os.path.abspath(given.binary), os.path.abspath(given.compare), Course(), given.runs)
     binary, course, failures = os.path.abspath(given.binary), Course(), 0
 
     def line(name, result, text):
@@ -275,13 +344,9 @@ def main():
     line("", "report", "slowest: " + ", ".join(f"{ms:.1f} ms in shot {course.shot(tick)} (tick {tick})" for ms, tick in ordinary[:-6:-1]))
     line("", "report", "ticks in which the game goes back: " + ", ".join(f"{best[tick - 1]:.1f} ms in shot {course.shot(tick)}" for tick in sorted(back)))
     line("", "report", "medians of the runs: " + ", ".join(f"{ms:.2f} ms" for ms in medians))
-    # The shift is in by the first blow. Stop counting work at the blow on the rack.
-    blows = [one["tick"] for one in course.inputs if one.get("name") == "strike" and one["value"]]
-    working = sorted(best[blows[0]:next(tick for tick in blows if course.shot(tick) == "3")])
-    charge = max(one["tick"] for one in course.inputs if one.get("press", "").startswith("name:Fire ") and course.shot(one["tick"]) == "4")
-    falling = [ms for ms, tick in ordinary if tick > charge and course.shot(tick) in ("4", "5")]
+    working, falling = shift_times(course, best, ordinary)
     line("Shift", "report", f"work median {working[len(working) // 2]:.2f} ms, {sum(ms > 4 for ms in working)} of {len(working)} above 4 ms")
-    line("Collapse", "report", f"first fall and replay worst {max(falling):.2f} ms, {sum(ms > 12 for ms in falling)} of {len(falling)} above 12 ms")
+    line("Collapse", "report", f"first fall and replay worst {falling[-1][0]:.2f} ms, {sum(ms > 12 for ms, _ in falling)} of {len(falling)} above 12 ms")
     line("Frame times", None, "pictures on the graphics processor, on mains power, five runs in a row")
 
     with tempfile.TemporaryDirectory() as saves:

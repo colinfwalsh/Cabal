@@ -63,12 +63,10 @@ echo '{"jsonrpc":"2.0","id":1,"method":"engine.status"}' | build/cabal_cli serve
 ## Try it
 
 ```sh
-build/cabal_cli test --project examples/orb_run        # four play tests of a small game
+build/cabal_cli test --project examples/orb_run        # play tests of a small game
 build/cabal_cli screenshot orb_run.game.json shot.png --width 640 --height 400 --project examples/orb_run
 build/cabal_cli describe --category physics            # methods with their parameters
 ```
-
-[examples/orb_run](examples/orb_run/README.md) is a complete game made of data: a scene, rules and tests. It was built through the API by [build.py](examples/orb_run/build.py). [examples/powder_house](examples/powder_house/README.md) is a house of voxels that barrels blow holes into. [examples/mill](examples/mill/README.md) is a mill that charges bring down, and a script that makes it survive them by following the engine's advice. [examples/load_bearing](examples/load_bearing/README.md) takes you through a shift at that mill. Topple the racks, sound the horn and watch forty people find their way out. Once everyone is clear, choose a post to blow up, rewind the collapse and try to save the mill with steel. [examples/walker](examples/walker/README.md) is a person who walks over stairs, a ramp and rubble, and the place to start a character of your own. [examples/millhands](examples/millhands/README.md) is forty people at work in the mill, who find their way out when the horn sounds.
 
 | Command | What it does |
 | --- | --- |
@@ -80,11 +78,37 @@ build/cabal_cli describe --category physics            # methods with their para
 | `screenshot GAME.json OUT.png` | renders a game |
 | `describe`, `call METHOD` | explore the API by hand |
 
-## Play
+## Example games
+
+Start with **Load-bearing** for a full shift at the mill or **Orb Run** for a small game you can [build through the API](examples/orb_run/build.py). The seven projects include ten game files. The [two standalone demos](#demo-games) also run in a browser.
+
+From the repository root, use the file and project from the same row. These commands run without a display.
 
 ```sh
-build/cabal_cli play examples/mill/mill.game.json                                  # the arrow keys fire the charges
-build/cabal_cli play examples/orb_run/orb_run.game.json --http 8787 --record my.json   # with agents in the same game
+build/cabal_cli run load_bearing.game.json --project examples/load_bearing --ticks 60
+build/cabal_cli test --project examples/load_bearing
+```
+
+| Game | Project | File | What to try |
+| --- | --- | --- | --- |
+| [Load-bearing](examples/load_bearing/README.md) | `examples/load_bearing` | `load_bearing.game.json` | Evacuate 40 workers, demolish the mill, rewind and save it with steel. |
+| [Mill](examples/mill/README.md) | `examples/mill` | `mill.game.json` | Fire the west or east charges and watch the tower fall. |
+| [Reinforced Mill](examples/mill/README.md) | `examples/mill` | `mill_reinforced.game.json` | Compare the two attacks after reinforcement against the west charges. |
+| [Textured Mill](examples/mill/README.md) | `examples/mill` | `mill_textured.game.json` | Follow brick, plank and iron patterns as the pieces break away. |
+| [First Light](examples/mill/README.md#first-light) | `examples/mill` | `first_light.game.json` | Break a hole in a wall and see a sunbeam in the dust. |
+| [Millhands](examples/millhands/README.md) | `examples/millhands` | `millhands.game.json` | Watch the shift at work, block a door and sound the horn. |
+| [Valley](examples/valley/README.md) | `examples/valley` | `valley.game.json` | Fly over the hills, then walk from the kiln to the empty mill site. |
+| [Walker](examples/walker/README.md) | `examples/walker` | `walker.game.json` | Cross stairs and rubble, take a hit from a wrecking ball and get up. |
+| [Powder House](examples/powder_house/README.md) | `examples/powder_house` | `powder_house.game.json` | Light a barrel and trigger a chain reaction through a brick wall. |
+| [Orb Run](examples/orb_run/README.md) | `examples/orb_run` | `orb_run.game.json` | Roll past the guard and collect three coins before time runs out. |
+
+## Play
+
+For an interactive window on macOS 26 with Metal 4, use `play` with the same file and project.
+
+```sh
+build/cabal_cli play mill.game.json --project examples/mill                                  # the arrow keys fire the charges
+build/cabal_cli play orb_run.game.json --project examples/orb_run --http 8787 --record my.json   # with agents in the same game
 ```
 
 It prints which keys, mouse buttons and gamepad controls the game has. A game says so itself with `sim.set_controls`, which is saved in the game file; without that, inputs with usual names such as `move_x`, `jump` or `fire` get the usual keys. A game without a player has a free camera: click, then fly with the mouse, W A S D, Q and E. Escape opens a menu with go on, start again, volume and quit. F1 shows the frame time and the last error, F2 stops the game and lets it go on, F3 is the free camera. Where a game has buttons, click them, or choose with the arrow keys or the gamepad and press Enter or A; Tab gives the keys to the buttons and back to the game.
@@ -133,7 +157,7 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 
 ## Demo games
 
-**High Noon Cabal**, a shooting gallery, and **Cabal Arena**, a rolling-ball game. Both run on macOS and in a browser.
+**High Noon Cabal** is a shooting gallery. **Cabal Arena** is a rolling-ball game. Both have standalone Mac and browser apps. For the browser, run one server and open [High Noon Cabal](http://localhost:8080) or [Cabal Arena](http://localhost:8081).
 
 ```sh
 blood build cabal_cowboy_web.main --release -o build/cabal_cowboy_web && build/cabal_cowboy_web 8080
@@ -143,6 +167,10 @@ scripts/build-mac-app.sh && open dist/CabalDemo.app
 ```
 
 Start the first one from the repository root, where it finds its models in `assets/cowboy`, or set `CABAL_COWBOY_ASSETS`. The browser version draws with its own WebGL2 code, and the Mac versions project triangles on the CPU, so neither shows what a future engine GPU renderer will do.
+
+The High Noon Cabal Mac build uses Python 3 to check the [origins of its eight models and icon](assets/cowboy/README.md). Run `scripts/build-cowboy-mac-app.sh --audit-only` to check those files offline without building the app.
+
+Run `python3 scripts/check_cowboy_meshes.py` to check the models' [geometry and scale](assets/cowboy/README.md#geometry-and-scale). It prints each model's triangle count and dimensions in metres.
 
 ![High Noon Cabal, offline Blender render of the models](assets/cowboy/hero_cycles.png)
 
