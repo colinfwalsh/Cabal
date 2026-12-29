@@ -44,7 +44,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
 | 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.51 ms on one thread and 2.14 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.90 ms on eight, worst 6.33 ms (targets 4 and 8 ms). |
-| 8. Destruction | One of 8,595 collapse and replay ticks in [five paired shifts](#projecting-voxel-columns) exceeded 12 ms. The first step after the second rewind took at most 11.633 ms. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
+| 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
@@ -169,7 +169,19 @@ We compared `e52b2dc` and `4b0ea58` on the same M4 Max on AC power with the `158
 | Four steps, 7,540–7,543 | 26.395 | 26.082 |
 | Sixteen steps, 7,535–7,550 | 63.155 | 62.533 |
 
-Tick 7,542 improved in all five pairs. Its worst time fell from 11.833 to 11.633 ms. Each longer window improved in four pairs. The control stayed within 12 ms on every step. The new build exceeded 12 ms once in 54,000 steps, at collapse tick 6,488 in the first run (12.126 ms). That step took 10.787 to 10.987 ms in the other four runs. The cause of the delay is unknown. The five-run target remains open.
+Tick 7,542 improved in all five pairs. Its worst time fell from 11.833 to 11.633 ms. Each longer window improved in four pairs. The control stayed within 12 ms on every step. The new build exceeded 12 ms once in 54,000 steps, at collapse tick 6,488 in the first run (12.126 ms). That step took 10.787 to 10.987 ms in the other four runs. The cause of the delay is unknown.
+
+We then ran the same release binary five times in succession on AC power, starting a fresh process each time without alternating builds. All 54,000 ticks matched the recorded hashes. The one-minute host load ranged from 1.99 to 2.44. Each timed call includes the step and both hashes.
+
+| Check across five headless runs | Calls | Slowest, ms | Course tick | Budget, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary steps | 53,985 | 11.871 | 7,542 | 12 |
+| Collapse and replay, included above | 8,595 | 11.574 | 7,250 | 12 |
+| Rewinds | 15 | 9.428 | 7,541 | 16.6 |
+
+Tick 6,488 and its replay at 7,314 took at most 10.954 ms. In a separate check we restored four ticks earlier and timed the fourth step in 100 pairs per location. Neither build exceeded 12 ms. At 6,488 both wall-time medians were 10.833 ms. The small differences changed sign with the order of the builds.
+
+These five runs met the simulation budgets on this M4 Max. The slowest ordinary step left 0.129 ms to spare. The [full frame test](research/targets-and-demo.md#when-is-the-demo-finished) still needs rendering and presentation timings.
 
 ## What is tested, and how
 
