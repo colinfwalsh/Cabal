@@ -103,6 +103,31 @@ The audit checks the exact inventory, the seven current source files, all 32 GLB
 
 The audit runs no generator. The records identify the current recipes and bytes. They cannot prove which Python version produced a file, individual authorship or separate redistribution rights. After an intentional change, review the source and output together before updating their hashes. For new or renamed files also update the output list in [the audit](../../scripts/audit_load_bearing.py).
 
+## Tile seams
+
+Run the optional report and its tests from the repository root.
+
+```sh
+python3 scripts/check_load_bearing_seams.py
+python3 scripts/test_load_bearing_seams.py
+```
+
+Materials with `repeat_m` in [look.py](look.py) use ten distinct pairs of colour and normal maps. The report excludes five single-use images. The crate pair covers one face, and the clock dial and both tree atlas images use clamped coordinates.
+
+For X, the report compares the last column with the first, then divides that mean step by the mean step between **all** adjacent columns inside the image. Y does the same for rows. Each step is the mean absolute change across the three 8-bit RGB channels after palette expansion. A constant axis reads `flat`. The [proposed colour threshold](../../docs/research/characters-and-content.md#how-an-agent-judges-its-content) is strictly below 1.5×. Normal maps get the same byte comparison as a diagnostic of the encoded values.
+
+Seven of 40 comparisons missed the threshold. The other seven material pairs were below it on both axes.
+
+| Material | Colour X | Colour Y | Normal X | Normal Y |
+| --- | ---: | ---: | ---: | ---: |
+| Planks | 0.016× | **2.608×** | 0.475× | **20.474×** |
+| Plaster | 0.585× | **1.922×** | 0.682× | **2.048×** |
+| Stone | 0.763× | **3.025×** | **5.337×** | **8.700×** |
+
+A wrap can land on an intentional joint. The [planks recipe](../mill/make_textures.py) draws five boards. Its normal map steps by 42.60 across the Y wrap and by 38.07 to 43.27 at the rows nearest the four internal joints. [Stone and exposed brick under plaster](make_look.py) also have mortar joints at the wrap. The stone normal map steps by 21.39 across Y and by 22.08 to 25.06 at the three internal course boundaries. These comparisons help interpret the misses without exempting them.
+
+The report measures whole edges at the original resolution. It can miss short defects and does not measure mesh UV seams, lighting, normal angles or visibility in play. It accepts the generators' non-interlaced 8-bit RGB and indexed PNGs up to 2 MiB, with sides of 2 to 1,024 pixels, one IDAT chunk and filters None, Sub or Up. Invalid input fails the command. Threshold misses are reported and do not block CI.
+
 ## How it is made
 
 The entity `Story` holds the state as data: which part of the game it is, the goal, the hint, and the three hashes. The texts on the screen are bound to it. `STAGES` in `build.py` lists the parts with their texts, and the function `go` moves to one: it sets the data and raises a topic with the name of the part, which other rules listen to.

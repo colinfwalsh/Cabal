@@ -33,6 +33,8 @@ The High Noon Cabal Mac build checks [nine inputs](../assets/cowboy/README.md) a
 
 CI also checks the [geometry and scale](../assets/cowboy/README.md#geometry-and-scale) of the eight static models. All 4,316 position entries were finite and all 5,328 triangles had valid indices and nonzero area. All 24 dimensions were within 10% of their recipe targets. The tests caught both a 20% stretch and a 20% shrink on each axis of each model. The check covers single-node meshes and leaves seams, winding and placement untested.
 
+The optional [Load-bearing tile report](../examples/load_bearing/README.md#tile-seams) found seven of 40 axis comparisons at or above 1.5 times the ordinary neighbour step. Planks, plaster and stone missed along Y in both colour and normal maps. The stone normal map also missed along X. Some tile edges coincide with board or masonry joints. The report does not decide whether a seam is visible in play.
+
 ## The twelve targets
 
 The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#targets). These are separate tests. Tick times exclude drawing. The [window measurements](#a-game-in-a-window) predate the latest lighting, terrain and chip passes.
