@@ -145,6 +145,22 @@ The same commands compared release builds 79abb33 and cf1e202. Both kept all 31 
 
 `python3 scripts/check_rewind.py --ticks build/old build/cabal_cli` checks the cost between restores. Each scene gets 112 paired calls of 30 ticks without history and 192 pairs of captures at the same tick. The engines alternate who goes first. All replies matched. With 1,000 awake boxes, ordinary ticks took 0.5380 and 0.5458 ms respectively, a 1.38% increase by median paired ratio. With 5,000 awake, the change was −0.31%. Capture times rose 0.12% and 0.70%. A separate three-run comparison of the full shift matched both hashes at all 9,558 ticks, with work medians of 1.689 and 1.700 ms using each tick's best time.
 
+### Physics hash during restore
+
+The physics hash now takes the same bytes in 256 KiB batches. The runtime test measures total bytes allocated inside a restore, including temporary buffers for both hashes. With 5,000 awake boxes the total fell from 4,583,160 to 2,925,688 bytes (36% less), still in 27 allocations. With 1,000 awake the change was from 2,183,160 to 2,061,688 bytes.
+
+The commands above compared one-thread release builds before (`98d5e5d`) and after this change. Each run measured 100 restores per scene per build. The second run reversed the build order. Times include the pipe round trip.
+
+| Scene | Median before, ms | Median after, ms | Worst before, ms | Worst after, ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 awake | 0.752 / 0.758 | 0.767 / 0.750 | 0.927 | 0.907 |
+| 5,000 awake | 1.614 / 1.631 | 1.555 / 1.557 | 1.953 | 1.968 |
+| Load-bearing | 1.548 / 1.553 | 1.498 / 1.580 | 3.066 | 2.905 |
+
+Both hashes matched. Both builds kept all 31 checkpoints for 15 seconds with the same charged bytes and live heap change. Only the 5,000-box median improved in both runs. With `--ticks`, the paired changes in ordinary tick time were −0.26% and −0.44% for 1,000 and 5,000 awake respectively. Capture times rose 0.32% in both scenes. All restores stayed within 16.7 ms on this 14-core M4 Max at one-minute load averages of 2.1–2.8. The earlier misses under heavy load remain open.
+
+In two separate trials we alternated builds on each restore and measured CPU time in the CLI process using macOS `proc_pid_rusage`. The 5,000-box CPU medians fell from 1.595 and 1.639 ms to 1.546 and 1.575 ms. In the mill they fell from 1.634 and 1.659 ms to 1.609 and 1.638 ms. These measurements include the server’s RPC work. For the slowest call in each trial and scene, wall time exceeded CLI CPU time by less than 0.05 ms. These runs tell us little about delays on a busy host.
+
 ## Speed
 
 Measured on a 14-core Apple silicon Mac, release build, one thread unless it says otherwise.

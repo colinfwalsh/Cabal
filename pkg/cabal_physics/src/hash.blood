@@ -118,42 +118,88 @@ const ROLLS: u8 = 2
 priv fn push_contacts(mut buf: std.bytes.Bytes, list: Vec<ContactRecord>) {
     buf.push_u64_le(list.len())
     for i in 0..list.len() {
-        let r = list[i]
-        buf.push_u64_le(r.entity_a)
-        buf.push_u64_le(r.entity_b)
-        buf.push_u32_le(r.child_a)
-        buf.push_u32_le(r.child_b)
-        buf.push_u32_le(r.count)
-        // Only contacts of volumes hold back rolling, and only they say so.
-        let rolls = r.ledge > 0.0
-        buf.push_byte((if r.touched { TOUCHED } else { 0 }) | (if rolls { ROLLS } else { 0 }))
-        push_v3(mut buf, r.normal)
-        push_v3(mut buf, r.friction)
-        push_single(mut buf, r.twist)
-        if rolls {
-            push_v3(mut buf, r.roll)
-            push_single(mut buf, r.ledge)
-        }
-        push_single(mut buf, r.radius_a)
-        push_single(mut buf, r.radius_b)
-        push_v3(mut buf, r.offset)
-        push_q4(mut buf, r.spin_a)
-        push_q4(mut buf, r.spin_b)
-        for k in 0..r.count.to_u64() {
-            let p = r.points.at[k]
-            push_v3(mut buf, p.core_a)
-            push_v3(mut buf, p.core_b)
-            push_single(mut buf, p.separation)
-            push_single(mut buf, p.impulse)
-            buf.push_u32_le(p.feature)
-        }
+        push_contact(mut buf, list[i])
     }
+}
+
+priv fn push_contact(mut buf: std.bytes.Bytes, r: ContactRecord) {
+    buf.push_u64_le(r.entity_a)
+    buf.push_u64_le(r.entity_b)
+    buf.push_u32_le(r.child_a)
+    buf.push_u32_le(r.child_b)
+    buf.push_u32_le(r.count)
+    // Only contacts of volumes hold back rolling, and only they say so.
+    let rolls = r.ledge > 0.0
+    buf.push_byte((if r.touched { TOUCHED } else { 0 }) | (if rolls { ROLLS } else { 0 }))
+    push_v3(mut buf, r.normal)
+    push_v3(mut buf, r.friction)
+    push_single(mut buf, r.twist)
+    if rolls {
+        push_v3(mut buf, r.roll)
+        push_single(mut buf, r.ledge)
+    }
+    push_single(mut buf, r.radius_a)
+    push_single(mut buf, r.radius_b)
+    push_v3(mut buf, r.offset)
+    push_q4(mut buf, r.spin_a)
+    push_q4(mut buf, r.spin_b)
+    for k in 0..r.count.to_u64() {
+        let p = r.points.at[k]
+        push_v3(mut buf, p.core_a)
+        push_v3(mut buf, p.core_b)
+        push_single(mut buf, p.separation)
+        push_single(mut buf, p.impulse)
+        buf.push_u32_le(p.feature)
+    }
+}
+
+// Keep a single scratch buffer across the whole hash. Check between records so
+// the field writers stay the same as the ones used to save physics memory.
+priv const HASH_BUFFER_BYTES: u64 = 262_144
+
+@inline(always)
+priv fn flush_if_full(mut hash: std.hash.Blake3, mut buf: std.bytes.Bytes) {
+    if buf.len() >= HASH_BUFFER_BYTES {
+        // End on a BLAKE3 batch boundary. Carry only the end of the last record.
+        hash.update(buf.view_of()[..HASH_BUFFER_BYTES])
+        buf.consume(HASH_BUFFER_BYTES)
+    }
+}
+
+priv fn hash_contacts(mut hash: std.hash.Blake3, mut buf: std.bytes.Bytes, list: Vec<ContactRecord>) {
+    buf.push_u64_le(list.len())
+    for i in 0..list.len() {
+        flush_if_full(mut hash, mut buf)
+        push_contact(mut buf, list[i])
+    }
+}
+
+// Group the contiguous doubles in the body record so appending them takes
+// one buffer capacity check. Physics includes the exact bits of every value.
+@inline(always)
+priv fn push_motion(mut buf: std.bytes.Bytes, b: BodyState) {
+    let fields: [f64; 24] = [
+        b.position.x, b.position.y, b.position.z,
+        b.rotation.x, b.rotation.y, b.rotation.z, b.rotation.w,
+        b.velocity.x, b.velocity.y, b.velocity.z,
+        b.angular_velocity.x, b.angular_velocity.y, b.angular_velocity.z,
+        b.mass, b.inv_mass, b.inv_inertia.x, b.inv_inertia.y, b.inv_inertia.z,
+        b.restitution, b.friction, b.linear_damping, b.angular_damping, b.gravity_scale, b.rest_time
+    ]
+    let bytes: [u8; 192] = [0; 192]
+    for i in 0u64..24 {
+        std.bytes.store_u64_le_slice(mut bytes, 8 * i, fields[i].to_bits())
+    }
+    buf.push_bytes(bytes)
 }
 
 /// Computes a deterministic 64-character hex BLAKE3 hash of the entire physics world state,
 /// including the solver memory that later steps depend on.
 pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
-    let buf = std.bytes.Bytes.with_capacity(128 + pw.bodies.len() * 384 + (pw.contacts.len() + pw.sleeping_contacts.len()) * 280)
+    let hash = std.hash.Blake3.new()
+    // Allow room for one complete record and the following list lengths.
+    let estimate = 128 + pw.bodies.len() * 384 + (pw.contacts.len() + pw.sleeping_contacts.len()) * 280
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(estimate, HASH_BUFFER_BYTES + 512))
     buf.push_str("cabal_physics.v3")
     push_vec3_le(mut buf, pw.config.gravity)
     buf.push_u32_le(pw.config.substeps)
@@ -163,6 +209,7 @@ pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
 
     buf.push_u64_le(pw.bodies.len())
     for i in 0..pw.bodies.len() {
+        flush_if_full(mut hash, mut buf)
         buf.push_u64_le(pw.bodies[i].entity_id)
         let kind_tag: u8 = match pw.bodies[i].kind {
             .Dynamic => 0,
@@ -170,19 +217,7 @@ pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
             .Kinematic => 2,
         }
         buf.push_byte(kind_tag)
-        push_vec3_le(mut buf, pw.bodies[i].position)
-        push_quat_le(mut buf, pw.bodies[i].rotation)
-        push_vec3_le(mut buf, pw.bodies[i].velocity)
-        push_vec3_le(mut buf, pw.bodies[i].angular_velocity)
-        push_f64_le(mut buf, pw.bodies[i].mass)
-        push_f64_le(mut buf, pw.bodies[i].inv_mass)
-        push_vec3_le(mut buf, pw.bodies[i].inv_inertia)
-        push_f64_le(mut buf, pw.bodies[i].restitution)
-        push_f64_le(mut buf, pw.bodies[i].friction)
-        push_f64_le(mut buf, pw.bodies[i].linear_damping)
-        push_f64_le(mut buf, pw.bodies[i].angular_damping)
-        push_f64_le(mut buf, pw.bodies[i].gravity_scale)
-        push_f64_le(mut buf, pw.bodies[i].rest_time)
+        push_motion(mut buf, pw.bodies[i])
         let flags: u8 =
             (if pw.bodies[i].use_gravity { 1u8 } else { 0u8 }) |
             (if pw.bodies[i].is_trigger { 2u8 } else { 0u8 }) |
@@ -203,17 +238,20 @@ pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
 
     buf.push_u64_le(pw.joints.len())
     for i in 0..pw.joints.len() {
+        flush_if_full(mut hash, mut buf)
         push_joint(mut buf, pw.joints[i])
     }
 
-    push_contacts(mut buf, pw.contacts)
-    push_contacts(mut buf, pw.sleeping_contacts)
+    hash_contacts(mut hash, mut buf, pw.contacts)
+    hash_contacts(mut hash, mut buf, pw.sleeping_contacts)
     buf.push_u64_le(pw.sleeping_bodies.len())
     for i in 0..pw.sleeping_bodies.len() {
+        flush_if_full(mut hash, mut buf)
         buf.push_u64_le(pw.sleeping_bodies[i])
     }
     buf.push_u64_le(pw.islands.len())
     for i in 0..pw.islands.len() {
+        flush_if_full(mut hash, mut buf)
         buf.push_u64_le(pw.islands[i].first_body)
         buf.push_u64_le(pw.islands[i].body_count)
         buf.push_u64_le(pw.islands[i].first_contact)
@@ -222,6 +260,7 @@ pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
 
     buf.push_u64_le(pw.touching.len())
     for i in 0..pw.touching.len() {
+        flush_if_full(mut hash, mut buf)
         buf.push_u64_le(pw.touching[i].entity_a)
         buf.push_u64_le(pw.touching[i].entity_b)
         push_flag(mut buf, pw.touching[i].is_trigger)
@@ -229,6 +268,7 @@ pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
 
     // A world without voxels keeps the hash that it had before there were any.
     for i in 0..pw.forms.len() {
+        flush_if_full(mut hash, mut buf)
         let f = pw.forms[i]
         buf.push_u64_le(f.entity_id)
         push_flag(mut buf, f.known)
@@ -244,6 +284,6 @@ pub fn PhysicsWorld.state_hash(pw: PhysicsWorld) -> str {
         }
     }
 
-    let digest = std.hash.blake3(buf)
-    std.enc.hex_32(digest)
+    hash.update(buf.view_of())
+    std.enc.hex_32(hash.finish())
 }
