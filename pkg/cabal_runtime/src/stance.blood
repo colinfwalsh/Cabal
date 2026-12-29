@@ -79,8 +79,10 @@ fn recall_legs(mut engine: Engine, legs: Vec<LegsFile>) {
 /// carries them on and doesn't brake them. `climbing` are those among them who hold on to what is steep.
 fn hold_walkers(mut engine: Engine, walkers: [u64], striding: Vec<u64>, climbing: Vec<u64>) -> Vec<u64> {
     let held: Vec<u64> = []
+    if walkers.is_empty() { return held }
+    let search = footing_search(engine.physics, walkers.len())
     for raw in walkers {
-        let stance = hold_walker(mut engine, raw, in_sorted(striding, raw), in_sorted(climbing, raw))
+        let stance = hold_walker(mut engine, mut search, raw, in_sorted(striding, raw), in_sorted(climbing, raw))
         if stance.held { held.push(raw) } else { note_lift(mut engine, raw, 0.0) }
         note_ground(mut engine, raw, stance.on)
     }
@@ -111,7 +113,7 @@ priv fn note_lift(mut engine: Engine, raw: u64, lifted: f64) {
     }
 }
 
-priv fn hold_walker(mut engine: Engine, raw: u64, strides: bool, climbs: bool) -> Stance {
+priv fn hold_walker(mut engine: Engine, mut search: FootingSearch, raw: u64, strides: bool, climbs: bool) -> Stance {
     let .Some(link) = engine.body_links.lookup(raw) else { return Stance {} }
     let .Some(rb) = link.rigid_body else { return Stance {} }
     let legs = leg_room(link.rigid_body, link.collider, link.transform.scale)
@@ -121,7 +123,14 @@ priv fn hold_walker(mut engine: Engine, raw: u64, strides: bool, climbs: bool) -
     let dt = engine.fixed_dt
     let pull = if rb.use_gravity { -engine.physics.config.gravity.y * rb.gravity_scale } else { 0.0 }
     let low = cabal_physics.Vec3f { y: body.position.y - half_height, ..body.position }
-    let .Some(ground) = footing_below(engine, raw, low, radius, legs, legs) else {
+    let filter = walker_filter(raw, body.mask)
+    let footing = if search.bounds.is_empty() {
+        footing_in(engine, engine.physics, filter, low, radius, legs, legs)
+    } else {
+        bodies_below(mut search, engine.physics, low, radius, legs)
+        footing_in(engine, search.nearby, filter, low, radius, legs, legs)
+    }
+    let .Some(ground) = footing else {
         // Nothing touches a body that stands on legs, so nothing else wakes it when its ground is gone.
         if body.sleeping { let _ = engine.physics.wake_body(raw) }
         return Stance {}
@@ -190,6 +199,10 @@ priv fn hold_walker(mut engine: Engine, raw: u64, strides: bool, climbs: bool) -
 /// What a body on legs feels: the groups that its own mask names, without triggers, itself and what it carries.
 fn what_it_meets(engine: Engine, raw: u64) -> cabal_physics.QueryFilter {
     let mask = if engine.physics.get_body(raw) is .Some(b) { b.mask } else { cabal_physics.ALL_GROUPS }
+    walker_filter(raw, mask)
+}
+
+priv fn walker_filter(raw: u64, mask: u32) -> cabal_physics.QueryFilter {
     cabal_physics.QueryFilter { mask, include_triggers: false, ignore: .Some(raw), family: .Some(raw) }
 }
 
@@ -246,14 +259,63 @@ priv fn friction_with(engine: Engine, own: f64, ground: u64) -> f64 {
     std.f64.sqrt(std.f64.max(own * b.friction, 0.0))
 }
 
+/// When many bodies change at once, the physics trees may no longer help with
+/// casts. Test the walkers against a compact list of boxes before asking physics
+/// about the voxels. Holding a walker changes forces and speeds, never the boxes.
+priv struct FootingSearch {
+    bounds: Vec<cabal_physics.Aabb3f> = []
+    nearby: cabal_physics.PhysicsWorld
+}
+
+priv fn footing_search(world: cabal_physics.PhysicsWorld, walkers: u64) -> FootingSearch {
+    let search = FootingSearch { nearby: cabal_physics.PhysicsWorld.default_world() }
+    // Few casts or volumes don't repay the copy. Bound the extra space and leave
+    // terrain in the world that owns its heights.
+    if walkers < 8 || world.forms.len() < 24 || world.body_count() > 1024 || !world.ground().is_none() { return search }
+    // If the trees are current they already find a short list for each cast.
+    // This is only a cost estimate. Both paths must agree even after restore.
+    if cabal_physics.trees_help(world) { return search }
+    search.nearby.forms = world.forms.clone()
+    search.bounds = Vec.with_capacity(world.body_count())
+    for b in world.bodies {
+        if b.shape is .Plane { .. } {
+            let far = cabal_physics.Vec3f.splat(std.f64.MAX)
+            search.bounds.push(cabal_physics.Aabb3f.new(far.neg(), far))
+        } else {
+            search.bounds.push(b.bounds)
+        }
+    }
+    search
+}
+
+/// Keep the original order for equal distances. The sphere cast expands a voxel
+/// box in its own frame, so its corners can reach sqrt(3) times the radius.
+/// Include the rounding allowance of ray_near_bounds for the other shapes.
+priv fn bodies_below(mut search: FootingSearch, world: cabal_physics.PhysicsWorld, low: cabal_physics.Vec3f, radius: f64, legs: f64) {
+    search.nearby.bodies.clear()
+    let length = radius + 2.0 * legs
+    let pad = 2.0 * (radius * SOLE_SHARE + 1.0e-6) + 1.0e-9 * (1.0 + low.x.abs() + low.y.abs() + low.z.abs() + length)
+    let end = low.y - length - pad
+    for i in 0u64..search.bounds.len() {
+        let b = search.bounds[i]
+        if b.min.x > low.x + pad || b.max.x < low.x - pad || b.min.z > low.z + pad || b.max.z < low.z - pad ||
+            b.min.y > low.y + pad || b.max.y < end { continue }
+        search.nearby.bodies.push(world.bodies[i].clone())
+    }
+}
+
 /// The ground below the round lower end of a capsule at `low`, whose legs are `legs` long, at most `reach` below
 /// the place where its feet are.
 fn footing_below(engine: Engine, raw: u64, low: cabal_physics.Vec3f, radius: f64, legs: f64, reach: f64) -> Option<Footing> {
+    footing_in(engine, engine.physics, what_it_meets(engine, raw), low, radius, legs, reach)
+}
+
+/// Only the vertical sweep is narrowed. Follow-up rays can reach beyond it.
+priv fn footing_in(engine: Engine, world: cabal_physics.PhysicsWorld, filter: cabal_physics.QueryFilter, low: cabal_physics.Vec3f, radius: f64, legs: f64, reach: f64) -> Option<Footing> {
     let down = cabal_physics.Vec3f { x: 0.0, y: -1.0, z: 0.0 }
-    let filter = what_it_meets(engine, raw)
     let sole = radius * SOLE_SHARE
     let stands = radius + legs - sole
-    let hit = engine.physics.spherecast_with(engine.voxels, low, down, sole, stands + reach, filter)?
+    let hit = world.spherecast_with(engine.voxels, low, down, sole, stands + reach, filter)?
     let found = Footing {
         entity_id: hit.entity_id
         point: hit.point

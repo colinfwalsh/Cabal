@@ -4,6 +4,7 @@
     blood build cabal_cli.main --release -o build/cabal_cli
     python3 scripts/check_rewind.py build/cabal_cli [another-build]
     python3 scripts/check_rewind.py --mill build/cabal_cli
+    python3 scripts/check_rewind.py --ticks build/old build/cabal_cli
 
 For each build start a fresh engine per scene. The 5,000 named entities
 include either 1,000 or 5,000 separated boxes falling freely under gravity.
@@ -13,6 +14,8 @@ and other live changes. RSS can retain freed pages and is reported separately.
 Times include JSON RPC, both hashes and pipe round trip.
 With --mill, sample the last 900 ticks ending on a checkpoint in shot 4
 of Load-bearing instead. Each restore must match both original hashes.
+With --ticks, compare two builds on ordinary steps without history and
+on repeated captures of one checkpoint. No restores run in this mode.
 """
 
 import argparse
@@ -38,6 +41,40 @@ def scene(awake):
 
 def hashes(result):
     return result["world_hash"], result["physics_hash"]
+
+
+def compare_ticks(binaries, awake):
+    """Alternate launch order across trials and call order within each pair."""
+    steps = ("sim.step", dict(ticks=30), 28)
+    captures = ("sim.keep_states", dict(every=30), 48)
+    samples = {steps[0]: [], captures[0]: []}
+    for trial in range(4):
+        engines = []
+        try:
+            for path in (binaries[::-1] if trial % 2 else binaries):
+                engines.append(Engine(path))
+            if trial % 2:
+                engines.reverse()
+            for engine in engines:
+                engine.call("scene.load", scene=scene(awake))
+                engine.call("sim.step", ticks=60)
+            for method, params, calls in (steps, captures):
+                for i in range(calls):
+                    replies, times = [None, None], [0, 0]
+                    for j in (i % 2, 1 - i % 2):
+                        start = time.perf_counter_ns()
+                        replies[j] = engines[j].call(method, **params)
+                        times[j] = (time.perf_counter_ns() - start) / 1e6 / params.get("ticks", 1)
+                    assert replies[0] == replies[1], (method, awake, trial, i)
+                    samples[method].append(times)
+        finally:
+            for engine in engines:
+                engine.end()
+    for method, pairs in samples.items():
+        before, after = (statistics.median(column) for column in zip(*pairs))
+        ratio = statistics.median(b / a for a, b in pairs)
+        print(f"awake={awake} {method} pairs={len(pairs)} median_ms={before:.4f} -> {after:.4f} "
+              f"median_paired_change={100 * (ratio - 1):+.2f}%", flush=True)
 
 
 def mill_history(engine):
@@ -118,9 +155,16 @@ def run(binary, awake):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--mill", action="store_true", help="measure restores throughout the first mill collapse")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mill", action="store_true", help="measure restores throughout the first mill collapse")
+    mode.add_argument("--ticks", action="store_true", help="compare time per tick and per capture across two builds")
     parser.add_argument("binary", nargs="+")
     args = parser.parse_args()
+    if args.ticks and len(args.binary) != 2:
+        parser.error("--ticks requires two binaries, previous and current")
     for count in ([None] if args.mill else [1000, 5000]):
+        if args.ticks:
+            compare_ticks(args.binary, count)
+            continue
         results = [run(binary, count) for binary in args.binary]
         assert all(result == results[0] for result in results)

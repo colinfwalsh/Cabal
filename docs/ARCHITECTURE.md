@@ -130,6 +130,8 @@ Agents and leases aren't rolled back with a transaction or a rewind: they descri
 
 In memory, `EngineState.world` uses [PackedSnapshot](../pkg/cabal_core/src/packed_snapshot.blood). Each snapshot owns its entity IDs in order, slot generations, free list and prefabs. Each component type has a column of pairs holding a row number and a value. An absent component takes no space. Restore reads the columns directly into the world. A transaction diff expands them into ordinary entity rows. Scene files still use the original rows.
 
+Restore reuses a component map only if its keys match the column in order, including each entity's generation. It also compares every label before keeping the name and tag indices. Rewind can refill the live physics buffers when the body count and ordered link keys match. The checkpoint keeps its own data. Only IDs missing from the restored world need sorting for the reply.
+
 When adding a component, cover capture, restore and expansion in `packed_snapshot.blood` and count the column and its owned data in `state_size.blood`. The rewind budget uses these deterministic sizes so machines drop the same ticks even when their allocators differ.
 
 The rules for stored states (`rewind.blood`):

@@ -170,6 +170,8 @@ Start the first one from the repository root, where it finds its models in `asse
 
 The High Noon Cabal Mac build uses Python 3 to check the [origins of its eight models and icon](assets/cowboy/README.md). Run `scripts/build-cowboy-mac-app.sh --audit-only` to check those files offline without building the app.
 
+Run `python3 scripts/check_cowboy_meshes.py` to check the models' [geometry and scale](assets/cowboy/README.md#geometry-and-scale). It prints each model's triangle count and dimensions in metres.
+
 ![High Noon Cabal, offline Blender render of the models](assets/cowboy/hero_cycles.png)
 
 *The picture above is an offline Blender render of the models, not a frame from the game.*

@@ -6,6 +6,9 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Added
 
+- When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
+- The physics solver measures each contact block as it starts relaxation, compares four round counts together and skips unused rolling inertia calculations. The [wall and pyramid benchmarks](docs/STATUS.md#solver-comparison) use less CPU time on eight threads.
+- `python3 scripts/check_cowboy_meshes.py` checks the geometry of the eight High Noon Cabal models and compares their dimensions with the [model recipe](assets/cowboy/README.md#geometry-and-scale). CI runs it alongside tests with deliberately damaged meshes.
 - The High Noon Cabal Mac build checks [asset origins](assets/cowboy/README.md) before replacing the app and includes the MIT notice in the bundle. Run `scripts/build-cowboy-mac-app.sh --audit-only` to check the files separately.
 - **MCP server** with 19 tools, over stdio and HTTP (revision 2026-07-28): `cabal mcp`.
 - **HTTP server** for several agents in one world, with a token and named agents: `--http PORT`.
@@ -17,6 +20,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - **Changes that notice others:** `tx.batch` takes `expect`, checks that must hold before its first call, or nothing changes. `voxel.describe` with `hash` names the voxels of a building, and the check `voxel_hash` compares it.
 - **Rewinding:** `sim.keep_states` keeps the game at every nth tick of the last 900, `sim.rewind` goes back to one of them, `sim.list_states` lists them. Recordings contain it.
 - Rewind and undo snapshots store only the components each entity has. At the default 30-tick interval, [5,000 freely falling boxes](docs/STATUS.md#rewind-memory) now fit all 15 seconds in the existing 256 MiB budget. Saved games keep their format.
+- `sim.rewind` reuses matching component maps, label indices and physics buffers. In the 5,000-box test, repeated restores fell from 5,125 allocations to 27 per call.
 - **Project files:** save and load games below one folder.
 - **`render.screenshot`** from a software renderer, with views for depth, normals and entity ids, and `render.pick`.
 - **`.glb` import** of geometry, materials and textures: colour, normals, roughness and metal, occlusion, emission; cut-outs and glass; `KHR_texture_transform`, `KHR_materials_emissive_strength` and `KHR_materials_unlit`. The software renderer shows all of it. A file that requires another extension is refused, one that only uses it gets a warning. The shaders for the GPU are written, but have never run on one.
