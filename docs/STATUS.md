@@ -310,6 +310,17 @@ The same B8 commands gave these medians over 18 alternating release pairs per se
 
 In fresh processes B8b improved in 17 of 18 pairs on one thread and 14 of 18 on eight. Both fresh-process targets remain open. With five runs B8b improved in all 18 pairs at both widths. Median process CPU time for five runs fell from 233 to 219 ms on one thread and from 335 to 319 ms on eight. B8a medians stayed below 0.5 ms. In 12 pairs per setting the pyramid and wall averages changed by less than 1% on one and eight threads. All hashes matched.
 
+The solver now reads adjacent velocity components in pairs when gathering four bodies from its list. In 30 alternating release pairs against 13ddd54 on an M4 Max, the fresh one-thread tick was faster in 22 pairs. The median change within pairs was a 1.2% reduction. The table gives medians across processes using the same B8 commands and two sets of matched executable paths.
+
+| Threads | Runs per process | 13ddd54 | Paired velocity loads | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 38.591 ms | 37.670 ms | 22/30 |
+| 1 | 5 | 35.686 ms | 35.375 ms | 19/30 |
+| 8 | 1 | 14.007 ms | 13.627 ms | 19/30 |
+| 8 | 5 | 10.074 ms | 10.175 ms | 16/30 |
+
+The wall and pyramid also improved on one thread, with median reductions within pairs of 1.2% and 1.4% over 20 pairs each. Eight-thread results varied across batches. The parallel solver already read velocities in pairs after block preparation. All hashes matched. Both fresh-process goals remain open.
+
 ### Solver comparison
 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
