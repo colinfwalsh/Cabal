@@ -58,6 +58,7 @@ tests() {
   python3 scripts/test_audit_assets.py
   python3 scripts/audit_load_bearing.py
   python3 scripts/test_audit_load_bearing.py
+  python3 scripts/test_load_bearing_seams.py
   python3 scripts/check_cowboy_meshes.py
   python3 scripts/test_cowboy_meshes.py
   export LOGS
