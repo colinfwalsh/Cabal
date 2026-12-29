@@ -17,7 +17,10 @@ VIEWS = {
     # Shot 3: beside the row, so that one rack is seen to take the next with it.
     "racks": (66, True, [(0, (0.3, 1.5, -6.6), (4.0, 1.0, 0.0)), (4, (0.6, 1.4, -5.0), (4.0, 0.8, 1.6))]),
     # Shot 4: the colours of the front, then through the door to the four red posts in the middle.
-    "loads": (62, False, [(0, (0, 3.4, -31), (0, 8, 0)), (1.2, (0, 3.2, -29.5), (0, 7.4, 0)), (3.4, (0, 2.1, -8.6), (0, 1.7, 4)), (9, (0, 2.1, -7.4), (0, 1.7, 4))]),
+    # Ease to a stop just inside the door. Keep both rows apart and inside even a portrait frame.
+    "loads": (84, False, [(0, (0, 3.4, -31), (0, 8, 0)), (1.2, (0, 3.2, -29.5), (0, 7.4, 0)),
+                         (3.25, (0, 2.3, -9.5), (0, 1.9, 2)), (3.75, (0, 2.2, -8.2), (0, 1.5, 2)),
+                         (4.5, (0, 2.2, -8.02), (0, 1.5, 2)), (9, (0, 2.2, -7.85), (0, 1.5, 2))]),
     # A charge from two and a half metres. The crane stands beside each post in the same way, see BESIDE.
     "charge": (68, False, [(0, None, (2.9, -0.55, 1.5)), (4, None, (2.9, -0.45, 1.5))]),
     "stands": (WIDE, True, [(0, (-21, 9, -33), (0, 9.5, 0)), (4, (-23, 9.6, -34), (0, 9.8, 0))]),

@@ -409,6 +409,12 @@ CHARGES = [block(f"Charge {place}", (x, 1.5, z), (0.62, 0.4, 0.62), tag="charge"
 
 
 GAUGE = {"shown": False, "cast_shadows": False, "material_slug": "load glass"}
+POST_SIZE = (0.5, 3.16, 0.5)
+
+
+def centre_sleeves(size):
+    """Only the glass changes. Keep the load sensors centred on the timber."""
+    return [put(f"name:Gauge 0{place}", "mesh_renderer", bounds_half_extents=half(size)) for place in ("B2", "B3", "C2", "C3")]
 
 
 def gauges():
@@ -417,7 +423,7 @@ def gauges():
     out = []
     for storey in range(4):
         y = 4 * storey
-        out += [block(f"Gauge {storey}{place}", (x, y + 1.6, z), (0.5, 3.16, 0.5), tag="post gauge", **GAUGE)
+        out += [block(f"Gauge {storey}{place}", (x, y + 1.6, z), POST_SIZE, tag="post gauge", **GAUGE)
                 for place, (x, z) in PLACES.items()]
         for n, (middle, width) in enumerate([(-9.4, 1.2), (-6, 2.4), (-2, 2.4), (2, 2.4), (6, 2.4), (9.4, 1.2)]):
             if storey == 0 and n in (2, 3):  # Beside the door.
@@ -720,7 +726,14 @@ def rules(voxels, ground_floor):
         rule("measure", {"event": "every", "ticks": 30}, [{"action": "raise", "topic": "measure"}],
              when=[{"check": "input", "name": "loads", "op": ">", "value": 0}, data("state", "!=", "menu"), data("state", "!=", "build")]),
         rule("see the loads", pressed("loads"), view("loads"), when=[state("loads"), *STILL]),
-        rule("seen enough", topic("fire"), own_eyes(), when=[data("view", "==", "loads")]),
+        # A short look while the board is locked already leads to "fire". Let the player look again
+        # until the first charge, without changing the stage, opening the board or interrupting a walk.
+        rule("see the loads again", pressed("loads"), view("loads"),
+             when=[state("fire"), data("charges", "==", 0), data("open", "==", "no"), *STILL]),
+        # Fit the glass over the straps and the cart shaft at C3. Leave 10 cm at the foot
+        # of the posts so the broom on the floor at B3 doesn't cut into the colour.
+        rule("glass over the charges", pressed("loads"), centre_sleeves((0.62, 3.0, 1.1)), when=[data("view", "==", "loads")]),
+        rule("seen enough", {"event": "input_released", "name": "loads"}, own_eyes(), when=[data("view", "==", "loads")]),
         # Whoever asks for it, the loads are measured once in a tick: it takes some milliseconds each time.
         rule("sense the loads", topic("measure"), [*({"action": "sense_load", "target": f"tag:{tag}", "to": "name:Mill", "within": within} for tag, within in GAUGES.items()),
                                                    {"action": "raise", "topic": "measured"}], cooldown_ticks=1),
@@ -728,7 +741,8 @@ def rules(voxels, ground_floor):
                when=carries("self", n)) for n, (_, _, shade) in enumerate(LOADS) for tag in GAUGES),
         *(rule(f"carries nothing: {tag}", topic("measured"), [put("self", "mesh_renderer", visible=False)], each=f"tag:{tag}",
                when=[{"check": "board", "of": "self", "key": "load", "op": "<", "value": LOADS[0][0]}]) for tag in GAUGES),
-        rule("put the colours away", {"event": "input_released", "name": "loads"}, [put(f"tag:{tag}", "mesh_renderer", visible=False) for tag in GAUGES],
+        rule("put the colours away", {"event": "input_released", "name": "loads"},
+             [put(f"tag:{tag}", "mesh_renderer", visible=False) for tag in GAUGES] + centre_sleeves(POST_SIZE),
              when=[data("state", "!=", "attack")]),
         rule("put the legend away", {"event": "input_released", "name": "loads"}, [show("Loads", False)], when=[data("state", "!=", "attack")]),
         rule("seen the loads", {"event": "input_released", "name": "loads"}, go("fire"), when=[state("loads")]),
