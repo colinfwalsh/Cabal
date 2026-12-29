@@ -9,6 +9,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
 - The physics solver measures each contact block as it starts relaxation, compares four round counts together and skips unused rolling inertia calculations. The [wall and pyramid benchmarks](docs/STATUS.md#solver-comparison) use less CPU time on eight threads.
 - Physics workers claim fixed blocks from ranges and reuse identical box tests within groups of new pairs. The [first tick with 5,000 pieces](docs/STATUS.md#first-tick-with-5000-pieces) runs faster on one and eight threads.
+- Navigation projects solid voxel bricks directly and reuses the heights of [identical adjacent columns](docs/STATUS.md#projecting-voxel-columns) when rebuilding walkable ground.
 - Navigation builds empty and uniformly flat tiles directly and skips repeated clearance checks on [level ground](docs/STATUS.md#level-floors-and-empty-tiles).
 - The structural solver counts matching voxel columns together when calculating joint strength. This reduces the time to [measure post loads after rewind](docs/STATUS.md#post-loads-after-rewind) in Load-bearing.
 - Navigation skips voxel layers above a walker's reach when rebuilding [ground after rewind](docs/STATUS.md#walking-ground-after-rewind).

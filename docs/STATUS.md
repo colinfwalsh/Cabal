@@ -44,7 +44,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
 | 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.51 ms on one thread and 2.14 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.90 ms on eight, worst 6.33 ms (targets 4 and 8 ms). |
-| 8. Destruction | All 5,157 collapse and replay ticks in three [paired shifts](#level-floors-and-empty-tiles) stayed below 12 ms. The first step after the second rewind exceeded 12 ms in 3 of five longer runs. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
+| 8. Destruction | One of 8,595 collapse and replay ticks in [five paired shifts](#projecting-voxel-columns) exceeded 12 ms. The first step after the second rewind took at most 11.633 ms. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
@@ -156,11 +156,26 @@ We then ran five consecutive 10,800-tick shifts on AC power without drawing, wit
 
 All 15 rewinds met 16.6 ms. Across 53,985 ordinary ticks, 4 exceeded 12 ms. The five-run target remains open. These measurements exclude rendering.
 
+### Projecting voxel columns
+
+When rebuilding navigation tiles, a solid brick fills eight layers in each cell it overlaps. For a column of up to 64 layers, consecutive cells with identical layers now share the calculation of solid spans. The engine still stores each cell's spans in the original order. A diagnostic comparison through tick 7,542 found the same bits and spans in all 38,188 projections.
+
+We compared `e52b2dc` and `4b0ea58` on the same M4 Max on AC power with the `1586682` scene. Each of five pairs used two fresh release processes with one simulation thread and no drawing. The first process alternated every 60 ticks and between runs. Both hashes matched all 10,800 ticks in each pair. Times include each step's RPC and hashes.
+
+| Steps in shot 6 | Median before, ms | Median after, ms |
+| --- | ---: | ---: |
+| Second rewind, 7,541 | 8.812 | 8.763 |
+| First step after rewind, 7,542 | 11.798 | 11.508 |
+| Four steps, 7,540–7,543 | 26.395 | 26.082 |
+| Sixteen steps, 7,535–7,550 | 63.155 | 62.533 |
+
+Tick 7,542 improved in all five pairs. Its worst time fell from 11.833 to 11.633 ms. Each longer window improved in four pairs. The control stayed within 12 ms on every step. The new build exceeded 12 ms once in 54,000 steps, at collapse tick 6,488 in the first run (12.126 ms). That step took 10.787 to 10.987 ms in the other four runs. The cause of the delay is unknown. The five-run target remains open.
+
 ## What is tested, and how
 
 | Check | Covers |
 | --- | --- |
-| 2,286 unit and property tests | every Blood package |
+| 2,288 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
