@@ -27,6 +27,8 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 ## Asset origins
 
+CI checks [Load-bearing's 68 assets](../examples/load_bearing/README.md#asset-origins) and seven Python source files against recorded SHA-256 hashes. It also checks the GLB generator tags, the Millhands figures and shared sounds, and the repository MIT notice. This offline check runs without regenerating files. It cannot establish authorship or separate rights for individual assets.
+
 The High Noon Cabal Mac build checks [nine inputs](../assets/cowboy/README.md) against the recipe, the project's MIT notice and recorded SHA-256 hashes before replacing a bundle. The tests cover missing files, changed bytes and assets outside the manifest. The licence record relies on the project declaration. Individual authorship and separate rights for each asset remain unverified. Other games and the browser version have no such packaging check.
 
 CI also checks the [geometry and scale](../assets/cowboy/README.md#geometry-and-scale) of the eight static models. All 4,316 position entries were finite and all 5,328 triangles had valid indices and nonzero area. All 24 dimensions were within 10% of their recipe targets. The tests caught both a 20% stretch and a 20% shrink on each axis of each model. The check covers single-node meshes and leaves seams, winding and placement untested.
@@ -86,6 +88,7 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 | Check | Covers |
 | --- | --- |
 | 2,273 unit and property tests | every Blood package |
+| `audit_load_bearing.py` and `test_audit_load_bearing.py` | 68 assets and 14 tests of source records, file integrity and unsafe paths |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 15 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |

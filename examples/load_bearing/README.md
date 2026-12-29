@@ -63,7 +63,7 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
 - **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 96 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels. In the end it carried at most 92 % of what breaks it, for a moment up to 185 %. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
 - **The shift** has twelve carriers, six press operators, six sweepers, five groups of three who talk, and a foreman. The hall has two carts, 147 crates, five racks and nine lamps on chains. The line shaft turns above the six presses. The winches and hoists are in [Millhands](../millhands/README.md).
 - **The budget** is a 4 ms median at work, at most 12 ms per tick during the collapse on one thread, and 2 GB including the saved moments. `scripts/check_demo.py` times the calls including hashes and measures memory without drawing. In the [latest comparison](../../docs/STATUS.md#the-shift-in-load-bearing) on a 14-core Mac, two runs stayed within the collapse budget and one tick in the third took 12.512 ms. Taking each tick's best of three times gave a work median of 1.710 ms. In an earlier test at load 34, even the best of five runs missed the budget on 652 of 1,719 ticks. Peak memory in that test was 298 MB with one thread.
-- **Everything one sees is made here.** `make_look.py` draws the bricks, boards, gravel, plaster, trees, clouds and hills from formulas and seeded generators, and every run gives the same bytes. Nothing was downloaded, and no image generator was used.
+- **The scenery** comes from formulas and seeded generators in `make_look.py`. The [asset records](#asset-origins) also cover the figures from Millhands.
 - **Everything one hears is made here too.** Bricks, beams, steel, charges, steps and the walls that rise have no recordings: the engine calculates their sound from what they are made of and how hard they meet, and the hall echoes as long as it has a roof. What it can't know comes from `make_sounds.py`, which makes the wind, bell, sliding door, lamps, switch, fuse and hammer blows. Millhands supplies the horn and presses.
 - **What is still poor:** there is no music, and it is silent for the two seconds in which time runs backwards. A blow with the hammer that first meets the bricks beside a shutter sounds of brick, also where the shutter is what one sees. When the mill has come down, its dust hides the ruin until the shot ends. Close to a charge the dust is a large even area, and it hides the post that breaks. The text beside a hash can still change after the hash is taken: "all but the corner fell" becomes "everything fell" when the corner follows some seconds later. The windows of the upper floors are plain holes. A tree is a picture on a card, which shows when the mill's shadow falls straight across it. The hammer floats without hands. Dust flows through the mill's walls. In a tall window the camera sees as much from top to bottom as in a wide one, so the mill is cut off at its sides. The lines of the run before stay in the picture until the game ends.
 
@@ -75,12 +75,33 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
 | `look.py` | what the game looks like, as data: its materials, the hour, the air, and what stands around the yard |
 | `views.py` | the ways of the second camera, as places and times. Each becomes a clip of the entity `Crane` |
 | `sounds.py` | what one hears beside the physics: what the things are made of that have no voxels, and the rules that start and stop the sounds |
-| `make_sounds.py` | calculates `sounds/`, the same bytes each time. `build.py` calls it |
+| `make_sounds.py` | calculates nine of the eleven files in `sounds/`. Millhands makes the horn and press |
 | `make_look.py` | draws `textures/` and `models/`. A change of a picture needs `build.py` afterwards, because the game knows its pictures by their hash |
 | `cabal.project.json` | the project's list of its pictures and models, written by the engine |
 | `play.py` | plays the game like a person, with inputs and buttons only. `--write` turns that into the play tests, `--pictures` and `--frames` draw it, `--sounds` writes what one hears |
 | `tests/story.test.json` | the course: each shot goes on where the one above it ended |
 | `agent.py`, `rescue.py`, `tests/rescue_*.test.json` and others | [the program that saves the mill](RESCUE.md) |
+
+## Asset origins
+
+Run the same offline checks as CI from the repository root.
+
+```sh
+python3 scripts/audit_load_bearing.py
+python3 scripts/test_audit_load_bearing.py
+```
+
+[origins.json](origins.json) groups SHA-256 hashes by Python generator. Source paths start at the repository root and output paths start here.
+
+| Files | Source and checks |
+| --- | --- |
+| 24 models and 25 textures | [make_look.py](make_look.py) uses [look.py](look.py) and [Mill's texture tools](../mill/make_textures.py). The door model contains the bytes of `textures/timber.png`. |
+| 8 figures | [Shift.prepare](../millhands/people.py) copies the [Millhands figures](../millhands/figures/) byte for byte. [make_figures.py](../millhands/make_figures.py) uses [the walker's joints and writer](../walker/make_figure.py). |
+| 11 sounds | [make_sounds.py](make_sounds.py) uses [Millhands' sound tools](../millhands/make_sounds.py) for nine sounds. The shift runs the Millhands generator for the horn and press. Both match the WAV files in Millhands. |
+
+The audit checks the exact inventory, the seven current source files, all 32 GLB generator tags, PNG and WAV signatures and the [repository MIT notice](../../LICENSE). It rejects symlinks, subdirectories and extra files. Limits are 64 KiB for the manifest, 1 MiB per script, 2 MiB per asset and 256 KiB for GLB JSON.
+
+The audit runs no generator. The records identify the current recipes and bytes. They cannot prove which Python version produced a file, individual authorship or separate redistribution rights. After an intentional change, review the source and output together before updating their hashes. For new or renamed files also update the output list in [the audit](../../scripts/audit_load_bearing.py).
 
 ## How it is made
 
