@@ -44,7 +44,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
 | 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.51 ms on one thread and 2.14 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.90 ms on eight, worst 6.33 ms (targets 4 and 8 ms). |
-| 8. Destruction | Across three runs of the [full shift](#the-shift-in-load-bearing), one of 5,157 collapse and replay ticks exceeded 12 ms, down from six. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
+| 8. Destruction | All 5,157 collapse and replay ticks in three [full shifts](#voxel-contacts-during-the-collapse) stayed below 12 ms. In isolation, tick 6,177 exceeded 12 ms in 22 of 100 trials. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
@@ -80,6 +80,22 @@ Earlier changes to contacts and synchronization (581eb8c to 0b5a0a0) reduced the
 Five other experiments changed voxel contact searches and rubble handling on 1fd0b9b. None consistently improved the worst tick. In a repeat trial a small brick index and vectorized box tests lowered the 99th percentile from 10.331 to 10.131 ms, but the worst tick rose from 12.517 to 12.646 ms. The index cost another 64 KiB per worker. These experiments stayed out of the engine.
 
 On the integrated release build (80de07c), `scripts/check_demo.py` found the same world and physics hashes at 173 checkpoints with one and eight threads. All 100 rewinds reached the same ending. Median restore time was 4.3 ms, the slowest 49.3 ms, against a 16.7 ms frame budget. Peak memory without graphics was 415 MB with one thread and 315 MB with eight. All 200 random players ran 400 ticks from one of six starting places without a crash, reported problem or fall out of the world. The longer random trials of 10,800 ticks are untested.
+
+### Voxel contacts during the collapse
+
+A pair of voxel blocks can separate on the first axis tested. The contact search now assigns a score as it tests each axis, avoiding a 120-byte pattern fill on this Mac. Closed faces and inactive edges keep their old scores. Axis order, margins and tie breaking are unchanged.
+
+We compared release builds of `7eccfaf` and `2183f06` on a 14-core M4 Max using the same Load-bearing scene and script from `1586682`. Run `python3 scripts/check_demo.py build/cabal_cli --compare build/old --runs 3` with both binaries in the scene checkout. The script uses one simulation thread and alternates the order every 60 ticks and between runs. Times include the call and both hashes, which matched at all 9,558 ticks each time.
+
+| Run | Host load | Collapse median, ms | Worst collapse, ms | Over 12 ms out of 1,719 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.4 | 7.678 → 7.634 | 11.834 → 11.451 | 0 → 0 |
+| 2 | 2.9 | 7.706 → 7.661 | 12.853 → 11.543 | 1 → 0 |
+| 3 | 2.8 | 7.698 → 7.661 | 11.742 → 11.489 | 0 → 0 |
+
+The single miss in the earlier build was at simulation tick 6,403. Tick 6,177 ran faster on all six appearances, including replays. Its median fell from 11.656 to 11.467 ms. The first step after the second rewind, course tick 7,542 in shot 6, took 15.481 to 15.666 ms with the new build. It falls outside the collapse and replay interval.
+
+In a separate test we restored four ticks before 6,177, advanced three ticks and timed the fourth. Over 100 alternating pairs, median wall time fell from 12.005 to 11.878 ms and median CLI CPU time from 11.517 to 11.401 ms. Wall time exceeded 12 ms in 51 trials before and 22 after. The worst time after was 12.625 ms. The full shifts met the target on this machine, but the repeated trials still show little room for delays.
 
 ## What is tested, and how
 
