@@ -326,6 +326,12 @@ The pictures are measured with `cabal_bench frames`, without packing the PNG fil
 
 A frame at 60 Hz lasts 16.7 ms. A heap of 2,000 falling boxes takes less than a third of that, and a breaking wall of 10,000 bricks nearly all of it, or a third with 8 threads. The software renderer doesn't fit play at all, and isn't meant to.
 
+### Finding loose rubble
+
+When a heap needs checking, the simulation searches one slice per tick for unsupported voxels and steep drops. Checking whole rows of voxels together cut the median elapsed time for a full search by 77–82% across 17 [mill](../examples/mill/README.md#measuring-first-rest-and-later-activity) states. For example, at first rest in west 40, all 26 slices together took 0.40 ms, down from 1.94 ms. We timed 16 alternating pairs of warm scans per state, sampling at 480 ticks, 750 ticks and first rest. West 43 reached first rest at tick 750 and contributed two distinct states. Each slice used the usual 256-look budget. Testing what supports the rubble and updating the heap happen separately.
+
+For the complete `heap FILE INPUT FIRST 1 --follow` run, the median paired CPU saving was 1.0%. The faster search reduced CPU time relative to a699c1f in all 24 pairs. Four pairs per start alternated release builds on one thread for west 40, 43, 81, 96 and east 69, 120. Both hashes at first rest, the tick it happened, activity summaries over the next 120 ticks and material balance matched for all six.
+
 ### A game in a window
 
 `cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
