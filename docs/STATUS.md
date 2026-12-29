@@ -332,6 +332,10 @@ When a heap needs checking, the simulation searches one slice per tick for unsup
 
 For the complete `heap FILE INPUT FIRST 1 --follow` run, the median paired CPU saving was 1.0%. The faster search reduced CPU time relative to a699c1f in all 24 pairs. Four pairs per start alternated release builds on one thread for west 40, 43, 81, 96 and east 69, 120. Both hashes at first rest, the tick it happened, activity summaries over the next 120 ticks and material balance matched for all six.
 
+The next step tests what holds each candidate. At first rest in west 40, checking 83,886 undersides took 2.80 ms of a 3.43 ms scan across all slices. Testing each body's bounds just once for a single cube cut median scan time by 13–23% across the same 17 states. We timed 10 alternating pairs per state against c7c0f41, with the candidates and bodies ready, stopping before changing the heap.
+
+Across the six starts above, two release pairs per start ran in opposite orders. The complete command used less CPU in 10 of 12 pairs without `--follow` and 8 of 12 with it. Median paired savings were 0.43% and 0.29% respectively. Peak resident memory varied in both directions. First-rest ticks, both hashes, later activity and material balance matched.
+
 ### A game in a window
 
 `cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
