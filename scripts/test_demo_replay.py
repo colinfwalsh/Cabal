@@ -84,6 +84,31 @@ class DemoReplay(unittest.TestCase):
         self.assertEqual(out.getvalue().count("ordinary 13.000 ms at 120, 1/119 over 12 ms"), 1)
         self.assertIn("Timing FAILED in 1/5 runs", out.getvalue())
 
+    def test_replay_mismatch_stops_even_after_a_timing_miss(self):
+        expected = self.run_course()
+        course = self.timing_course()
+        slow = self.steps[:-1] + [(120, self.steps[-1][1], 0.013)]
+        wrong = [(1, dict(self.steps[0][1], physics_hash="changed"), 0.0)] + self.steps[1:]
+        course.play.side_effect = [slow, wrong]
+        with patch.object(check, "Engine") as engine, patch.object(check, "TICKS", 120), \
+                patch("sys.stdout", new_callable=StringIO) as out:
+            engine.return_value.story.return_value = "It holds"
+            engine.return_value.said.return_value = ""
+            with self.assertRaisesRegex(SystemExit, "first difference in course ticks 1–60"):
+                check.time_replays("cabal", course, expected)
+        self.assertEqual(engine.call_count, 2)
+        self.assertIn("Timing FAILED", out.getvalue())
+        self.assertNotIn("All five replays matched", out.getvalue())
+
+    def test_timing_cannot_replace_the_reference_or_change_threads(self):
+        for option in (["--write"], ["--threads", "8"]):
+            with self.subTest(option=option), patch("sys.stderr", new_callable=StringIO), \
+                    patch("sys.argv", ["check_demo_replay.py", "cabal", "--timing", *option]), \
+                    patch.object(check, "REFERENCE") as reference, self.assertRaises(SystemExit) as failure:
+                check.main()
+            self.assertEqual(failure.exception.code, 2)
+            reference.write_text.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

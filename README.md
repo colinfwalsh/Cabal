@@ -90,6 +90,8 @@ From the repository root, use the file and project from the same row. These comm
 ./cabal test --project examples/load_bearing
 ```
 
+To [benchmark Load-bearing](examples/load_bearing/README.md), run `python3 scripts/check_demo_replay.py ./cabal --timing` on mains power. It checks five consecutive headless plays against the recorded simulation and reports any steps over 12 ms or rewinds over 16.6 ms.
+
 | Game | Project | File | What to try |
 | --- | --- | --- | --- |
 | [Load-bearing](examples/load_bearing/README.md) | `examples/load_bearing` | `load_bearing.game.json` | Evacuate 40 workers, demolish the mill, rewind and save it with steel. |
