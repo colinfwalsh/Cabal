@@ -11,6 +11,8 @@ python3 examples/load_bearing/play.py build/cabal_cli --pictures build/demo-seco
 python3 examples/load_bearing/play.py build/cabal_cli --sounds build/sound/shots        # writes what one hears in each shot as a WAV file, and plays nothing
 python3 examples/load_bearing/check_shift.py build/cabal_cli --pictures build/shift    # also drops masonry across the door
 python3 scripts/check_demo.py build/cabal_cli --runs 5 --players 1       # replay, timing, memory and a random player
+python3 scripts/check_demo_posts.py build/cabal_cli --pictures build/posts  # shot 4 in wide and tall frames
+python3 scripts/check_demo_replay.py ./cabal                            # all 10,800 ticks with 1, 2, 4, 8 and 14 threads
 ```
 
 The game was made and tested without a window: with the inputs that the keys set, the buttons on the screen, and pictures of the software renderer. Nobody has played it with a mouse yet.
@@ -26,6 +28,8 @@ The game was made and tested without a window: with the inputs that the keys set
 | G | B | in the ruin and at the end: ask [a program](RESCUE.md) for better steel |
 
 When there is something to see that the player can't see from where they stand, a second camera shows it: the mill as it rises, the racks as they fall, the red posts, each charge, and the collapse with the tower in the picture. The first step with W A S D gives the player their own eyes back, and so does the end of a view that leads there. In the replay of shot 5 the keys belong to the replay.
+
+In shot 4, stand still with the board closed and hold L for four seconds. The camera moves through the door to show the four red posts. Let go to return to your own eyes. You can take another look until you set off the first charge.
 
 ## The seven shots
 
@@ -69,7 +73,7 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
 
 | File | What it is |
 | --- | --- |
-| `load_bearing.game.json` | 1,056 entities and 595 rules. The mill starts as a recipe |
+| `load_bearing.game.json` | 1,056 entities and 598 rules. The mill starts as a recipe |
 | `build.py` | builds the game through the API and saves it. The mill's walls, floors and tower come from [examples/mill](../mill/README.md), by import; its posts, its corner and its steel are its own |
 | [people.py](../millhands/people.py) | the shared shift, its tools, figures, movements and ways out. `SHIFT` in `build.py` places them in this hall |
 | `look.py` | what the game looks like, as data: its materials, the hour, the air, and what stands around the yard |
@@ -114,6 +118,20 @@ python3 scripts/check_proof.py build/cabal_cli --compare build/old --runs 5
 The first command alternates which build runs first in each 60-tick section and checks both hashes at every tick. It reports the slowest collapse tick and the number over 12 ms in each run, then summarizes each tick's best time across runs. The three rewinds are excluded from the ordinary tick timings. The second command measures the time to load a game and prove a new rule at tick 600. Both run without a display.
 
 Each shot has one to three tests that play the recorded inputs and check what is there at the end. Together they are the whole course of 9,558 ticks, and `scripts/check_determinism.py` compares their hashes on three platforms. Between them stand four tests that look at one tick only and say that nothing on the screen is covered or cut off at 16:9 and 9:16.
+
+[`check_demo_posts.py`](../../scripts/check_demo_posts.py) follows the recorded inputs through the early look while the charges are locked and the longer look in shot 4. At three points it checks that the four red gauges are fully visible and separate in both wide and tall pictures. It also checks that walking takes control back from the crane.
+
+`scripts/check_demo_replay.py` continues the shift for 1,242 ticks after the final shot with no further inputs. It records both the elapsed tick and the simulation tick because rewinding changes only the latter. Every 60 ticks it compares a digest of all 60 pairs of world and physics hashes and their tick numbers against [the reference](../../tests/determinism/load_bearing.txt). A failure names the first differing interval. To repeat a single run, pass `--threads 4` or the thread count that failed. After an intentional change, `--write` updates the reference only if all five runs agree.
+
+To time five consecutive plays, use a release build on mains power.
+
+```sh
+python3 scripts/check_demo_replay.py build/cabal_cli --timing
+```
+
+Each play starts a fresh one-thread process and checks all 10,800 ticks against the same reference. Each report gives the slowest step by course tick, separate peaks for the collapse in shot 4 and its replay in shot 5, and counts of ordinary steps over 12 ms and rewinds over 16.6 ms. These are wall times for individual `sim.step` calls including hashes and RPC overhead. Host load affects them. Drawing a full frame needs a separate measurement.
+
+A replay error stops the check immediately with exit code 1. A timing miss lets all five plays finish and gives exit code 3 if all replays match. Success returns 0. The default CI check ignores timing.
 
 In the recording D4 demonstrates a green post, B2 brings down the mill, and A1 takes just the corner on the other run. `check_shift.py` tries B2 as the very first charge. It also checks the sound at the racks and lever, the tilted racks, both ways out, and the lock when you approach an open board. In the second evacuation it drops an unsupported brick lintel outside the door and places two workers together beside the lever. The engine calculates the fall, rubble and detours. The tipping rule makes people in the path of the racks fall even when a rack leans too slowly to knock anybody over. They can slip past loose objects to get free. The normal course leaves both exits available.
 

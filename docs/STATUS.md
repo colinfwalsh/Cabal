@@ -38,7 +38,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | Target | Evidence and remaining gap |
 | --- | --- |
 | 1. Even frames | The complete demo still needs CPU and GPU frame times, with 99% within 16.6 ms, 99.9% within 20 ms, none above 33 ms and no new pipelines after the first frame. The headless check below measures simulation ticks. |
-| 2. Same result everywhere | The recorded course runs for 9,558 ticks. CI checks 721 answers at 1 and 8 threads on three platforms. The 10,800-tick course, other thread counts and both renderers together remain unverified. |
+| 2. Same result everywhere | [Three minutes of Load-bearing](../examples/load_bearing/README.md) matched at every tick with 1, 2, 4, 8 and 14 threads on an M4 Max. CI compares this headless replay to the same reference on three platforms, alongside 721 checks at 1 and 8 threads. Replay with each renderer remains unverified. |
 | 3. Rewind and rollback | [Packed snapshots](#rewind-memory) keep 15 seconds with 5,000 freely falling boxes or the mill collapse. All 300 restores fit one frame in the latest comparison. Earlier runs under load exceeded 16.7 ms. Copying 1,500 boxes and simulating eight ticks took 6.35 ms while landing and 5.91 ms at rest on one thread (B10), within 8 ms. |
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
@@ -53,6 +53,8 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 ## The shift in Load-bearing
 
 [Load-bearing](../examples/load_bearing/README.md) has forty people at work in the hall. The horn opens the cart entry, the charges wait until everyone is clear, and after a successful reinforcement the shift goes back inside. [The evacuation check](../examples/load_bearing/check_shift.py) drops brickwork across the main door, puts two people beside the lever, and checks that all forty take the cart entry. In the recorded course both ways are open. The presses run here and in [Millhands](../examples/millhands/README.md). The winches and hoists run in Millhands alone.
+
+In shot 4 the player briefly holds L before the last workers are clear, then holds it again. The second look used to stay in the yard. At course tick 5,400 the software renderer saw none of the red gauge on C2 and only 19% of C3. The crane now flies through the door again before the first charge. [The shot 4 check](../scripts/check_demo_posts.py) found all four red gauges fully visible, with a gap between each pair, at ticks 5,400, 5,460 and 5,509 in both 960 × 540 and 540 × 960 frames. This checks the active camera in software. The view in a window remains untested.
 
 The [one-thread measurements](../examples/load_bearing/README.md) met the 4 ms work median and 2 GB memory budgets. All [60 rescue trials](../examples/load_bearing/RESCUE.md) with the default pool held and matched their predictions within 30 seconds at load 3.8 to 6.1. At higher loads earlier runs missed the deadline. The rescue proof now repeats the same fracture pattern across different waits for the answer.
 
@@ -193,6 +195,7 @@ These five runs met the simulation budgets on this M4 Max. The slowest ordinary 
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 721 answers of six sessions checked against the same file with 1 and 8 threads, computed sounds and hazy pictures included. 38 cover the course of [load_bearing](../examples/load_bearing/README.md) |
+| `check_demo_replay.py` | all 10,800 ticks of Load-bearing, including 1,242 ticks after the last shot. Each of 180 reference digests covers 60 consecutive pairs of world and physics hashes and their tick numbers. |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
 | `check_saves.py` | 16 moments of a collapse, 8 of an evacuation and 6 of a roll down hills: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |

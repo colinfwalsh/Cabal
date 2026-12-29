@@ -5,8 +5,8 @@ For agents and people who change the engine. To *use* the engine, start with [RE
 ## Commands
 
 ```sh
-scripts/install-blood.sh && export PATH="$PWD/.toolchain/blood:$PATH"
-blood pkg fetch                      # once per checkout
+./install.sh                         # compiler, dependencies, release CLI and Orb Run tests
+export PATH="$PWD/.toolchain/blood:$PATH"
 blood check                          # types and ownership, all packages
 blood test pkg/cabal_physics -k ray  # tests of one package, by name
 blood lint

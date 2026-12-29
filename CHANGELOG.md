@@ -6,6 +6,8 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Added
 
+- `./install.sh` builds a checkout-local `./cabal` and checks it against Orb Run before replacing an existing build.
+- `scripts/check.sh replay` compares all 10,800 ticks of a Load-bearing shift with a common reference at 1, 2, 4, 8 and 14 threads.
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
 - The physics solver measures each contact block as it starts relaxation, compares four round counts together and skips unused rolling inertia calculations. The [wall and pyramid benchmarks](docs/STATUS.md#solver-comparison) use less CPU time on eight threads.
 - Physics workers claim fixed blocks from ranges and reuse identical box tests within groups of new pairs. The [first tick with 5,000 pieces](docs/STATUS.md#first-tick-with-5000-pieces) runs faster on one and eight threads.
@@ -217,6 +219,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- In Load-bearing, a second look at the loads before the first charge now shows all four red posts. A short first look while the board was locked used to leave the next view outside. Walking or releasing L returns the camera to the player. The crane and coloured sleeves changed world hashes at course ticks 5,011 through 5,516. This updates nine one-second replay blocks and the `sim.expect` and `engine.status` references at tick 5,059. Simulation ticks and physics hashes matched the previous game at all 10,800 ticks.
 - Load-bearing now uses the same fracture pattern for a rescue trial and its live proof. Waiting one more tick for an answer could leave the mill standing with different damage. The rule action `explode` accepts an optional `fracture_seed` in place of the tick. Existing rules and `voxel.explode` keep their original behaviour.
 
 - Load-bearing measures the loads once per tick even if L or the final attack coincides with the regular measurement. The door now sounds when it moves, after the last worker comes in. At A1 the camera moves outside before the first debris hits, keeping the microphone in the same place through the impact. That changes four stored answers in shot 6. The collapse itself has the same hash.
