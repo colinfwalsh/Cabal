@@ -44,7 +44,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
 | 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.51 ms on one thread and 2.14 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.90 ms on eight, worst 6.33 ms (targets 4 and 8 ms). |
-| 8. Destruction | All 5,157 collapse and replay ticks in three [full shifts](#post-loads-after-rewind) stayed below 12 ms. The first step after the second rewind exceeded 12 ms each time. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
+| 8. Destruction | All 5,157 collapse and replay ticks in three [paired shifts](#level-floors-and-empty-tiles) stayed below 12 ms. The first step after the second rewind exceeded 12 ms in 3 of five longer runs. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
@@ -127,11 +127,40 @@ We compared `ff1fa7d` with `3310a1d` in three fresh shifts with the same scene a
 
 Both windows improved in all three pairs. Both builds stayed below 12 ms on all 5,157 collapse and replay ticks. The slowest took 11.353 ms before and 11.402 ms after. Outside the three rewinds, only tick 7,542 exceeded 12 ms. It still rebuilds navigation tiles and solves the structure. These timings apply to the mill. Columns with different materials or damage still require individual calculations.
 
+### Level floors and empty tiles
+
+Navigation now builds empty tiles and uniformly flat floors directly. On mixed ground it checks a whole patch for level support and headroom before skipping the individual neighbour checks. The patch must include the full margin around the walker. Steps, edges and low ceilings still use the general search.
+
+At course tick 7,542 the mill rebuilt 187 tiles. Of these, 95 had a single flat floor. Together the two shortcuts avoided 28,228 of 47,071 neighbour searches. A separate diagnostic compared all 10,146 tiles built through this tick with the previous algorithm. Spot order, tight spaces, links and area numbers matched.
+
+We compared `930b90d` and `6d61566` on the same M4 Max and `1586682` scene as above. Each pair started two fresh release processes on one simulation thread. Both hashes matched throughout each 9,558-tick shift. Host load ranged from 2.95 to 4.35 at the end of each pair.
+
+| Steps in shot 6 | Median before, ms | Median after, ms |
+| --- | ---: | ---: |
+| Second rewind, 7,541 | 9.075 | 9.066 |
+| First step after rewind, 7,542 | 13.419 | 11.861 |
+| Four steps, 7,540–7,543 | 28.354 | 26.753 |
+| Sixteen steps, 7,535–7,550 | 65.346 | 64.126 |
+
+The first step and both windows improved in all three pairs. The slowest first step took 11.968 ms. Across the three shifts the number of ordinary steps above 12 ms fell from four to zero out of 28,665. Collapse medians rose by 0.002 to 0.037 ms.
+
+We then ran five consecutive 10,800-tick shifts on AC power without drawing, with a fresh release process and one simulation thread each time. Every tick matched the recorded hashes. The table shows elapsed milliseconds per call, including the hashes. The last two columns exclude the three rewinds in each run.
+
+| Run | Host load | Tick 7,542 | Worst collapse | Worst rewind | Worst ordinary tick | Ordinary ticks above 12 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.19 | 12.348 | 11.905 | 9.288 | 12.348 | 1 |
+| 2 | 2.16 | 11.769 | 11.696 | 8.897 | 11.769 | 0 |
+| 3 | 2.32 | 12.198 | 11.808 | 9.014 | 12.198 | 1 |
+| 4 | 2.34 | 11.909 | 12.590 | 9.154 | 12.590 | 1 |
+| 5 | 2.09 | 12.010 | 11.571 | 9.076 | 12.010 | 1 |
+
+All 15 rewinds met 16.6 ms. Across 53,985 ordinary ticks, 4 exceeded 12 ms. The five-run target remains open. These measurements exclude rendering.
+
 ## What is tested, and how
 
 | Check | Covers |
 | --- | --- |
-| 2,283 unit and property tests | every Blood package |
+| 2,286 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
