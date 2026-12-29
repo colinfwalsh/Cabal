@@ -29,6 +29,8 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 The High Noon Cabal Mac build checks [nine inputs](../assets/cowboy/README.md) against the recipe, the project's MIT notice and recorded SHA-256 hashes before replacing a bundle. The tests cover missing files, changed bytes and assets outside the manifest. The licence record relies on the project declaration. Individual authorship and separate rights for each asset remain unverified. Other games and the browser version have no such packaging check.
 
+CI also checks the [geometry and scale](../assets/cowboy/README.md#geometry-and-scale) of the eight static models. All 4,316 position entries were finite and all 5,328 triangles had valid indices and nonzero area. The 19 dimensions with recipe targets were within 10%. The mesa's X and Z spans, the revolver's Y and Z spans and the cactus's X span have no targets. The check covers single-node meshes and leaves seams, winding and placement untested.
+
 ## The twelve targets
 
 The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#targets). These are separate tests. Tick times exclude drawing. The [window measurements](#a-game-in-a-window) predate the latest terrain and rubble changes.
@@ -37,13 +39,13 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | --- | --- |
 | 1. Even frames | The complete demo still needs CPU and GPU frame times, with 99% within 16.6 ms, 99.9% within 20 ms, none above 33 ms and no new pipelines after the first frame. The headless check below measures simulation ticks. |
 | 2. Same result everywhere | The recorded course runs for 9,558 ticks. CI checks 721 answers at 1 and 8 threads on three platforms. The 10,800-tick course, other thread counts and both renderers together remain unverified. |
-| 3. Rewind and rollback | [Packed snapshots](#rewind-memory) keep 15 seconds with 5,000 freely falling boxes. Some restores still take over 16.7 ms. Copying 1,500 boxes and simulating eight ticks took 6.35 ms while landing and 5.91 ms at rest on one thread (B10), within 8 ms. |
+| 3. Rewind and rollback | [Packed snapshots](#rewind-memory) keep 15 seconds with 5,000 freely falling boxes or the mill collapse. All 300 restores fit one frame in the latest comparison. Earlier runs under load exceeded 16.7 ms. Copying 1,500 boxes and simulating eight ticks took 6.35 ms while landing and 5.91 ms at rest on one thread (B10), within 8 ms. |
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
-| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 8.31 ms on one thread and 2.88 ms on eight (targets 9.5 and 2 ms). The wall averaged 6.73 ms on eight, worst 8.49 ms (targets 4 and 8 ms). |
-| 8. Destruction | The [full shift](#the-shift-in-load-bearing) met 12 ms on all 1,719 collapse and replay ticks using each tick's best of three times. A separate single run missed four times. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
-| 9. Size and start | The release CLI including the player is 15.7 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
+| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.82 ms on one thread and 2.18 ms on eight (targets 9.5 and 2 ms). The wall averaged 5.07 ms on eight, worst 6.55 ms (targets 4 and 8 ms). |
+| 8. Destruction | Across three runs of the [full shift](#the-shift-in-load-bearing), one of 5,157 collapse and replay ticks exceeded 12 ms, down from six. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
+| 9. Size and start | The release CLI including the player measured 15.8 MB with the experimental GPU changes on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. Bounced light runs in software. |
 | 12. Breadth | [Seven example projects and two standalone games](../README.md#example-games) exercise different features. The [platform and feature table](#compared-with-unity-and-unreal) lists unsupported areas including export, multiplayer transport and additional collision shapes. |
@@ -54,22 +56,26 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 
 The [one-thread measurements](../examples/load_bearing/README.md) met the 4 ms work median and 2 GB memory budgets. All [60 rescue trials](../examples/load_bearing/RESCUE.md) with the default pool held and matched their predictions within 30 seconds at load 3.8 to 6.1. At higher loads earlier runs missed the deadline. The rescue proof now repeats the same fracture pattern across different waits for the answer.
 
-The latest comparison covers the faster contact handling and the changes to how the runtime matches entities to physics bodies. The runtime now walks both lists in ID order and skips a final scan when navigation already synchronized the bodies. It still checks after a rewind.
+During a collapse, so many bodies can change at once that physics stops using its spatial trees for queries. The walkers then share a list of body bounds. Each downward sweep checks nearby bodies in the original order. Planes always qualify, and the filter allows for the corners of rotated voxel volumes. Follow-up rays still use the whole world.
 
-`python3 scripts/check_demo.py build/cabal_cli --compare build/old --runs 3` alternated which release build went first in each 60-tick section on a 14-core Mac. Both hashes matched at every one of the 9,558 ticks in all three runs. Each tick counts with its best time across the three runs, including the call and its hashes. Host load at the end of each run was 3.3, 2.8 and 3.2.
+`python3 scripts/check_demo.py build/cabal_cli --compare build/old --runs 3` compared cf1e202 and 1d0452a on a 14-core Mac with one simulation thread and no drawing. The release builds alternated who went first every 60 ticks. Both hashes agreed on all 9,558 ticks in each run. Timings include the call and its hashes.
 
-| One thread without drawing | Before (581eb8c) | After (0b5a0a0) |
-| --- | ---: | ---: |
-| Median tick during the shift | 1.830 ms | 1.716 ms |
-| 99th percentile excluding rewinds | 10.213 ms | 10.003 ms |
-| Median tick during the collapse and replay | 7.818 ms | 7.619 ms |
-| First fall at simulation tick 6,094 | 12.300 ms | 11.887 ms |
-| Replay of that tick, the slowest of both falls | 12.495 ms | 11.927 ms |
-| Collapse and replay ticks over 12 ms, out of 1,719 | 2 | 0 |
+| Run | Host load | Ticks over 12 ms before → after, out of 1,719 | Slowest before → after | Slowest simulation tick after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.2 | 2 → 0 | 12.140 → 11.477 ms | 6,177 |
+| 2 | 2.0 | 2 → 0 | 12.571 → 11.530 ms | 6,177 |
+| 3 | 1.8 | 2 → 1 | 12.136 → 12.512 ms | 6,520 |
 
-The margin was just 0.073 ms. Taking the best time for each tick can hide delays that a player would see in a single run. Simulation tick 6,094 occurs at ticks 6,094 and 6,920 in the course. The script prints both numbers for the five slowest collapse ticks. The same two ticks exceeded 12 ms in an earlier comparison of 1fd0b9b and 2ad430f at load 1.8 to 2.1.
+Taking each tick's best time across the runs, the slowest collapse tick fell from 12.122 to 11.477 ms. The work median went from 1.712 to 1.710 ms, the collapse median from 7.579 to 7.590 ms and the 99th percentile excluding rewinds from 9.922 to 9.925 ms. The best times hide the delay at course tick 7,346 in run 3. The target of 12 ms throughout a collapse remains open.
 
-The comparison now reports misses and the worst tick for each individual run. A separate `--runs 1` comparison at load 7.9 overlapped the CLI smoke tests. Both hashes matched on all 9,558 ticks. Misses fell from six to four, and the slowest tick (6,094) took 13.766 ms, down from 13.922 ms. The 12 ms target for uninterrupted play remains open.
+To isolate the two recurring slow ticks, we saved the course four ticks before each one, restored it and ran three warmup ticks before timing the fourth. No inputs change in these intervals. In 100 alternating pairs per tick (cf1e202 and 1d0452a), both hashes, contact counts and mass by material matched. Total mass was 7,814,998.96 kg. The filter helped at 6,094. At 6,177 the two builds split the wins evenly.
+
+| Simulation tick | Contacts | Median before | Median after | Faster with filter |
+| ---: | ---: | ---: | ---: | ---: |
+| 6,094 | 834 | 12.110 ms | 11.188 ms | 100 of 100 |
+| 6,177 | 442 | 11.818 ms | 11.843 ms | 50 of 100 |
+
+Earlier changes to contacts and synchronization (581eb8c to 0b5a0a0) reduced the work median from 1.830 to 1.716 ms and the slowest collapse tick from 12.495 to 11.927 ms using the best time at each tick. A single run alongside the CLI smoke tests still missed four times. The runtime now walks entities and bodies in ID order and skips a final scan when navigation already synchronized the bodies. It still checks after a rewind.
 
 Five other experiments changed voxel contact searches and rubble handling on 1fd0b9b. None consistently improved the worst tick. In a repeat trial a small brick index and vectorized box tests lowered the 99th percentile from 10.331 to 10.131 ms, but the worst tick rose from 12.517 to 12.646 ms. The index cost another 64 KiB per worker. These experiments stayed out of the engine.
 
@@ -79,8 +85,9 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 
 | Check | Covers |
 | --- | --- |
-| 2,216 unit and property tests | every Blood package |
+| 2,222 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
+| `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 721 answers of six sessions checked against the same file with 1 and 8 threads, computed sounds and hazy pictures included. 38 cover the course of [load_bearing](../examples/load_bearing/README.md) |
@@ -124,6 +131,20 @@ The one-thread timings include the API call, both hashes and the pipe round trip
 
 To sample the collapse at different ticks, run `python3 scripts/check_rewind.py --mill build/old build/cabal_cli`. In shot 4, both builds produced identical world and physics hashes at all 31 checkpoints from tick 5,730 through 6,630. The old build retained 30 checkpoints (14.5 seconds, 283.3 MB of live heap). The packed build retained all 31 (15 seconds, 193,849,317 charged bytes and 211.7 MB of live heap). All 100 restores per build matched both hashes and took less than a frame in this run. Median and maximum times were 3.20 and 9.36 ms before, 2.37 and 6.26 ms after.
 
+### Repeated restores
+
+Restoring a checkpoint now [reuses matching storage](ARCHITECTURE.md#undo-save-record). In the box tests, alternating between two checkpoints took 27 allocations per restore, down from 5,125. With 5,000 awake boxes the total allocated per call fell from 12.36 MB to 4.58 MB including temporary buffers and both hashes. The runtime test checks that a restore stays below 100 allocations in these scenes.
+
+The same commands compared release builds 79abb33 and cf1e202. Both kept all 31 states, matched both hashes and used the same amount of live heap. All 100 restores per scene per build stayed below 16.7 ms. The mill median changed by less than 0.01 ms.
+
+| Scene | Live heap change | Median before | Median after | Slowest before | Slowest after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 awake | 68.7 MB | 0.997 ms | 0.777 ms | 1.244 ms | 0.936 ms |
+| 5,000 awake | 201.5 MB | 1.884 ms | 1.679 ms | 2.541 ms | 2.290 ms |
+| Load-bearing | 211.7 MB | 1.563 ms | 1.554 ms | 2.941 ms | 3.063 ms |
+
+`python3 scripts/check_rewind.py --ticks build/old build/cabal_cli` checks the cost between restores. Each scene gets 112 paired calls of 30 ticks without history and 192 pairs of captures at the same tick. The engines alternate who goes first. All replies matched. With 1,000 awake boxes, ordinary ticks took 0.5380 and 0.5458 ms respectively, a 1.38% increase by median paired ratio. With 5,000 awake, the change was −0.31%. Capture times rose 0.12% and 0.70%. A separate three-run comparison of the full shift matched both hashes at all 9,558 ticks, with work medians of 1.689 and 1.700 ms using each tick's best time.
+
 ## Speed
 
 Measured on a 14-core Apple silicon Mac, release build, one thread unless it says otherwise.
@@ -134,7 +155,7 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | Physics tick, 2,000 boxes in one heap | 4.8 ms falling, 2.4 ms after 5 s, nothing once asleep |
 | Physics tick, a wall of 10,000 bricks breaking | 13 ms, 16 ms at worst; 5.3 and 7.2 ms with 8 threads |
 | `sim.step` of one tick, 5,000 entities without physics | 0.5 ms |
-| `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | [1.09 ms median](#rewind-memory) |
+| `sim.rewind`, 5,000 entities of which 1,000 are awake boxes | [0.777 ms median](#repeated-restores) |
 | One ray or ball sent into a world of 100, 1,000 and 10,000 bodies | 0.2 to 0.3, 0.25 to 0.6 and 0.35 to 1.3 µs; 160 rays down in one tick 0.03, 0.05 and 0.1 ms ****** |
 | Physics tick, 1,000 boxes on a floor of voxels | 0.5 to 0.6 ms, as on a floor that is one box |
 | Physics tick, a voxel mill under fire, 256 pieces as bodies | 1.7 ms, 4.7 ms at worst |
@@ -274,11 +295,26 @@ Run `build/cabal_bench speed --only B8 --threads 8 --runs 1 --json`. Repeat with
 
 All hashes matched across builds and thread counts. Creation alone stayed below 0.6 ms in each median. Total process CPU time for five runs, including setup and hashing, fell from 267 to 240 ms on one thread and from 372 to 344 ms on eight. A fresh rebuild of the baseline confirmed the first-tick improvement in six more pairs. The eight-thread pyramid and wall averages changed by less than 1% in both comparisons.
 
+A later comparison of 733d2b1 and d27b1d6 used 12 pairs per setting. In a fresh process B8b went from 40.72 to 40.32 ms on one thread and from 13.91 to 13.52 ms on eight. The one-thread change reversed in six pairs with a rebuilt control (38.47 to 38.59 ms). Both cold targets remain open. With five runs per process the medians of the fastest ticks were 37.17 and 10.15 ms respectively on d27b1d6.
+
 ### Solver comparison
 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
 
-Run `build/cabal_bench speed --only B9 --threads 8 --runs 5 --json` and repeat with `B1` for the pyramid. The table compares release builds 1fd0b9b and b24d61e on the same busy Mac, alternating which went first. Each average is the fastest run's average, and each worst tick is the maximum of the best time for each tick. The table gives the median of each measure across pairs.
+Run `build/cabal_bench speed --only B9 --threads 8 --runs 5 --json` and repeat with `B1` for the pyramid. The comparisons alternate which release build goes first. Each average is the fastest run's average, and each worst tick is the maximum of the best time for each tick. The tables give the median of each measure across pairs.
+
+In d27b1d6 the solver measures each block when it first uses it, compares four contact counts together and skips rolling inertia calculations when no contact in the block needs them. The following comparison used 733d2b1 as the control at host load 5.7 to 7.9.
+
+| Scene | Threads | Pairs | Before, average / worst | After, average / worst |
+| --- | ---: | ---: | ---: | ---: |
+| B1 pyramid | 1 | 8 | 6.872 / 9.556 ms | 6.823 / 9.570 ms |
+| B1 pyramid | 8 | 12 | 2.207 / 3.339 ms | 2.183 / 3.298 ms |
+| B9 wall | 1 | 8 | 13.439 / 16.124 ms | 13.460 / 16.005 ms |
+| B9 wall | 8 | 12 | 5.180 / 6.652 ms | 5.073 / 6.546 ms |
+
+On eight threads the wall averaged less time in 12 of 12 pairs and the pyramid in 11 of 12. Median process CPU time including warmup and hashes fell 2.4% and 1.7% respectively. A separate comparison with a rebuilt control confirmed both improvements. The wall met its 8 ms worst-tick budget in the table. Both averages remain above target.
+
+The earlier comparison below measured the changes to push tracking and thread wakeups between 1fd0b9b and b24d61e on a busier Mac.
 
 | Scene | Threads | Pairs | Before, average / worst | After, average / worst |
 | --- | ---: | ---: | ---: | ---: |

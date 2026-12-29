@@ -49,3 +49,55 @@ Review the source, tool and licence evidence before committing any new hashes.
 Use `shasum -a 256` on the reviewed files. Update the packaging list and
 manifest together, then run both commands above. This check covers the macOS
 bundle inputs at preflight time. Keep them unchanged during the build.
+
+## Geometry and scale
+
+Run these independent checks from the repository root with Python 3.9 or later.
+
+```sh
+python3 scripts/check_cowboy_meshes.py
+python3 scripts/test_cowboy_meshes.py
+```
+
+The first command reads the eight GLBs listed in the manifest without checking
+their hashes. It reports position counts, triangle counts and the spans of
+referenced vertices along X, Y and Z in metres. It reads the actual positions
+even if the accessor declares different bounds. A failure names the file and,
+for bad geometry, the zero-based primitive and offending vertex, corner or
+triangle. Other files still get checked. Unsupported layouts also return a
+nonzero exit status. The second command plants defects in memory.
+
+The [recipe](build_cowboy_assets.mjs) builds the models with Z up and exports
+them with Y up before staging the scene. The table gives the recipe dimensions
+used in the check, in metres. A dash means the checker has no target on that
+axis. The [content research](../../docs/research/characters-and-content.md#how-an-agent-judges-its-content)
+proposes a 10% tolerance for scale.
+
+| Model | X | Y | Z | Recipe evidence |
+| --- | ---: | ---: | ---: | --- |
+| Desert mesa | — | 4.80 | — | `Mesa_Butte` profile from 0 to 4.8 with radial wobble |
+| Emerald bottle | 0.0864 | 0.376 | 0.0864 | Label radius 0.0432 and top of wax seal |
+| Revolver | 0.050 | — | — | Widest part is `Rev_RecoilShield`, nominal diameter twice its 0.025 radius |
+| Ruby bottle | 0.136 | 0.332 | 0.136 | Glass radius 0.068 and top of stopper |
+| Saguaro cactus | — | 3.20 | 0.44 | Trunk height and maximum radius 0.22 |
+| Saloon barrel | 0.62 | 0.90 | 0.62 | Body radius 0.31 and top of profile |
+| Timber fence | 4.60 | 1.02 | 0.28 | Top rail length, outer post heights and bracket depth |
+| Whiskey bottle | 0.0984 | 0.345 | 0.0984 | Label radius 0.0492 and top of cork |
+
+The 18-sided recoil shield spans about 0.04924 m across X. Its nominal
+diameter gives a scale check only. The fence shelf sits at 1.00 m and the
+outer posts extend 0.02 m higher. Bottle heights include the closures and
+use the profile coordinates instead of the rounded comments.
+
+The checker handles one scene, one static root mesh node and one embedded
+buffer. It applies the linear part of the column-major matrix or the node's
+scale and quaternion rotation. Translation cancels from sizes and edges.
+It checks every float32 position for finiteness and accepts triangle lists
+with implicit indices or unsigned 8-, 16- or 32-bit indices. It flags a
+triangle when twice its area is at most 10⁻¹² times its longest squared edge.
+It does not validate closed surfaces, winding, materials, seams or placement.
+
+Each file is limited to 2 MiB including at most 64 KiB of JSON, 256 accessors,
+256 buffer views, 32 primitives, 32,768 positions and 98,304 triangle corners.
+Repeated references count against the same limits. Hierarchies, sparse data,
+compressed geometry, animation, skins and morph targets are unsupported.
