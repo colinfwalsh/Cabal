@@ -55,7 +55,7 @@ test_package() {
   fi
 }
 
-test_assets() {
+test_scripts() {
   scripts/build-cowboy-mac-app.sh --audit-only
   python3 scripts/test_audit_assets.py
   python3 scripts/audit_load_bearing.py
@@ -63,6 +63,7 @@ test_assets() {
   python3 scripts/test_load_bearing_seams.py
   python3 scripts/check_cowboy_meshes.py
   python3 scripts/test_cowboy_meshes.py
+  python3 scripts/test_voxel_rooms.py
 }
 
 run_tests() {
@@ -78,14 +79,14 @@ run_tests() {
 }
 
 packages() {
-  test_assets
+  test_scripts
   run_tests pkg/*/
 }
 
 applications() { run_tests apps/*/; }
 
 tests() {
-  test_assets
+  test_scripts
   run_tests pkg/*/ apps/*/
 }
 
