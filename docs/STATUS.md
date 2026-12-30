@@ -507,6 +507,21 @@ On one thread, the median reduction within pairs was 1.88% for one run and 2.70%
 
 We also ran B8b as a control for the [contact merge comparison](#solver-comparison), with 30 fresh process pairs per setting. The new build took a median 33.95 ms on one thread and 12.63 ms on eight with one run. Taking the fastest tick of five gave 30.89 and 8.92 ms respectively. All contacts are new on this tick, so it bypasses the merge of retained records.
 
+### Sorting contacts into colors
+
+The solver now borrows the body buffer once while assigning colors and the order buffer once while placing contacts. Within each color, contacts with more points still come first. Contacts with the same point count keep their input order. A separate timing probe on B8b's 56,776 records measured the sort at 415 µs before and 310 µs after on one thread, and 482 and 344 µs on eight.
+
+We compared the B8 commands above with 64e290d on the M4 Max. We rebuilt both releases twice, alternating launch order and reversing the starting order between builds. One-minute host load ranged from 3.81 to 10.03. These are median B8b milliseconds across processes. With five runs, each process reports the fastest first tick. The last column gives the median change within pairs.
+
+| Threads | Runs | Pairs | 64e290d | Borrow once | Paired change |
+|---|---|---|---|---|---|
+| 1 | 1 | 160 | 33.79 | 33.69 | −0.30% |
+| 8 | 1 | 160 | 12.50 | 12.25 | −1.14% |
+| 1 | 5 | 40 | 31.32 | 30.80 | −1.08% |
+| 8 | 5 | 40 | 8.81 | 8.70 | −1.51% |
+
+On eight threads the fresh tick improved in both builds and both launch orders. On one thread the fresh difference reversed with launch order and was within the variation of 60 pairs of identical binaries. Both fresh targets remain open. Median creation times stayed below 0.53 ms. The pyramid and wall averages changed by less than 1% at the median within 16 pairs per setting. Hashes and contact counts matched throughout, and solver buffer capacities stayed the same.
+
 ### Solver comparison
 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
