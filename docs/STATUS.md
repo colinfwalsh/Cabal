@@ -103,6 +103,14 @@ The single miss in the earlier build was at simulation tick 6,403. Tick 6,177 ra
 
 In a separate test we restored four ticks before 6,177, advanced three ticks and timed the fourth. Over 100 alternating pairs, median wall time fell from 12.005 to 11.878 ms and median CLI CPU time from 11.517 to 11.401 ms. Wall time exceeded 12 ms in 51 trials before and 22 after. The worst time after was 12.625 ms. The full shifts met the target on this machine, but the repeated trials still show little room for delays.
 
+### Recording the collapse
+
+Even without drawing, the mill records a still every fourth tick so it can play backwards. In a one-thread release of `8d72a00`, simulation ticks 6,350 through 6,500 took a median 10.175 ms on those ticks and 9.347 ms on the others, including replay. A separate probe measured 0.643 ms per still. Rubble marking took 0.037 ms **in total** over the 76 fourth ticks.
+
+The engine now reads a root entity's transform directly without allocating a list of ancestors. Counting allocations during simulation and both hashes through course tick 7,540, this saved 8,174,623 calls (13.8%) and 523 MB of cumulative allocation. Peak resident memory showed no consistent change.
+
+In three paired release runs against `8d72a00`, all 9,558 step replies matched each time. Total time for the shift fell by 0.50%, 0.24% and 0.40%. Over 5,157 collapse and replay steps the median moved from 7.666 to 7.661 ms and the worst from 12.122 to 11.924 ms. The fourth ticks in the interval above showed no clear speedup. In 64 repeats of four steps starting at each of 6,176, 6,424 and 6,488 after restoring and advancing three ticks, 8 of 768 steps exceeded 12 ms before and 11 after. The target remains open.
+
 ### Walking ground after rewind
 
 When rebuilding navigation tiles, the engine skips layers of upright voxel volumes above the highest possible floor, a step and the walker's height, allowing another 60 mm for joining solids. The mill has 256 layers. The rebuild now reads the lowest 64 in each column. In a separate check after rewind, both builds found 88,477 walkable spots across 360 tiles.
