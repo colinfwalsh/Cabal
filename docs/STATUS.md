@@ -464,6 +464,23 @@ To measure the two changes together, we compared af870a2 directly with 5b61558 i
 
 No fresh process reached 30 ms on one thread or 12 ms on eight. The eight-thread result met its budget only when taking the fastest of five ticks per process.
 
+### First contact collection
+
+When one thread starts with no old contact records, it now writes new records and pair keys directly into the result lists. It still tests each group of pairs separately. B8b previously copied 56,776 records (15,443,072 bytes) from a temporary list. Only 26,545 pairs report a touch. Reserving for every candidate would waste space in sparse scenes. With the same number of candidate pairs in a more widely spaced test, only 250 records were needed.
+
+We ran the B8 command above against 394f9ee on the same M4 Max. Two batches of 24 fresh process pairs per setting alternated launch order, with opposite starting orders. One-minute load ranged from 4.61 to 5.51. Each cell gives median B8b milliseconds before and after. With five runs, each process reports its fastest first tick.
+
+| Threads | Runs | First batch | Second batch | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 35.469 → 34.901 | 36.876 → 35.985 | 31/48 |
+| 1 | 5 | 32.594 → 31.886 | 34.304 → 33.442 | 34/48 |
+| 8 | 1 | 12.970 → 12.844 | 13.213 → 13.241 | 27/48 |
+| 8 | 5 | 9.219 → 9.199 | 9.488 → 9.503 | 26/48 |
+
+On one thread the median reduction within pairs was 1.24% for a single tick and 1.79% for the fastest of five. The single-run command used 0.90% less CPU at the median within pairs. Contact and key buffers retained 143,360 fewer bytes after the tick, while median peak process memory rose by less than 0.1 MiB in both single-thread, single-run batches. The eight-thread path still collects separate lists and showed no consistent timing gain. Both hashes and all pair counts matched. Neither fresh-process budget was met.
+
+The pyramid and wall controls matched their hashes and contact counts in ten pairs per setting. On the eight-thread pyramid with five runs, peak process memory rose from 54.8 to 58.2 MiB. A further 20 pairs gave 55.4 to 56.7 MiB, with the difference varying by launch order. Retained solver and contact buffer sizes were identical on that path.
+
 ### Solver comparison
 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
