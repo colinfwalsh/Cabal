@@ -415,6 +415,12 @@ In the [256 mill collapses](../examples/mill/README.md#measuring-first-rest-and-
 
 The benchmark’s `--trace-rest` option records changes in these conditions. Of 95 runs that became active again within two seconds, 86 first showed falling lots alone, seven had both falling lots and awake bodies, and two had structural work alone. All eight runs still active at offset 120 had only falling lots then. In a separate read-only check at first rest, searching the whole heap found loose cells in exactly the 93 runs that resumed with falling lots. The regular search reached those first releases 1 to 25 ticks later (median 6).
 
+### Loads at the edge of a support
+
+With the mill materials, a 100 mm square face in a masonry joint carries 34 kN in compression. In a [one-joint test](../pkg/cabal_voxel/src/weights_tests.blood), 109 kN centrally applied used 320.6% of that capacity on one face and 80.1% on four in a row. Moving the resultant 30 mm along the row raised use to 116.2%. The same three loads on cast iron used 1.9%, 0.4% and 0.6%. These are calculations inside one volume. A [separate resting weight](../pkg/cabal_runtime/src/voxel_weights_tests.blood) also loads the joint underneath it. The contact between bodies has no joint of its own that wears.
+
+One centered load exposed a limit of that transfer. A symmetric 11,136 kg iron piece with a four-cell foot rested on a masonry post four cells wide, one deep and nine high. It slept at tick 7. The moments from the contact points and rolling resistance nearly canceled, at about 5.46 kN·m each in opposite directions. Only the point forces went into the building calculation. Placing them at voxel centers gave a 4.09 kN·m moment and 125.5% use. The joint under the top row cracked at tick 19. This is a controlled engine observation. It gives no physical contact width or failure threshold for the rocking iron stacks in the mill, where the iron contacts had no rolling resistance.
+
 ### A game in a window
 
 `cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
