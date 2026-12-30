@@ -43,7 +43,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
-| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.23 ms on one thread and 2.10 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.79 ms on eight, worst 6.07 ms (targets 4 and 8 ms). |
+| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.27 ms on one thread and 2.13 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.74 ms on eight, worst 6.00 ms (targets 4 and 8 ms). |
 | 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
@@ -496,11 +496,26 @@ We compared the same B8 commands with 4715bca on the M4 Max. Each batch used 24 
 
 On one thread, the median reduction within pairs was 1.88% for one run and 2.70% for five. Process CPU time fell 1.31% and 1.75% respectively. At eight threads the single-run difference was within the variation between identical binaries. Both fresh-process targets remain open. The pyramid and wall were 0.6–1.4% faster at the median within 12 pairs per setting. All hashes and contact counts matched. Retained solver and contact buffer sizes were unchanged. Peak process memory varied with launch order.
 
+We also ran B8b as a control for the [contact merge comparison](#solver-comparison), with 30 fresh process pairs per setting. The new build took a median 33.95 ms on one thread and 12.63 ms on eight with one run. Taking the fastest tick of five gave 30.89 and 8.92 ms respectively. All contacts are new on this tick, so it bypasses the merge of retained records.
+
 ### Solver comparison
 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
 
 Run `build/cabal_bench speed --only B9 --threads 8 --runs 5 --json` and repeat with `B1` for the pyramid. The comparisons alternate which release build goes first. Each average is the fastest run's average, and each worst tick is the maximum of the best time for each tick. The tables give the median of each measure across pairs.
+
+When contacts appear or disappear, the ordered merge now copies consecutive live records together if they fit in the spare buffer. It still handles ties and removals individually. A trace of the 12 measured wall ticks placed 94% of output records in these runs. On eight threads, a separate timing probe measured the merge at 224 µs before and 145 µs after, averaging ticks 2–12.
+
+We rebuilt both releases for each of three batches on the M4 Max. One-minute load ranged from 4.42 to 7.30. These are five-run results without probes.
+
+| Scene | Threads | Pairs | e445e56, average / worst | Copy runs, average / worst |
+| --- | ---: | ---: | ---: | ---: |
+| B1 pyramid | 1 | 18 | 6.273 / 7.952 ms | 6.268 / 7.977 ms |
+| B1 pyramid | 8 | 18 | 2.125 / 3.073 ms | 2.126 / 3.085 ms |
+| B9 wall | 1 | 18 | 12.573 / 15.097 ms | 12.524 / 15.065 ms |
+| B9 wall | 8 | 18 | 4.792 / 6.071 ms | 4.739 / 5.998 ms |
+
+The eight-thread wall average improved in all 18 pairs (median reduction within pairs 1.14%), the worst tick in 16. With one run per process the average improved in 17 of 18 pairs. On one thread the five-run wall average fell 0.49% within pairs. The pyramid never merged two nonempty lists and its average changed by less than 0.2% at either width. All hashes, contact counts and measured buffer capacities matched. Median peak process memory on eight threads changed from 160.2 to 159.9 MiB on the wall and 56.7 to 57.6 MiB on the pyramid, where the direction varied with launch order. Both eight-thread average targets remain open.
 
 Each crew slot now stores its ownership stamp beside its lock. Previously, workers updating stamps for different chunks could write to the same cache line in a separate array. The crew still checks ownership before taking the lock. Chunk sizes and barriers are unchanged.
 
