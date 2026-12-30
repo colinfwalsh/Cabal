@@ -47,7 +47,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
-| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.20 ms on one thread and 2.09 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.76 ms on eight, worst 6.06 ms (targets 4 and 8 ms). |
+| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.23 ms on one thread and 2.10 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.79 ms on eight, worst 6.07 ms (targets 4 and 8 ms). |
 | 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
@@ -510,6 +510,19 @@ On one thread, the median reduction within pairs was 1.88% for one run and 2.70%
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
 
 Run `build/cabal_bench speed --only B9 --threads 8 --runs 5 --json` and repeat with `B1` for the pyramid. The comparisons alternate which release build goes first. Each average is the fastest run's average, and each worst tick is the maximum of the best time for each tick. The tables give the median of each measure across pairs.
+
+Each crew slot now stores its ownership stamp beside its lock. Previously, workers updating stamps for different chunks could write to the same cache line in a separate array. The crew still checks ownership before taking the lock. Chunk sizes and barriers are unchanged.
+
+We compared with 7c389f7 in three batches of fresh process pairs on the M4 Max, rebuilding both releases for each batch. One-minute host load ranged from 3.12 to 5.97.
+
+| Scene | Threads | Pairs | 7c389f7, average / worst | Stamp beside lock, average / worst |
+| --- | ---: | ---: | ---: | ---: |
+| B1 pyramid | 1 | 22 | 6.226 / 7.903 ms | 6.225 / 7.914 ms |
+| B1 pyramid | 8 | 22 | 2.115 / 3.034 ms | 2.102 / 3.042 ms |
+| B9 wall | 1 | 22 | 12.452 / 14.943 ms | 12.445 / 14.959 ms |
+| B9 wall | 8 | 22 | 4.823 / 6.131 ms | 4.788 / 6.067 ms |
+
+On eight threads the wall average fell in 21 of 22 pairs and its worst tick fell in all 22. The pyramid average fell in 17 pairs and its worst tick in 11. Median process CPU time within pairs fell about 1.5% for both scenes. Single-thread averages changed by less than 0.1% within pairs at the median. Hashes and contact counts matched. Retained solver capacities were unchanged. Median peak process memory for the eight-thread wall rose from 159.7 to 161.6 MiB. Both eight-thread average targets remain open.
 
 A color groups constraints that can be solved together because they never push the same body. The solver used to split 65–256 contacts of one color into two to four chunks. It now gives workers more tasks by putting up to 16 contacts in each chunk, as it does for shared layers. Colors with fewer or more contacts still use up to 64 per chunk. Both sizes preserve the groups of four contacts used by the solver. The size depends only on the contact count. The barrier between colors remains.
 
