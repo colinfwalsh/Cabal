@@ -119,6 +119,14 @@ In two paired one-thread probes against `88bf831`, the median saving per support
 
 Three paired release shifts matched all 9,558 step replies each time. Collapse time fell 0.77%, 0.98% and 0.67%. This whole-step difference exceeds the measured saving in support lookup alone. Neither build exceeded 12 ms during those collapses. Repeating ticks 6,421–6,480 sixteen times gave 2 misses before and 3 after, with worst times of 16.628 and 15.489 ms. CLI CPU stayed below 11 ms in that comparison. Two copies of the old release also missed 4 and 6 times in 32 repeats. The per-tick target remains open.
 
+### Writing bodies back and following rubble supports
+
+The runtime borrows each moved body's link until it has built the replacement. In the arm64 release CLI this removed two 456-byte copies per update. The rubble support walk counts outgoing edges by body instead of sorting them. It still reports hanging bodies in body order. For a nonempty graph, two temporary arrays hold an eight-byte offset per body, an eight-byte end offset and a four-byte target per directed edge. A two-body joint fixture took 16 ns longer per ground build. A 512-body chain saved 5.1 µs.
+
+We compared both changes together against `ce9cec9` on a 14-core M4 Max, reversing clean build order and alternating one-thread processes. With the `scripts/check_rewind.py --ticks` workload, median paired CLI CPU time fell 2.91% with 1,000 awake boxes and 3.74% with 5,000 across 224 calls of 30 ticks per scene. Switching every four calls gave 2.46% and 3.36% savings. On six mill heap starts (west 43 and east 21, 110, 46, 120 and 23), 21 of 24 fresh pairs used less CPU, with a median saving of 1.28%. Peak RSS medians were 60.49 and 60.91 MiB.
+
+Four paired Load-bearing shifts matched all 38,232 step replies and both hashes. Total CLI CPU fell 0.28% over the full shifts and 0.61% during collapse and replay. The median collapse round trip fell from 7.765 to 7.720 ms. Of 6,876 collapse steps per build, two exceeded 12 ms before and one after. The slowest collapse steps took 12.194 and 12.005 ms. In a separate check of seven four-step windows repeated 24 times, 36 of 672 steps exceeded 12 ms before and 26 after. The per-tick target remains open.
+
 ### Walking ground after rewind
 
 When rebuilding navigation tiles, the engine skips layers of upright voxel volumes above the highest possible floor, a step and the walker's height, allowing another 60 mm for joining solids. The mill has 256 layers. The rebuild now reads the lowest 64 in each column. In a separate check after rewind, both builds found 88,477 walkable spots across 360 tiles.
