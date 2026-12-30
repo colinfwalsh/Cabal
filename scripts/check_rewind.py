@@ -4,6 +4,8 @@
     blood build cabal_cli.main --release -o build/cabal_cli
     python3 scripts/check_rewind.py build/cabal_cli [another-build]
     python3 scripts/check_rewind.py --mill build/cabal_cli
+    python3 scripts/check_rewind.py --strict build/cabal_cli
+    python3 scripts/check_rewind.py --strict --mill build/cabal_cli
     python3 scripts/check_rewind.py --ticks build/old build/cabal_cli
 
 For each build start a fresh engine per scene. The 5,000 named entities
@@ -14,6 +16,8 @@ and other live changes. RSS can retain freed pages and is reported separately.
 Times include JSON RPC, both hashes and pipe round trip.
 With --mill, sample the last 900 ticks ending on a checkpoint in shot 4
 of Load-bearing instead. Each restore must match both original hashes.
+With --strict, require a full 31-state window on one build and report any
+of the 100 timed requests taking more than 1/60 second as failures.
 With --ticks, compare two builds on ordinary steps without history and
 on repeated captures of one checkpoint. No restores run in this mode.
 """
@@ -22,6 +26,7 @@ import argparse
 import hashlib
 import random
 import statistics
+import sys
 import time
 
 from check_demo import Course, Engine
@@ -106,17 +111,44 @@ def box_history(call, awake):
     return expected
 
 
-def run(binary, awake):
+class BudgetError(Exception):
+    """An incomplete history or a missed frame in the measured run."""
+
+
+def history_ticks(history, expected, strict):
+    ticks = [s["tick"] for s in history["states"]]
+    charged = sum(s["bytes"] for s in history["states"])
+    if (history["every"] != 30 or history["max_ticks"] != 900
+            or history["max_bytes"] != 256 * 1024**2
+            or any(s["bytes"] < 0 for s in history["states"])
+            or charged != history["bytes"] or charged > history["max_bytes"]):
+        raise BudgetError(f"memory: expected 30-tick checkpoints over 900 ticks within 256 MiB, "
+                          f"got every={history['every']} max_ticks={history['max_ticks']} "
+                          f"max_bytes={history['max_bytes']} counted={history['bytes']} sum={charged}")
+    # Older builds may evict the beginning of the window to stay under the cap.
+    if strict:
+        full = list(range(expected[-1] - 900, expected[-1] + 1, 30))
+        if ticks != full or history["state_count"] != 31 or history["tick"] != full[-1]:
+            raise BudgetError(f"memory: kept {len(ticks)} states (reported {history['state_count']}), "
+                              f"need 31 from {full[0]} to {full[-1]} every 30 ticks, "
+                              f"current tick={history['tick']} counted={charged}")
+    if not ticks or ticks != expected[-len(ticks):]:
+        raise BudgetError(f"memory: expected a nonempty suffix of {expected}, got {ticks}")
+    return ticks
+
+
+def frame_misses(trials, elapsed_ns):
+    return [(tick, ns) for tick, ns in zip(trials, elapsed_ns) if ns * 60 > 1_000_000_000]
+
+
+def run(binary, awake, strict=False):
     engine = Engine(binary)
     call = engine.call
     try:
         expected = mill_history(engine) if awake is None else box_history(call, awake)
         history = call("sim.list_states")
-        ticks = [s["tick"] for s in history["states"]]
-        assert history["every"] == 30 and history["max_ticks"] == 900 and history["max_bytes"] == 268435456
-        assert ticks and ticks == list(expected)[-len(ticks):]
-        assert sum(s["bytes"] for s in history["states"]) == history["bytes"] <= 268435456
-        times = []
+        ticks = history_ticks(history, list(expected), strict)
+        elapsed_ns = []
         rng = random.Random(17)
         trials = ticks + rng.choices(ticks, k=100 - len(ticks))
         rng.shuffle(trials)
@@ -128,7 +160,7 @@ def run(binary, awake):
         for tick in trials:
             start = time.perf_counter_ns()
             result = call("sim.rewind", tick=tick)
-            times.append((time.perf_counter_ns() - start) / 1e6)
+            elapsed_ns.append(time.perf_counter_ns() - start)
             assert hashes(result) == expected[tick] and result["tick"] == tick
         # The boxes need no player inputs. Replay from the oldest checkpoint.
         if awake is not None:
@@ -144,27 +176,50 @@ def run(binary, awake):
         delta = full - empty if None not in (full, empty) else Engine.no_count or "unavailable"
         digest = hashlib.sha256(str(expected).encode()).hexdigest()
         label = "load-bearing" if awake is None else f"awake={awake}"
+        times = [ns / 1e6 for ns in elapsed_ns]
+        misses = frame_misses(trials, elapsed_ns)
+        tail = f"p95={sorted(times)[94]:.3f} " if strict else ""
         print(f"{binary} {label} states={len(ticks)} seconds={(ticks[-1] - ticks[0]) / 60:g} "
               f"counted={history['bytes']} heap_delta={delta} rss={rss} "
               f"restore_ms median={statistics.median(times):.3f} max={max(times):.3f} "
-              f"over_frame={sum(t > 1000/60 for t in times)}/100 hashes={digest}", flush=True)
+              f"{tail}over_frame={len(misses)}/100 hashes={digest}", flush=True)
+        if strict and misses:
+            details = ", ".join(f"tick {tick} ({ns / 1e6:.6f} ms)" for tick, ns in misses)
+            raise BudgetError(f"timing: {len(misses)}/100 exceeded 1/60 s at {details}")
         return expected
     finally:
         engine.end()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--mill", action="store_true", help="measure restores throughout the first mill collapse")
     mode.add_argument("--ticks", action="store_true", help="compare time per tick and per capture across two builds")
+    parser.add_argument("--strict", action="store_true", help="require all 31 checkpoints and no frame misses")
     parser.add_argument("binary", nargs="+")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.strict and (args.ticks or len(args.binary) != 1):
+        parser.error("--strict requires one binary and restore trials (omit --ticks)")
+    if args.strict and not __debug__:
+        parser.error("run without -O so hash and replay checks are enabled")
     if args.ticks and len(args.binary) != 2:
         parser.error("--ticks requires two binaries, previous and current")
+    failed = False
     for count in ([None] if args.mill else [1000, 5000]):
         if args.ticks:
             compare_ticks(args.binary, count)
             continue
-        results = [run(binary, count) for binary in args.binary]
+        try:
+            results = [run(binary, count, args.strict) for binary in args.binary]
+        except BudgetError as error:
+            label = "load-bearing" if count is None else f"awake={count}"
+            print(f"FAILED {label} {error}", file=sys.stderr)
+            failed = True
+            continue
         assert all(result == results[0] for result in results)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
