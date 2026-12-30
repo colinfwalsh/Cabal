@@ -53,6 +53,16 @@ In 256 runs, half reached first rest within 13.8 seconds and the last at 29.4 se
 | West | 106 of 128 | 58 of 128 | 5 of 128 |
 | East | 96 of 128 | 37 of 128 | 3 of 128 |
 
+Use `--trace-rest` in place of `--follow` to see which conditions prevent rest.
+
+```sh
+build/cabal_voxel_bench heap examples/mill/mill.game.json west 43 1 --trace-rest
+```
+
+This keeps both report lines and adds a log of changes. The `ticks` line starts at 361 after the input and ends at first rest or the cap. If the heap rests, the `offsets` line starts at 1 after that rest and covers 120 ticks. Each line ends with the game and physics hashes at its own endpoint.
+
+`S` means the structural queue has work, `F` means lots are falling and `D` means at least one dynamic body is awake. Letters can occur together. A dash means all three conditions for rest hold. Read each entry until the next change. For example, west 43 starts its follow-up with `1=- 10=F 37=-`. Only falling lots prevented rest on offsets 10 through 36. These are observations after each step. They don’t say what caused a change or whether an awake body moved.
+
 ## Its surfaces
 
 `mill_textured.game.json` shows brickwork, planks and cast iron. The pictures lie along the voxels, so every piece keeps its part of the pattern while it falls and turns. Where a wall broke you see broken brick, which is a material of its own. Broken timber has none, so its ends show the mean colour of the planks, a little paler.
