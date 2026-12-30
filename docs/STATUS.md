@@ -295,6 +295,14 @@ These figures measure cumulative allocations during one call. Peak resident memo
 
 We compared two clean one-thread release builds per version against `588a07b` on a 14-core M4 Max, reversing launch order and alternating calls. Across 200 paired restores per scene the median round trips in milliseconds were 0.765 → 0.766 for 1,000 awake, 1.582 → 1.579 for 5,000 and 1.629 → 1.600 for the mill. Both hashes matched and the history charges were unchanged. The timing differences were small and varied with call order. The separate `--strict` checks above kept all 31 checkpoints and met the frame budget on all 300 restores. The earlier misses under load remain open.
 
+### Body synchronization between checkpoints
+
+The runtime keeps each moved body's slot while sorting parents before children. It can then read the body directly without searching for its ID again. The slots last only until the runtime has written the poses and velocities back to the entities.
+
+We compared clean one-thread release builds with and without this change against `7df6888` on a 14-core M4 Max. With `scripts/check_rewind.py --ticks`, median time per tick fell from 0.5452 to 0.5075 ms for 1,000 awake boxes and from 2.9079 to 2.7291 ms for 5,000. Median paired changes were −7.02% and −6.19% across 112 pairs of 30-tick calls per scene. Repeated captures at the same tick cost 0.44% and 1.33% more across 192 pairs per scene.
+
+In two separate trials with checkpoints every 30 ticks, reversing launch order and alternating calls, the median paired time for 30 ticks fell 6.87% and 7.02% respectively. Total time for the 900-tick Load-bearing collapse window rose 0.68% and replay time fell 0.64%. All 600 paired restores matched both hashes and stayed within one frame. Checkpoint charges were unchanged. One-minute load averages at the start and end of these trials ranged from 2.5 to 5.2. The earlier heavy-load misses remain open.
+
 ## Speed
 
 Measured on a 14-core Apple silicon Mac, release build, one thread unless it says otherwise.
