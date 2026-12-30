@@ -43,7 +43,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
-| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.51 ms on one thread and 2.14 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.90 ms on eight, worst 6.33 ms (targets 4 and 8 ms). |
+| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.20 ms on one thread and 2.09 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.76 ms on eight, worst 6.06 ms (targets 4 and 8 ms). |
 | 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
@@ -502,7 +502,22 @@ The solver now tracks a push only if it needs extra relaxation rounds. It reuses
 
 Run `build/cabal_bench speed --only B9 --threads 8 --runs 5 --json` and repeat with `B1` for the pyramid. The comparisons alternate which release build goes first. Each average is the fastest run's average, and each worst tick is the maximum of the best time for each tick. The tables give the median of each measure across pairs.
 
-In 98d5e5d each worker scanned every block before leaving a stage. Workers now claim blocks from contiguous ranges, each with its own counter on a separate cache line. A worker can still finish the entire stage alone. Block sizes, colors and barriers stay the same. The comparison below used a one-minute host load of 3.2 to 3.9.
+A color groups constraints that can be solved together because they never push the same body. The solver used to split 65–256 contacts of one color into two to four chunks. It now gives workers more tasks by putting up to 16 contacts in each chunk, as it does for shared layers. Colors with fewer or more contacts still use up to 64 per chunk. Both sizes preserve the groups of four contacts used by the solver. The size depends only on the contact count. The barrier between colors remains.
+
+The following comparison with eef2eea used the five-run commands above. We alternated release builds in two batches with opposite starting orders. One-minute host load ranged from 2.59 to 4.13 on the M4 Max.
+
+| Scene | Threads | Pairs | eef2eea, average / worst | Smaller chunks for short colors, average / worst |
+| --- | ---: | ---: | ---: | ---: |
+| B1 pyramid | 1 | 16 | 6.200 / 7.837 ms | 6.196 / 7.862 ms |
+| B1 pyramid | 8 | 16 | 2.099 / 3.035 ms | 2.094 / 3.019 ms |
+| B9 wall | 1 | 16 | 12.483 / 14.904 ms | 12.499 / 14.938 ms |
+| B9 wall | 8 | 16 | 4.840 / 6.237 ms | 4.757 / 6.058 ms |
+
+On eight threads the wall average and worst tick improved in all 16 pairs. Median process CPU time within pairs fell 1.7%. With one run per process the wall average improved in 15 of 16 pairs and the worst tick in all 16. For the pyramid and the single-thread wall, median changes within pairs stayed below 0.4% in either direction. All hashes and touch counts matched. Both eight-thread averages remain above target.
+
+The extra chunks cost memory on the wall. After one run, solver buffer capacities grew by 0.73 MiB on one thread and 0.91 MiB on eight. In 12 additional pairs on one thread, median peak process memory went from 99.9 to 101.1 MiB with one run and from 133.9 to 138.4 MiB with five. With five runs on eight threads the original 16 pairs measured 159.5 to 160.3 MiB.
+
+In 98d5e5d each worker scanned every block before leaving a stage. The switch to contiguous ranges gave each range its own counter on a separate cache line. A worker can still finish the entire stage alone. That change kept block sizes, colors and barriers the same. The comparison below used a one-minute host load of 3.2 to 3.9.
 
 | Scene | Threads | Pairs | 98d5e5d, average / worst | Range counters, average / worst |
 | --- | ---: | ---: | ---: | ---: |
