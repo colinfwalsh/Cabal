@@ -60,6 +60,26 @@ class ComparisonTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 bench.validate(changed, "B8", 5, reference)
 
+    def test_rejects_malformed_first_observation(self):
+        for field, bad in [("runs", True), ("sleeping_on", 0), ("largest_move_m", -1),
+                           ("largest_move_m", None), ("largest_move_m", float("inf"))]:
+            row = report("B1", 1)
+            row["rows"][0][field] = bad
+            with self.subTest(field=field, value=bad), self.assertRaises(ValueError):
+                bench.validate(row, "B1", 1, {})
+
+    def test_shows_when_the_first_launch_is_always_slower(self):
+        def run(binary, case, threads, runs, env):
+            row = report(case, runs)
+            row["rows"][-1]["average_ms"] = next(times)
+            return row
+
+        times = iter([2, 1, 2, 1] * 8)
+        text = io.StringIO()
+        with patch.object(bench, "launch", run), contextlib.redirect_stdout(text):
+            bench.compare(dict(A="A", B="B"), 2, {}, io.StringIO())
+        self.assertIn("B8b 1 1 2 1.5000 / 1.5000 +25.00% -50.00% +100.00%", text.getvalue())
+
     def test_alternates_fresh_processes_and_separates_best_of_five(self):
         def run(cmd, cwd, env):
             self.assertEqual(cmd[0], "./cabal_bench")

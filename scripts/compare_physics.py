@@ -44,13 +44,18 @@ def validate(report, case, runs, reference):
         raise ValueError(f"expected {CASES[case]} in ms, got {report}")
     for row in rows:
         key = row["key"]
-        if row["runs_agree"] is not True or row["runs"] != runs:
+        if row["runs_agree"] is not True or type(row["runs"]) is not int or row["runs"] != runs:
             raise ValueError(f"{key} expected {runs} agreeing runs, got {row}")
         if not re.fullmatch("[0-9a-f]{64}", row["hash"]):
             raise ValueError(f"{key} invalid hash {row['hash']!r}")
         for field in COUNTS:
             if type(row[field]) is not int or row[field] < 0:
                 raise ValueError(f"{key} invalid {field} {row[field]!r}")
+        if type(row["sleeping_on"]) is not bool:
+            raise ValueError(f"{key} invalid sleeping_on {row['sleeping_on']!r}")
+        move = row["largest_move_m"]
+        if type(move) not in (int, float) or not math.isfinite(move) or move < 0:
+            raise ValueError(f"{key} invalid largest_move_m {move!r}")
         for field in ("average_ms", "worst_ms"):
             time = row[field]
             if type(time) not in (int, float) or not math.isfinite(time) or time <= 0:
@@ -71,7 +76,7 @@ def launch(binary, case, threads, runs, env):
 def compare(binaries, pairs, env, log):
     reference = {}
     print("Runs 1 = fresh process, 5 = fastest of five in one process")
-    print("case threads runs pairs median A/B (ms), median paired change, p95 A/B (ms)")
+    print("case threads runs pairs median A/B (ms), median paired change (all, A first, B first), p95 A/B (ms)")
     for case in CASES:
         for threads in (1, 8):
             for runs in ([1, 5] if case == "B8" else [1]):
@@ -90,11 +95,14 @@ def compare(binaries, pairs, env, log):
                     results.append(pair)
                 for j, key in enumerate(CASES[case]):
                     ab = [(p["A"][j]["average_ms"], p["B"][j]["average_ms"]) for p in results]
-                    change = statistics.median((b / a - 1) * 100 for a, b in ab)
+                    changes = [(b / a - 1) * 100 for a, b in ab]
+                    change = statistics.median(changes)
+                    a_first = statistics.median(changes[::2])
+                    b_first = statistics.median(changes[1::2])
                     a, b = map(sorted, zip(*ab))
                     p95 = math.ceil(0.95 * pairs) - 1
                     print(f"{key} {threads} {runs} {pairs} {statistics.median(a):.4f} / {statistics.median(b):.4f}"
-                          f" {change:+.2f}% {a[p95]:.4f} / {b[p95]:.4f}", flush=True)
+                          f" {change:+.2f}% {a_first:+.2f}% {b_first:+.2f}% {a[p95]:.4f} / {b[p95]:.4f}", flush=True)
     for key in ("B8a", "B8b", "B1", "B9"):
         print(key, reference[key, "hash"], "bodies", reference[key, "bodies"],
               "awake", reference[key, "awake"], "pairs", reference[key, "contact_pairs"])
