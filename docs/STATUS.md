@@ -410,6 +410,19 @@ One thread, best of 5 runs, on a Mac that other programs were using (load 7). Ph
 | The mill falls to the west, whole ticks | 4.5, 9.6 ms | | | 3.3, 6.2 ms |
 | The mill falls to the east, whole ticks | 4.2, 9.1 ms | | | 3.0, 6.1 ms |
 
+### Comparing physics revisions
+
+Use two trusted local commits with the same `package.lock` as the checkout. With Blood on PATH and packages fetched, run from the repository root.
+
+```sh
+python3 scripts/compare_physics.py 04f46f8 bca14c8 --pairs 10
+python3 scripts/test_compare_physics.py
+```
+
+The first command makes a fresh release build of each commit, including when both arguments name the same commit. It exports committed sources only and copies the fetched dependencies into a new workspace under `build/` for each side. Both builds use the same path. Rebuilding after another revision in a populated Blood store can change the executable and the timings even when the source files match. For small differences, repeat with the revisions reversed and compare the executable hashes. Keep incremental builds separate.
+
+Each setting alternates which side launches first. Choose an even number of pairs from 2 to 100. B8 reports creation and the first tick separately, both in fresh processes and as the fastest of five runs within a process. B1 and B9 report the average tick in each fresh process. The script checks the state hashes, counts and repeat agreement across launches and thread counts, then reports medians, paired percentage changes and the 95th percentile across processes. With ten pairs that percentile is the maximum. Raw results and build identifiers go to a new `build/physics-*.jsonl` file. Timing differences alone never fail the comparison.
+
 ### First tick with 5,000 pieces
 
 The B8 benchmark creates the pieces (B8a), then simulates their first tick (B8b). They make 26,545 contact pairs. The engine now sorts nearby pairs by insertion with a bounded search, copies whole ranges of new contacts, skips redundant box tests and reserves space for solver blocks before filling them.
