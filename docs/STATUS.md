@@ -409,6 +409,12 @@ The next step tests what holds each candidate. At first rest in west 40, checkin
 
 Across the six starts above, two release pairs per start ran in opposite orders. The complete command used less CPU in 10 of 12 pairs without `--follow` and 8 of 12 with it. Median paired savings were 0.43% and 0.29% respectively. Peak resident memory varied in both directions. First-rest ticks, both hashes, later activity and material balance matched.
 
+### What delays first rest
+
+In the [256 mill collapses](../examples/mill/README.md#measuring-first-rest-and-later-activity), 54 took more than 900 ticks. Counting from tick 900 through the last active tick gives 6,320 ticks of delay. Awake dynamic bodies contributed on 6,147 ticks, falling lots on 3,415 and queued structural work on 181. These overlap. Falling lots were the only obstacle on 173 ticks and the queue was never the only one. Six runs with only cast iron awake at tick 900 accounted for 2,284 ticks of delay. In the slowest, east 120, three pieces rocked together until close to first rest at tick 1,764.
+
+The benchmark’s `--trace-rest` option records changes in these conditions. Of 95 runs that became active again within two seconds, 86 first showed falling lots alone, seven had both falling lots and awake bodies, and two had structural work alone. All eight runs still active at offset 120 had only falling lots then. In a separate read-only check at first rest, searching the whole heap found loose cells in exactly the 93 runs that resumed with falling lots. The regular search reached those first releases 1 to 25 ticks later (median 6).
+
 ### A game in a window
 
 `cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
