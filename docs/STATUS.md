@@ -227,6 +227,19 @@ All five trials per row on the 14-core Mac finished within budget and the hashes
 
 ## Rewind memory
 
+To check the full window and the frame budget on the current build, run both commands with a one-thread release CLI. The script starts the CLI with `--threads 1`.
+
+```sh
+python3 scripts/check_rewind.py --strict build/cabal_cli
+python3 scripts/check_rewind.py --strict --mill build/cabal_cli
+```
+
+Strict mode fails if the engine drops any of the 31 checkpoints spaced 30 ticks apart, exceeds the 256 MiB history charge or takes more than 1/60 second for any of 100 timed restores per scene. It reports memory and timing failures separately and lists each missed tick and duration. The timings include both hashes and the pipe round trip. Every restore must match both checkpoint hashes. The boxes also replay from the oldest checkpoint. The mill check uses the scene and recorded inputs in the checkout running the script. Record that revision and host load along with the CLI revision. A pass on a lightly loaded machine leaves the under-load goal open.
+
+Without `--strict`, comparisons allow older builds to keep only the newest part of the window and report frame misses without failing on timing. The separate `--ticks` comparison measures steps and captures, so it cannot be combined with `--strict`.
+
+With the CLI and Load-bearing scene from `a5d607f` on an M4 Max, all 300 strict restores passed. The slowest took 2.657 ms in the mill. In a separate check with a second one-thread CLI restoring the same scene at the same time, the slowest of the 600 requests took 2.960 ms. One-minute load averages during those paired requests ranged from 4.5 to 7.8. This did not reproduce the earlier heavy-load misses.
+
 Run `python3 scripts/check_rewind.py build/old build/cabal_cli` with release builds. Each scene has 5,000 named entities. Either 1,000 or all 5,000 are boxes falling freely without contacts. At 60 ticks per second, a checkpoint every 30 ticks gives 31 states from tick 0 through 900. Both hashes agreed between builds at every checkpoint and after replay from the oldest state each build kept.
 
 | Awake boxes | Build | Seconds kept | Charged bytes | Live heap change | Median restore | Slowest of 100 |

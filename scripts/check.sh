@@ -64,6 +64,7 @@ test_scripts() {
   python3 scripts/check_cowboy_meshes.py
   python3 scripts/test_cowboy_meshes.py
   python3 scripts/test_compare_physics.py
+  python3 scripts/test_rewind.py
   python3 scripts/test_voxel_rooms.py
 }
 
