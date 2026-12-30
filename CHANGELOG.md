@@ -139,6 +139,8 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Changed
 
+- For small grounded structures, `voxel.check` and the simulation now try redistributing the load before joints wear. Some rooms that used to settle after several rounds of wear now stand without it. This can change their state hashes and the outcome of later edits. See the [room comparisons](docs/STATUS.md#known-limits).
+
 - **The recorded mill shift uses the new rubble simulation.** The player studies the loads for 450 ticks before setting the first charge. At 440 ticks the corner no longer fell on the alternate run. The 721 stored answers now cover the combined terrain, rubble, sound and shift changes, including the new collapse hashes and pictures of flying debris.
 
 - **Forty people work in [Load-bearing](examples/load_bearing/README.md).** They react to a blow at the wall, fall with the racks, hear the horn and leave through the main door or the cart entry. The charges unlock when everyone is clear. The shift comes back if the mill holds. The horn and presses come from Millhands. Both games check only people and the player in the danger zone.
