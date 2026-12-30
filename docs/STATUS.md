@@ -481,6 +481,21 @@ On one thread the median reduction within pairs was 1.24% for a single tick and 
 
 The pyramid and wall controls matched their hashes and contact counts in ten pairs per setting. On the eight-thread pyramid with five runs, peak process memory rose from 54.8 to 58.2 MiB. A further 20 pairs gave 55.4 to 56.7 MiB, with the difference varying by launch order. Retained solver and contact buffer sizes were identical on that path.
 
+### Reading body motion during contact tests
+
+After the bounds check, simple pairs now read each body's motion directly from the current step's sweep when available. A body without a sweep still gets a stationary motion record. B8b tests 56,776 simple pairs with both sweeps present. Of these, 51,672 reuse the preceding pair's first body within a group. In a more widely spaced scene, only 250 pairs passed the bounds check.
+
+We compared the same B8 commands with 4715bca on the M4 Max. Each batch used 24 fresh release process pairs per setting, alternating the launch order and reversing the starting order for the second batch. One-minute load ranged from 4.21 to 5.40. The table shows median B8b milliseconds before and after. Five runs give the fastest first tick in each process.
+
+| Threads | Runs | First batch | Second batch | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 35.076 → 34.424 | 34.229 → 33.683 | 41/48 |
+| 1 | 5 | 32.495 → 31.348 | 31.274 → 30.599 | 41/48 |
+| 8 | 1 | 12.738 → 12.753 | 12.635 → 12.539 | 28/48 |
+| 8 | 5 | 9.002 → 8.986 | 8.985 → 8.868 | 32/48 |
+
+On one thread, the median reduction within pairs was 1.88% for one run and 2.70% for five. Process CPU time fell 1.31% and 1.75% respectively. At eight threads the single-run difference was within the variation between identical binaries. Both fresh-process targets remain open. The pyramid and wall were 0.6–1.4% faster at the median within 12 pairs per setting. All hashes and contact counts matched. Retained solver and contact buffer sizes were unchanged. Peak process memory varied with launch order.
+
 ### Solver comparison
 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
