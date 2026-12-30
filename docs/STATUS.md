@@ -311,6 +311,16 @@ We compared clean one-thread release builds with and without this change against
 
 In two separate trials with checkpoints every 30 ticks, reversing launch order and alternating calls, the median paired time for 30 ticks fell 6.87% and 7.02% respectively. Total time for the 900-tick Load-bearing collapse window rose 0.68% and replay time fell 0.64%. All 600 paired restores matched both hashes and stayed within one frame. Checkpoint charges were unchanged. One-minute load averages at the start and end of these trials ranged from 2.5 to 5.2. The earlier heavy-load misses remain open.
 
+### Children of a shared parent
+
+Taking a checkpoint first synchronizes bodies with the world. In `1d94c0a`, checking for root entities added a second parent lookup for children. With 4,000 awake boxes in groups of ten under 400 non-physics parents, repeatedly replacing one checkpoint took 4.01% longer than in `8d72a00`. In a separate probe, synchronization went from 0.464 to 0.494 ms while copying the state stayed at 0.229–0.230 ms. Four 900-tick runs with checkpoints every 30 ticks slowed by a median 1.04%.
+
+The engine now keeps the first eight handles in a local array and uses a vector only for longer chains. The transform still composes from the root down. A separate probe counted 13 allocations during checkpoint synchronization, down from 4,013, saving 256,000 bytes per request. With the same 30-tick calls as in `scripts/check_rewind.py --ticks`, ordinary ticks fell from 2.837 to 2.693 ms and repeated checkpoint requests from 0.774 to 0.728 ms. These paired one-thread release runs used 5,000 entities, with the parents in the slots immediately after the children and offset by (1, 3, 2) metres.
+
+All eight 900-tick windows with history were faster across two clean build orders. The first four improved by a median 5.03%. In reverse order `1d94c0a` took 5.68% longer. Against `8d72a00` the median improvement was 4.70% across three pairs, with both builds charging 166,047,656 bytes for 31 checkpoints. With 1,000 children the median improvement against `1d94c0a` was 4.85%. In three pairs at each of two, five and nine levels above 1,500 moving children, the median improvements were 4.31%, 2.91% and 3.48%. With no parents, ordinary ticks changed by −0.95% for 1,000 boxes and +0.46% for 5,000.
+
+Across five paired Load-bearing shifts, all 47,790 step replies matched. The median collapse time changed from 7.584 to 7.586 ms. Of 8,595 collapse and replay steps per build, 1 exceeded 12 ms before and 15 after. The 15 misses occurred in two 60-step blocks in different runs. In separate repeated four-step windows near the collapse peaks, 6 of 1,536 steps missed before and 5 after. Two copies of the unmodified release also showed clustered delays, with 5 and 14 misses in 1,920 steps each when repeating ticks 6,421–6,480. The 12 ms target remains open.
+
 ### Building rewind checkpoints
 
 The engine copies present components directly into columns in entity ID order. This avoids building a temporary row for every entity and sorting each entity's custom data keys twice. The public snapshot still builds rows. Tests compare the encoded snapshots and check that the packed example includes every component.
