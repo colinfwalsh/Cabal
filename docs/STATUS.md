@@ -282,6 +282,8 @@ A final run compared the combined solver and hash changes against the same solve
 
 The world hash skips the temporary slot index for each empty component store. With 5,000 named entities and either 1,000 or 5,000 awake boxes, index allocations fell from 13 to 5 per hash, from 260,104 to 100,040 bytes. In Load-bearing shot 4 they fell from 15 to 13, saving 9,208 to 10,920 bytes per restore. These savings also applied once per ordinary step request. Repeated captures allocated the same amount as before. A world using every component type still needs all 16 indexes.
 
+These figures measure cumulative allocations during one call. Peak resident memory for the whole mill session rose by about 1.5% in both release comparisons, from 463.9 to 470.9 MB and from 465.0 to 472.2 MB. The sessions included scene setup, restores, steps and captures. The measurements do not isolate the cause of the increase.
+
 We compared two clean one-thread release builds per version against `588a07b` on a 14-core M4 Max, reversing launch order and alternating calls. Across 200 paired restores per scene the median round trips in milliseconds were 0.765 → 0.766 for 1,000 awake, 1.582 → 1.579 for 5,000 and 1.629 → 1.600 for the mill. Both hashes matched and the history charges were unchanged. The timing differences were small and varied with call order. The separate `--strict` checks above kept all 31 checkpoints and met the frame budget on all 300 restores. The earlier misses under load remain open.
 
 ## Speed
