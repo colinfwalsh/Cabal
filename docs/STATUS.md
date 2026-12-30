@@ -294,6 +294,24 @@ We compared clean one-thread release builds with and without this change against
 
 In two separate trials with checkpoints every 30 ticks, reversing launch order and alternating calls, the median paired time for 30 ticks fell 6.87% and 7.02% respectively. Total time for the 900-tick Load-bearing collapse window rose 0.68% and replay time fell 0.64%. All 600 paired restores matched both hashes and stayed within one frame. Checkpoint charges were unchanged. One-minute load averages at the start and end of these trials ranged from 2.5 to 5.2. The earlier heavy-load misses remain open.
 
+### Building rewind checkpoints
+
+The engine copies present components directly into columns in entity ID order. This avoids building a temporary row for every entity and sorting each entity's custom data keys twice. The public snapshot still builds rows. Tests compare the encoded snapshots and check that the packed example includes every component.
+
+We compared clean one-thread releases against `7c9d002` on the same Mac. With `--ticks`, median time per ordinary tick changed from 0.5113 to 0.5131 ms for 1,000 awake boxes and from 2.7274 to 2.7313 ms for 5,000. Replacing a checkpoint at the same tick took 0.9020 → 0.2819 ms and 1.2695 → 0.6207 ms respectively.
+
+With checkpoints every 30 ticks, six pairs of fresh sessions gave these median paired changes over 900 ticks, including hashes and the pipe round trips.
+
+| Scene | Elapsed time | CLI CPU time | Faster sessions |
+| --- | ---: | ---: | ---: |
+| 1,000 awake | −3.50% | −3.53% | 6 of 6 |
+| 5,000 awake | −1.22% | −1.22% | 5 of 6 |
+| Load-bearing collapse | +0.02% | +0.02% | 3 of 6 |
+
+In the mill, replacing the checkpoint at tick 6,640 used 8,618 allocations, down from 12,732. Over the whole 900-tick window this saved 19.85 MB of cumulative allocations, only 0.38% of the total. In two paired trials per scene all 600 restores matched both hashes and fit one frame. Checkpoint charges and sampled live heap with history agreed. Peak RSS rose by up to 6.6 MB across these sessions, which also included replay and clearing history.
+
+Five pairs of full Load-bearing recordings matched every step reply, including both hashes, on all 9,558 ticks. The comparison alternated 60-tick sections and kept only one section of replies at a time. Collapse ticks over 12 ms numbered 1, 0, 0, 0 and 6 before, and 0, 0, 6, 0 and 1 after. The worst individual times were 13.0795 and 13.0545 ms. Taking each tick’s fastest time across the five runs brought those maxima to 11.410 and 11.450 ms. The 12 ms target for every collapse tick remains open.
+
 ## Speed
 
 Measured on a 14-core Apple silicon Mac, release build, one thread unless it says otherwise.

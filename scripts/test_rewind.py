@@ -2,6 +2,8 @@
 
 import contextlib
 import io
+from pathlib import Path
+import re
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +17,21 @@ def history(start=0):
 
 
 class RewindTest(unittest.TestCase):
+    def test_packed_snapshot_coverage(self):
+        # Blood allows partial struct patterns. Check that the packed round-trip
+        # fixture actually populates every component, even @std.Json(omit_empty).
+        core = Path(__file__).resolve().parents[1] / "pkg/cabal_core/src"
+
+        def block(file, start):
+            text = re.sub(r"//[^\n]*", "", (core / file).read_text())
+            return text.split(start, 1)[1].split("\n}", 1)[0]
+
+        schema = block("snapshot.blood", "pub struct EntitySnapshot {")
+        fixture = block("world_hash_tests.blood", 'test "packed columns cover')
+        fields = re.findall(r"(?:^\s*|\bpub\s+)(\w+)\s*:", schema, re.MULTILINE)
+        present = re.findall(r"\brow\.(\w+)\.is_some\(\)", fixture)
+        self.assertCountEqual(fields, ["id", *present], "Exercise every snapshot column in full_world_with_all")
+
     def test_full_window_including_both_endpoints(self):
         for start in (0, 5730):
             ticks = list(range(start, start + 901, 30))
