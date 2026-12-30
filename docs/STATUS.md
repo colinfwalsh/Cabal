@@ -558,6 +558,23 @@ The solver now tracks a push only if it needs extra relaxation rounds. It reuses
 
 Run `build/cabal_bench speed --only B9 --threads 8 --runs 5 --json` and repeat with `B1` for the pyramid. The comparisons alternate which release build goes first. Each average is the fastest run's average, and each worst tick is the maximum of the best time for each tick. The tables give the median of each measure across pairs.
 
+When there are more candidate pairs than bodies, the engine first checks whether any movable body is inactive. If none is, no pair can wake one. Otherwise the engine tests pairs in the original order. On the wall the 12 measured ticks each had 80,430 to 83,950 candidate pairs and 10,002 bodies. A separate probe on eight threads measured about 5 µs per tick for the body check and 63 µs for the pair scan.
+
+We built both sides twice on the M4 Max, with fresh sources and an empty build store each time. The two builds of each side were byte-identical. One-minute load ranged from 3.83 to 14.57. These are five-run results.
+
+| Scene | Threads | Pairs | 2858f4b, average / worst | Check bodies first, average / worst |
+| --- | ---: | ---: | ---: | ---: |
+| B1 pyramid | 1 | 16 | 6.232 / 7.934 ms | 6.192 / 7.915 ms |
+| B1 pyramid | 8 | 16 | 2.084 / 3.021 ms | 2.079 / 3.010 ms |
+| B9 wall | 1 | 16 | 12.450 / 14.994 ms | 12.391 / 14.913 ms |
+| B9 wall | 8 | 16 | 4.693 / 5.963 ms | 4.641 / 5.911 ms |
+
+On eight threads the wall average improved in all 16 pairs and the worst tick in 14. With one run per process the average went from 4.856 to 4.799 ms, improving in 41 of 44 pairs. The median within-pair change was −1.13% versus −0.06% in 14 pairs of identical binaries. Both rebuilds and both launch orders favored the change. Median peak process memory for five runs rose from 158.2 to 160.6 MiB. Solver capacities, contact counts and hashes matched. The pyramid improved in 13 of 16 five-run pairs, but the smaller single-run difference reversed between builds. Both average goals remain open.
+
+As a control, in 80 fresh B8b pairs per width the median first tick went from 33.16 to 33.23 ms on one thread and 12.27 to 12.29 ms on eight. The eight-thread 95th percentile rose from 13.12 to 14.05 ms. The fastest of five ticks in 44 pairs per width gave medians of 30.59 and 8.64 ms with the change. Both fresh targets remain open.
+
+The extra check can cost time when there is a sleeper. In a separate wall with a sleeping box far from the impact and last in body order, the check visited every body and still needed the pair scan. Across 26 single-run pairs per width, the median paired average increased by 0.24% on one thread and 0.31% on eight.
+
 When contacts appear or disappear, the ordered merge now copies consecutive live records together if they fit in the spare buffer. It still handles ties and removals individually. A trace of the 12 measured wall ticks placed 94% of output records in these runs. On eight threads, a separate timing probe measured the merge at 224 µs before and 145 µs after, averaging ticks 2–12.
 
 We rebuilt both releases for each of three batches on the M4 Max. One-minute load ranged from 4.42 to 7.30. These are five-run results without probes.
