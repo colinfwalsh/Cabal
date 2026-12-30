@@ -513,7 +513,7 @@ We rebuilt both releases for each of three batches on the M4 Max. One-minute loa
 | B1 pyramid | 1 | 18 | 6.273 / 7.952 ms | 6.268 / 7.977 ms |
 | B1 pyramid | 8 | 18 | 2.125 / 3.073 ms | 2.126 / 3.085 ms |
 | B9 wall | 1 | 18 | 12.573 / 15.097 ms | 12.524 / 15.065 ms |
-| B9 wall | 8 | 18 | 4.792 / 6.071 ms | 4.739 / 5.998 ms |
+| B9 wall | 8 | 18 | 4.792 / 6.071 ms | 4.738 / 5.998 ms |
 
 The eight-thread wall average improved in all 18 pairs (median reduction within pairs 1.14%), the worst tick in 16. With one run per process the average improved in 17 of 18 pairs. On one thread the five-run wall average fell 0.49% within pairs. The pyramid never merged two nonempty lists and its average changed by less than 0.2% at either width. All hashes, contact counts and measured buffer capacities matched. Median peak process memory on eight threads changed from 160.2 to 159.9 MiB on the wall and 56.7 to 57.6 MiB on the pyramid, where the direction varied with launch order. Both eight-thread average targets remain open.
 
