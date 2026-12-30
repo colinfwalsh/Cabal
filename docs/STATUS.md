@@ -522,6 +522,23 @@ We compared the B8 commands above with 64e290d on the M4 Max. We rebuilt both re
 
 On eight threads the fresh tick improved in both builds and both launch orders. On one thread the fresh difference reversed with launch order and was within the variation of 60 pairs of identical binaries. Both fresh targets remain open. Median creation times stayed below 0.53 ms. The pyramid and wall averages changed by less than 1% at the median within 16 pairs per setting. Hashes and contact counts matched throughout, and solver buffer capacities stayed the same.
 
+### Building contacts from rest
+
+When every body in the solver starts with zero linear and angular velocity, no pair is approaching before the first force stage. The solver skips gathering the velocities again for each block and calculating the approach speed for each point. It checks the current velocities on every step, including kinematic motion. Both signs of zero qualify. Even the smallest nonzero single-precision component takes the ordinary path. On B8b this saves two four-lane velocity reads per block across 14,203 blocks and the approach calculation for 56,812 groups of points.
+
+We compared the B8 commands above with 04f46f8 on the M4 Max. Two independent release builds alternated launch order. One-minute load ranged from 6.30 to 14.51 across the comparisons. Times are median B8b milliseconds across processes, taking the fastest tick per process for five runs. The last column gives the median change within pairs.
+
+| Threads | Runs | Pairs | 04f46f8 | Check for rest | Paired change |
+|---|---|---|---|---|---|
+| 1 | 1 | 176 | 33.97 | 33.78 | −0.53% |
+| 8 | 1 | 176 | 12.50 | 12.38 | −0.66% |
+| 1 | 5 | 48 | 31.15 | 30.82 | −0.60% |
+| 8 | 5 | 48 | 8.70 | 8.69 | −0.13% |
+
+Fresh ticks improved in 119 pairs on one thread and 109 on eight, with both builds and both launch orders favoring the change at the median. In 80 pairs of identical binaries per width the corresponding changes were +0.002% and +0.10%. Both fresh targets remain open. The serial 95th percentile rose from 35.55 to 37.37 ms. A separate probe repeating constraint construction on the same inputs confirmed a saving on one thread. On eight the probe depended on order. The five-run comparisons were inconclusive. Median creation times stayed below 0.56 ms. Pyramid and wall averages changed by less than 0.3% at the median within ten pairs per setting. Hashes, contact counts and solver capacities matched.
+
+A build in the working checkout produced different machine code from the clean archive builds. Comparing it with the archive control reversed the eight-thread result. Rebuilding both sides in that checkout gave median paired changes of −0.16% and −0.51% in 96 fresh pairs per width. Both were within the variation between identical binaries there. The serial change also reversed by launch order, so the size of the benefit is uncertain.
+
 ### Solver comparison
 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
