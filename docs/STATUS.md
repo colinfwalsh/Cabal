@@ -111,6 +111,14 @@ The engine now reads a root entity's transform directly without allocating a lis
 
 In three paired release runs against `8d72a00`, all 9,558 step replies matched each time. Total time for the shift fell by 0.50%, 0.24% and 0.40%. Over 5,157 collapse and replay steps the median moved from 7.666 to 7.661 ms and the worst from 12.122 to 11.924 ms. The fourth ticks in the interval above showed no clear speedup. In 64 repeats of four steps starting at each of 6,176, 6,424 and 6,488 after restoring and advancing three ticks, 8 of 768 steps exceeded 12 ms before and 11 after. The target remains open.
 
+### Looking up rubble supports
+
+When a contact list is at least as long as the list of bodies in a rubble ground, the engine builds a temporary table with one 32-bit index per body. Each lookup checks the full entity ID and falls back to binary search on a miss. The table lasts only for that support calculation.
+
+In two paired one-thread probes against `88bf831`, the median saving per support calculation in simulation ticks 6,350–6,500 was 10–11 µs before physics and 11–13 µs for the picture. A separate comparison checked the ordered supports, hanging IDs and all fields of 251,682 flying chips, including the position and time bits.
+
+Three paired release shifts matched all 9,558 step replies each time. Collapse time fell 0.77%, 0.98% and 0.67%. This whole-step difference exceeds the measured saving in support lookup alone. Neither build exceeded 12 ms during those collapses. Repeating ticks 6,421–6,480 sixteen times gave 2 misses before and 3 after, with worst times of 16.628 and 15.489 ms. CLI CPU stayed below 11 ms in that comparison. Two copies of the old release also missed 4 and 6 times in 32 repeats. The per-tick target remains open.
+
 ### Walking ground after rewind
 
 When rebuilding navigation tiles, the engine skips layers of upright voxel volumes above the highest possible floor, a step and the walker's height, allowing another 60 mm for joining solids. The mill has 256 layers. The rebuild now reads the lowest 64 in each column. In a separate check after rewind, both builds found 88,477 walkable spots across 360 tiles.
