@@ -1,0 +1,94 @@
+namespace cabal_crew
+
+pub fn Crew.run<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>, member: |u64| -> () from {}) needs { std.tasks.Tasks } {
+    let (_, first_run) = c.started.compare_exchange(false, true, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+    assert first_run
+    member(0)
+    assert all_done(c) || c.stopped.load(std.sync.Ordering.Acquire)
+}
+
+/// There is no second arrival. Check completion without waiting.
+priv fn finish_stage(finished: std.sync.Atomic<u64>, _gate: Gate, end: u64, ran: u64) {
+    let before = finished.fetch_add(ran, std.sync.Ordering.Relaxed)
+    assert before + ran == end
+}
+
+/// A single checked handle for the table, regardless of the number of blocks.
+/// Only 1,023 handles are available in a freestanding Blood runtime.
+pub linear struct Slots<T> {
+    priv users: Vec<std.sync.Atomic<u64>>
+    priv handle: u64
+}
+
+pub fn Slots.new<T: std.Portable + std.Storable>(move values: Vec<T>) -> Slots<T> {
+    let users = Vec.zeroed_atomic_u64(values.len())
+    let rows: Vec<Vec<T>> = Vec.with_capacity(values.len())
+    for v in move values {
+        let row: Vec<T> = Vec.with_capacity(1)
+        row.push(move v)
+        rows.push(move row)
+    }
+    let handle = match std.hot.try_box_new(std.sync.Shared.new_mutex(move rows)) {
+        .Ok(key) => key
+        .Err(b) => { std.sync.Shared.release_mutex(move b); assert false; 0u64 }
+    }
+    Slots<T> { users, handle }
+}
+
+pub fn Slots.len<T: std.Portable + std.Storable>(s: Slots<T>) -> u64 { s.users.len() }
+
+/// Slots.with accepts any Portable T. The constructor establishes Storable,
+/// but that bound is absent inside with. The linear Shared owner carries the
+/// whole table across box_take and box_put even for a non-Shareable T.
+/// new_mutex here only packages the value. We never share, lock or wait.
+priv fn take_rows<T: ?Discard + std.Portable>(s: Slots<T>) -> Vec<Vec<T>> {
+    let box = std.hot.box_take<std.sync.Shared<std.sync.Mutex<Vec<Vec<T>>>>>(s.handle)
+    match std.sync.Shared.try_unwrap_mutex(move box) {
+        .Ok(rows) => rows
+        .Err(owner) => { std.hot.box_put(s.handle, move owner); assert false; [] }
+    }
+}
+
+/// Remove the value before calling user code so nested visits to other
+/// slots are legal. Popping an already borrowed slot traps.
+pub fn Slots.with<T: ?Discard + std.Portable, K: std.Copy, R: ?Discard>(s: Slots<T>, turn: Turn<K>, at: u64, body: |mut T| -> R from { body }) -> R {
+    note_user(s.users[at], turn.stamp)
+    let rows = take_rows(s)
+    let value = rows[at].items.pop()
+    std.hot.box_put(s.handle, std.sync.Shared.new_mutex(move rows))
+    let result = body(mut value)
+    let back = take_rows(s)
+    back[at].push(move value)
+    std.hot.box_put(s.handle, std.sync.Shared.new_mutex(move back))
+    result
+}
+
+pub fn Slots.into_vec<T: std.Portable + std.Storable>(move s: Slots<T>) -> Vec<T> {
+    let Slots { users: _, handle } = s
+    let box = std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Vec<Vec<T>>>>>(handle)
+    let rows: Vec<Vec<T>> = match std.sync.Shared.try_unwrap_mutex(move box) {
+        .Ok(entries) => entries
+        .Err(owner) => { std.sync.Shared.release_mutex(move owner); assert false; [] }
+    }
+    let out: Vec<T> = Vec.with_capacity(rows.len())
+    for row in move rows { out.push(row.items.pop()) }
+    out
+}
+
+pub linear struct Faults<E> { priv handle: u64 }
+
+pub fn Faults.new<E: std.Clone + std.Portable + std.Storable>() -> Faults<E> {
+    Faults<E> { handle: std.hot.box_new<Option<BlockFault<E>>>(.None) }
+}
+
+pub fn Faults.first<E: std.Clone + std.Portable + std.Storable>(move f: Faults<E>) -> Option<BlockFault<E>> {
+    let Faults { handle } = f
+    std.hot.box_into_inner<Option<BlockFault<E>>>(handle)
+}
+
+priv fn note_fault<E: std.Clone + std.Portable + std.Storable>(f: Faults<E>, stage: u64, block: u64, error: E) {
+    let first = std.hot.box_take<Option<BlockFault<E>>>(f.handle)
+    let lower = if first is .Some(old) { block < old.block } else { true }
+    if lower { first = .Some(BlockFault<E> { stage, block, error: error.clone() }) }
+    std.hot.box_put(f.handle, move first)
+}

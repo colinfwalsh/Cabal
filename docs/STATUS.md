@@ -25,6 +25,12 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
 
+## WebAssembly crew
+
+With Blood 0.0.19, `python3 scripts/build_wasm.py --test` builds freestanding WebAssembly and runs it in Node. Run `blood pkg fetch` first and put `wasm-ld` on PATH or set `BLOOD_WASM_LD` to its path. To build a compatible workspace entry point, use `python3 scripts/build_wasm.py ENTRY -o build/game.wasm`.
+
+The [crew](ARCHITECTURE.md#several-cores) ran shuffled stages at widths 1–16 on one thread. In the same WebAssembly instance, `cabal_painter` matched the serial renderer pixel for pixel at 640 × 540 and produced identical PNG bytes in three parts. The browser, the native HTTP servers and the separate locks in `cabal_hands` are outside this test.
+
 ## Asset origins
 
 CI checks [Load-bearing's 68 assets](../examples/load_bearing/README.md#asset-origins) and seven Python source files against recorded SHA-256 hashes. It also checks the GLB generator tags, the Millhands figures and shared sounds, and the repository MIT notice. This offline check runs without regenerating files. It cannot establish authorship or separate rights for individual assets.

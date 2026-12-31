@@ -118,6 +118,10 @@ Workers divide the block numbers into contiguous ranges. Each worker claims bloc
 
 Its limits (`MAX_CREW_THREADS` and others in `cabal_crew.blood`) aren't in `engine.describe`, because no call reaches them.
 
+For [WebAssembly](STATUS.md#webassembly-crew), `scripts/build_wasm.py` selects the one-thread implementation of `backend.blood` in a temporary workspace. Blood 0.0.19 checks reachability of native calls even in a branch that never runs. Worker zero visits all ranges using the usual schedule, shuffle and slot checks. No worker waits.
+
+Each live `Slots` collection and each `Faults` uses one checked `std.hot` handle until collection. The freestanding runtime has 1,023 handles in total, shared with other users of `std.hot`. Exhaustion traps. A single collection can still hold results for all 65,536 blocks of a stage. During a slot callback the value belongs to that callback alone. Other slots remain available to nested calls.
+
 ## Undo, save, record
 
 | | Covers | Used for |
