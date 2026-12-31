@@ -139,6 +139,8 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Changed
 
+- After the first physics step, saves and recordings keep contact impulses and sleeping bodies even without voxels or terrain. These scenes now use the existing version 2 physics field. Version 1 files still load. If voxel and physics data together exceed 64 KiB, use `scene.save` with `voxels: true` or `project.save_game` to get a complete file. End large recordings with `project.save_recording`.
+
 - For small grounded structures, `voxel.check` and the simulation now try redistributing the load before joints wear. Some rooms that used to settle after several rounds of wear now stand without it. This can change their state hashes and the outcome of later edits. See the [room comparisons](docs/STATUS.md#known-limits).
 
 - **The recorded mill shift uses the new rubble simulation.** The player studies the loads for 450 ticks before setting the first charge. At 440 ticks the corner no longer fell on the alternate run. The 721 stored answers now cover the combined terrain, rubble, sound and shift changes, including the new collapse hashes and pictures of flying debris.
