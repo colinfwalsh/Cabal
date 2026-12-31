@@ -45,6 +45,12 @@ def main():
     args = parser.parse_args()
     if (args.test and (args.entry or args.o)) or (not args.test and not (args.entry and args.o)):
         parser.error("give ENTRY -o FILE.wasm or --test")
+    if not shutil.which("blood"):
+        os.environ["PATH"] = str(ROOT / ".toolchain/blood") + os.pathsep + os.environ.get("PATH", "")
+    if not shutil.which("blood") or not (ROOT / ".blood/pkgs").is_dir():
+        parser.error("run ./install.sh to install Blood and fetch the workspace packages")
+    if args.test and not shutil.which("node"):
+        parser.error("--test needs Node.js on PATH to run the WebAssembly modules")
     with tempfile.TemporaryDirectory(prefix="cabal-wasm-") as folder:
         work = Path(folder)
         stage(work, args.test)
