@@ -1,0 +1,101 @@
+namespace cabal_crew
+
+/// How often a waiting thread looks before it gives its core away.
+/// Waking a sleeper can cost several stages of work in the solver.
+const SPINS: u64 = 60000
+
+/// How long a sleeping thread sleeps at most before it looks again. It's normally woken earlier.
+const NAP_NS: u64 = 100000000
+
+/// Calls `member` once on each thread, with the thread's number, and returns when all are back.
+/// `member` has to call `Crew.work` or `Crew.try_work` with that number.
+///
+/// Ends the process if this crew has run before, or if `member` returned without the work.
+pub fn Crew.run<K: std.Copy + std.Shareable + std.Storable>(c: Crew<K>, member: |u64| -> () from {}) needs { std.tasks.Tasks } {
+    let (_, first_run) = c.started.compare_exchange(false, true, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+    assert first_run
+    // With one core, no thread could help.
+    if c.parties == 1 || std.tasks.Tasks.width() == 1 { member(0) } else { std.tasks.parallel_for(c.parties, member) }
+    assert all_done(c) || c.stopped.load(std.sync.Ordering.Acquire)
+}
+
+/// Counts finished blocks, since some threads may not have started yet. The last thread sees all
+/// earlier writes through the counter and wakes any sleepers at this gate. With SeqCst either it
+/// sees a sleeper or the sleeper sees that the stage is done.
+priv fn finish_stage(finished: std.sync.Atomic<u64>, gate: Gate, end: u64, ran: u64) {
+    if ran > 0 && finished.fetch_add(ran, std.sync.Ordering.SeqCst) + ran == end {
+        if gate.sleepers.load(std.sync.Ordering.SeqCst) > 0 { gate.done.notify_all() }
+        return
+    }
+    for _ in 0..SPINS {
+        if finished.load(std.sync.Ordering.Acquire) >= end { return }
+    }
+    let _ = gate.sleepers.fetch_add(1, std.sync.Ordering.SeqCst)
+    while finished.load(std.sync.Ordering.SeqCst) < end { let _ = gate.done.wait_timeout(NAP_NS) }
+    let _ = gate.sleepers.fetch_sub(1, std.sync.Ordering.SeqCst)
+}
+
+/// Values that a block changes in place, one block at a time: a result per block, or a chunk of the
+/// work per block.
+///
+/// Two blocks of one stage may not use the same slot, because the order would then decide. That
+/// ends the process, with every number of threads.
+pub linear struct Slots<T> {
+    priv slots: Vec<Stamped<T>>
+}
+
+/// Keep the stamp beside its lock. Contiguous stamps let workers contend for
+/// the same cache line even when every worker owns a different chunk.
+priv linear struct Stamped<T> {
+    user: std.sync.Atomic<u64>
+    value: std.sync.Mutex<T>
+}
+
+/// One slot for each value.
+pub fn Slots.new<T: std.Portable + std.Storable>(move values: Vec<T>) -> Slots<T> {
+    let slots: Vec<Stamped<T>> = Vec.with_capacity(values.len())
+    for v in move values {
+        slots.push(Stamped<T> { user: std.sync.Atomic.new(0u64), value: std.sync.Mutex.new(move v) })
+    }
+    Slots<T> { slots }
+}
+
+pub fn Slots.len<T: std.Portable + std.Storable>(s: Slots<T>) -> u64 { s.slots.len() }
+
+/// Lets the block of `turn` change slot `at`.
+pub fn Slots.with<T: ?Discard + std.Portable, K: std.Copy, R: ?Discard>(s: Slots<T>, turn: Turn<K>, at: u64, body: |mut T| -> R from { body }) -> R {
+    note_user(s.slots[at].user, turn.stamp)
+    std.sync.Mutex.with(s.slots[at].value, body)
+}
+
+/// The values in the order of the slots, whichever thread wrote them.
+pub fn Slots.into_vec<T: std.Portable + std.Storable>(move s: Slots<T>) -> Vec<T> {
+    let Slots { slots } = s
+    let out: Vec<T> = Vec.with_capacity(slots.len())
+    for m in move slots {
+        let Stamped { user: _, value } = m
+        out.push(std.sync.Mutex.into_inner(move value))
+    }
+    out
+}
+
+/// Collects the errors of a crew's blocks.
+pub linear struct Faults<E> { priv first: std.sync.Mutex<Option<BlockFault<E>>> }
+
+pub fn Faults.new<E: std.Clone + std.Portable + std.Storable>() -> Faults<E> {
+    Faults<E> { first: std.sync.Mutex.new(.None) }
+}
+
+/// The failed block with the lowest number, if any failed.
+pub fn Faults.first<E: std.Clone + std.Portable + std.Storable>(move f: Faults<E>) -> Option<BlockFault<E>> {
+    let Faults { first } = f
+    std.sync.Mutex.into_inner(move first)
+}
+
+/// All failures of a crew are in one stage, because the later ones don't run.
+priv fn note_fault<E: std.Clone + std.Portable + std.Storable>(f: Faults<E>, stage: u64, block: u64, error: E) {
+    std.sync.Mutex.with(f.first, |mut first| {
+        let lower = if first is .Some(old) { block < old.block } else { true }
+        if lower { first = .Some(BlockFault<E> { stage, block, error: error.clone() }) }
+    })
+}
