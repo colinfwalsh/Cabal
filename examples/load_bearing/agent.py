@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Joins a running game, tries sixteen ways to save the building in test worlds of its own, and builds the lightest that
-holds. It is a plain program without a language model, and it uses only the methods that `engine.describe` lists: any
-other program can take its place.
+holds with enough reserve. It uses no language model and only the methods that `engine.describe` lists.
+Any other program can take its place.
 
     cabal play load_bearing.game.json --http 7777       # prints a token
     CABAL_TOKEN=... examples/load_bearing/agent.py --port 7777
@@ -321,9 +321,9 @@ def pillars(plan, post, size):
     return [block(plan, post.x + way * out, post.z, *size, low, high) for low, high in plan.floors for way in (-1, 1)]
 
 
-WORDS = {core: "a steel core in", column: "a steel column in place of", short_column: "a steel column in place of", tall_core: "a steel core through all floors in",
-         h_beam: "an H-beam in place of", jacket: "a steel jacket round", frame: "a steel frame over", table: "a steel table over",
-         girder: "a steel girder over", pillars: "a pair of steel pillars on every floor beside"}
+WORDS = {core: "steel cores", column: "steel columns", short_column: "short columns", tall_core: "full-height cores",
+         h_beam: "H-beams", jacket: "steel jackets", frame: "steel frames", table: "steel tables",
+         girder: "girders", pillars: "pillars on every floor"}
 
 
 class Idea:
@@ -338,9 +338,9 @@ class Idea:
     def words(self):
         blown = sum(post.blown for post in self.posts)
         more = len(self.posts) - blown
-        which = f"{blown} post{'s' * (blown != 1)} that go{'es' * (blown == 1)} off" if blown else ""
-        others = f"{more} other{'s' * (more != 1)} that carr{'y' if more != 1 else 'ies'} much" if more else ""
-        return f"{WORDS[self.shape]} each of the {' and '.join(part for part in (which, others) if part)}"
+        which = f"{blown} blown post{'s' * (blown != 1)}" if blown else ""
+        others = f"{more} other{'s' * (more != 1)}" if more else ""
+        return f"{WORDS[self.shape]} for {' and '.join(part for part in (which, others) if part)}"
 
 
 def sizes(plan):
@@ -592,20 +592,64 @@ class Rescuer:
             self.watch(*watched)
             yield from done
 
-    def show(self, slot, result, color="#ffffff10", border=0):
-        """A picture and two lines for one of the game's elements for tries."""
-        entity, place = slot["entity_u64"], slot["data"]
-        image = f"rescue {place['n']}"
-        calls = [{"method": "world.set_data", "params": {"entity_id": entity, "key": "idea", "value": result.idea.name}},
-                 {"method": "world.set_data", "params": {"entity_id": entity, "key": "result", "value": result.line()}},
-                 {"method": "world.set_component", "params": {"entity_id": entity, "component": "ui", "value": {
-                     "background": color, "border": border, "border_color": "#ffd75e"}}}]
-        if result.picture:
-            frame = find(self.call, f"name:{place['picture']}")[0]["entity_u64"]
-            calls = [{"method": "ui.give_image", "params": {"name": image, "png_base64": result.picture}}, *calls,
-                     {"method": "world.set_component", "params": {"entity_id": frame, "component": "ui", "value": {"image": image, "show": True}}}]
-            self.images[image] = frame
+    @staticmethod
+    def panel(slot, result=None, color="#ffffff10", border=0):
+        """Change the labels, panel and frame together, including when the picture is missing."""
+        entity = slot["entity_u64"]
+        image = f"rescue {slot['data']['n']}"
+        picture = result and result.picture
+        calls = [{"method": "ui.give_image", "params": {"name": image, "png_base64": picture}}] if picture else []
+        return calls + [
+            {"method": "world.set_data", "params": {"entity_id": entity, "key": "idea", "value": result.idea.name if result else ""}},
+            {"method": "world.set_data", "params": {"entity_id": entity, "key": "result", "value": result.line() if result else ""}},
+            {"method": "world.set_component", "params": {"entity_id": entity, "component": "ui", "value": {
+                "background": color, "border": border, "border_color": "#ffd75e"}}},
+            {"method": "world.set_component", "params": {"entity_id": slot["frame"], "component": "ui", "value": {
+                "image": image if picture else "", "show": bool(picture)}}}]
+
+    def clear_board(self, slots):
+        """A previous attempt or another instance of the program may have left a board behind."""
+        if not slots:
+            return
+        given = {item["name"] for item in self.call("ui.list_files")["images"] if not item["path"]}
+        calls = []
+        for slot in slots:
+            calls.extend(self.panel(slot))
+            image = f"rescue {slot['data']['n']}"
+            if image in given:
+                calls.append({"method": "ui.remove_image", "params": {"name": image}})
         self.call("tx.batch", calls=calls)
+        self.images = {}
+
+    def show(self, slot, result, color="#ffffff10", border=0):
+        image = f"rescue {slot['data']['n']}"
+        calls = self.panel(slot, result, color, border)
+        if not result.picture and image in self.images:
+            calls.append({"method": "ui.remove_image", "params": {"name": image}})
+        self.call("tx.batch", calls=calls)
+        if result.picture:
+            self.images[image] = slot["frame"]
+        else:
+            self.images.pop(image, None)
+
+    def finish_board(self, slots, first, refinements, best):
+        """Keep first-round positions. Offer empty places, then fallen ideas from the end, to the winner first."""
+        if not slots or not best:
+            return
+        shown = first[:len(slots)]
+        free = list(range(len(shown), len(slots)))
+        free.extend(i for i in reversed(range(len(shown))) if not shown[i].holds)
+        if best in shown:
+            winner = shown.index(best)
+        elif free:
+            winner = free.pop(0)
+        else:
+            # All stand. Prefer replacing one that missed the reserve.
+            winner = next((i for i in reversed(range(len(shown))) if not shown[i].good()), len(shown) - 1)
+        self.show(slots[winner], best, HOLDS, border=4)
+        others = (one for one in refinements if one is not best and one.good())
+        for i, one in zip(free, others):
+            self.show(slots[i], one, HOLDS)
 
     def forget_pictures(self):
         for image, frame in self.images.items():
@@ -621,6 +665,8 @@ class Rescuer:
         """Copies the game, tries out everything, and returns the plan, the copy's hash and all results."""
         begun = time.monotonic()
         self.tell(title="Looking at the building", says="")
+        slots = [{**slot, "frame": find(self.call, f"name:{slot['data']['picture']}")[0]["entity_u64"]} for slot in slots]
+        self.clear_board(slots)
         copy = self.call("scene.save", name="rescue", voxels=True, moments=False, quick=True)["scene"]
         building = find(self.call, how["building"])[0]["entity_u64"]
         question = object()
@@ -638,17 +684,17 @@ class Rescuer:
         self.report = {"looked": time.monotonic() - begun, "worlds": self.workers.count, "rounds": []}
         if not plan.blown:
             raise ValueError("no post would go off")
-        results, best, shown = [], None, {}
+        results, best, initial = [], None, []
         for turn in range(ROUNDS):
             ideas = first_round(plan) if turn == 0 else next_round(plan, best)
             if not ideas:
                 break
             count = len(results) + len(ideas)
             work = {self.workers.start(question, lambda world, idea=idea: try_out(
-                world, copy, how, plan, idea, lambda: self.workers.wanted is question)): idea for idea in ideas}
+                world, copy, how, plan, idea, lambda: self.workers.wanted is question)): (i, idea) for i, idea in enumerate(ideas)}
             tried = {}
             for future in self.wait(work, plan, copied):
-                idea = work[future]
+                i, idea = work[future]
                 try:
                     tried[idea] = future.result()
                 except (OSError, Refused, ValueError) as error:
@@ -656,43 +702,39 @@ class Rescuer:
                     tried[idea].error = str(error)
                     self.say(f"  {idea.name}: {error}")
                 done = tried[idea]
-                if turn == 0 and ideas.index(idea) < len(slots):
-                    shown[done] = slots[ideas.index(idea)]
-                    self.show(shown[done], done, HOLDS if done.holds else FALLS)
+                if turn == 0 and i < len(slots):
+                    self.show(slots[i], done, HOLDS if done.holds else FALLS)
                 self.tell(title=f"{len(results) + len(tried)} of {count} tried", says=(
                     "Your charges go off in test worlds, each with other steel." if turn == 0 else "Now lighter versions of the best one." if best else "None is good enough yet. Now stronger ones."))
             fresh = [tried[idea] for idea in ideas]
             results += fresh
-            if turn > 0:
-                # They take the places of what fell, the last one first.
-                fell = [one for one in shown if not one.holds]
-                for one in fresh:
-                    if one.good() and fell:
-                        shown[one] = shown.pop(fell.pop())
-                        self.show(shown[one], one, HOLDS)
+            if turn == 0:
+                initial = fresh
             best = lightest(results)
             self.report["rounds"].append({"seconds": time.monotonic() - begun, "best": best and best.idea.name, "tons": best and best.tons})
         self.report["results"] = results
-        if best in shown:
-            self.show(shown[best], best, HOLDS, border=4)
+        self.finish_board(slots, initial, results[len(initial):], best)
         return plan, copied, results, best
 
     def answer(self, how, plan, copied, results, best):
         """Writes the steel under a lease, and only if the building is still the one that it was made for."""
-        standing = sum(one.holds for one in results)
+        eligible = sum(one.good() for one in results)
+        threshold = f"at least {RESERVE}% spare before and after the blast"
         write = lambda key, value, entity=self.wanted: {"method": "world.set_data", "params": {"entity_id": entity, "key": key, "value": value}}
         if best is None:
             near = min(results, key=lambda one: (not one.holds, -one.reserve if one.holds else one.lost, one.tons))
-            what = (f"\"{near.idea.name}\" stands, but only {max(0, near.reserve):.0f} % are spare" if near.holds
+            what = (f"\"{near.idea.name}\" stands but has too little reserve" if near.holds
                     else f"\"{near.idea.name}\" comes nearest and still loses {100 * near.lost:.0f} % of the building")
-            self.tell(title=f"None of {len(results)} is good enough", answer="nothing holds", says=f"I won't build any of them. {what}.")
+            self.tell(title=f"None of {len(results)} is good enough", answer="nothing holds", says=f"I won't build any of them. I need {threshold}. {what}.")
             return False
         scope = {"EntitySubtree": {"root_id": plan.building}}
         if best.idea.shape:
-            says = (f"I take {best.idea.words()}. It is the lightest of the {standing} that stand: {best.tons:.1f} t, and the weakest spot has {best.reserve:.0f} % to spare.")
+            rank = f"the lightest of {eligible}" if eligible > 1 else "the only design"
+            says = (f"I chose {best.idea.words()} ({best.tons:.1f} t, {best.reserve:.0f}% spare), "
+                    f"{rank} to stand with {threshold}.")
             calls = [write(how["recipe_key"], best.recipe, plan.building), write("says", says), write("answer", "build"), write("silent", 0)]
         else:
-            says = f"The building stands without any steel, and its weakest spot has {best.reserve:.0f} % to spare."
+            says = f"No steel needed. The building has {best.reserve:.0f}% spare. I require {threshold}."
             calls = [write("says", says), write("answer", "none needed"), write("silent", 0)]
         of = f"id:{self.wanted}"
         self.call("loom.claim_lease", agent=self.game.name, scope=scope, ttl_ticks=900)
