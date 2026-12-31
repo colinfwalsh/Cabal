@@ -527,7 +527,7 @@ class PropertyRun:
         self.needed(self.do("sim.start_recording", {}), "recording-refused")
         self.some_calls()
         answer = self.do("sim.stop_recording", {})
-        if "voxels, and an answer holds at most" in answer.get("error", {}).get("message", ""):
+        if answer.get("error", {}).get("code") == -32008:  # limit_exceeded
             # Too long for an answer. It has to go on until it is written to a file, as the error says.
             path = f"recording-{self.rng.getrandbits(64):016x}.json"
             self.needed(self.do("project.save_recording", {"path": path}), "recording-refused")
