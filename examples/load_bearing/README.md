@@ -31,6 +31,18 @@ When there is something to see that the player can't see from where they stand, 
 
 In shot 4, stand still with the board closed and hold L for four seconds. The camera moves through the door to show the four red posts. Let go to return to your own eyes. You can take another look until you set off the first charge.
 
+## Save the mill
+
+Pick the lightest reinforcement that survives the attack with at least 10% strength to spare. After [installing Cabal](../../README.md), run this from the repository root.
+
+```sh
+python3 examples/load_bearing/challenge.py
+```
+
+Open `build/rescue.html` in a browser. The plan marks the charged posts in red. Select a design to see which posts it reinforces in yellow. **Show post loads** reveals how much of each post's strength the mill uses before reinforcement. Choose **Fire charges**. Compare your pick with the rescuer's choice or inspect any other design before and after the blasts. For another attack, run `python3 examples/load_bearing/challenge.py --seed 33 --out build/second.html`.
+
+The generator starts at the [rescue](RESCUE.md) decision with a seeded sequence of charges. Cabal tests sixteen ideas and any refinements in private worlds, then builds the winner in the game and checks the resulting mill against its prediction. The generator draws the proposals separately, after the search. The file contains all the pictures and results. You can share it and play offline without a server. Physics runs when you generate the file.
+
 ## The seven shots
 
 | Shot | What you do | What happens |
