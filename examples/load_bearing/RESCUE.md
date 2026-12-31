@@ -1,6 +1,6 @@
 # A program saves the mill
 
-When the mill lies in ruins, press G. A program joins the running game through the same methods as everybody else, tries sixteen ways to put in steel while you walk about, and builds the lightest that holds. Then you set off your charges again and see whether it was right.
+When the mill lies in ruins, press G. A program joins the running game through the same methods as everybody else, tries sixteen ways to put in steel while you walk about, and builds the lightest that holds with at least 10% to spare before and after the blast. Then you set off your charges again and see whether it was right.
 
 ```sh
 examples/load_bearing/agent.py --play                                        # starts the game and the program
@@ -27,7 +27,9 @@ The game needs no program. If none joins within six seconds, the fixed frame goe
 6. It takes the lightest that stands with at least 10 % to spare, before the charges go off and after. It claims a lease on the building and writes the recipe in one `tx.batch`, with `expect`: the building must still have the hash of the copy, and the question must still be open. The game then builds the steel over 300 ticks.
 7. When the charges have gone off, it compares the hash of the mill with the one in its test world, and the end says whether they are the same.
 
-If the building changes meanwhile, it begins again, at most twice, and then gives up with a reason. If nothing holds, it says which idea came nearest, and changes nothing.
+Each attempt starts with a clear board. First-round pictures appear in the order they finish, each in its own place. A gold border marks the winner. A winning refinement gets first pick of the places where the mill fell, starting at the bottom right. If every design stood, it replaces the last one below the reserve threshold, or the last design if all qualified. Other qualifying refinements can fill remaining places where the mill fell.
+
+If the building changes meanwhile, it begins again, at most twice, and then gives up with a reason. If nothing qualifies, it says which idea came nearest, and changes nothing.
 
 For a given copy, the program considers the results in candidate order, regardless of how many engines run. The live game keeps ticking while it waits. The test world and the live game both start the attack on an eight-tick load boundary. Each proof charge uses `fracture_seed: 0` so the points that divide the material into pieces depend on the blast position even when the answer or the player's R comes later. The original demolition and the fixed frame still use the tick and position. If the mill changes or a moving body hits it, the final hash check still matters.
 
@@ -65,6 +67,7 @@ The pictures are part of the interface while they are needed. The program remove
 ## The checks
 
 ```sh
+python3 examples/load_bearing/test_rescue_board.py                          # live board and winner selection with controlled completion order
 examples/load_bearing/rescue_tests.py build/cabal_cli                        # writes the three play tests again, about 10 seconds
 examples/load_bearing/check_rescue.py build/cabal_cli --seeds 0:3            # random charges with the real program, about 15 seconds each
 examples/load_bearing/check_rescue.py build/cabal_cli --trouble all          # changes, leases, nothing that holds, undo and reuse
