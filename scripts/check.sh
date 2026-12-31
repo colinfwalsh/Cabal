@@ -4,10 +4,12 @@ set -euo pipefail
 # The checks a change must pass, in the order that finds a problem soonest. CI runs the same script.
 #
 #   scripts/check.sh                  everything
-#   scripts/check.sh types tests      only these steps: fetch, types, lint, tests, build, shaders, smoke, same, fuzz
+#   scripts/check.sh types tests      only these steps: fetch, types, lint, tests, build, shaders, smoke, same, replay, fuzz
 #
+# CI splits `tests` into `packages` (assets and pkg/) and `applications` (apps/).
 # `shaders` compiles the Metal shaders without a graphics processor, where Apple's compiler is installed.
 # `same` checks that this machine computes the same game as every other one, bit for bit.
+# `replay` checks the shot 4 camera and every tick of a three-minute shift with five thread counts.
 #
 #   JOBS=4          test packages at once
 #   FUZZ_SECONDS=40 time for random calls; damaged files get half as much on top
@@ -24,7 +26,7 @@ OUT="$ROOT/build"
 LOGS="$OUT/logs"
 mkdir -p "$LOGS"
 STEPS=("$@")
-[ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build shaders smoke same fuzz)
+[ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch types lint tests build shaders smoke same replay fuzz)
 
 # The Mac apps link against AppKit and Metal.
 APPS=(cabal_cli cabal_bench cabal_voxel_bench cabal_sound_bench cabal_ui_bench cabal_demo_web cabal_cowboy_web)
@@ -53,15 +55,41 @@ test_package() {
   fi
 }
 
-tests() {
+test_scripts() {
   scripts/build-cowboy-mac-app.sh --audit-only
   python3 scripts/test_audit_assets.py
+  python3 scripts/audit_load_bearing.py
+  python3 scripts/test_audit_load_bearing.py
+  python3 scripts/test_load_bearing_seams.py
   python3 scripts/check_cowboy_meshes.py
   python3 scripts/test_cowboy_meshes.py
+  python3 scripts/test_compare_physics.py
+  python3 scripts/test_rewind.py
+  python3 scripts/test_voxel_rooms.py
+}
+
+run_tests() {
+  # After a clean build the first Blood test initializes the workspace selection.
+  # Concurrent first requests supersede each other before any tests run.
+  test_package "$1"
+  shift
+  if (( $# == 0 )); then return; fi
   export LOGS
   export -f test_package
   # shellcheck disable=SC2016
-  printf '%s\n' pkg/*/ apps/*/ | xargs -n 1 -P "${JOBS:-4}" bash -c 'test_package "$0"'
+  printf '%s\n' "$@" | xargs -n 1 -P "${JOBS:-4}" bash -c 'test_package "$0"'
+}
+
+packages() {
+  test_scripts
+  run_tests pkg/*/
+}
+
+applications() { run_tests apps/*/; }
+
+tests() {
+  test_scripts
+  run_tests pkg/*/ apps/*/
 }
 
 # One at a time: builds in one workspace cancel each other.
@@ -98,6 +126,12 @@ same() {
   python3 scripts/check_saves.py "$OUT/cabal_cli"
 }
 
+replay() {
+  need_cli
+  python3 scripts/check_demo_posts.py "$OUT/cabal_cli"
+  python3 scripts/check_demo_replay.py "$OUT/cabal_cli"
+}
+
 fuzz() {
   need_cli
   local given=("$OUT/cabal_cli" --out "$OUT/fuzz" --workers "${JOBS:-4}" --seed "${FUZZ_SEED:-1}")
@@ -107,7 +141,7 @@ fuzz() {
 
 for step in "${STEPS[@]}"; do
   case "$step" in
-    fetch | types | lint | tests | build | shaders | smoke | same | fuzz) ;;
+    fetch | types | lint | tests | packages | applications | build | shaders | smoke | same | replay | fuzz) ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
   echo "== $step"

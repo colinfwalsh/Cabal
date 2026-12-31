@@ -119,7 +119,7 @@ pub fn Part.run(
         .Meet => {
             // The others are busy with the other parts.
             provide { Hands.Alone } {
-                meet_pairs(pw, voxels, s, dt, mut part, mut room)
+                meet_pairs(pw, voxels, s, dt, false, mut part, mut room)
             }
         }
         .Sweep => {
@@ -242,7 +242,7 @@ priv fn update_contacts(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mu
         for i in 0..used {
             if parts[i].waits {
                 parts[i].may_wait = false
-                meet_pairs(pw, voxels, s, dt, mut parts[i], mut room)
+                meet_pairs(pw, voxels, s, dt, false, mut parts[i], mut room)
             }
             lost = take_contacts(mut pw.contacts, mut s, parts[i]) || lost
         }
@@ -252,17 +252,30 @@ priv fn update_contacts(mut pw: PhysicsWorld, voxels: cabal_voxel.VoxelWorld, mu
         let room = std.mem.replace(mut s.room, PartRoom {})
         room.volume.memo.on = true
         make_parts(mut parts, 1)
+        // With no old records, every part only appends. Write straight into the two
+        // result lists in pair order while keeping each part's own box lookup.
+        let direct = pw.contacts.is_empty()
+        if direct {
+            std.mem.swap(mut s.added, mut parts[0].fresh)
+            std.mem.swap(mut s.keys, mut parts[0].keys)
+        }
         let (first, from) = (0u64, 0u64)
         loop {
             plan_part(pw.contacts, s, first, from, mut parts[0])
             parts[0].may_wait = false
-            meet_pairs(pw, voxels, s, dt, mut parts[0], mut room)
-            lost = take_contacts(mut pw.contacts, mut s, parts[0]) || lost
+            meet_pairs(pw, voxels, s, dt, direct, mut parts[0], mut room)
+            if !direct {
+                lost = take_contacts(mut pw.contacts, mut s, parts[0]) || lost
+            }
             first = parts[0].end
             from = parts[0].to
             if first == s.pairs.len() {
                 break
             }
+        }
+        if direct {
+            std.mem.swap(mut s.added, mut parts[0].fresh)
+            std.mem.swap(mut s.keys, mut parts[0].keys)
         }
         s.room = move room
     }
@@ -317,21 +330,90 @@ priv fn plan_part(contacts: Vec<ContactRecord>, s: Scratch, first: u64, from: u6
     }
 }
 
+/// Fresh geometry for two boxes travelling together without turning. With zero relative
+/// travel and zero swing, search_path tests just this offset at the speculative margin.
+@derive(Copy)
+priv struct BoxContact {
+    offset: Vec3f
+    half_a: Vec3f
+    half_b: Vec3f
+    record: Option<ContactRecord>
+}
+
+priv const BOX_SLOTS: u64 = 128
+
+/// Even the sign of zero can show up in the stored pose.
+priv fn same_bits(a: Vec3f, b: Vec3f) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+priv fn unturned(q: Quatf) -> bool {
+    (q.x.to_bits() | q.y.to_bits() | q.z.to_bits()) == 0 && q.w == 1.0
+}
+
+/// Remember both contacts and misses within this part. The offset chooses a slot,
+/// but both sizes and the entire offset must match before a pair can reuse a test.
+priv fn fresh_contact(
+    mut boxes: Vec<Option<BoxContact>>,
+    reuse: bool,
+    id_a: u64,
+    id_b: u64,
+    a: Mover,
+    b: Mover,
+    dt: f64,
+    mut room: PartRoom,
+) -> Option<ContactRecord> {
+    if !reuse || a.v != b.v || a.w != Vec3f.ZERO || b.w != Vec3f.ZERO || !unturned(a.q) || !unturned(b.q) ||
+        !a.reach.is_finite() || !b.reach.is_finite() {
+        return test_contact(id_a, id_b, a, b, dt, mut room)
+    }
+    let .Box { half_extents: ha } = a.shape else { return test_contact(id_a, id_b, a, b, dt, mut room) }
+    let .Box { half_extents: hb } = b.shape else { return test_contact(id_a, id_b, a, b, dt, mut room) }
+    let d = b.x.sub(a.x)
+    let key = mix(mix(mix(0, d.x.to_bits()), d.y.to_bits()), d.z.to_bits())
+    let i = (key ^ (key >> 32)) % BOX_SLOTS
+    if boxes.is_empty() { boxes = Vec.filled(BOX_SLOTS, .None) }
+    if boxes[i] is .Some(old) {
+        if same_bits(d, old.offset) && same_bits(ha, old.half_a) && same_bits(hb, old.half_b) {
+            let .Some(r) = old.record else { return .None }
+            return .Some(ContactRecord { entity_a: id_a, entity_b: id_b, ..r })
+        }
+    }
+    let r = test_contact(id_a, id_b, a, b, dt, mut room)
+    boxes[i] = .Some(BoxContact { offset: d, half_a: ha, half_b: hb, record: r })
+    r
+}
+
+@inline(always)
+priv fn test_contact(id_a: u64, id_b: u64, a: Mover, b: Mover, dt: f64, mut room: PartRoom) -> Option<ContactRecord> {
+    let .Some(m) = meet(a, b, dt, mut room.buffers, mut room.patch) else { return .None }
+    .Some(record_meeting(id_a, id_b, a, b, m, room.patch))
+}
+
 /// Finds the contacts of the pairs of a part.
 priv fn meet_pairs(
     pw: PhysicsWorld,
     voxels: cabal_voxel.VoxelWorld,
     s: Scratch,
     dt: f64,
+    direct: bool,
     mut part: Part,
     mut room: PartRoom,
 ) needs { Hands } {
     part.waits = false
-    part.keys.clear()
-    part.fresh.clear()
+    if !direct {
+        part.keys.clear()
+        part.fresh.clear()
+    }
     part.places.clear()
     part.lost.clear()
     part.outdated.clear()
+    // Only look for repeats in large groups with no previous contacts.
+    let boxes: Vec<Option<BoxContact>> = []
+    let reuse = part.from == part.to && part.end - part.first >= BOX_SLOTS
+    // Storage for the stationary side when a pair lacks a sweep.
+    let fixed_a = Mover {}
+    let fixed_b = Mover {}
     let old = part.to
     let at = part.from
     for i in part.first..part.end {
@@ -369,14 +451,22 @@ priv fn meet_pairs(
         }
         let found = false
         if boxes_meet(pw, s, ia, ib) {
-            let a = mover_at(pw, s, ia)
-            let b = mover_at(pw, s, ib)
+            // A body's sweep is immutable throughout this part. Borrow it in place.
+            let ma = s.proxies[ia].mover
+            let mb = s.proxies[ib].mover
+            let a: view Mover = if ma == NONE {
+                fixed_a = still(s.grids, pw.bodies[ia])
+                fixed_a
+            } else { s.movers[ma.to_u64()] }
+            let b: view Mover = if mb == NONE {
+                fixed_b = still(s.grids, pw.bodies[ib])
+                fixed_b
+            } else { s.movers[mb.to_u64()] }
             let same_shapes = !pw.bodies[ia].reshaped && !pw.bodies[ib].reshaped
             if known && same_shapes && still_holds(pw.contacts[at], a, b, dt) {
                 found = true
-            } else if meet(a, b, dt, mut room.buffers, mut room.patch) is .Some(m) {
+            } else if fresh_contact(mut boxes, reuse, id_a, id_b, a, b, dt, mut room) is .Some(r) {
                 found = true
-                let r = record_meeting(id_a, id_b, a, b, m, room.patch)
                 if known {
                     if same_shapes {
                         take_impulses(mut r, pw.contacts[at])
@@ -444,7 +534,14 @@ priv fn merge_records(mut list: Vec<ContactRecord>, mut more: Vec<ContactRecord>
     }
     out.clear()
     let next: u64 = 0
+    let first: u64 = 0
     for i in 0..list.len() {
+        // Keep a run of live records that precede the next insertion.
+        if list[i].count > 0 && (next == more.len() || (compare_records(list[i], more[next]) is .Less)) {
+            continue
+        }
+        append_records(mut out, list, first, i)
+        first = i + 1
         while next < more.len() && (compare_records(more[next], list[i]) is .Less) {
             if more[next].count > 0 {
                 out.push(more[next])
@@ -461,6 +558,7 @@ priv fn merge_records(mut list: Vec<ContactRecord>, mut more: Vec<ContactRecord>
             out.push(list[i])
         }
     }
+    append_records(mut out, list, first, list.len())
     while next < more.len() {
         if more[next].count > 0 {
             out.push(more[next])
@@ -468,4 +566,16 @@ priv fn merge_records(mut list: Vec<ContactRecord>, mut more: Vec<ContactRecord>
         next += 1
     }
     std.mem.swap(mut list, mut out)
+}
+
+/// Copy a consecutive run at once when it fits. Otherwise grow exactly as individual pushes do.
+priv fn append_records(mut out: Vec<ContactRecord>, list: Vec<ContactRecord>, first: u64, end: u64) {
+    if first == end { return }
+    let n = end - first
+    let at = out.len()
+    if n <= out.cap() - at {
+        std.buf.copy_from_slice(mut out.items, at, list, first, n)
+    } else {
+        for i in first..end { out.push(list[i]) }
+    }
 }

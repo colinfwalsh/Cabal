@@ -11,7 +11,7 @@ python3 examples/mill/reinforce.py build/cabal_cli examples/mill/mill.game.json 
 
 The mill holds 980,808 voxels of 10 cm and weighs 1,497 t. It carries itself with a reserve of 140 %: the joint with the most load, a timber beam, carries 41.5 % of what it could.
 
-What you see today: every part that has lost its hold is a body of its own. It falls, breaks where it lands on the yard or on other rubble, and lies still in the end. How the rubble falls depends on the tick in which you press: in 254 of 256 tries it lay still after 12.5 to 23 seconds, half of them within 13.9 and nine of ten within 16.4. In the other two a pier rocked on its foot and stood still after 32. The same tick always gives the same collapse.
+Every part that loses its hold becomes a body of its own. It falls, breaks where it lands on the yard or on other rubble, and can move again when its support changes. The tick when you press the button determines how the mill falls. Repeating the same tick gives the same collapse.
 
 - The side that was blown up goes first. The last charge goes off after 2.5 seconds, and less than a second later the wall on that side has come off. The other one follows, in the middle 0.6 seconds later, and never first in 64 tries. All of it still stands for a moment, large pieces on one another like blocks without mortar. Those that carry too much crack, and the tower sinks into the building. From outside the order is harder to see, because the parts of a wall that has come off still stand on one another: in 62 of 128 tries the far wall was down to half its height as soon as the near one, or sooner.
 - What is left differs as much from tick to tick as from side to side. In 64 tries, 32 for each side, the rubble was 2.3 to 2.7 m high on average; the mill was 14.9 m. Here and there a corner of the walls still stands, and panels of the floors lean on the heap.
@@ -31,6 +31,37 @@ No more than 160 pieces are to move at once, where those that hardly stir count 
 | `reinforce.py` | makes a building survive an attack. It works for any game file, building and input |
 | `make_textures.py` | draws the eight pictures in `textures/` from formulas and a seed, 1 MB in all |
 | `textured.py` | brings the pictures into the game, makes a material for each surface, and names them in the looks of brick, timber and iron |
+
+## Measuring first rest and later activity
+
+From the repository root, run the release benchmark for both sides.
+
+```sh
+blood build cabal_voxel_bench.main --release -o build/cabal_voxel_bench
+build/cabal_voxel_bench heap examples/mill/mill.game.json west 1 128 --follow
+build/cabal_voxel_bench heap examples/mill/mill.game.json east 1 128 --follow
+```
+
+The two numbers give the first input delay in ticks and the number of runs. Each run waits one tick longer before pressing the button. Starting 361 ticks after the input, the benchmark checks for an empty structural queue, no falling rubble lots and no awake dynamic bodies. The first line reports when all three conditions first hold. If that hasn’t happened by tick 1,800, the run ends there and skips the follow-up.
+
+`--follow` adds a second line. It counts how many of the next 120 simulation ticks (two seconds) break any of those conditions. It gives the first and last active offsets from 1 to 120 or `none`, and indicates whether offset 120 was active. A later scan may release more rubble, even after a quiet window. At each endpoint, `balanced` compares exact totals for each material with the quantities before the input. Those totals include any material that left the world, reported separately by `drifted`.
+
+In 256 runs, half reached first rest within 13.8 seconds and the last at 29.4 seconds. Of the 202 that reached it within 15 seconds (900 ticks), 86 became active again during the next two seconds. Of the 54 that took longer, nine became active again. Every run balanced at both endpoints and none lost material to drift.
+
+| Input | First rest within 15 s | Active again after first rest | Active at offset 120 |
+| --- | ---: | ---: | ---: |
+| West | 106 of 128 | 58 of 128 | 5 of 128 |
+| East | 96 of 128 | 37 of 128 | 3 of 128 |
+
+Use `--trace-rest` in place of `--follow` to see which conditions prevent rest.
+
+```sh
+build/cabal_voxel_bench heap examples/mill/mill.game.json west 43 1 --trace-rest
+```
+
+This keeps both report lines and adds a log of changes. The `ticks` line starts at 361 after the input and ends at first rest or the cap. If the heap rests, the `offsets` line starts at 1 after that rest and covers 120 ticks. Each line ends with the game and physics hashes at its own endpoint.
+
+`S` means the structural queue has work, `F` means lots are falling and `D` means at least one dynamic body is awake. Letters can occur together. A dash means all three conditions for rest hold. Read each entry until the next change. For example, west 43 starts its follow-up with `1=- 10=F 37=-`. Only falling lots prevented rest on offsets 10 through 36. These are observations after each step. They don’t say what caused a change or whether an awake body moved.
 
 ## Its surfaces
 

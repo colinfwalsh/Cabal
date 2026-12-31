@@ -7,8 +7,16 @@ The first version meant for others. If you used an earlier state of the reposito
 ### Added
 
 - `./install.sh` builds a checkout-local `./cabal` and checks it against Orb Run before replacing an existing build.
+- `scripts/check.sh replay` compares all 10,800 ticks of a Load-bearing shift with a common reference at 1, 2, 4, 8 and 14 threads.
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
 - The physics solver measures each contact block as it starts relaxation, compares four round counts together and skips unused rolling inertia calculations. The [wall and pyramid benchmarks](docs/STATUS.md#solver-comparison) use less CPU time on eight threads.
+- Physics workers claim fixed blocks from ranges and reuse identical box tests within groups of new pairs. The [first tick with 5,000 pieces](docs/STATUS.md#first-tick-with-5000-pieces) runs faster on one and eight threads.
+- Navigation projects solid voxel bricks directly and reuses the heights of [identical adjacent columns](docs/STATUS.md#projecting-voxel-columns) when rebuilding walkable ground.
+- Navigation builds empty and uniformly flat tiles directly and skips repeated clearance checks on [level ground](docs/STATUS.md#level-floors-and-empty-tiles).
+- The structural solver counts matching voxel columns together when calculating joint strength. This reduces the time to [measure post loads after rewind](docs/STATUS.md#post-loads-after-rewind) in Load-bearing.
+- Navigation skips voxel layers above a walker's reach when rebuilding [ground after rewind](docs/STATUS.md#walking-ground-after-rewind).
+- The voxel contact search scores each axis as it tests it. The [Load-bearing collapse](docs/STATUS.md#voxel-contacts-during-the-collapse) ran faster in three paired trials with the same world and physics hashes.
+- The physics hash processes state in 256 KiB batches. [Rewinding 5,000 boxes](docs/STATUS.md#physics-hash-during-restore) allocates 36% fewer bytes per restore and returns the same hashes.
 - `python3 scripts/check_cowboy_meshes.py` checks the geometry of the eight High Noon Cabal models and compares their dimensions with the [model recipe](assets/cowboy/README.md#geometry-and-scale). CI runs it alongside tests with deliberately damaged meshes.
 - The High Noon Cabal Mac build checks [asset origins](assets/cowboy/README.md) before replacing the app and includes the MIT notice in the bundle. Run `scripts/build-cowboy-mac-app.sh --audit-only` to check the files separately.
 - **MCP server** with 19 tools, over stdio and HTTP (revision 2026-07-28): `cabal mcp`.
@@ -131,6 +139,8 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Changed
 
+- For small grounded structures, `voxel.check` and the simulation now try redistributing the load before joints wear. Some rooms that used to settle after several rounds of wear now stand without it. This can change their state hashes and the outcome of later edits. See the [room comparisons](docs/STATUS.md#known-limits).
+
 - **The recorded mill shift uses the new rubble simulation.** The player studies the loads for 450 ticks before setting the first charge. At 440 ticks the corner no longer fell on the alternate run. The 721 stored answers now cover the combined terrain, rubble, sound and shift changes, including the new collapse hashes and pictures of flying debris.
 
 - **Forty people work in [Load-bearing](examples/load_bearing/README.md).** They react to a blow at the wall, fall with the racks, hear the horn and leave through the main door or the cart entry. The charges unlock when everyone is clear. The shift comes back if the mill holds. The horn and presses come from Millhands. Both games check only people and the player in the danger zone.
@@ -211,6 +221,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- In Load-bearing, a second look at the loads before the first charge now shows all four red posts. A short first look while the board was locked used to leave the next view outside. Walking or releasing L returns the camera to the player. The crane and coloured sleeves changed world hashes at course ticks 5,011 through 5,516. This updates nine one-second replay blocks and the `sim.expect` and `engine.status` references at tick 5,059. Simulation ticks and physics hashes matched the previous game at all 10,800 ticks.
 - Load-bearing now uses the same fracture pattern for a rescue trial and its live proof. Waiting one more tick for an answer could leave the mill standing with different damage. The rule action `explode` accepts an optional `fracture_seed` in place of the tick. Existing rules and `voxel.explode` keep their original behaviour.
 
 - Load-bearing measures the loads once per tick even if L or the final attack coincides with the regular measurement. The door now sounds when it moves, after the last worker comes in. At A1 the camera moves outside before the first debris hits, keeping the microphone in the same place through the impact. That changes four stored answers in shot 6. The collapse itself has the same hash.
