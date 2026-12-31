@@ -101,6 +101,8 @@ The engine doesn't know about threads. It asks the service `cabal_render.Painter
 
 A crew runs a list of stages. A stage is a number of blocks, a block is a fixed range of items, and the next stage starts when every block of this one is done. A physics solver has one stage per color of contacts and sweep, all in one parallel region, because starting a region costs more than passing from one stage to the next.
 
+Workers divide the block numbers into contiguous ranges. Each worker claims blocks from its own range first, then helps with the others. An atomic counter per range advances across stages, so a late worker cannot claim a block twice. Changing the thread count changes which ranges workers try first. The blocks and the order of the sums stay fixed.
+
 | Rule | Who sees to it |
 | --- | --- |
 | Blocks don't race | the compiler: a block can only change atomics and what is behind a lock |

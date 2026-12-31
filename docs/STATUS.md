@@ -43,7 +43,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
-| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.82 ms on one thread and 2.18 ms on eight (targets 9.5 and 2 ms). The wall averaged 5.07 ms on eight, worst 6.55 ms (targets 4 and 8 ms). |
+| 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.51 ms on one thread and 2.14 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.90 ms on eight, worst 6.33 ms (targets 4 and 8 ms). |
 | 8. Destruction | Across three runs of the [full shift](#the-shift-in-load-bearing), one of 5,157 collapse and replay ticks exceeded 12 ms, down from six. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
@@ -85,7 +85,7 @@ On the integrated release build (80de07c), `scripts/check_demo.py` found the sam
 
 | Check | Covers |
 | --- | --- |
-| 2,273 unit and property tests | every Blood package |
+| 2,274 unit and property tests | every Blood package |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 14 tests covering geometry, scale, transforms and malformed files |
 | `check_proof.py` | checks the event at tick 600 in both projects and reports elapsed time. CI runs each once. |
@@ -302,6 +302,17 @@ A later comparison of 733d2b1 and d27b1d6 used 12 pairs per setting. In a fresh 
 The solver now tracks a push only if it needs extra relaxation rounds. It reuses result slots and each stage wakes its own sleeping threads. The barrier between colors remains. The pyramid and wall hashes matched across both builds at one and eight threads. Tests also change the order of the blocks with `Crew.shuffled`.
 
 Run `build/cabal_bench speed --only B9 --threads 8 --runs 5 --json` and repeat with `B1` for the pyramid. The comparisons alternate which release build goes first. Each average is the fastest run's average, and each worst tick is the maximum of the best time for each tick. The tables give the median of each measure across pairs.
+
+In 98d5e5d each worker scanned every block before leaving a stage. Workers now claim blocks from contiguous ranges, each with its own counter on a separate cache line. A worker can still finish the entire stage alone. Block sizes, colors and barriers stay the same. The comparison below used a one-minute host load of 3.2 to 3.9.
+
+| Scene | Threads | Pairs | 98d5e5d, average / worst | Range counters, average / worst |
+| --- | ---: | ---: | ---: | ---: |
+| B1 pyramid, 5,050 boxes | 1 | 6 | 6.506 / 9.185 ms | 6.514 / 9.236 ms |
+| B1 pyramid, 5,050 boxes | 8 | 12 | 2.191 / 3.322 ms | 2.138 / 3.234 ms |
+| B9 wall, 10,000 bricks | 1 | 6 | 12.783 / 15.312 ms | 12.790 / 15.237 ms |
+| B9 wall, 10,000 bricks | 8 | 12 | 5.042 / 6.508 ms | 4.900 / 6.333 ms |
+
+Both eight-thread averages improved in all 12 pairs. Median process CPU time fell 1.8% for the pyramid and 2.6% for the wall. Both averages remain above the 2 and 4 ms goals. The wall met its 8 ms worst-tick goal. Very short stages cost more. In eight pairs of `build/cabal_bench crew`, the median cost of a stage with one no-op block per worker rose from 0.40 to 0.52 µs on eight threads.
 
 In d27b1d6 the solver measures each block when it first uses it, compares four contact counts together and skips rolling inertia calculations when no contact in the block needs them. The following comparison used 733d2b1 as the control at host load 5.7 to 7.9.
 
