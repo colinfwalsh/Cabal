@@ -874,7 +874,7 @@ Benchmarks show where agents still fail. The best agent solves 54% of [GameDevBe
 
 ## Known limits
 
-- A loaded game without voxels and ground is deterministic, but not a bit-exact continuation of the session that saved it: solver caches are saved only in games that have one of the two.
+- Older files that omit solver state and files with edited bodies can resume with bodies awake. New saves include solver state after the first physics step, even in scenes without terrain or voxels.
 - A fast body can pass through another moving body unless it has `ccd`.
 - Long chains stretch when they swing or carry a weight, a ball with restitution 1 loses height, and a rare collision adds a little energy: see [the numbers](#correctness).
 - A body can't rest on others that are far lighter. A plate on four boxes holds with 100 times their mass; with 1,000 times it sinks in by 2 cm, or 12 cm after a fall of 4 m, and with 8,000 times it goes through them to the ground.
