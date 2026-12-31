@@ -52,11 +52,11 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
   | Post | Colour | What fell |
   | --- | --- | --- |
   | the eleven others | green | nothing, 88 times of 88 |
-  | A1 | orange | only the corner 300 times of 384. Twice it still leaned after 15 seconds, and 82 times everything fell, 55 of them some seconds after the corner |
-  | B2 | red | everything 7 times, all but the corner once |
-  | B3 | red | everything 5 times, all but the corner 3 times |
+  | A1 | orange | only the corner 305 times of 384. Twice it still leaned after 15 seconds, and 77 times everything fell, 57 of them some seconds after the corner |
+  | B2 | red | everything, 8 times of 8 |
+  | B3 | red | everything 6 times, all but the corner twice |
   | C2 | red | everything 4 times, all but the corner 4 times |
-  | C3 | red | everything 4 times, all but the corner 4 times |
+  | C3 | red | everything 5 times, all but the corner 3 times |
 
   Posts that are already gone change this. The same tick and the same posts always give the same collapse.
 - **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 96 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels. In the end it carried at most 92 % of what breaks it, for a moment up to 185 %. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
