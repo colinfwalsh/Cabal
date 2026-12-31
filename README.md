@@ -23,29 +23,30 @@ An agent can build a game with Cabal, play it, look at it and prove that it work
 
 ## Install
 
-You need `git` and, on Linux, `clang` and `lld`. Supported: macOS 15 on Apple silicon, Linux on x86-64 (v3) and arm64.
+On Apple silicon with macOS 15 or later, install the Command Line Tools with `xcode-select --install` if needed. On Linux (x86-64 v3 or arm64), install Git, curl, tar, Clang and LLD. On Ubuntu, run `sudo apt install git curl tar clang lld`.
 
 ```sh
 git clone https://github.com/colinfwalsh/Cabal.git && cd Cabal
-scripts/install-blood.sh                       # the pinned compiler, checked by checksum
-export PATH="$PWD/.toolchain/blood:$PATH"
-blood pkg fetch
-mkdir -p build
-blood build cabal_cli.main --release -o build/cabal_cli
+./install.sh
+./cabal --help
 ```
+
+The installer checks the pinned Blood compiler download, fetches dependencies, builds the release CLI and plays ten [Orb Run](examples/orb_run/README.md) tests without a display. It creates `./cabal` as a link to `build/cabal_cli` in this checkout. It leaves your shell settings and any system `cabal` command alone.
+
+Run `./install.sh` again after updating the source. A failed build or test leaves the previous CLI in place.
 
 ## Connect an agent
 
 Over stdio, for one agent (`--project` is the only folder it can read or write):
 
 ```sh
-claude mcp add cabal -- "$PWD/build/cabal_cli" mcp --project /path/to/my-game
+claude mcp add cabal -- "$PWD/cabal" mcp --project /path/to/my-game
 ```
 
 Over HTTP, for several agents in the same world:
 
 ```sh
-build/cabal_cli mcp --http 7777 --project /path/to/my-game    # prints the address and a token
+./cabal mcp --http 7777 --project /path/to/my-game    # prints the address and a token
 claude mcp add --transport http cabal http://127.0.0.1:7777/mcp \
   --header "Authorization: Bearer TOKEN" --header "Cabal-Agent: level-designer"
 ```
@@ -57,15 +58,15 @@ Physics and pictures use several threads, half of what the computer runs at once
 Any other program can speak JSON-RPC 2.0, one message per line:
 
 ```sh
-echo '{"jsonrpc":"2.0","id":1,"method":"engine.status"}' | build/cabal_cli serve
+echo '{"jsonrpc":"2.0","id":1,"method":"engine.status"}' | ./cabal serve
 ```
 
 ## Try it
 
 ```sh
-build/cabal_cli test --project examples/orb_run        # play tests of a small game
-build/cabal_cli screenshot orb_run.game.json shot.png --width 640 --height 400 --project examples/orb_run
-build/cabal_cli describe --category physics            # methods with their parameters
+./cabal test --project examples/orb_run        # play tests of a small game
+./cabal screenshot orb_run.game.json shot.png --width 640 --height 400 --project examples/orb_run
+./cabal describe --category physics            # methods with their parameters
 ```
 
 | Command | What it does |
@@ -85,8 +86,8 @@ Start with **Load-bearing** for a full shift at the mill or **Orb Run** for a sm
 From the repository root, use the file and project from the same row. These commands run without a display.
 
 ```sh
-build/cabal_cli run load_bearing.game.json --project examples/load_bearing --ticks 60
-build/cabal_cli test --project examples/load_bearing
+./cabal run load_bearing.game.json --project examples/load_bearing --ticks 60
+./cabal test --project examples/load_bearing
 ```
 
 | Game | Project | File | What to try |
@@ -107,8 +108,8 @@ build/cabal_cli test --project examples/load_bearing
 For an interactive window on macOS 26 with Metal 4, use `play` with the same file and project.
 
 ```sh
-build/cabal_cli play mill.game.json --project examples/mill                                  # the arrow keys fire the charges
-build/cabal_cli play orb_run.game.json --project examples/orb_run --http 8787 --record my.json   # with agents in the same game
+./cabal play mill.game.json --project examples/mill                                  # the arrow keys fire the charges
+./cabal play orb_run.game.json --project examples/orb_run --http 8787 --record my.json   # with agents in the same game
 ```
 
 It prints which keys, mouse buttons and gamepad controls the game has. A game says so itself with `sim.set_controls`, which is saved in the game file; without that, inputs with usual names such as `move_x`, `jump` or `fire` get the usual keys. A game without a player has a free camera: click, then fly with the mouse, W A S D, Q and E. Escape opens a menu with go on, start again, volume and quit. F1 shows the frame time and the last error, F2 stops the game and lets it go on, F3 is the free camera. Where a game has buttons, click them, or choose with the arrow keys or the gamepad and press Enter or A; Tab gives the keys to the buttons and back to the game.
@@ -160,6 +161,7 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 **High Noon Cabal** is a shooting gallery. **Cabal Arena** is a rolling-ball game. Both have standalone Mac and browser apps. For the browser, run one server and open [High Noon Cabal](http://localhost:8080) or [Cabal Arena](http://localhost:8081).
 
 ```sh
+export PATH="$PWD/.toolchain/blood:$PATH"  # compiler from ./install.sh
 blood build cabal_cowboy_web.main --release -o build/cabal_cowboy_web && build/cabal_cowboy_web 8080
 blood build cabal_demo_web.main --release -o build/cabal_demo_web && build/cabal_demo_web 8081
 scripts/build-cowboy-mac-app.sh && open dist/HighNoonCabal.app
