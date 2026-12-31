@@ -70,6 +70,8 @@ In shot 4 the player briefly holds L before the last workers are clear, then hol
 
 The [one-thread measurements](../examples/load_bearing/README.md) met the 4 ms work median and 2 GB memory budgets. All [60 rescue trials](../examples/load_bearing/RESCUE.md) with the default pool held and matched their predictions within 30 seconds at load 3.8 to 6.1. At higher loads earlier runs missed the deadline. The rescue proof now repeats the same fracture pattern across different waits for the answer.
 
+The [offline challenge](../examples/load_bearing/README.md#save-the-mill) keeps every design and its pictures for comparison. Seeds 28 and 33 produced 18 and 22 designs respectively. Both winning mills matched the predicted voxel hash after the attack. The browser shows recorded results from the native engine.
+
 During a collapse, so many bodies can change at once that physics stops using its spatial trees for queries. The walkers then share a list of body bounds. Each downward sweep checks nearby bodies in the original order. Planes always qualify, and the filter allows for the corners of rotated voxel volumes. Follow-up rays still use the whole world.
 
 `python3 scripts/check_demo.py build/cabal_cli --compare build/old --runs 3` compared cf1e202 and 1d0452a on a 14-core Mac with one simulation thread and no drawing. The release builds alternated who went first every 60 ticks. Both hashes agreed on all 9,558 ticks in each run. Timings include the call and its hashes.

@@ -56,6 +56,7 @@ test_package() {
 }
 
 test_scripts() {
+  python3 -m unittest discover -s examples/load_bearing -p 'test_*.py'
   scripts/build-cowboy-mac-app.sh --audit-only
   python3 scripts/test_audit_assets.py
   python3 scripts/audit_load_bearing.py

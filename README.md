@@ -90,6 +90,8 @@ From the repository root, use the file and project from the same row. These comm
 ./cabal test --project examples/load_bearing
 ```
 
+**Can you match the rescuer’s lightest design?** Run `python3 examples/load_bearing/challenge.py` after installing Cabal. Open `build/rescue.html` locally, inspect the cutaways and choose a design before you fire the charges. The [rescue challenge](examples/load_bearing/README.md#save-the-mill) plays offline using the results of your own simulation.
+
 To [benchmark Load-bearing](examples/load_bearing/README.md), run `python3 scripts/check_demo_replay.py ./cabal --timing` on mains power. It checks five consecutive headless plays against the recorded simulation and reports any steps over 12 ms or rewinds over 16.6 ms.
 
 | Game | Project | File | What to try |

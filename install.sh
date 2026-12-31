@@ -62,3 +62,4 @@ if [[ ! -L cabal ]]; then ln -s "$binary" cabal; fi
 echo "Cabal is ready in $PWD"
 echo "  ./cabal --help"
 echo "  ./cabal run load_bearing.game.json --project examples/load_bearing --ticks 60"
+if command -v python3 >/dev/null; then echo "  python3 examples/load_bearing/challenge.py"; fi
