@@ -19,15 +19,16 @@ def stage(work, testing):
 
     def omit(path, names):
         # In tests take only the benchmark manifest, which has the dependencies
-        # of the real picture path, and supply our own small entry point.
+        # of the picture and physics tests, and supply our own small entry point.
         if testing and Path(path) == ROOT / "apps/cabal_bench":
             return set(names) - {"package.blood"}
         return {".blood", "build"}
 
     for name in ("pkg", "apps", ".blood/pkgs"):
         shutil.copytree(ROOT / name, work / name, ignore=omit)
-    crew = work / "pkg/cabal_crew"
-    shutil.copyfile(crew / "wasm/backend.blood.in", crew / "src/backend.blood")
+    for package, source in (("cabal_crew", "backend.blood"), ("cabal_hands", "rooms.blood")):
+        root = work / "pkg" / package
+        shutil.copyfile(root / "wasm" / (source + ".in"), root / "src" / source)
 
 
 def build(work, entry, output):

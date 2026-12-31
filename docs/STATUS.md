@@ -29,7 +29,9 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 With Blood 0.0.19, `python3 scripts/build_wasm.py --test` builds freestanding WebAssembly and runs it in Node. Run `blood pkg fetch` first and put `wasm-ld` on PATH or set `BLOOD_WASM_LD` to its path. To build a compatible workspace entry point, use `python3 scripts/build_wasm.py ENTRY -o build/game.wasm`.
 
-The [crew](ARCHITECTURE.md#several-cores) ran shuffled stages at widths 1–16 on one thread. In the same WebAssembly instance, `cabal_painter` matched the serial renderer pixel for pixel at 640 × 540 and produced identical PNG bytes in three parts. The browser, the native HTTP servers and the separate locks in `cabal_hands` are outside this test.
+The [crew](ARCHITECTURE.md#several-cores) ran shuffled stages at widths 1–16 on one thread. In the same WebAssembly instance, `cabal_painter` matched the serial renderer pixel for pixel at 640 × 540 and produced identical PNG bytes in three parts.
+
+In Node, `CrewHands` and `ShuffledHands` matched the serial physics reports and state hashes for eight steps of a wall hit by a ball and 128 steps of a pyramid that slept and woke. The test changes requested widths between steps and restores physics memory halfway through each scene. Browser integration and full game saves remain untested in WebAssembly.
 
 ## Asset origins
 
