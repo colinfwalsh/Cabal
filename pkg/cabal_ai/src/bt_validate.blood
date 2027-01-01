@@ -1,0 +1,164 @@
+namespace cabal_ai
+
+/// Why a tree was refused. `node_id` and `name` point at the node to fix.
+@derive(Eq, Show, std.Json)
+pub enum BtValidationError {
+    EmptyTree
+    TooManyNodes { count: u64, max: u64 }
+    DuplicateNodeId { node_id: u32, name: str }
+    MissingRoot { root: u32 }
+    MissingChild { node_id: u32, name: str, child: u32 }
+    /// `child` is the node itself or one of its ancestors.
+    Cycle { node_id: u32, name: str, child: u32 }
+    /// `node_id` is listed as a child twice. Its progress would be shared, so
+    /// give the second place a node of its own.
+    SharedChild { node_id: u32, name: str, first_parent: u32, second_parent: u32 }
+    TooDeep { node_id: u32, name: str, depth: u64, max: u64 }
+    InvalidParameter { node_id: u32, name: str, detail: str }
+}
+
+priv const BT_COMPARE_OPS: [str; 7] = ["eq", "ne", "gt", "ge", "lt", "le", "exists"]
+
+priv fn node_parameter_problem(kind: BtNodeKind) -> Option<str> {
+    match kind {
+        .Parallel { children, success_threshold } => {
+            if success_threshold.to_u64() > children.len() {
+                return .Some("success_threshold $success_threshold exceeds the ${children.len()} children")
+            }
+        },
+        .CheckBb { op, num_val, .. } => {
+            let known = false
+            for k in BT_COMPARE_OPS {
+                if k == op {
+                    known = true
+                }
+            }
+            if !known {
+                return .Some("unknown op \"$op\"; use eq, ne, gt, ge, lt, le or exists")
+            }
+            if !num_val.is_finite() {
+                return .Some("num_val must be finite")
+            }
+        },
+        .MoveTo { arrival_dist, .. } => {
+            if !arrival_dist.is_finite() || arrival_dist < 0.0 {
+                return .Some("arrival_dist must be finite and not negative")
+            }
+        },
+        .SetBb { value, .. } => {
+            if value is .Num { v } && !v.is_finite() {
+                return .Some("value must be finite")
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// One open node of the depth-first walk.
+priv struct BtFrame {
+    at: u64
+    next_child: u64
+    children: Vec<u32>
+}
+
+/// Checks a tree before it is stored. An accepted tree is a real tree: every id
+/// resolves, no node is its own ancestor or has two parents, and one tick visits
+/// at most `BT_MAX_NODES` nodes at a depth of at most `BT_MAX_DEPTH`.
+pub fn validate_tree(tree: BehaviorTree) fails { BtValidationError } {
+    if tree.nodes.is_empty() {
+        fail BtValidationError.EmptyTree
+    }
+    if tree.nodes.len() > BT_MAX_NODES {
+        fail BtValidationError.TooManyNodes { count: tree.nodes.len(), max: BT_MAX_NODES }
+    }
+    let ids: Set<u32> = Set.new()
+    for n in tree.nodes {
+        if !ids.insert(n.id) {
+            fail BtValidationError.DuplicateNodeId { node_id: n.id, name: n.name.clone() }
+        }
+        if node_parameter_problem(n.kind) is .Some(detail) {
+            fail BtValidationError.InvalidParameter { node_id: n.id, name: n.name.clone(), detail }
+        }
+    }
+    let index = index_nodes(tree)
+    let .Some(root_at) = index.lookup(tree.root) else {
+        fail BtValidationError.MissingRoot { root: tree.root }
+    }
+    let listed: Set<u32> = Set.new()
+    for n in tree.nodes {
+        for child in bt_children(n.kind) {
+            let _ = listed.insert(child)
+            if !ids.contains(child) {
+                fail BtValidationError.MissingChild { node_id: n.id, name: n.name.clone(), child }
+            }
+        }
+    }
+    // Nodes that the root does not reach never run, but a later edit can attach
+    // them, so they are walked as well.
+    let parent_of: Map<u32, u32> = Map.new()
+    let done: Set<u32> = Set.new()
+    walk_bt(tree, index, root_at, mut parent_of, mut done)?
+    for i in 0..tree.nodes.len() {
+        if !done.contains(tree.nodes[i].id) && !listed.contains(tree.nodes[i].id) {
+            walk_bt(tree, index, i, mut parent_of, mut done)?
+        }
+    }
+    // What is left has a parent but hangs off no root: it is on a loop.
+    for i in 0..tree.nodes.len() {
+        if !done.contains(tree.nodes[i].id) {
+            walk_bt(tree, index, i, mut parent_of, mut done)?
+        }
+    }
+}
+
+priv fn walk_bt(
+    tree: BehaviorTree,
+    index: Map<u32, u64>,
+    from: u64,
+    mut parent_of: Map<u32, u32>,
+    mut done: Set<u32>,
+) fails { BtValidationError } {
+    let open: Set<u32> = Set.new()
+    let _ = open.insert(tree.nodes[from].id)
+    let stack: Vec<BtFrame> = [BtFrame { at: from, next_child: 0, children: bt_children(tree.nodes[from].kind) }]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let parent = tree.nodes[stack[top].at].id
+        if stack[top].next_child >= stack[top].children.len() {
+            open.remove(parent)
+            let _ = done.insert(parent)
+            stack.truncate(top)
+            continue
+        }
+        let child = stack[top].children[stack[top].next_child]
+        stack[top].next_child += 1
+        if open.contains(child) {
+            fail BtValidationError.Cycle {
+                node_id: parent,
+                name: tree.nodes[stack[top].at].name.clone(),
+                child,
+            }
+        }
+        let child_at = index.lookup(child) ?? 0
+        if parent_of.lookup(child) is .Some(first_parent) {
+            fail BtValidationError.SharedChild {
+                node_id: child,
+                name: tree.nodes[child_at].name.clone(),
+                first_parent,
+                second_parent: parent,
+            }
+        }
+        parent_of.insert(child, parent)
+        if stack.len() >= BT_MAX_DEPTH {
+            fail BtValidationError.TooDeep {
+                node_id: child,
+                name: tree.nodes[child_at].name.clone(),
+                depth: stack.len() + 1,
+                max: BT_MAX_DEPTH,
+            }
+        }
+        let _ = open.insert(child)
+        stack.push(BtFrame { at: child_at, next_child: 0, children: bt_children(tree.nodes[child_at].kind) })
+    }
+}

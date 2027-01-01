@@ -20,13 +20,29 @@ priv fn work_item_id_exists(mesh: LoomMesh, item_id: str) -> bool {
             }
         }
     }
+    for u in mesh.unassigned {
+        if u.item.id == item_id {
+            return true
+        }
+    }
     false
+}
+
+/// Throughput rate usable as a divisor in `u64` cross-multiplication.
+priv fn safe_rate(rate: u64) -> u64 {
+    if rate == 0 {
+        1
+    } else if rate > LOOM_MAX_THROUGHPUT_RATE {
+        LOOM_MAX_THROUGHPUT_RATE
+    } else {
+        rate
+    }
 }
 
 priv fn frontier_weight_at(mesh: LoomMesh, idx: u64) -> u64 {
     let total: u64 = 0
     for item in mesh.frontiers[idx].items {
-        total += item.weight
+        total = sat_add(total, item.weight)
     }
     total
 }
@@ -41,84 +57,246 @@ priv fn pressure_bp_for(remaining_weight: u64, throughput_rate: u64) -> u64 {
     }
 }
 
-priv fn find_exact_lease_index(own_set: Vec<ScopeRegion>, target: ScopeRegion) -> Option<u64> {
-    for i in 0..own_set.len() {
-        if own_set[i] == target {
-            return .Some(i)
-        }
-    }
-    .None
+/// `a / b < c / d` without overflow, for divisors up to `LOOM_MAX_THROUGHPUT_RATE`.
+priv fn ratio_less(a: u64, b: u64, c: u64, d: u64) -> bool {
+    let qa = a / b
+    let qc = c / d
+    if qa != qc { qa < qc } else { (a % b) * d < (c % d) * b }
 }
 
-priv fn any_other_agent_owns_intersecting(
-    mesh: LoomMesh,
-    skip_a: u64,
-    skip_b: u64,
-    scope: ScopeRegion,
+/// `true` if moving `moved` weight lets the slower of the two agents finish
+/// strictly earlier: `max((D-m)/rd, (B+m)/rb) < max(D/rd, B/rb)`.
+priv fn move_improves_makespan(
+    donor_weight: u64,
+    donor_rate: u64,
+    bidder_weight: u64,
+    bidder_rate: u64,
+    moved: u64,
 ) -> bool {
-    for i in 0..mesh.membranes.len() {
-        if i == skip_a || i == skip_b {
+    if moved == 0 || moved > donor_weight {
+        return false
+    }
+    let rd = safe_rate(donor_rate)
+    let rb = safe_rate(bidder_rate)
+    // The donor always finishes earlier. The bidder must finish before the donor
+    // would have, and the donor must be the one that sets the makespan now.
+    ratio_less(bidder_weight, rb, donor_weight, rd)
+        && ratio_less(sat_add(bidder_weight, moved), rb, donor_weight, rd)
+}
+
+/// Weight whose transfer makes both agents finish at the same time.
+priv fn balancing_weight(
+    donor_weight: u64,
+    donor_rate: u64,
+    bidder_weight: u64,
+    bidder_rate: u64,
+) -> u64 {
+    let rd = safe_rate(donor_rate).to_f64()
+    let rb = safe_rate(bidder_rate).to_f64()
+    let w = (donor_weight.to_f64() * rb - bidder_weight.to_f64() * rd) / (rd + rb)
+    if w < 1.0 { 1 } else { std.f64.floor(w).to_u64() }
+}
+
+/// What remains of a lease on `held` when `taken` leaves it.
+///
+/// Boxes are cut exactly. Paths, subsystems and `Global` cannot express
+/// "everything except", so such a lease narrows to the scopes of the work still
+/// queued under it (`kept_scopes`). `.None` if nothing valid would remain.
+priv fn lease_remainder(
+    held: ScopeRegion,
+    taken: ScopeRegion,
+    kept_scopes: Vec<ScopeRegion>,
+) -> Option<Vec<ScopeRegion>> {
+    if region_contains(taken, held) {
+        return .Some([])
+    }
+    if held is .SpatialBox { .. } && taken is .SpatialBox { .. } {
+        return subtract_box(held, taken)
+    }
+    let out: Vec<ScopeRegion> = []
+    for scope in kept_scopes {
+        if !region_contains(held, scope) || regions_intersect(scope, taken) {
             continue
         }
-        if region_list_intersects(mesh.membranes[i].own_set, scope) {
-            return true
+        let known = loop (i: u64 = 0) {
+            if i >= out.len() {
+                break false
+            }
+            if region_contains(out[i], scope) {
+                break true
+            }
+            continue(i + 1)
+        }
+        if !known {
+            out.push(scope.clone())
         }
     }
-    false
+    if out.is_empty() { .None } else { .Some(out) }
 }
 
-priv fn can_transfer_whole_item(
+/// Scopes of the donor's items other than `skip_idx`.
+priv fn other_item_scopes(mesh: LoomMesh, donor_idx: u64, skip_idx: u64) -> Vec<ScopeRegion> {
+    let out: Vec<ScopeRegion> = []
+    for k in 0..mesh.frontiers[donor_idx].items.len() {
+        if k != skip_idx {
+            out.push(mesh.frontiers[donor_idx].items[k].scope.clone())
+        }
+    }
+    out
+}
+
+/// `true` if the donor can give up exclusive ownership of `taken`, which is all
+/// or part of its item `item_idx`, so that the bidder can lease it.
+///
+/// Requires that the donor owns `taken`, that no other queued item of the donor
+/// needs it, that every donor lease over it has a valid remainder, and that no
+/// third agent holds a lease on it.
+priv fn can_release_region(
     mesh: LoomMesh,
     donor_idx: u64,
     bidder_idx: u64,
     item_idx: u64,
+    taken: ScopeRegion,
 ) -> bool {
-    let scope = mesh.frontiers[donor_idx].items[item_idx].scope
-    let .Some(lease_idx) = find_exact_lease_index(mesh.membranes[donor_idx].own_set, scope) else {
+    for k in 0..mesh.frontiers[donor_idx].items.len() {
+        if k != item_idx && regions_intersect(mesh.frontiers[donor_idx].items[k].scope, taken) {
+            return false
+        }
+    }
+    let donor = mesh.membranes[donor_idx].agent
+    let owned = false
+    let needs_kept_scopes = false
+    for held in mesh.membranes[donor_idx].own_set {
+        if region_contains(held, taken) {
+            owned = true
+        }
+        if !same_region(held, taken) && regions_intersect(held, taken) {
+            needs_kept_scopes = true
+        }
+    }
+    if !owned {
         return false
     }
-    for j in 0..mesh.membranes[donor_idx].own_set.len() {
-        if j != lease_idx && regions_intersect(mesh.membranes[donor_idx].own_set[j], scope) {
-            return false
+    let pieces: u64 = 0
+    if needs_kept_scopes {
+        let kept = other_item_scopes(mesh, donor_idx, item_idx)
+        for held in mesh.membranes[donor_idx].own_set {
+            if !regions_intersect(held, taken) {
+                continue
+            }
+            let .Some(rest) = lease_remainder(held, taken, kept) else {
+                return false
+            }
+            pieces += rest.len()
         }
     }
-    for k in 0..mesh.frontiers[donor_idx].items.len() {
-        if k != item_idx && regions_intersect(mesh.frontiers[donor_idx].items[k].scope, scope) {
-            return false
-        }
+    if mesh.membranes[donor_idx].own_set.len() + pieces > LOOM_MAX_LEASES_PER_AGENT
+        || mesh.membranes[bidder_idx].own_set.len() >= LOOM_MAX_LEASES_PER_AGENT
+    {
+        return false
     }
-    !any_other_agent_owns_intersecting(mesh, donor_idx, bidder_idx, scope)
+    let footprint = donor_footprint_for(mesh, donor, taken)
+    first_conflicting_lease(
+        mesh,
+        donor,
+        mesh.membranes[bidder_idx].agent,
+        footprint,
+        mesh.clock_tick,
+    ) is .None
 }
 
-priv fn can_split_item_spatially(
-    mesh: LoomMesh,
+/// Footprint for leasing `scope` onward, with the facets and, for an exact
+/// match, the facts of the donor lease that covers it.
+priv fn donor_footprint_for(mesh: LoomMesh, donor: str, scope: ScopeRegion) -> LeaseFootprint {
+    if find_lease_index(mesh, donor, scope) is .Some(idx) {
+        return footprint_from_lease(scope, mesh.leases[idx].footprint)
+    }
+    for rec in mesh.leases {
+        if rec.agent == donor && region_contains(rec.footprint.scope, scope) {
+            return footprint_from_lease(scope, rec.footprint)
+        }
+    }
+    region_footprint(scope)
+}
+
+/// Moves exclusive ownership of `taken` from donor to bidder. The remaining
+/// pieces of the donor's leases keep their fencing token and expiry, since they
+/// never changed hands; the bidder's lease gets the token `fence`.
+///
+/// `can_release_region` must have held. Call it before the item itself moves.
+priv fn hand_over_region(
+    mut mesh: LoomMesh,
     donor_idx: u64,
     bidder_idx: u64,
     item_idx: u64,
-    left: ScopeRegion,
-    right: ScopeRegion,
-) -> bool {
-    let scope = mesh.frontiers[donor_idx].items[item_idx].scope
-    if regions_intersect(left, right) {
-        return false
-    }
-    if !region_contains(scope, left) || !region_contains(scope, right) {
-        return false
-    }
-    let .Some(lease_idx) = find_exact_lease_index(mesh.membranes[donor_idx].own_set, scope) else {
-        return false
-    }
-    for j in 0..mesh.membranes[donor_idx].own_set.len() {
-        if j != lease_idx && regions_intersect(mesh.membranes[donor_idx].own_set[j], right) {
-            return false
+    taken: ScopeRegion,
+    fence: u64,
+) {
+    let donor = mesh.membranes[donor_idx].agent.clone()
+    let granted = donor_footprint_for(mesh, donor, taken)
+    let kept = other_item_scopes(mesh, donor_idx, item_idx)
+    let affected: Vec<ScopeRegion> = []
+    for held in mesh.membranes[donor_idx].own_set {
+        if regions_intersect(held, taken) {
+            affected.push(held.clone())
         }
     }
-    for k in 0..mesh.frontiers[donor_idx].items.len() {
-        if k != item_idx && regions_intersect(mesh.frontiers[donor_idx].items[k].scope, right) {
-            return false
+    for held in affected {
+        let rest = lease_remainder(held, taken, kept) ?? []
+        let old = match find_lease_index(mesh, donor, held) {
+            .Some(idx) => mesh.leases[idx].clone(),
+            .None => LeaseRecord {
+                agent: donor.clone(),
+                footprint: region_footprint(held),
+                fence: 0,
+            },
+        }
+        let _ = remove_lease(mut mesh, donor, held)
+        for piece in rest {
+            if find_lease_index(mesh, donor, piece) is .Some(_) {
+                continue
+            }
+            let footprint = footprint_from_lease(piece, old.footprint)
+            install_lease(
+                mut mesh,
+                donor_idx,
+                move footprint,
+                old.fence,
+                old.granted_tick,
+                old.expires_tick,
+            )
         }
     }
-    !any_other_agent_owns_intersecting(mesh, donor_idx, bidder_idx, right)
+    let tick = mesh.clock_tick
+    let expires = expiry_after(tick, mesh.membranes[bidder_idx].lease_ttl_ticks)
+    install_lease(mut mesh, bidder_idx, move granted, fence, tick, expires)
+}
+
+/// Budget, in weight, that `bidder` may take from `donor` in one hand-off.
+priv fn handoff_budget(mesh: LoomMesh, donor_idx: u64, bidder_idx: u64, max_weight: u64) -> u64 {
+    let ideal = balancing_weight(
+        frontier_weight_at(mesh, donor_idx),
+        mesh.membranes[donor_idx].throughput_rate,
+        frontier_weight_at(mesh, bidder_idx),
+        mesh.membranes[bidder_idx].throughput_rate,
+    )
+    if max_weight < ideal { max_weight } else { ideal }
+}
+
+priv fn donor_move_improves(mesh: LoomMesh, donor_idx: u64, bidder_idx: u64, moved: u64) -> bool {
+    move_improves_makespan(
+        frontier_weight_at(mesh, donor_idx),
+        mesh.membranes[donor_idx].throughput_rate,
+        frontier_weight_at(mesh, bidder_idx),
+        mesh.membranes[bidder_idx].throughput_rate,
+        moved,
+    )
+}
+
+/// Weight to give when splitting an item of `weight` within `budget`.
+priv fn split_share(weight: u64, budget: u64) -> u64 {
+    let half = weight / 2
+    if half <= budget { half } else { budget }
 }
 
 priv fn donor_has_cleavable_work(
@@ -131,19 +309,25 @@ priv fn donor_has_cleavable_work(
     if count == 0 || max_weight == 0 {
         return false
     }
+    if !donor_move_improves(mesh, donor_idx, bidder_idx, 1) {
+        return false
+    }
+    let budget = handoff_budget(mesh, donor_idx, bidder_idx, max_weight)
     for k in 0..count {
         let item = mesh.frontiers[donor_idx].items[k]
         if !capability_matches(item.capability_tag, mesh.membranes[bidder_idx].capabilities) {
             continue
         }
         if count > 1 && item.weight > 0 && item.weight <= max_weight {
-            if can_transfer_whole_item(mesh, donor_idx, bidder_idx, k) {
+            if donor_move_improves(mesh, donor_idx, bidder_idx, item.weight)
+                && can_release_region(mesh, donor_idx, bidder_idx, k, item.scope)
+            {
                 return true
             }
         }
-        if item.splittable && item.weight >= 2 {
+        if item.splittable && item.weight >= 2 && split_share(item.weight, budget) >= 1 {
             if split_spatial_box(item.scope) is .Some(pair) {
-                if can_split_item_spatially(mesh, donor_idx, bidder_idx, k, pair.left, pair.right) {
+                if can_release_region(mesh, donor_idx, bidder_idx, k, pair.right) {
                     return true
                 }
             }
@@ -177,24 +361,53 @@ priv fn transfer_whole_item_at(
     donor_idx: u64,
     bidder_idx: u64,
     item_idx: u64,
+    fence: u64,
     mut transferred_items: Vec<WorkItem>,
     mut transferred_scopes: Vec<ScopeRegion>,
 ) -> u64 {
+    let scope = mesh.frontiers[donor_idx].items[item_idx].scope.clone()
+    hand_over_region(mut mesh, donor_idx, bidder_idx, item_idx, scope, fence)
     let .Some(item) = mesh.frontiers[donor_idx].items.try_remove(item_idx) else {
         return 0
     }
-    let scope = item.scope.clone()
     let weight = item.weight
-    if find_exact_lease_index(mesh.membranes[donor_idx].own_set, scope) is .Some(lease_idx) {
-        let _ = mesh.membranes[donor_idx].own_set.try_remove(lease_idx)
-    }
-    if !region_list_contains_exact(mesh.membranes[bidder_idx].own_set, scope) {
-        mesh.membranes[bidder_idx].own_set.push(scope.clone())
-    }
     add_watch_internal(mut mesh, donor_idx, scope)
     transferred_scopes.push(move scope)
     transferred_items.push(move item)
     weight
+}
+
+/// Splits donor item `idx` in half spatially and moves the right half, with
+/// `give_w` of its weight, into the transfer lists. Returns the seam.
+priv fn split_item_at(
+    mut mesh: LoomMesh,
+    donor_idx: u64,
+    bidder_idx: u64,
+    idx: u64,
+    pair: SplitPair,
+    give_w: u64,
+    fence: u64,
+    mut transferred_items: Vec<WorkItem>,
+    mut transferred_scopes: Vec<ScopeRegion>,
+) -> ScopeRegion {
+    let seq = mesh.next_split_seq
+    mesh.next_split_seq = sat_add(seq, 1)
+    hand_over_region(mut mesh, donor_idx, bidder_idx, idx, pair.right, fence)
+    let orig_id = mesh.frontiers[donor_idx].items[idx].id.clone()
+    let capability_tag = mesh.frontiers[donor_idx].items[idx].capability_tag.clone()
+    mesh.frontiers[donor_idx].items[idx].scope = pair.left.clone()
+    mesh.frontiers[donor_idx].items[idx].weight -= give_w
+    add_watch_internal(mut mesh, donor_idx, pair.right)
+    add_watch_internal(mut mesh, bidder_idx, pair.left)
+    transferred_scopes.push(pair.right.clone())
+    transferred_items.push(WorkItem {
+        id: "${orig_id}#cleave_${seq}",
+        scope: pair.right.clone(),
+        weight: give_w,
+        capability_tag,
+        splittable: true,
+    })
+    pair.right.clone()
 }
 
 priv fn cleave_for_bidder(
@@ -224,17 +437,14 @@ priv fn cleave_for_bidder(
             continue
         }
         let d_bp = pressure_bp_for(d_weight, mesh.membranes[i].throughput_rate)
-        if d_bp == 0 || d_bp <= bidder_bp || d_bp < min_donor_pressure_bp {
-            continue
-        }
-        if !donor_has_cleavable_work(mesh, i, bidder_idx, max_weight) {
+        if d_bp < bidder_bp || d_bp < min_donor_pressure_bp {
             continue
         }
         let better = match best_donor {
             .None => true,
             .Some(_) => d_bp > best_bp || (d_bp == best_bp && d_weight > best_weight),
         }
-        if better {
+        if better && donor_has_cleavable_work(mesh, i, bidder_idx, max_weight) {
             best_donor = .Some(i)
             best_bp = d_bp
             best_weight = d_weight
@@ -245,15 +455,15 @@ priv fn cleave_for_bidder(
         return .None
     }
 
-    let half_donor = if best_weight / 2 == 0 { 1 } else { best_weight / 2 }
-    let target_budget = if max_weight < half_donor { max_weight } else { half_donor }
-
+    let target_budget = handoff_budget(mesh, donor_idx, bidder_idx, max_weight)
     let transferred_items: Vec<WorkItem> = []
     let transferred_scopes: Vec<ScopeRegion> = []
     let transferred_weight: u64 = 0
     let split_seam: Option<ScopeRegion> = .None
+    let epoch = bump_epoch(mut mesh)
 
-    // Pass 1: Pop matching whole tail work items up to target_budget while leaving donor >= 1 item.
+    // Pass 1: move matching whole tail items up to the budget, leaving the donor
+    // at least one item (the head is what it is most likely working on).
     loop (scan: u64 = mesh.frontiers[donor_idx].items.len()) {
         if scan == 0 || transferred_weight >= target_budget {
             break
@@ -264,15 +474,16 @@ priv fn cleave_for_bidder(
         let idx = scan - 1
         let item = mesh.frontiers[donor_idx].items[idx]
         let fits = item.weight > 0
-            && transferred_weight + item.weight <= target_budget
+            && item.weight <= target_budget - transferred_weight
             && capability_matches(item.capability_tag, mesh.membranes[bidder_idx].capabilities)
-            && can_transfer_whole_item(mesh, donor_idx, bidder_idx, idx)
+            && can_release_region(mesh, donor_idx, bidder_idx, idx, item.scope)
         if fits {
             transferred_weight += transfer_whole_item_at(
                 mut mesh,
                 donor_idx,
                 bidder_idx,
                 idx,
+                epoch,
                 mut transferred_items,
                 mut transferred_scopes,
             )
@@ -280,80 +491,34 @@ priv fn cleave_for_bidder(
         continue(idx)
     }
 
-    // Pass 2: Spatially cleave a matching splittable SpatialBox item if budget remains.
+    // Pass 2: split a matching splittable box item if budget remains.
     if transferred_weight < target_budget {
         loop (scan: u64 = mesh.frontiers[donor_idx].items.len()) {
             if scan == 0 {
                 break
             }
             let idx = scan - 1
-            let can_try = mesh.frontiers[donor_idx].items[idx].splittable
-                && mesh.frontiers[donor_idx].items[idx].weight >= 2
-                && capability_matches(
-                    mesh.frontiers[donor_idx].items[idx].capability_tag,
-                    mesh.membranes[bidder_idx].capabilities,
-                )
+            let item = mesh.frontiers[donor_idx].items[idx]
+            let can_try = item.splittable
+                && item.weight >= 2
+                && capability_matches(item.capability_tag, mesh.membranes[bidder_idx].capabilities)
             if can_try {
-                let orig_scope = mesh.frontiers[donor_idx].items[idx].scope.clone()
-                if split_spatial_box(orig_scope) is .Some(pair) {
-                    if can_split_item_spatially(
-                        mesh,
-                        donor_idx,
-                        bidder_idx,
-                        idx,
-                        pair.left,
-                        pair.right,
-                    ) {
-                        let orig_weight = mesh.frontiers[donor_idx].items[idx].weight
-                        let half_item = orig_weight / 2
-                        let rem_budget = target_budget - transferred_weight
-                        let give_w = if half_item <= rem_budget { half_item } else { rem_budget }
-                        if give_w >= 1 && give_w < orig_weight {
-                            let keep_w = orig_weight - give_w
-                            let orig_id = mesh.frontiers[donor_idx].items[idx].id.clone()
-                            let orig_cap = mesh.frontiers[donor_idx].items[idx].capability_tag.clone()
-                            let seq = mesh.next_split_seq
-                            mesh.next_split_seq += 1
-
-                            let left_scope = pair.left.clone()
-                            let right_scope = pair.right.clone()
-
-                            // Shrink donor item and lease atomically to `left_scope`.
-                            mesh.frontiers[donor_idx].items[idx].scope = left_scope.clone()
-                            mesh.frontiers[donor_idx].items[idx].weight = keep_w
-                            if find_exact_lease_index(
-                                mesh.membranes[donor_idx].own_set,
-                                orig_scope,
-                            ) is .Some(lease_idx) {
-                                let _ = std.mem.replace(
-                                    mut mesh.membranes[donor_idx].own_set[lease_idx],
-                                    left_scope.clone(),
-                                )
-                            }
-
-                            // Grant `right_scope` lease to bidder and install mutual WatchSet seam.
-                            if !region_list_contains_exact(
-                                mesh.membranes[bidder_idx].own_set,
-                                right_scope,
-                            ) {
-                                mesh.membranes[bidder_idx].own_set.push(right_scope.clone())
-                            }
-                            add_watch_internal(mut mesh, donor_idx, right_scope)
-                            add_watch_internal(mut mesh, bidder_idx, left_scope)
-
-                            let cleaved_item = WorkItem {
-                                id: "${orig_id}#cleave_${seq}",
-                                scope: right_scope.clone(),
-                                weight: give_w,
-                                capability_tag: orig_cap,
-                                splittable: true,
-                            }
-                            split_seam = .Some(right_scope.clone())
-                            transferred_scopes.push(move right_scope)
-                            transferred_items.push(move cleaved_item)
-                            transferred_weight += give_w
-                            break
-                        }
+                let give_w = split_share(item.weight, target_budget - transferred_weight)
+                if split_spatial_box(item.scope) is .Some(pair) {
+                    if give_w >= 1 && can_release_region(mesh, donor_idx, bidder_idx, idx, pair.right) {
+                        split_seam = .Some(split_item_at(
+                            mut mesh,
+                            donor_idx,
+                            bidder_idx,
+                            idx,
+                            pair,
+                            give_w,
+                            epoch,
+                            mut transferred_items,
+                            mut transferred_scopes,
+                        ))
+                        transferred_weight += give_w
+                        break
                     }
                 }
             }
@@ -361,7 +526,8 @@ priv fn cleave_for_bidder(
         }
     }
 
-    // Pass 3: Fallback to smallest eligible whole item within max_weight if nothing transferred yet.
+    // Pass 3: nothing fitted the budget. Take the smallest whole item, provided
+    // that the pair still finishes earlier with it on the bidder's side.
     if transferred_items.is_empty() && mesh.frontiers[donor_idx].items.len() > 1 {
         let best_item: Option<u64> = .None
         let best_item_w: u64 = std.u64.MAX
@@ -369,13 +535,13 @@ priv fn cleave_for_bidder(
             let item = mesh.frontiers[donor_idx].items[k]
             if item.weight > 0
                 && item.weight <= max_weight
+                && item.weight <= best_item_w
                 && capability_matches(item.capability_tag, mesh.membranes[bidder_idx].capabilities)
-                && can_transfer_whole_item(mesh, donor_idx, bidder_idx, k)
+                && donor_move_improves(mesh, donor_idx, bidder_idx, item.weight)
+                && can_release_region(mesh, donor_idx, bidder_idx, k, item.scope)
             {
-                if item.weight <= best_item_w {
-                    best_item = .Some(k)
-                    best_item_w = item.weight
-                }
+                best_item = .Some(k)
+                best_item_w = item.weight
             }
         }
         if best_item is .Some(pick_idx) {
@@ -384,6 +550,7 @@ priv fn cleave_for_bidder(
                 donor_idx,
                 bidder_idx,
                 pick_idx,
+                epoch,
                 mut transferred_items,
                 mut transferred_scopes,
             )
@@ -400,15 +567,36 @@ priv fn cleave_for_bidder(
         add_watch_internal(mut mesh, bidder_idx, donor_anchor)
     }
 
+    let donor_name = mesh.membranes[donor_idx].agent.clone()
+    let handoff = finish_handoff(
+        mut mesh,
+        donor_name,
+        bidder_idx,
+        move transferred_items,
+        move transferred_scopes,
+        transferred_weight,
+        move split_seam,
+        epoch,
+    )
+    .Some(handoff)
+}
+
+/// Queues the moved items with the bidder and tells both sides.
+priv fn finish_handoff(
+    mut mesh: LoomMesh,
+    donor_name: str,
+    bidder_idx: u64,
+    move transferred_items: Vec<WorkItem>,
+    move transferred_scopes: Vec<ScopeRegion>,
+    transferred_weight: u64,
+    move split_seam: Option<ScopeRegion>,
+    epoch: u64,
+) -> FrontierHandoff {
     for item in transferred_items {
         mesh.frontiers[bidder_idx].items.push(item.clone())
     }
-
-    mesh.epoch += 1
-    let epoch = mesh.epoch
-    let donor_name = mesh.membranes[donor_idx].agent.clone()
     let bidder_name = mesh.membranes[bidder_idx].agent.clone()
-    let seam_scope = match split_seam {
+    let seam_scope = match move split_seam {
         .Some(s) => s,
         .None => transferred_scopes[0].clone(),
     }
@@ -442,21 +630,167 @@ priv fn cleave_for_bidder(
         "",
         payload_json,
     )
+    handoff
+}
+
+/// Hands unassigned work to `agent`, leasing each item's scope, until
+/// `max_weight` is reached. Items the agent lacks the capability for, or whose
+/// scope someone else has leased meanwhile, stay queued.
+///
+/// The returned hand-off has an empty `donor`. `submit_split_bid` and
+/// `rebalance_all` call this first, so idle bidders pick orphaned work up before
+/// they take any from a live agent.
+pub fn take_unassigned_work(
+    mut mesh: LoomMesh,
+    agent: str,
+    max_weight: u64,
+) -> Option<FrontierHandoff> {
+    let .Some(bidder_idx) = find_membrane_index(mesh, agent) else {
+        return .None
+    }
+    if mesh.unassigned.is_empty() || max_weight == 0 {
+        return .None
+    }
+    let epoch = bump_epoch(mut mesh)
+    let tick = mesh.clock_tick
+    let moved: Vec<WorkItem> = []
+    let scopes: Vec<ScopeRegion> = []
+    let moved_weight: u64 = 0
+    let waiting = std.mem.replace(mut mesh.unassigned, [])
+    for entry in move waiting {
+        let has_room = mesh.frontiers[bidder_idx].items.len() + moved.len() < LOOM_MAX_ITEMS_PER_AGENT
+            && mesh.membranes[bidder_idx].own_set.len() < LOOM_MAX_LEASES_PER_AGENT
+        let takes = has_room
+            && entry.item.weight <= max_weight - moved_weight
+            && capability_matches(entry.item.capability_tag, mesh.membranes[bidder_idx].capabilities)
+            && first_conflicting_lease(mesh, agent, agent, entry.footprint, tick) is .None
+        if !takes {
+            mesh.unassigned.push(move entry)
+            continue
+        }
+        if !authorize_write(mesh, agent, entry.item.scope) {
+            let expires = expiry_after(tick, mesh.membranes[bidder_idx].lease_ttl_ticks)
+            install_lease(mut mesh, bidder_idx, entry.footprint.clone(), epoch, tick, expires)
+        }
+        moved_weight += entry.item.weight
+        scopes.push(entry.item.scope.clone())
+        moved.push(entry.item.clone())
+    }
+    if moved.is_empty() {
+        return .None
+    }
+    let handoff = finish_handoff(
+        mut mesh,
+        "",
+        bidder_idx,
+        move moved,
+        move scopes,
+        moved_weight,
+        .None,
+        epoch,
+    )
     .Some(handoff)
+}
+
+/// Gives every unassigned item to the capable agent that would finish it first.
+priv fn place_unassigned_work(mut mesh: LoomMesh, mut handoffs: Vec<FrontierHandoff>) {
+    let attempts = mesh.unassigned.len()
+    for _ in 0..attempts {
+        if mesh.unassigned.is_empty() {
+            return
+        }
+        // Isolate the head item, so that the bid below can only take that one.
+        let rest = std.mem.replace(mut mesh.unassigned, [])
+        let .Some(head) = rest.try_remove(0) else {
+            return
+        }
+        let weight = head.item.weight
+        let best: Option<u64> = .None
+        let best_total: u64 = 0
+        for i in 0..mesh.membranes.len() {
+            let capable = capability_matches(head.item.capability_tag, mesh.membranes[i].capabilities)
+            if !capable
+                || first_conflicting_lease(
+                    mesh,
+                    mesh.membranes[i].agent,
+                    mesh.membranes[i].agent,
+                    head.footprint,
+                    mesh.clock_tick,
+                ) is .Some(_)
+            {
+                continue
+            }
+            let total = sat_add(frontier_weight_at(mesh, i), weight)
+            let better = match best {
+                .None => true,
+                .Some(b) => ratio_less(
+                    total,
+                    safe_rate(mesh.membranes[i].throughput_rate),
+                    best_total,
+                    safe_rate(mesh.membranes[b].throughput_rate),
+                ),
+            }
+            if better {
+                best = .Some(i)
+                best_total = total
+            }
+        }
+        mesh.unassigned.push(move head)
+        if best is .Some(idx) {
+            let agent = mesh.membranes[idx].agent.clone()
+            if take_unassigned_work(mut mesh, agent, std.u64.MAX) is .Some(h) {
+                handoffs.push(move h)
+            }
+        }
+        // Items nobody can take now go behind the ones not tried yet.
+        let unplaced = std.mem.replace(mut mesh.unassigned, move rest)
+        for entry in move unplaced {
+            mesh.unassigned.push(move entry)
+        }
+    }
 }
 
 /// Enqueues a `WorkItem` into `agent`'s splittable frontier.
 ///
 /// Automatically verifies or claims an exclusive lease for `item.scope` (failing
 /// with `LoomError.LeaseConflict` and emitting `ConflictPulse` if another agent
-/// owns an intersecting region).
+/// owns an intersecting region). The weight must not exceed `LOOM_MAX_ITEM_WEIGHT`.
+///
+/// Compares scopes by region alone; the runtime should prefer
+/// `enqueue_work_footprint`, which also sees overlaps between region kinds.
 pub fn enqueue_work(
     mut mesh: LoomMesh,
     agent: str,
     move item: WorkItem,
 ) fails { LoomError } {
+    let ttl = lease_ttl_of(mesh, agent)
+    let footprint = region_footprint(item.scope)
+    let now_tick = mesh.clock_tick
+    enqueue_work_footprint(mut mesh, agent, move item, footprint, now_tick, ttl)?
+}
+
+/// `enqueue_work` with a world-resolved footprint of `item.scope`.
+///
+/// If the agent does not own `item.scope` yet, the item's scope is leased with
+/// `footprint` and `ttl_ticks` exactly as by `claim_lease_footprint`.
+pub fn enqueue_work_footprint(
+    mut mesh: LoomMesh,
+    agent: str,
+    move item: WorkItem,
+    footprint: LeaseFootprint,
+    now_tick: u64,
+    ttl_ticks: Option<u64>,
+) fails { LoomError } {
     if !is_valid_region(item.scope) {
         fail LoomError.InvalidScope { detail: "work item scope is invalid" }
+    }
+    if !same_region(item.scope, footprint.scope) {
+        fail LoomError.InvalidScope { detail: "footprint region differs from the work item scope" }
+    }
+    if item.weight > LOOM_MAX_ITEM_WEIGHT {
+        fail LoomError.InvalidScope {
+            detail: "work item weight ${item.weight} exceeds ${LOOM_MAX_ITEM_WEIGHT}",
+        }
     }
     let .Some(idx) = find_frontier_index(mesh, agent) else {
         fail LoomError.AgentNotFound { agent: agent.clone() }
@@ -464,8 +798,14 @@ pub fn enqueue_work(
     if work_item_id_exists(mesh, item.id) {
         fail LoomError.DuplicateWorkItem { item_id: item.id.clone() }
     }
+    if mesh.frontiers[idx].items.len() >= LOOM_MAX_ITEMS_PER_AGENT {
+        fail LoomError.InvalidScope {
+            detail: "agent '${agent}' already has the maximum of ${LOOM_MAX_ITEMS_PER_AGENT} items queued",
+        }
+    }
+    let _ = expire_leases(mut mesh, now_tick)
     if !authorize_write(mesh, agent, item.scope) {
-        let _ = claim_lease(mut mesh, agent, item.scope)?
+        let _ = claim_lease_footprint(mut mesh, agent, footprint, now_tick, ttl_ticks)?
     }
     mesh.frontiers[idx].items.push(move item)
 }
@@ -494,8 +834,8 @@ pub fn complete_work(
     }
     let weight = mesh.frontiers[f_idx].items[item_idx].weight
     let _ = mesh.frontiers[f_idx].items.try_remove(item_idx)
-    mesh.completed_weight += weight
-    mesh.epoch += 1
+    mesh.completed_weight = sat_add(mesh.completed_weight, weight)
+    let _ = bump_epoch(mut mesh)
     weight
 }
 
@@ -507,11 +847,15 @@ pub fn agent_remaining_weight(mesh: LoomMesh, agent: str) -> u64 {
     frontier_weight_at(mesh, idx)
 }
 
-/// Returns the sum of all remaining unclaimed work weights across the entire mesh.
+/// Returns the sum of all remaining work weights across the entire mesh, work
+/// waiting for a new owner included.
 pub fn total_remaining_weight(mesh: LoomMesh) -> u64 {
     let total: u64 = 0
     for i in 0..mesh.frontiers.len() {
-        total += frontier_weight_at(mesh, i)
+        total = sat_add(total, frontier_weight_at(mesh, i))
+    }
+    for entry in mesh.unassigned {
+        total = sat_add(total, entry.item.weight)
     }
     total
 }
@@ -554,28 +898,42 @@ pub fn emit_pressure_pulse(mut mesh: LoomMesh, agent: str) -> Option<u64> {
 
 /// Submits a work-stealing `SplitBid` on behalf of `bidder` up to `max_weight`.
 ///
-/// Selects the highest-pressure donor (`donor != bidder`) with matching work,
-/// cleaves up to half of donor's work (transferring whole tail items or spatially
-/// splitting a `splittable` `SpatialBox` item along its longest axis), atomically
-/// updates leases + mutual `WatchSet` seams, and delivers a `FrontierHandoff`
-/// envelope to both donor and bidder.
+/// Work without an owner goes first (hand-off with empty `donor`). Otherwise the
+/// highest-pressure donor with matching work gives whole tail items, or half of
+/// a `splittable` `SpatialBox` item cut along its longest axis, sized so that
+/// both agents finish at about the same time given their `throughput_rate`s.
+///
+/// Returns `.None` if no transfer would let the slower of the two finish
+/// strictly earlier: a slow bidder does not take work from a fast donor.
+///
+/// Leases move atomically with the work. A donor lease broader than the item is
+/// narrowed: a `SpatialBox` to its exact remainder, any other kind to the scopes
+/// of the work still queued under it. Both sides receive a `FrontierHandoff`
+/// envelope and watch the seam.
 pub fn submit_split_bid(
     mut mesh: LoomMesh,
     bidder: str,
     max_weight: u64,
 ) -> Option<FrontierHandoff> {
+    if take_unassigned_work(mut mesh, bidder, max_weight) is .Some(h) {
+        return .Some(h)
+    }
     cleave_for_bidder(mut mesh, bidder, max_weight, 0)
 }
 
 /// Iteratively rebalances work from overloaded agents (`pressure >= high_water_bp`)
 /// to under-loaded agents (`pressure <= low_water_bp`), returning every atomic
 /// `FrontierHandoff` performed.
+///
+/// Unassigned work is placed first, on the agent that would finish it earliest.
+/// No hand-off between two agents makes the later of them finish later.
 pub fn rebalance_all(
     mut mesh: LoomMesh,
     low_water_bp: u64,
     high_water_bp: u64,
 ) -> Vec<FrontierHandoff> {
     let handoffs: Vec<FrontierHandoff> = []
+    place_unassigned_work(mut mesh, mut handoffs)
     let max_rounds = mesh.membranes.len() * 4 + 16
     for _ in 0..max_rounds {
         let best_bidder: Option<str> = .None
@@ -589,7 +947,7 @@ pub fn rebalance_all(
                 continue
             }
             // Find if any donor >= high_water_bp can cleave to this bidder.
-            let max_donor_half: u64 = 0
+            let largest_donor: u64 = 0
             for d_idx in 0..mesh.membranes.len() {
                 if d_idx == b_idx {
                     continue
@@ -599,14 +957,11 @@ pub fn rebalance_all(
                 if d_bp < high_water_bp || d_bp <= b_bp || d_weight == 0 {
                     continue
                 }
-                let candidate_budget = if d_weight / 2 == 0 { 1 } else { d_weight / 2 }
-                if donor_has_cleavable_work(mesh, d_idx, b_idx, d_weight) {
-                    if candidate_budget > max_donor_half {
-                        max_donor_half = candidate_budget
-                    }
+                if d_weight > largest_donor && donor_has_cleavable_work(mesh, d_idx, b_idx, d_weight) {
+                    largest_donor = d_weight
                 }
             }
-            if max_donor_half > 0 {
+            if largest_donor > 0 {
                 let pick = match best_bidder {
                     .None => true,
                     .Some(_) => b_bp < lowest_bp,
@@ -614,7 +969,7 @@ pub fn rebalance_all(
                 if pick {
                     best_bidder = .Some(mesh.membranes[b_idx].agent.clone())
                     lowest_bp = b_bp
-                    best_budget = max_donor_half
+                    best_budget = largest_donor
                 }
             }
         }
@@ -664,6 +1019,11 @@ pub fn snapshot(mesh: LoomMesh) -> LoomSnapshot {
         frontiers: mesh.frontiers.clone(),
         capsules: mesh.capsules.clone(),
         pressures: move pressures,
+        leases: mesh.leases.clone(),
+        unassigned: mesh.unassigned.clone(),
+        dropped_messages: mesh.dropped_messages,
+        pruned_capsules: mesh.pruned_capsules,
+        clock_tick: mesh.clock_tick,
     }
 }
 

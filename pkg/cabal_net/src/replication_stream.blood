@@ -1,0 +1,511 @@
+namespace cabal_net
+
+// Replication over a transport that loses, repeats and reorders packets.
+//
+// The server remembers for each peer and entity what it sent last and in which
+// packets. The state counts as known to the peer once one of those packets is
+// acknowledged; until then it is sent again. An entity that is removed, or leaves
+// the peer's radius, is despawned in the same way.
+//
+//     let updates = build_replication_updates(mut server, tick, clients, entities)?
+//     for u in updates { /* send std.json.encode(u) to u.peer_id */ }
+//     // on the client
+//     apply_replication_update(mut client, update)?
+//     /* send replication_ack(client) back */
+//     // on the server
+//     acknowledge_replication(mut server, ack)?
+
+pub const REPLICATION_MAX_PEERS: u64 = 1024
+pub const REPLICATION_MAX_ENTITIES: u64 = 262144
+/// Most bytes in one `payload_json` or `state_hash`.
+pub const REPLICATION_MAX_PAYLOAD_BYTES: u64 = 262144
+/// Payload bytes after which an update takes no more entities.
+pub const REPLICATION_MAX_UPDATE_BYTES: u64 = 1048576
+pub const REPLICATION_MAX_DESPAWNS_PER_UPDATE: u64 = 4096
+/// Most sequence numbers in one `ReplicationAck`.
+pub const REPLICATION_MAX_ACK_SEQS: u64 = 1024
+/// Updates this far behind the newest one are ignored by the client.
+pub const REPLICATION_SEQ_WINDOW: u64 = 1024
+
+/// How many of the received updates each acknowledgement names again.
+const REPLICATION_ACK_REPEAT: u64 = 64
+/// Packets remembered per entity while none is acknowledged.
+const REPLICATION_SEQS_PER_RECORD: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReplicationError {
+    TooManyPeers { count: u64, max: u64 }
+    TooManyEntities { count: u64, max: u64 }
+    DuplicatePeer { peer_id: u32 }
+    DuplicateEntity { entity_id: u64 }
+    PayloadTooLarge { entity_id: u64, bytes: u64, max: u64 }
+    UnknownPeer { peer_id: u32 }
+    /// The update was meant for another client.
+    WrongPeer { expected: u32, actual: u32 }
+    TooManyAcks { count: u64, max: u64 }
+}
+
+@derive(Eq, std.Json)
+pub struct EntityUpdate {
+    pub entity_id: u64 = 0
+    pub state_hash: str = ""
+    pub payload_json: str = "{}"
+}
+
+/// What one client has to change.
+@derive(Eq, std.Json)
+pub struct ReplicationUpdate {
+    pub peer_id: u32 = 0
+    /// Grows when a peer is forgotten and joins again, and makes the client start over.
+    pub stream: u64 = 0
+    pub seq: u64 = 0
+    pub tick: u64 = 0
+    pub updates: Vec<EntityUpdate> = []
+    /// Entities that are gone or out of the client's radius.
+    pub despawns: Vec<u64> = []
+}
+
+/// Sequence numbers of updates that arrived.
+@derive(Eq, std.Json)
+pub struct ReplicationAck {
+    pub peer_id: u32 = 0
+    pub stream: u64 = 0
+    pub seqs: Vec<u64> = []
+}
+
+/// What was last sent to a peer about an entity.
+@derive(Eq, std.Json)
+pub struct ReplicaRecord {
+    pub entity_id: u64 = 0
+    /// `.None` after a despawn, and before anything was sent.
+    pub sent_hash: Option<str> = .None
+    /// Updates that carried `sent_hash`; empty once one is acknowledged.
+    pub seqs: Vec<u64> = []
+    pub last_tick: u64 = 0
+    pub acked: bool = false
+    /// The entity has changed since, but did not fit into the last update.
+    pub deferred: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct PeerReplication {
+    pub peer_id: u32 = 0
+    pub stream: u64 = 0
+    pub next_seq: u64 = 1
+    /// The client has acknowledged something of this stream. Until then it gets
+    /// updates even if they are empty, because it may still show an earlier stream.
+    pub joined: bool = false
+    pub last_tick: u64 = 0
+    /// Sorted by entity.
+    pub records: Vec<ReplicaRecord> = []
+}
+
+@derive(Eq, std.Json)
+pub struct ReplicationServer {
+    pub resend_after_ticks: u64 = 10
+    pub next_stream: u64 = 1
+    pub peers: Vec<PeerReplication> = []
+}
+
+/// A new server. What is not acknowledged is sent again after
+/// `resend_after_ticks`, at least 1; the round trip time is a good value.
+pub fn ReplicationServer.new(resend_after_ticks: u64) -> ReplicationServer {
+    ReplicationServer { resend_after_ticks: if resend_after_ticks == 0 { 1 } else { resend_after_ticks } }
+}
+
+priv fn find_replication_peer(server: ReplicationServer, peer_id: u32) -> Option<u64> {
+    for i in 0..server.peers.len() {
+        if server.peers[i].peer_id == peer_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Forgets a peer that left. If it comes back, it gets everything again.
+pub fn forget_replication_peer(mut server: ReplicationServer, peer_id: u32) -> bool {
+    let before = server.peers.len()
+    server.peers.retain { p => p.peer_id != peer_id }
+    server.peers.len() < before
+}
+
+/// How many entities of a peer are not known to be up to date, plus one if the
+/// peer has not answered at all. It is 0 once the client shows what it should.
+pub fn replication_unconfirmed(server: ReplicationServer, peer_id: u32) -> u64 fails { ReplicationError } {
+    let .Some(p) = find_replication_peer(server, peer_id) else {
+        fail ReplicationError.UnknownPeer { peer_id }
+    }
+    let n: u64 = if server.peers[p].joined { 0 } else { 1 }
+    for i in 0..server.peers[p].records.len() {
+        if !server.peers[p].records[i].acked || server.peers[p].records[i].deferred {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Checks the entities and returns their indices sorted by id.
+priv fn order_by_entity_id(entities: Vec<ReplicatedEntity>) -> Vec<u64> fails { ReplicationError } {
+    let count = entities.len()
+    if count > REPLICATION_MAX_ENTITIES {
+        fail ReplicationError.TooManyEntities { count, max: REPLICATION_MAX_ENTITIES }
+    }
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let longest = if entities[i].payload_json.len() > entities[i].state_hash.len() {
+            entities[i].payload_json.len()
+        } else {
+            entities[i].state_hash.len()
+        }
+        if longest > REPLICATION_MAX_PAYLOAD_BYTES {
+            fail ReplicationError.PayloadTooLarge {
+                entity_id: entities[i].entity_id,
+                bytes: longest,
+                max: REPLICATION_MAX_PAYLOAD_BYTES,
+            }
+        }
+        order.push(i)
+    }
+    order.sort_by { a, b => entities[a].entity_id.cmp(entities[b].entity_id) }
+    for k in 1..order.len() {
+        if entities[order[k]].entity_id == entities[order[k - 1]].entity_id {
+            fail ReplicationError.DuplicateEntity { entity_id: entities[order[k]].entity_id }
+        }
+    }
+    order
+}
+
+/// Builds at most one update per client; a client that is up to date gets none. The
+/// first one for a peer can be empty.
+///
+/// `entities` is the whole world: what a client knows and is not in it any more is
+/// despawned. `state_hash` stands for `payload_json`, so entities with different
+/// payloads need different hashes. Higher priority goes first, then the nearer one,
+/// and what exceeds `max_entities_per_tick` waits. Clients may be left out of a
+/// call; the others are not affected. Nothing changes if this fails.
+pub fn build_replication_updates(
+    mut server: ReplicationServer,
+    tick: u64,
+    clients: Vec<ClientInterest>,
+    entities: Vec<ReplicatedEntity>,
+) -> Vec<ReplicationUpdate> fails { ReplicationError } {
+    let order = order_by_entity_id(entities)?
+    let fresh: u64 = 0
+    for i in 0..clients.len() {
+        for k in 0..i {
+            if clients[k].peer_id == clients[i].peer_id {
+                fail ReplicationError.DuplicatePeer { peer_id: clients[i].peer_id }
+            }
+        }
+        if find_replication_peer(server, clients[i].peer_id) is .None {
+            fresh += 1
+        }
+        if server.peers.len() + fresh > REPLICATION_MAX_PEERS {
+            fail ReplicationError.TooManyPeers { count: server.peers.len() + fresh, max: REPLICATION_MAX_PEERS }
+        }
+    }
+
+    let out: Vec<ReplicationUpdate> = []
+    for i in 0..clients.len() {
+        let p = match find_replication_peer(server, clients[i].peer_id) {
+            .Some(at) => at,
+            .None => {
+                server.peers.push(PeerReplication { peer_id: clients[i].peer_id, stream: server.next_stream })
+                server.next_stream += 1
+                server.peers.len() - 1
+            }
+        }
+        let resend_after = server.resend_after_ticks
+        let update = build_peer_update(mut server.peers[p], resend_after, tick, clients[i], entities, order)
+        if update.seq < server.peers[p].next_seq {
+            out.push(move update)
+        }
+    }
+    out
+}
+
+priv fn build_peer_update(
+    mut peer: PeerReplication,
+    resend_after: u64,
+    tick: u64,
+    client: ClientInterest,
+    entities: Vec<ReplicatedEntity>,
+    order: Vec<u64>,
+) -> ReplicationUpdate {
+    let seq = peer.next_seq
+    let update = ReplicationUpdate { peer_id: peer.peer_id, stream: peer.stream, seq, tick }
+    // `wanted[i]` is the entity that belongs to `records[i]`, unless it has to go.
+    let records: Vec<ReplicaRecord> = []
+    let wanted: Vec<Option<u64>> = []
+    let candidates: Vec<ReplicationCandidate> = []
+
+    let old = std.mem.replace(mut peer.records, [])
+    let at: u64 = 0
+    for k in 0..order.len() {
+        let ent = entities[order[k]]
+        let .Some(dist_sq) = interest_distance_sq(client, ent) else { continue }
+        // Both lists are sorted, so everything before this entity has to go.
+        while at < old.len() && old[at].entity_id < ent.entity_id {
+            keep_for_despawn(mut records, mut wanted, std.mem.replace(mut old[at], ReplicaRecord {}))
+            at += 1
+        }
+        let rec = if at < old.len() && old[at].entity_id == ent.entity_id {
+            at += 1
+            std.mem.replace(mut old[at - 1], ReplicaRecord {})
+        } else {
+            ReplicaRecord { entity_id: ent.entity_id }
+        }
+        rec.deferred = false
+        if send_is_due(rec, .Some(ent.state_hash.clone()), tick, resend_after) {
+            rec.deferred = true
+            candidates.push(ReplicationCandidate {
+                entity_index: records.len(),
+                entity_id: ent.entity_id,
+                priority: if ent.priority.is_finite() { ent.priority } else { 0.0 },
+                dist_sq,
+            })
+        }
+        records.push(move rec)
+        wanted.push(.Some(order[k]))
+    }
+    while at < old.len() {
+        keep_for_despawn(mut records, mut wanted, std.mem.replace(mut old[at], ReplicaRecord {}))
+        at += 1
+    }
+
+    for i in 0..records.len() {
+        if wanted[i] is .None {
+            let due = send_is_due(records[i], .None, tick, resend_after)
+            records[i].deferred = due && update.despawns.len() >= REPLICATION_MAX_DESPAWNS_PER_UPDATE
+            if due && !records[i].deferred {
+                note_sent(mut records[i], .None, seq, tick)
+                update.despawns.push(records[i].entity_id)
+            }
+        }
+    }
+
+    candidates.sort_by { a, b => cmp_candidates(a, b) }
+    let budget = client.max_entities_per_tick.to_u64()
+    let bytes: u64 = 0
+    for c in candidates {
+        let .Some(e) = wanted[c.entity_index] else { continue }
+        bytes += entities[e].payload_json.len() + entities[e].state_hash.len()
+        if update.updates.len() >= budget || (bytes > REPLICATION_MAX_UPDATE_BYTES && !update.updates.is_empty()) {
+            break
+        }
+        note_sent(mut records[c.entity_index], .Some(entities[e].state_hash.clone()), seq, tick)
+        update.updates.push(EntityUpdate {
+            entity_id: c.entity_id,
+            state_hash: entities[e].state_hash.clone(),
+            payload_json: entities[e].payload_json.clone(),
+        })
+    }
+
+    peer.records = records
+    let greet = !peer.joined && (seq == 1 || waited(peer.last_tick, tick, resend_after))
+    if greet || !update.updates.is_empty() || !update.despawns.is_empty() {
+        // The update counts as sent.
+        peer.next_seq += 1
+        peer.last_tick = tick
+    }
+    update
+}
+
+/// Keeps the record of an entity that has to go, unless the peer never heard of it.
+priv fn keep_for_despawn(mut records: Vec<ReplicaRecord>, mut wanted: Vec<Option<u64>>, move rec: ReplicaRecord) {
+    if rec.sent_hash is .Some(_) || !rec.seqs.is_empty() {
+        records.push(move rec)
+        wanted.push(.None)
+    }
+}
+
+priv fn send_is_due(rec: ReplicaRecord, hash: Option<str>, tick: u64, resend_after: u64) -> bool {
+    if rec.sent_hash != hash || (rec.seqs.is_empty() && !rec.acked) {
+        return true
+    }
+    !rec.acked && waited(rec.last_tick, tick, resend_after)
+}
+
+priv fn waited(since: u64, tick: u64, ticks: u64) -> bool {
+    // The tick goes back when a scene is loaded; do not wait for it to catch up.
+    tick < since || tick - since >= ticks
+}
+
+priv fn note_sent(mut rec: ReplicaRecord, move hash: Option<str>, seq: u64, tick: u64) {
+    if rec.sent_hash != hash {
+        rec.seqs = []
+        rec.sent_hash = hash
+    }
+    if rec.seqs.len() >= REPLICATION_SEQS_PER_RECORD {
+        let _ = rec.seqs.try_remove(0)
+    }
+    rec.seqs.push(seq)
+    rec.last_tick = tick
+    rec.acked = false
+    rec.deferred = false
+}
+
+/// Notes which updates arrived and returns how many entities became confirmed.
+/// Numbers that were never sent, or belong to an earlier stream, are ignored.
+pub fn acknowledge_replication(
+    mut server: ReplicationServer,
+    ack: ReplicationAck,
+) -> u64 fails { ReplicationError } {
+    if ack.seqs.len() > REPLICATION_MAX_ACK_SEQS {
+        fail ReplicationError.TooManyAcks { count: ack.seqs.len(), max: REPLICATION_MAX_ACK_SEQS }
+    }
+    let .Some(p) = find_replication_peer(server, ack.peer_id) else {
+        fail ReplicationError.UnknownPeer { peer_id: ack.peer_id }
+    }
+    if server.peers[p].stream != ack.stream {
+        return 0
+    }
+    if !ack.seqs.is_empty() {
+        server.peers[p].joined = true
+    }
+    let arrived: Set<u64> = Set.new()
+    for s in ack.seqs {
+        arrived.insert(s)
+    }
+    let confirmed: u64 = 0
+    for rec in mut server.peers[p].records {
+        // All updates in `seqs` said the same, and nothing newer says otherwise, so
+        // any one of them is enough.
+        let hit = false
+        for s in rec.seqs {
+            hit = hit || arrived.contains(s)
+        }
+        if hit {
+            rec.acked = true
+            rec.seqs = []
+            confirmed += 1
+        }
+    }
+    drop_finished_despawns(mut server.peers[p])
+    confirmed
+}
+
+/// A deferred one is in range again and waits to be sent.
+priv fn drop_finished_despawns(mut peer: PeerReplication) {
+    peer.records.retain { r => !(r.acked && r.sent_hash is .None && !r.deferred) }
+}
+
+/// An entity as the client knows it.
+@derive(Eq, std.Json)
+pub struct ReplicaEntity {
+    pub entity_id: u64 = 0
+    pub seq: u64 = 0
+    pub state_hash: str = ""
+    pub payload_json: str = "{}"
+}
+
+/// The receiving side for one peer.
+pub struct ReplicationClient {
+    pub peer_id: u32 = 0
+    pub stream: u64 = 0
+    pub newest_seq: u64 = 0
+    pub entities: Map<u64, ReplicaEntity>
+    /// Despawned entities, so that a late update does not bring them back.
+    pub despawned: Map<u64, u64>
+    pub received: Vec<u64> = []
+}
+
+/// What an update changed.
+@derive(Eq, std.Json)
+pub struct ReplicationReceipt {
+    pub updated: Vec<u64> = []
+    pub despawned: Vec<u64> = []
+    /// The update was too old to be used. The server will send its content again.
+    pub ignored: bool = false
+}
+
+pub fn ReplicationClient.new(peer_id: u32) -> ReplicationClient {
+    ReplicationClient { peer_id, entities: Map.new(), despawned: Map.new() }
+}
+
+/// Applies an update; they may come in any order and more than once. An entity
+/// never goes back to an older state.
+pub fn apply_replication_update(
+    mut client: ReplicationClient,
+    update: ReplicationUpdate,
+) -> ReplicationReceipt fails { ReplicationError } {
+    if update.peer_id != client.peer_id {
+        fail ReplicationError.WrongPeer { expected: client.peer_id, actual: update.peer_id }
+    }
+    if update.stream > client.stream {
+        client.stream = update.stream
+        client.newest_seq = 0
+        client.entities = Map.new()
+        client.despawned = Map.new()
+        client.received = []
+    }
+    let too_old = client.newest_seq >= REPLICATION_SEQ_WINDOW && update.seq <= client.newest_seq - REPLICATION_SEQ_WINDOW
+    if update.stream < client.stream || too_old {
+        return ReplicationReceipt { ignored: true }
+    }
+
+    let receipt = ReplicationReceipt {}
+    for u in update.updates {
+        if entity_seq(client, u.entity_id) < update.seq {
+            let _ = client.despawned.remove(u.entity_id)
+            client.entities.insert(u.entity_id, ReplicaEntity {
+                entity_id: u.entity_id,
+                seq: update.seq,
+                state_hash: u.state_hash.clone(),
+                payload_json: u.payload_json.clone(),
+            })
+            receipt.updated.push(u.entity_id)
+        }
+    }
+    for id in update.despawns {
+        if entity_seq(client, id) < update.seq {
+            if client.entities.remove(id) is .Some(_) {
+                receipt.despawned.push(id)
+            }
+            client.despawned.insert(id, update.seq)
+        }
+    }
+
+    if !client.received.contains(update.seq) {
+        if client.received.len() >= REPLICATION_ACK_REPEAT {
+            let _ = client.received.try_remove(0)
+        }
+        client.received.push(update.seq)
+    }
+    if update.seq > client.newest_seq {
+        client.newest_seq = update.seq
+        prune_despawned(mut client)
+    }
+    receipt
+}
+
+/// Newest update that said something about the entity; 0 if none.
+priv fn entity_seq(client: ReplicationClient, entity_id: u64) -> u64 {
+    if client.entities.get_view(entity_id) is .Some(e) {
+        return e.seq
+    }
+    client.despawned.lookup(entity_id) ?? 0
+}
+
+/// Drops the despawns that are as old as the updates that would be ignored anyway.
+priv fn prune_despawned(mut client: ReplicationClient) {
+    if client.newest_seq < REPLICATION_SEQ_WINDOW {
+        return
+    }
+    let floor = client.newest_seq - REPLICATION_SEQ_WINDOW
+    let gone: Vec<u64> = []
+    for id in client.despawned.keys_view() {
+        if (client.despawned.lookup(id) ?? 0) <= floor {
+            gone.push(id)
+        }
+    }
+    for id in gone {
+        let _ = client.despawned.remove(id)
+    }
+}
+
+/// The acknowledgement to send after each update. It names the last 64 updates, so
+/// a lost one does no harm.
+pub fn replication_ack(client: ReplicationClient) -> ReplicationAck {
+    ReplicationAck { peer_id: client.peer_id, stream: client.stream, seqs: client.received.clone() }
+}
