@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 189 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 195 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -28,15 +28,17 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 
 ## What happens to a request
 
-`dispatch_rpc_line` in `rpc_dispatch.blood` is the only way in. For each call:
+Every described method except `project.*` runs through `dispatch_method` in `rpc_dispatch.blood`, also inside a `tx.batch`. Programs have three ways to it: `handle_rpc` takes a JSON-RPC message as text, `call_method` takes one method by name, and `call_shared` does the same for a program that lends several threads. `cabal_host` answers `project.*` itself, because those methods need files, after `check_request` has done steps 2 and 3. For each call:
 
-1. **Parse** JSON-RPC, alone or as a batch.
+1. **Parse** JSON-RPC, alone or as a batch. Only `handle_rpc` needs this step.
 2. **Check the parameters** against the method's description (`api_schema.blood`). Unknown names, wrong types, numbers out of range and missing values are refused with the path, the reason and the nearest valid name. `engine.describe` prints the same descriptions, so documentation and checks can't drift apart.
-3. **Ask permission** (`write_gate.blood`). Every method declares what it writes: nothing, an entity, a subsystem or the coordination state. Someone else's transaction or lease refuses the write.
+3. **Ask permission** (`write_gate.blood`). Every method declares what it writes: nothing, an entity, a subsystem or the coordination state. Someone else's transaction or lease refuses the write. Leases on an entity or a place are checked by the method itself, before it writes.
 4. **Run** the method.
-5. **Record** it, if a recording is on and it succeeded.
+5. **Record** it, if a recording is on, the call succeeded and its method may change something. `is_recorded` in `recording.blood` names what is left out all the same, such as `loom.*`.
 
 **A refused call changes nothing**, not even an id counter. The fuzzer checks this by comparing state hashes and by replaying sessions that contain refused calls.
+
+**Not every tick comes from a call.** `cabal play` gives the player's ticks, inputs and presses to `play_ticks`, `play_input` and `play_press`, which record them as `sim.step`, `sim.set_input` and `ui.press`. `cabal_studio` and `cabal_arena` also step the engine directly with `step_simulation`, which asks for no permission and records nothing.
 
 ### Add a method
 
@@ -152,7 +154,7 @@ The rules for stored states (`rewind.blood`):
 
 Moments (`moments.blood`) belong to the game, unlike stored states: they are saved, hashed and undone with it. A rule only notes what it wants; `look_after_moments` does it when the tick is over. The numbers of events go on, as nothing is undone for whoever reads them. For `replay` the engine remembers the changes of inputs and the presses of buttons since the last moment.
 
-The way back (`film.blood`) is for the eye. If something in the game can show it, the engine keeps a still at every fourth tick: what a picture needs, not a state. At most 120 stills are kept, with 64 MB besides the voxels, which they share with the game. Beyond that those go between which the least has moved, so the way back is quick where little happened. The picture between two stills is mixed from both. Stills are no part of the game: no saved game, hash or recording contains them, and after loading there is no way back to see until some ticks have passed. A transaction and a batch hold on to the stills that go meanwhile, so a rollback or a failed batch leaves the way back as it was.
+The way back (`film.blood`) is for the eye. If something in the game can show it, the engine keeps a still at every fourth tick: what a picture needs, not a state. At most 120 stills are kept, with 64 MB besides the voxels, which they share with the game. Beyond that those go between which the least has moved, so the way back is quick where little happened. The picture between two stills is mixed from both. Stills are no part of the game: no saved game, hash or recording contains them, and after loading there is no way back to see until some ticks have passed. A transaction and a batch hold on to the stills that go meanwhile, so a rollback or a failed batch leaves the way back as it was. Stills that nobody will see again are freed one in a tick, because a whole way back at once took up to 4.7 ms, in the tick that goes back. At most 244 wait, and only in what the film and the last way back leave of 128 MB. None is freed while a transaction or a batch is open.
 
 The run before as lines (`outlines.blood`) is for the eye too. From the rule action `outline_last_run` on, the engine notes at every fourth tick where each loose thing of some size was that has moved: a box and its places, without meshes and voxels, at most 65,536 places. After going back, and once the action has run again, these boxes are drawn where they were after as many ticks, at most 160 at once. Where both runs are the same, they lie on the things themselves. Views that measure, such as `depth` and `entity_id`, never show them.
 
