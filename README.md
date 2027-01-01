@@ -123,6 +123,7 @@ It prints which keys, mouse buttons and gamepad controls the game has. A game sa
 - **`--volume 30`** makes it quieter, `--volume 0` mutes it. A game that stands still is silent.
 - **`--no-gpu`** plays without a window; the game still sounds. A computer that has nothing to draw with or no sound card plays without them and says so.
 - **`--press west@30:90`** holds an input of the game or a key from one tick to another, for tries without hands.
+- **`--replay FILE.json`** plays a recording of this game with pictures, instead of the keys and the mouse. Its path counts from the project folder, as with `cabal replay`. At the end it compares the state hash with the recorded one, and the exit code is 1 if they differ or if you close the window early. It can't be combined with `--press`, `--record`, `--ticks` or `--http`.
 
 The last line that it prints is a report as JSON: the ticks, how late they were, the sound, and the state hash at the end.
 

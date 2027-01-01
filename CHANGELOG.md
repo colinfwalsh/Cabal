@@ -7,6 +7,9 @@ The first version meant for others. If you used an earlier state of the reposito
 ### Added
 
 - `./install.sh` builds a checkout-local `./cabal` and checks it against Orb Run before replacing an existing build.
+- **`cabal play GAME.json --replay RECORDING.json`** plays a recording with pictures instead of the keys, in a window, with `--hidden` or with `--no-gpu`, and together with `--bench`. Rewinds and the calls of agents in it happen again. The report has the hash at the end beside the recorded one, and the exit code is 1 if they differ. A damaged recording, one of another game and options that contradict it are refused before anything starts.
+- The `--bench` report of `cabal play` counts the GPU pipelines made after the first picture, as `pipelines_after_first_picture`. Without a GPU the field is missing. The count has not been checked on a GPU yet.
+- `scripts/check_demo_pictures.py`, part of `scripts/check.sh replay`, compares the end of a recorded Load-bearing shift in `cabal replay` and in `cabal play --no-gpu`.
 - `scripts/check.sh replay` compares all 10,800 ticks of a Load-bearing shift with a common reference at 1, 2, 4, 8 and 14 threads.
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
 - The physics solver measures each contact block as it starts relaxation, compares four round counts together and skips unused rolling inertia calculations. The [wall and pyramid benchmarks](docs/STATUS.md#solver-comparison) use less CPU time on eight threads.
@@ -238,6 +241,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - `check_determinism.py`, `smoke_test.py` and `fuzz_engine.py` could hang for ever on a busy Mac: script and engine each waited for the other to read. The input comes from a file now.
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
 - With `cabal play`, a model that was imported again kept its old shape in the window. Now the next picture shows it.
+- `cabal play --ticks N` without `--bench` no longer ends early when more pictures were made than a measurement has room for, 432,600 at most.
 - The experimental GPU renderer drew voxels with the wrong triangles since it knows haze. On a GPU they are now within 0.3% of the software picture.
 - What lies evenly on a building presses evenly. Several contacts in one cube of 8 voxels were added up at the one that was pushed the hardest, often a corner, so a joint could seem to carry up to four times its load.
 - Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.

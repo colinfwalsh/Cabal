@@ -228,6 +228,7 @@ The interface of a game comes last, over the finished picture: `cabal_ui` makes 
 
 - **The simulation doesn't notice.** Whatever a person does becomes `sim.set_input` before a tick, the same call that an agent makes, so recordings, undo and hashes need nothing new. The free camera isn't part of the world.
 - **The interface gets a click or a key first,** and the game only what the interface doesn't use. A press becomes `ui.press` before the next tick. What the pointer is over, which button has the focus and the menu behind Escape (`overlay.blood`) are known to the window alone.
+- **A recording can take the place of the person** (`--replay`). `Playback` in `cabal_runtime` makes its calls, for the window as for `sim.replay`, so rewinds and the calls of agents happen again too. The window asks it for one tick at a time. A call that runs ticks inside, such as `sim.expect`, is made whole between two pictures.
 - **When the computer can't keep up, the game gets slower.** At most four ticks run between two pictures, and the time that is left over is dropped.
 - **A picture lies between the last two ticks,** and on a display with 60 pictures a second it shows the last one as it is. Jumps aren't smoothed: what a call moved, what is new, and everything after a rewind is at its new place at once.
 - **What moved is known from the tick.** Nobody compares all instances for a picture.
