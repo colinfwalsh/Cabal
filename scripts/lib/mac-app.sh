@@ -52,7 +52,7 @@ begin_app() {
 # build_executable ENTRY NAME: builds ENTRY as the bundle's main executable.
 build_executable() {
     echo "==> Building native macOS Metal binary ($1)..."
-    (cd "$REPO_ROOT" && "$BLOOD" build "$1" --release -o "$MACOS_DIR/$2")
+    (cd "$REPO_ROOT" && "$BLOOD" build "$1" --release --lto full -o "$MACOS_DIR/$2")
     chmod 0755 "$MACOS_DIR/$2"
     [[ "$(file -b "$MACOS_DIR/$2")" == Mach-O*executable* ]] || die "$MACOS_DIR/$2 is not a Mach-O executable"
 }
