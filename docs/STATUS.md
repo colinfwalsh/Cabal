@@ -389,8 +389,8 @@ Measured on a 14-core Apple silicon Mac, release build, one thread unless it say
 | `audio.listen` instead of `sim.step`, 1,000 boxes landing, and the mill example collapsing | 0.2 and 0.85 ms more per tick, up to 0.6 and 1.3 ms when most happens, and under 1 ms once per call *** |
 | Interface of 200 elements with 2,172 letters at 1920 × 1080, in software | 0.02 ms to lay out, 2.3 ms to draw, 0.12 ms more the first time **** |
 | Tick with 200 texts that show a value of the game | nothing that can be measured; 0.04 ms if a rule watches all of them **** |
-| Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 13 ms, 4 ms with 8 threads |
-| Picture 1280 × 720, same scene | 70 ms, 11 ms with 8 threads |
+| Picture 320 × 240, 100 objects with 111,000 triangles, shadows (scene `hundred-objects`) | 15 ms, 5 ms with 8 threads |
+| Picture 1280 × 720, same scene | 77 ms, 13 ms with 8 threads |
 | Calls over HTTP, 8 agents | about 13,000 per second |
 | Explosion of 4 m radius in a voxel house, 28,000 to 143,000 voxels of 10 cm removed, with undo and hash | 0.2 to 0.4 ms * |
 | Loose parts after it | under 0.1 ms * |
@@ -833,32 +833,34 @@ How far the software renderer is from correct light, at 320 × 180 with 256 path
 
 | Scene | Brightness | Correct | Error | FLIP |
 | --- | --- | --- | --- | --- |
-| Simple shapes in the open | 0.85 | 0.85 | 0.7% | 0.01 |
+| Simple shapes in the open | 0.85 | 0.85 | 0.6% | 0.01 |
 | A crowd of 100 objects | 0.74 | 0.74 | 0.5% | 0.02 |
 | One million triangles | 0.62 | 0.62 | 0.5% | 0.02 |
 | 4,096 lamps | 0.34 | 0.34 | 1.2% | 0.03 |
 | Mirrors | 0.41 | 0.41 | 2.1% | 0.03 |
 | White and metal balls in even light, which should vanish | 1.00 | 1.00 | 0.0% | 0.00 |
-| A room, lit only through a hole in its wall | 0.134 | 0.132 | 3.6% | 0.12 |
+| A room, lit only through a hole in its wall | 0.134 | 0.132 | 3.5% | 0.12 |
 | The same room, closed | 0 | 0 | – | 0 |
 | The same room, closed, with a small glowing ball | 0.15 | 0.12 | 30% | 0.42 |
 | A room of voxels with a hole in its wall | 0.37 | 0.37 | 2.2% | 0.11 |
-| A house of voxels after an explosion | 0.35 | 0.35 | 0.4% | 0.02 |
+| A house of voxels after an explosion | 0.35 | 0.35 | 0.3% | 0.02 |
 
 Seven more scenes have haze, dust or a sky. [The spec](specs/effects-and-weather.md#how-right-it-is) has their numbers.
 
 In the two rooms with a hole, chance in the reference alone gives a FLIP value of 0.10, and with the glowing ball 0.33. What is still wrong or missing:
 
 - **Small, bright, glowing things light their surroundings unevenly,** because each place looks around with only 32 rays: a ball of 24 cm as the only light of a room gives uneven walls, though places near each other share what they found. How wrong it is depends on where the rays happen to go: with five choices of their directions the room in the table was 19 to 30% off. The same goes for a sunlit spot below a small hole in a dark room: with 16 places for one hole of 40 cm the light in the room was 0.6 to 1.65 times what the path tracer finds, 1.06 on average. A glowing thing whose entity carries a `light` doesn't have this problem. A sharp mirror can show that as soft blotches.
+- **People in a dark room with one bright opening are smooth, but not quite right.** At the door of `load_bearing` the light that bounced is 15% off. With 512 rays for each probe instead of 32 and 16 it would be 11%, so about a third of that is chance. The rest has other reasons. One is that the lit side of people is about a fifth too dark at their outlines, and we don't know why.
+- **In the haze before the gates of `load_bearing` stand broad shafts of light** that the path tracer doesn't find. In the picture with them, the air makes up nine tenths of the error.
 - **Distant brickwork of voxels shows faint waves** where a brick is only one or two pixels wide.
 - **Surfaces of ordinary roughness mirror no objects,** only the soft light around them. Above a roughness of 0.3 the mirroring fades out, and it ends at 0.6.
 - **Small balls of rough metal have slightly jagged reflections** when a large shiny floor fills the same picture and uses up the rays for mirrors.
 - **Haze costs 12 to 27 % more time** at 1280 × 720 in the mill, with 1 and with 8 threads. While the mill falls down, with more than 200 clouds of dust in the picture, it was 15 to 46 %. A sky costs 4 to 5 %.
-- [Metal comparisons](specs/gpu-renderer.md#checks) at 320 × 180 differed from software by less than 0.5% on average for each of six scenes covering bounced light, mirrors, haze and posed figures. These checks measure image quality. What the [lighting passes](specs/gpu-renderer.md#bounced-light-in-a-frame) take at 1920 × 1080 [was measured](specs/gpu-renderer.md#checks) on 2027-01-01. How fast rays for such light cross the voxels on a GPU [is measured](specs/gpu-renderer.md#rays-through-voxels-a-measurement).
+- [Metal comparisons](specs/gpu-renderer.md#checks) at 320 × 180 differed from software by less than 0.5% on average for each of six scenes covering bounced light, mirrors, haze and posed figures. These checks measure image quality. What the [lighting passes](specs/gpu-renderer.md#bounced-light-in-a-frame) take at 1920 × 1080 [was measured](specs/gpu-renderer.md#checks) on 2027-01-01. Two kernels for the light on people and other round things came later and haven't run on a GPU. How fast rays for such light cross the voxels on a GPU [is measured](specs/gpu-renderer.md#rays-through-voxels-a-measurement).
 
 The path tracer agrees with the formulas for a white ball in even light, a closed glowing box, a lamp, a glowing ball and a mirror within 0.3%. The FLIP value of the example pictures that NVIDIA publishes comes out equal to all six digits.
 
-Most of the time goes into lighting. At 1280 × 720 and with one thread, most scenes take 55 to 100 ms, 145 to 205 ms with voxels or textured materials, 230 ms with a million triangles, and 440 ms with 4,096 lamps. Pictures on the walls of the mill make it take 10 to 37% longer. 8 threads are 5.5 to 7 times as fast. Of what is left, shading usually takes half to two thirds and the search for light a tenth to a third, and more than half with a lot of metal.
+Most of the time goes into lighting. At 1280 × 720 and with one thread, most scenes take 55 to 100 ms, 145 to 185 ms with voxels or textured materials, 260 ms with a million triangles, 305 ms with a heap of voxel pieces, and 440 ms with 4,096 lamps. Where things stand close together, rays look for walls between probes and pixels. Since light no longer shows the edges of tiles, they look in more places, which added 103 ms for the heap and 31 ms for the million triangles. Pictures on the walls of the mill make it take 10 to 37% longer. 8 threads are 5.5 to 7 times as fast. Of what is left, shading usually takes half to two thirds and the search for light a tenth to a third, and more than half with a lot of metal.
 
 **The PNG file is packed in parts,** one for every 90 rows at 1280 × 720, by the same threads. That takes 2 to 3.5 ms with 8 threads. With one thread it takes 10 to 18 ms, up to 5 ms more than packing in one piece. The files of the 23 scenes are 2 % smaller in all, and the worst is 1.2 % bigger. A whole `render.screenshot` of the powder house, seen by the client, in the middle of 30:
 

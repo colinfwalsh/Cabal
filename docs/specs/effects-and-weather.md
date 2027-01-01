@@ -120,8 +120,8 @@ The path tracer has the same air, sky and dust and is the judge. Light is the me
 | A house in haze at noon | 0.748 | 0.745 | 2.2 % | 0.05 (0.03) | hardly anything |
 | The same with a low sun | 0.480 | 0.490 | 4.0 % | 0.09 (0.04) | rooms behind the hole and the windows are too bright |
 | Dust that falls through a beam | 0.020 | 0.022 | 34 % | 0.13 (0.11) | the glow around the hole is too weak, more so than in haze |
-| Mirrors under a sky | 0.246 | 0.247 | 3.5 % | 0.05 (0.02) | a rough golden ball is a little too bright |
-| A room lit by the sky through a hole | 0.014 | 0.014 | 6.2 % | 0.03 (0.03) | nothing that stands out from the noise |
+| Mirrors under a sky | 0.246 | 0.247 | 3.4 % | 0.05 (0.02) | a rough golden ball is a little too bright |
+| A room lit by the sky through a hole | 0.014 | 0.014 | 6.1 % | 0.03 (0.03) | nothing that stands out from the noise |
 | The mill under a sky, noon | 0.264 | 0.264 | 0.1 % | 0.01 (0.01) | nothing |
 | The same with a low sun | 0.067 | 0.067 | 0.2 % | 0.01 (0.01) | nothing |
 
