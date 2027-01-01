@@ -51,7 +51,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | --- | --- |
 | 1. Even frames | The complete demo still needs CPU and GPU frame times, with 99% within 16.6 ms, 99.9% within 20 ms, none above 33 ms and no new pipelines after the first frame. The headless check below measures simulation ticks. |
 | 2. Same result everywhere | [Three minutes of Load-bearing](../examples/load_bearing/README.md) matched at every tick with 1, 2, 4, 8 and 14 threads on an M4 Max. CI compares this headless replay to the same reference on three platforms, alongside 721 checks at 1 and 8 threads. Replay with each renderer remains unverified. |
-| 3. Rewind and rollback | [Packed snapshots](#rewind-memory) keep 15 seconds with 5,000 freely falling boxes or the mill collapse. All 300 restores fit one frame in the latest comparison. Earlier runs under load exceeded 16.7 ms. Copying 1,500 boxes and simulating eight ticks took 6.35 ms while landing and 5.91 ms at rest on one thread (B10), within 8 ms. |
+| 3. Rewind and rollback | [Packed snapshots](#rewind-memory) keep 15 seconds with 5,000 freely falling boxes or the mill collapse. All 300 restores fit one frame in the latest comparison, and so do all [447 rewinds of random players](#random-players-for-three-minutes). Earlier runs under load exceeded 16.7 ms. Copying 1,500 boxes and simulating eight ticks took 6.35 ms while landing and 5.91 ms at rest on one thread (B10), within 8 ms. |
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
@@ -284,7 +284,7 @@ On `f9af565`, of 2,159,553 timed ticks in which the game didn't go back, 1,336 t
 | The ruin after the end screen, four players | 1,163 | 1,005 | 969 | 137 | 14.2 ms |
 | Loads measured in a mill that isn't falling | 17 | 14 | 1 | 0 | |
 | Other ticks | 3 | 1 | 1 | 0 | |
-| The game goes back, limit 16.6 ms | 6 | 3 | not timed again | not timed again | 18.3 ms on `f9af565` |
+| The game goes back, limit 16.6 ms | 6 | 3 | not timed again | 0 since `98f4698` | 14.3 ms |
 
 Ticks near the limit come and go. In the repeats on `f9af565`, 111 others of the four players in the ruin had a best time above 12 ms, at most 12.7 ms.
 
@@ -319,7 +319,19 @@ In the ruin, 1.1 to 1.45 ms of each of these times isn't the tick but the call a
 
 Five more changes kept every hash but gained at most 0.07 ms on average, and stayed out: remembering gaps between bodies, sorting out what stands only when it is needed, a bit per brick for what is filled, picking boxes without a branch, and inlining 14 small functions.
 
-Why three of the rewinds take longer than a frame hasn't been looked into: seed 62 at tick 1,944, seed 100 at 4,237 and seed 118 at 2,030.
+**Since `98f4698` no rewind of these players takes longer than a frame.** The tick that goes back used to free all stills that nobody will see again at once: the up to 122 of the last way back, or those of the film if this way isn't shown. In the 37 slowest rewinds that took 3.2 ms on average and up to 4.7 ms, mostly for bricks, next to the tick itself with 6.3 ms on average and up to 10.8 ms. Putting the state back took less than 1 ms. Now these stills wait, and each later tick frees one. Best of three, one game at a time, both engines in turns:
+
+| Rewind | `f9af565`, earlier | `2370f17` | `98f4698` |
+| --- | ---: | ---: | ---: |
+| Seed 62, tick 1,944 | 18.3 ms | 17.2 ms | 14.0 ms |
+| Seed 100, tick 4,237 | 17.7 ms | 16.2 ms | 11.8 ms |
+| Seed 118, tick 2,030 | 17.5 ms | 16.9 ms | 13.4 ms |
+
+Each of the 447 rewinds was also timed once while all other games stood still. The median was 3.75 ms and the slowest 14.3 ms. The hashes were the same again at all 139,423 places.
+
+A tick that frees one of them takes about 0.035 ms longer, for some 120 ticks after the game went back. The ticks close to the limit didn't get slower: in 800 of them, four rounds of three runs each found 48 to 58 ticks above 12 ms with the old engine and 48 to 56 with the new one. The mean was 0.01 ms lower.
+
+The price is memory. We let four of the players go back twice within two ticks, once in the middle of the collapse and once just after it. At most 241 stills then waited, with at most 84.2 MB besides the voxels. The film, the last way back and the waiting stills together never took more than 86 of the 128 MB that they may take. The heap had up to 342 MB in use, and up to 136 MB more than with the old engine, but each time less than before going back.
 
 The recorded course ran in the same command and had two ticks above 12 ms, at most 12.7 ms. Repeated alone three times, its slowest tick took 11.2 ms.
 
@@ -327,7 +339,7 @@ The recorded course ran in the same command and had two ticks above 12 ms, at mo
 
 | Check | Covers |
 | --- | --- |
-| 2,346 unit and property tests | every Blood package and application |
+| 2,350 unit and property tests | every Blood package and application |
 | `scripts/build-cowboy-mac-app.sh --audit-only` and `test_audit_assets.py` | nine packaging inputs and 13 tests of the origin checks |
 | `check_cowboy_meshes.py` and `test_cowboy_meshes.py` | eight High Noon models and 15 tests covering geometry, scale, transforms and malformed files |
 | `audit_load_bearing.py` and `test_audit_load_bearing.py` | 68 assets and 14 tests of source records, file integrity and unsafe paths |
