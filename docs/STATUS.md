@@ -53,7 +53,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 2. Same result everywhere | [Three minutes of Load-bearing](../examples/load_bearing/README.md) matched at every tick with 1, 2, 4, 8 and 14 threads on an M4 Max. CI compares this headless replay to the same reference on three platforms, alongside 721 checks at 1 and 8 threads. Replay with each renderer remains unverified. |
 | 3. Rewind and rollback | [Packed snapshots](#rewind-memory) keep 15 seconds with 5,000 freely falling boxes or the mill collapse. All 300 restores fit one frame in the latest comparison, and so do all [447 rewinds of random players](#random-players-for-three-minutes). Earlier runs under load exceeded 16.7 ms. Copying 1,500 boxes and simulating eight ticks took 6.35 ms while landing and 5.91 ms at rest on one thread (B10), within 8 ms. |
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
-| 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
+| 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. [Fresh agents](#fresh-agents-save-the-mill) that were told the attack and to use steel, but not how, saved the mill in ten of ten tries. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
 | 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.27 ms on one thread and 2.13 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.74 ms on eight, worst 6.00 ms (targets 4 and 8 ms). |
 | 8. Destruction | [The 12 ms target](#the-12-ms-target) was met in one check of five headless shifts in a row, with little to spare. Later builds still missed it at times. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. If the player presses L for the loads during the collapse, [six ticks usually take longer than 12 ms](#showing-the-loads). With [random players](#random-players-for-three-minutes), 32 of 200 had ticks that stayed above 12 ms in three repeats. Since physics and rubble do less work it is 17, and the slowest tick takes 14.7 ms. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
@@ -61,6 +61,32 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
 | 12. Breadth | [Seven example projects and two standalone games](../README.md#example-games) exercise different features. The [platform and feature table](#compared-with-unity-and-unreal) lists unsupported areas including export, multiplayer transport and additional collision shapes. |
+
+## Fresh agents save the mill
+
+The target is at least 8 of 10 tries in which an agent with only the public description reinforces the mill, and the play test judges. **On 2027-01-01 it was 10 of 10,** with claude-opus-5-6 in Claude Code 2.1.358 and the engine of revision 577b7f5. Each agent had the engine's MCP tools and nothing else. The ten attacks, the wording of the task and the limits were committed before the first counted try, and no try was repeated. One pilot with another attack came before and doesn't count. It also saved the mill. [How the tries work](../examples/load_bearing/FRESH_AGENT.md) and how to repeat them stands next to the script.
+
+| Seed | Charges | Saved | Top of the tower | Steel | Calls | Refused | Too long |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 13 | yes | 24.0 m | 273.3 t | 42 | 0 | 3 |
+| 3 | 8 | yes | 24.0 m | 283.4 t | 37 | 0 | 1 |
+| 4 | 8 | yes | 24.0 m | 68.3 t | 40 | 0 | 3 |
+| 5 | 9 | yes | 24.0 m | 523.5 t | 57 | 0 | 2 |
+| 7 | 11 | yes | 24.0 m | 174.9 t | 34 | 0 | 2 |
+| 8 | 8 | yes | 24.0 m | 868.6 t | 40 | 0 | 2 |
+| 9 | 15 | yes | 24.0 m | 321.5 t | 44 | 1 | 2 |
+| 11 | 15 | yes | 24.0 m | 291.4 t | 38 | 0 | 2 |
+| 12 | 16 | yes | 24.0 m | 427.0 t | 44 | 0 | 2 |
+| 13 | 9 | yes | 24.0 m | 350.2 t | 42 | 1 | 2 |
+
+Without steel the mill falls under each of these attacks. What the result doesn't say:
+
+- **The agents knew more than the public description.** The task told them that sixteen posts in four rows carry the mill, with a charge at each, which charges go off and when, that steel in the mill saves it and the game has that steel, and how the result is judged. They had to find out alone how the engine works, where the posts stand, how steel is put in and how to test it.
+- **The agents didn't save steel.** The task sets no limit. All ten put steel at all sixteen posts, also where the charge doesn't go off. Against attack 0 the mill also holds with 16.3 t from the [program written for this task](../examples/load_bearing/RESCUE.md). The agent used 273.3 t.
+- **They could try the attack first.** All ten tested their steel against it in the running engine and then put the game back.
+- It is one model, one building and one kind of attack. No other model was tried.
+
+"Too long" are answers that the engine gave and Claude Code didn't pass on, 21 in all: ten times `logic.list_rules` with 289,733 characters, eight times `find_entities` without a filter, twice `sim.step` and once `screenshot` without the picture. The agents found another way each time. The engine refused two calls.
 
 ## The shift in Load-bearing
 

@@ -97,6 +97,7 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
 | `play.py` | plays the game like a person, with inputs and buttons only. `--write` turns that into the play tests, `--pictures` and `--frames` draw it, `--sounds` writes what one hears |
 | `tests/story.test.json` | the course: each shot goes on where the one above it ended |
 | `agent.py`, `rescue.py`, `tests/rescue_*.test.json` and others | [the program that saves the mill](RESCUE.md) |
+| `fresh_agent.py`, `test_fresh_agent.py` | [tries in which a language model that has never seen the mill saves it](FRESH_AGENT.md) |
 
 ## Asset origins
 
