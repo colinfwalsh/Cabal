@@ -10,12 +10,12 @@ export PATH="$PWD/.toolchain/blood:$PATH"
 blood check                          # types and ownership, all packages
 blood test pkg/cabal_physics -k ray  # tests of one package, by name
 blood lint
-scripts/check.sh                     # everything CI runs, up to half an hour on a busy laptop
+scripts/check.sh                     # everything CI runs
 ```
 
 - Run `blood` commands one after another. A check, a build and a test at the same time cancel each other or fail oddly. Only tests of *different* packages may run in parallel.
 - Keep every test under about 5 seconds. `blood test PKG --slowest 5` shows the slowest. A test that takes 14 seconds on a laptop has run into the 30-second limit in CI.
-- Release builds use `--lto full`. While you work, leave it out: the results are the same, and a build takes about a third of the time.
+- Release builds use `--lto full`. While you work, leave it out, or run `LTO=off scripts/check.sh`: the results are the same, and a build takes about a third of the time.
 - After a build, `scripts/smoke_test.py build/cabal_cli` takes a second and `scripts/check_determinism.py build/cabal_cli` takes three.
 
 ## Rules
