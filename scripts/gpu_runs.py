@@ -7,11 +7,12 @@
                                             front, windows
 
 A mistake on the GPU can lock up the whole Mac, for every program on it. So one program runs at a time, each with
-a time limit. Before each this looks for training runs, and after each for new gpuEvent reports. Beside each it
-reads the system log as it is written, because the kernel's lines can be read for only a second or two. A program
-starts when the log has given a line of the kernel, and it is ended when the log has a GPU error, drops messages or
-ends. At the first trouble this stops for good: build/gpu_runs/STOPPED says why, and nothing starts again, in no
-worktree of this repository, until a person has read it and deleted it. Build first: scripts/check.sh build
+a time limit. Before each this looks for training runs, and before and after each for gpuEvent reports that came since
+this script started. Beside each it reads the system log as it is written, because the kernel's lines can be read for
+only a second or two. A program starts when the log has given a line of the kernel, and it is ended when the log has a
+GPU error, drops messages or ends. At the first trouble this stops for good: build/gpu_runs/STOPPED says why, and
+nothing starts again, in no worktree of this repository, until a person has read it and deleted it. Build first:
+scripts/check.sh build
 
 `shift` plays all of Load-bearing from a recording, which it makes before, without the GPU. A recording that ends
 differently with pictures is trouble like any other.
@@ -60,6 +61,8 @@ SHIFT_PROJECT = os.path.join("build", "gpu_runs", "load_bearing")
 WATCHED = 'process == "kernel" OR eventMessage CONTAINS[c] "GPUCommandBuffer"'
 # The system writes about an error a little later.
 LATER_S = 2
+# A gpuEvent report may take longer, so this looks for one once more after the last program.
+LAST_S = 10
 # In four minutes of 2027-01-01 the kernel was never silent for longer than 1.0 s, on a busy computer.
 QUIET_S = 20
 # The kernel writes about 10 KB/s. What goes beyond this is checked but not kept.
@@ -214,8 +217,12 @@ def who_trains():
 
 def worktrees():
     """The folders of all worktrees of this repository. They share one GPU."""
-    listed = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=ROOT, capture_output=True, text=True).stdout
-    return [line.removeprefix("worktree ") for line in listed.splitlines() if line.startswith("worktree ")]
+    listed = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=ROOT, capture_output=True, text=True)
+    paths = [line.removeprefix("worktree ") for line in listed.stdout.splitlines() if line.startswith("worktree ")]
+    if listed.returncode != 0 or os.path.realpath(ROOT) not in map(os.path.realpath, paths):
+        raise NotNow("nobody knows whether another worktree has stopped: "
+                     + (listed.stderr.strip() or f"`git worktree list` doesn't list {ROOT}"))
+    return paths
 
 
 def stopped():
@@ -251,7 +258,10 @@ class Watch:
     LINE = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) \S+ +(.+?)\[(\d+):[0-9a-f]+\] (.*)")
     DROPPED = re.compile(r"=== .*dropped|.*\blost (realtime|\S+ unreliable) messages from ")
     # The sandbox forbids something to a program with GPU in its name, such as com.apple.WebKit.GPU.
-    SANDBOX = re.compile(r"\[com\.apple\.sandbox\.reporting:\w+\] Sandbox:")
+    SANDBOX = re.compile(r"\[com\.apple\.sandbox\.reporting:\w+\] (\d+ duplicate reports? for )?Sandbox:")
+    # Now and then the kernel writes how often it has counted each kind of event, also those of the GPU's driver (AGX).
+    COUNTED = re.compile(r"\(CoreAnalyticsFamily\) void CoreAnalyticsEventRatePolicy::zeroOutPerEventCounts\(\)::\d+:"
+                         r"event (\S+) count (\d+)$")
     # `log` writes down with what it was called, so a search for GPU errors looks like one.
     OWN = re.compile(r"\[com\.apple\.log:\] log run noninteractively")
 
@@ -304,13 +314,21 @@ class Watch:
         if found:
             when, name, pid, text = found.groups()
             self.kernel = name == "kernel" and pid == "0"
-            self.harmless = bool(self.kernel and self.SANDBOX.match(text) or name == "log" and self.OWN.match(text))
+            self.harmless = self.no_error(text) if self.kernel else bool(name == "log" and self.OWN.match(text))
             if self.kernel:
                 self.newest = when
         elif line.startswith("Filtering the log data using "):
             return
         if re.search("gpu|agx" if self.kernel else "GPUCommandBuffer", text, re.I):
             (self.left_out if self.harmless else self.errors).append(line)
+
+    def no_error(self, text):
+        """Whether a line of the kernel is harmless, whatever names are in it."""
+        counted = self.COUNTED.match(text)
+        if counted:
+            # A GPU that was restarted is an error, whichever program did it.
+            return "restart" not in counted[1].lower() or int(counted[2]) == 0
+        return bool(self.SANDBOX.match(text))
 
     def trouble(self):
         """Why nobody may go on, or None."""
@@ -350,6 +368,12 @@ class Watch:
                 f"there was no GPU error; {self.path}")
 
 
+def new_reports(reports):
+    """What is wrong if there is a report that wasn't there when this script started, or None."""
+    new = sorted(set(glob.glob(REPORTS)) - reports)
+    return "new reports of a GPU fault: " + ", ".join(new) if new else None
+
+
 def look_after(watch, reports):
     """Everything that the system has against the program that has just ended."""
     wrong = [watch.finish()]
@@ -357,9 +381,7 @@ def look_after(watch, reports):
         print(f"  lines of the log left out, because they are no GPU errors: {len(watch.left_out)}; {watch.path}")
         for line in watch.left_out[:20]:
             print("    " + line[:230])
-    new = sorted(set(glob.glob(REPORTS)) - reports)
-    if new:
-        wrong.append("new reports of a GPU fault: " + ", ".join(new))
+    wrong.append(new_reports(reports))
     return [text for text in wrong if text]
 
 
@@ -386,7 +408,7 @@ def execute(command, environment, limit, output, watch=None):
                 p.wait()
 
 
-def one(run, number, pretend):
+def one(run, number, pretend, reports):
     stem = os.path.join(OUT, f"{number:02}-" + re.sub(r"\W+", "-", run["name"]))
     environment = dict(run["environment"])
     bench = stem + ".json"
@@ -414,10 +436,11 @@ def one(run, number, pretend):
         if run.get("memory"):
             command = ["/usr/bin/time", "-l", *command]
     limit = run.get("limit", LIMIT_S)
-    reports = set(glob.glob(REPORTS))
     wrong = []
     with Watch(stem + ".system.log", limit) as watch:
         watch.start()
+        if new_reports(reports):
+            raise Trouble(new_reports(reports))
         before = time.monotonic()
         code = execute(command, environment, limit, stem + ".log", watch)
         took = time.monotonic() - before
@@ -527,6 +550,7 @@ def main():
         return 0
     if sys.platform != "darwin":
         sys.exit("this is for a Mac")
+    reports = set(glob.glob(REPORTS))
     stage = given.start or given.pretend
     pretend = given.start is None
     os.makedirs(OUT, exist_ok=True)
@@ -555,11 +579,24 @@ def main():
         # Once each is enough to try the script.
         todo = list({r["name"]: r for r in todo}.values())
     if stage == "shift" and any("play" in run for run in todo):
-        stop = stopped()
+        try:
+            stop = stopped()
+        except NotNow as e:
+            print(f"not now: {e}")
+            return 3
         if stop:
             sys.exit(f"stopped earlier. Read {stop}, and delete it only when it is clear what happened")
         parts = prepare_shift()
         todo = [{**run, "play": run["play"] + parts} if "play" in run else run for run in todo]
+
+    def stop_for_good(name, trouble):
+        why = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}, stage {stage}, {name}: {trouble}\n"
+        if not pretend:
+            with open(STOPPED, "w") as f:
+                f.write(why)
+        print(f"STOP. Don't use the GPU any more.\n{why}")
+        return 1
+    ran, not_now = 0, None
     for i, run in enumerate(todo):
         number = 100 * STAGES.index(stage) + i
         print(f"{i + 1} of {len(todo)}: {run['name']}, load {os.getloadavg()[0]:.1f}", flush=True)
@@ -570,19 +607,22 @@ def main():
                     raise NotNow(f"{MAX_WINDOWS} windows were opened already, and the person at this Mac was promised no more")
                 state["windows"] += 1
                 json.dump(state, open(STATE, "w"))
-            result = one(run, number, pretend)
+            result = one(run, number, pretend, reports)
         except NotNow as e:
-            print(f"not now: {e}")
-            return 3
+            not_now = e
+            break
         except Trouble as e:
-            why = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}, stage {stage}, {run['name']}: {e}\n"
-            if not pretend:
-                with open(STOPPED, "w") as f:
-                    f.write(why)
-            print(f"STOP. Don't use the GPU any more.\n{why}")
-            return 1
+            return stop_for_good(run["name"], e)
+        ran += 1
         if result:
             results.append((run["name"], result))
+    if ran:
+        time.sleep(LAST_S)
+        if new_reports(reports):
+            return stop_for_good("after the last program", new_reports(reports))
+    if not_now:
+        print(f"not now: {not_now}")
+        return 3
     if results:
         table(results)
     for name, result in results:
