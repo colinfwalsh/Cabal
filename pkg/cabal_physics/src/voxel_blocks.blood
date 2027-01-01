@@ -49,7 +49,39 @@ struct BlockList {
     /// Where the blocks of each brick begin, followed by the end of the last one. Empty for a linear scan.
     starts: Vec<u32> = []
     blocks: Vec<VoxelBlock> = []
+    /// The bricks of the region have blocks, also if none of them is in the list because they are all out of reach.
+    has_surface: bool = false
+    /// The box around all blocks of the list. Without blocks it is turned inside out, and nothing meets it.
+    lo: Vec3f = NO_BLOCKS_LO
+    hi: Vec3f = NO_BLOCKS_HI
 }
+
+priv const NO_BLOCKS_LO: Vec3f = Vec3f { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
+priv const NO_BLOCKS_HI: Vec3f = Vec3f { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
+
+/// The voxels that a search can reach, the end not included.
+@derive(Copy)
+struct VoxelReach {
+    lo: [i64; 3]
+    hi: [i64; 3]
+}
+
+/// All voxels that a volume can have.
+const VoxelReach.ALL: VoxelReach = VoxelReach { lo: [std.i64.MIN; 3], hi: [std.i64.MAX; 3] }
+
+/// The voxels that a box in the frame of a volume touches. A thousandth of a voxel more, so that no block is left out
+/// that [[find_near]] would find for a box inside of this one.
+priv fn voxels_within(size: f64, lo: Vec3f, hi: Vec3f) -> VoxelReach {
+    let first = lo.scale(1.0 / size).sub(Vec3f.splat(0.001))
+    let end = hi.scale(1.0 / size).add(Vec3f.splat(0.001))
+    VoxelReach {
+        lo: [reach_end(std.f64.floor(first.x)), reach_end(std.f64.floor(first.y)), reach_end(std.f64.floor(first.z))]
+        hi: [reach_end(std.f64.ceil(end.x)), reach_end(std.f64.ceil(end.y)), reach_end(std.f64.ceil(end.z))]
+    }
+}
+
+@inline
+priv fn reach_end(v: f64) -> i64 { clamp_f64(v, -1.0e9, 1.0e9).to_i64() }
 
 /// A range of whole bricks, the end not included.
 @derive(Copy)
@@ -148,12 +180,20 @@ priv fn part_of_brick(lo: f64, hi: f64, brick: i64) -> (u64, u64) {
 /// What a brick is cut into follows from its chunk and those next to it, and the memo knows them by their content. So
 /// what it says never gets wrong, neither when voxels change nor in another world, and one entry serves all volumes
 /// that are the same there.
+///
+/// When a chunk has changed, most of its bricks are still as they were. So there is a second way to find a brick, by
+/// its [[BrickShape]].
 struct CutMemo {
     /// Otherwise it keeps nothing, for a single question that isn't worth the memory.
     on: bool = false
+    /// By the content of the chunks.
     slots: Vec<CutSlot> = []
+    /// By the shape of the brick.
+    shapes: Vec<CutSlot> = []
     /// See [[pack_block]].
     blocks: Vec<u32> = []
+    /// Bricks cut so far.
+    cuts: u64 = 0
 }
 
 @derive(Copy)
@@ -166,12 +206,17 @@ priv struct CutSlot {
 
 /// A power of two.
 priv const CUT_SLOTS: u64 = 32_768
+/// A power of two as well.
+priv const SHAPE_SLOTS: u64 = 16_384
 /// Once there are more blocks than this, the memo starts anew.
 priv const CUT_BLOCKS: u64 = 131_072
 
 fn BlockList.clear(mut list: BlockList) {
     list.starts.clear()
     list.blocks.clear()
+    list.has_surface = false
+    list.lo = NO_BLOCKS_LO
+    list.hi = NO_BLOCKS_HI
     list.nx = 0
     list.ny = 0
     list.nz = 0
@@ -181,8 +226,24 @@ fn BlockList.clear(mut list: BlockList) {
 /// Only a list searched with `find_near` needs an index. Returns false if the entire range is known
 /// to be empty. A brick with no open side can still be solid, and a clipped range can omit bricks.
 fn BlockList.gather(mut list: BlockList, voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, range: BrickRange, indexed: bool, mut memo: CutMemo) -> bool {
+    list.gather_reached(voxels, view, range, VoxelReach.ALL, indexed, mut memo)
+}
+
+/// The same as [[BlockList.gather]], but the list gets only the blocks that reach into `reach`.
+fn BlockList.gather_reached(
+    mut list: BlockList,
+    voxels: cabal_voxel.VoxelWorld,
+    view: cabal_voxel.VolumeView,
+    range: BrickRange,
+    reach: VoxelReach,
+    indexed: bool,
+    mut memo: CutMemo,
+) -> bool {
     list.starts.clear()
     list.blocks.clear()
+    list.has_surface = false
+    list.lo = NO_BLOCKS_LO
+    list.hi = NO_BLOCKS_HI
     let most = MAX_VOXEL_MEETING_BRICKS.to_i64()
     list.x = range.x0
     list.y = range.y0
@@ -218,12 +279,21 @@ fn BlockList.gather(mut list: BlockList, voxels: cabal_voxel.VoxelWorld, view: c
                             memo.cut(voxels, view, brick, x, y, z, brick_key(voxels, view, row, inside, x, y, z))
                         } else {
                             memo.blocks.clear()
-                            cut_brick(voxels, view, brick, x, y, z, mut memo.blocks)
+                            if shape_of(voxels, view, brick, x, y, z) is .Some(shape) {
+                                cut_brick(shape, mut memo.blocks)
+                            }
                             CutSlot { key: 0, first: 0, count: memo.blocks.len().to_u32() }
                         }
                         let place = (x + view.bricks_x.to_i64() * (y + view.bricks_y.to_i64() * z)).to_u32()
+                        list.has_surface = list.has_surface || slot.count != 0
                         for i in slot.first..slot.first + slot.count {
-                            list.blocks.push(unpack_block(memo.blocks[i.to_u64()], x, y, z, place, size))
+                            let cut = memo.blocks[i.to_u64()]
+                            if reach.meets(cut, x, y, z) {
+                                let b = unpack_block(cut, x, y, z, place, size)
+                                list.lo = list.lo.min(b.lo)
+                                list.hi = list.hi.max(b.hi)
+                                list.blocks.push(b)
+                            }
                         }
                     }
                     x += 1
@@ -249,6 +319,7 @@ priv fn CutMemo.cut(
 ) -> CutSlot {
     if memo.slots.is_empty() {
         memo.slots = Vec.filled(CUT_SLOTS, CutSlot { key: 0, first: 0, count: 0 })
+        memo.shapes = Vec.filled(SHAPE_SLOTS, CutSlot { key: 0, first: 0, count: 0 })
     }
     let at = key % CUT_SLOTS
     if memo.slots[at].key == key {
@@ -257,10 +328,22 @@ priv fn CutMemo.cut(
     if memo.blocks.len() >= CUT_BLOCKS {
         memo.blocks.clear()
         for i in 0..CUT_SLOTS { memo.slots[i].key = 0 }
+        for i in 0..SHAPE_SLOTS { memo.shapes[i].key = 0 }
     }
-    let first = memo.blocks.len()
-    cut_brick(voxels, view, brick, x, y, z, mut memo.blocks)
-    let slot = CutSlot { key, first: first.to_u32(), count: (memo.blocks.len() - first).to_u32() }
+    let slot = CutSlot { key, first: 0, count: 0 }
+    if shape_of(voxels, view, brick, x, y, z) is .Some(shape) {
+        let form = shape.key()
+        let known = memo.shapes[form % SHAPE_SLOTS]
+        if known.key != form {
+            let first = memo.blocks.len()
+            memo.cuts += 1
+            cut_brick(shape, mut memo.blocks)
+            known = CutSlot { key: form, first: first.to_u32(), count: (memo.blocks.len() - first).to_u32() }
+            memo.shapes[form % SHAPE_SLOTS] = known
+        }
+        slot.first = known.first
+        slot.count = known.count
+    }
     memo.slots[at] = slot
     slot
 }
@@ -307,6 +390,14 @@ priv fn pack_block(x0: u64, y0: u64, z0: u64, x1: u64, y1: u64, z1: u64, sides: 
 @inline
 priv fn corner_of(cut: u32, shift: u32) -> i64 { ((cut >> shift) & 7).to_i64() }
 
+/// Whether a block of the brick at `x`, `y`, `z` reaches in.
+@inline
+priv fn VoxelReach.meets(r: VoxelReach, cut: u32, x: i64, y: i64, z: i64) -> bool {
+    x * 8 + corner_of(cut, 0) < r.hi[0] && x * 8 + corner_of(cut, 9) >= r.lo[0]
+        && y * 8 + corner_of(cut, 3) < r.hi[1] && y * 8 + corner_of(cut, 12) >= r.lo[1]
+        && z * 8 + corner_of(cut, 6) < r.hi[2] && z * 8 + corner_of(cut, 15) >= r.lo[2]
+}
+
 /// The block of the brick at `x`, `y`, `z`.
 @inline
 priv fn unpack_block(cut: u32, x: i64, y: i64, z: i64, place: u32, size: f64) -> VoxelBlock {
@@ -331,6 +422,12 @@ fn BlockList.bounds_within(list: BlockList, lo: Vec3f, hi: Vec3f) -> Option<(Vec
         }
     }
     if any { .Some((least.max(lo), most.min(hi))) } else { .None }
+}
+
+/// Whether a box reaches into the one around all blocks of the list.
+@inline
+fn BlockList.can_meet(list: BlockList, lo: Vec3f, hi: Vec3f) -> bool {
+    list.lo.x < hi.x && list.hi.x > lo.x && list.lo.y < hi.y && list.hi.y > lo.y && list.lo.z < hi.z && list.hi.z > lo.z
 }
 
 /// The part of the region that a box reaches, in bricks counted from the start of the region.
@@ -385,31 +482,53 @@ priv fn state_of_bits(mask: [u64; 8], pattern: u64, z0: u64, z1: u64) -> u32 {
     }
 }
 
-/// Cuts the filled voxels of a brick into blocks, see [[pack_block]]: rows along x, then as many equal rows along y as there are,
-/// then as many equal layers along z.
-priv fn cut_brick(
-    voxels: cabal_voxel.VoxelWorld,
-    view: cabal_voxel.VolumeView,
-    brick: u32,
-    x: i64,
-    y: i64,
-    z: i64,
-    mut out: Vec<u32>,
-) {
+/// What the blocks of a brick follow from, and nothing else.
+@derive(Copy)
+priv struct BrickShape {
+    /// Its filled voxels, like [[cabal_voxel.filled_voxels]].
+    mask: [u64; 8]
+    /// The voxels of the neighbours that touch it, in the places that they have in their own bricks, for x, y and z.
+    /// The neighbour above touches it with its lowest layer and the one below with its highest, so both have room.
+    beside: [[u64; 8]; 3]
+}
+
+/// `.None` if the brick is solid and so are all its neighbours, because it has no blocks then.
+@inline
+priv fn shape_of(voxels: cabal_voxel.VoxelWorld, view: cabal_voxel.VolumeView, brick: u32, x: i64, y: i64, z: i64) -> Option<BrickShape> {
     let around: [u32; 6] = [
         view.brick(voxels, x + 1, y, z), view.brick(voxels, x - 1, y, z),
         view.brick(voxels, x, y + 1, z), view.brick(voxels, x, y - 1, z),
         view.brick(voxels, x, y, z + 1), view.brick(voxels, x, y, z - 1),
     ]
-    let whole = cabal_voxel.is_uniform_brick(brick)
-    if whole && around.all({ b => cabal_voxel.is_uniform_brick(b) }) {
-        return
+    if cabal_voxel.is_uniform_brick(brick) && around.all({ b => cabal_voxel.is_uniform_brick(b) }) {
+        return .None
     }
-    let mask = cabal_voxel.filled_voxels(voxels, brick)
-    let beside: [[u64; 8]; 6] = [[0u64; 8]; 6]
-    for i in 0u64..6 {
-        beside[i] = cabal_voxel.filled_voxels(voxels, around[i])
+    let shape = BrickShape { mask: cabal_voxel.filled_voxels(voxels, brick), beside: [[0u64; 8]; 3] }
+    let (right, left) = (cabal_voxel.filled_voxels(voxels, around[0]), cabal_voxel.filled_voxels(voxels, around[1]))
+    let (above, below) = (cabal_voxel.filled_voxels(voxels, around[2]), cabal_voxel.filled_voxels(voxels, around[3]))
+    for k in 0u64..8 {
+        shape.beside[0][k] = (right[k] & 0x0101_0101_0101_0101) | (left[k] & 0x8080_8080_8080_8080)
+        shape.beside[1][k] = (above[k] & 0xff) | (below[k] & 0xff00_0000_0000_0000)
     }
+    shape.beside[2][0] = cabal_voxel.filled_voxels(voxels, around[4])[0]
+    shape.beside[2][7] = cabal_voxel.filled_voxels(voxels, around[5])[7]
+    .Some(shape)
+}
+
+/// The same key means the same blocks.
+@inline
+priv fn BrickShape.key(s: BrickShape) -> u64 {
+    let key = mix(mix(1, s.beside[2][0]), s.beside[2][7])
+    for k in 0u64..8 {
+        key = mix(mix(mix(key, s.mask[k]), s.beside[0][k]), s.beside[1][k])
+    }
+    std.num.max(key, 1)
+}
+
+/// Cuts the filled voxels of a brick into blocks, see [[pack_block]]: rows along x, then as many equal rows along y as there are,
+/// then as many equal layers along z.
+priv fn cut_brick(shape: BrickShape, mut out: Vec<u32>) {
+    let (mask, beside) = (shape.mask, shape.beside)
     let left = mask
     for z0 in 0u64..8 {
         while left[z0] != 0 {
@@ -433,11 +552,11 @@ priv fn cut_brick(
             let x1 = x0 + run
             let sides =
                 (if x1 < 8 { state_of_bits(mask, repeat_row(1u64 << x1, y0, y1), z0, z1) } else { state_of_bits(beside[0], repeat_row(1, y0, y1), z0, z1) })
-                | ((if x0 > 0 { state_of_bits(mask, repeat_row(1u64 << (x0 - 1), y0, y1), z0, z1) } else { state_of_bits(beside[1], repeat_row(128, y0, y1), z0, z1) }) << 2)
-                | ((if y1 < 8 { state_of_bits(mask, row << (y1 * 8), z0, z1) } else { state_of_bits(beside[2], row, z0, z1) }) << 4)
-                | ((if y0 > 0 { state_of_bits(mask, row << ((y0 - 1) * 8), z0, z1) } else { state_of_bits(beside[3], row << 56, z0, z1) }) << 6)
-                | ((if z1 < 8 { state_of_bits(mask, layer, z1, z1 + 1) } else { state_of_bits(beside[4], layer, 0, 1) }) << 8)
-                | ((if z0 > 0 { state_of_bits(mask, layer, z0 - 1, z0) } else { state_of_bits(beside[5], layer, 7, 8) }) << 10)
+                | ((if x0 > 0 { state_of_bits(mask, repeat_row(1u64 << (x0 - 1), y0, y1), z0, z1) } else { state_of_bits(beside[0], repeat_row(128, y0, y1), z0, z1) }) << 2)
+                | ((if y1 < 8 { state_of_bits(mask, row << (y1 * 8), z0, z1) } else { state_of_bits(beside[1], row, z0, z1) }) << 4)
+                | ((if y0 > 0 { state_of_bits(mask, row << ((y0 - 1) * 8), z0, z1) } else { state_of_bits(beside[1], row << 56, z0, z1) }) << 6)
+                | ((if z1 < 8 { state_of_bits(mask, layer, z1, z1 + 1) } else { state_of_bits(beside[2], layer, 0, 1) }) << 8)
+                | ((if z0 > 0 { state_of_bits(mask, layer, z0 - 1, z0) } else { state_of_bits(beside[2], layer, 7, 8) }) << 10)
             if sides != 0 {
                 out.push(pack_block(x0, y0, z0, x1, y1, z1, sides))
             }

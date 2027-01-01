@@ -6,10 +6,22 @@ docs/research/targets-and-demo.md that need no graphics processor.
     scripts/check_demo.py build/cabal_cli --runs 5              # tick times: each tick's best of 5 runs
     scripts/check_demo.py build/cabal_cli --compare build/old --runs 3  # timings and exact hashes only
     scripts/check_demo.py build/cabal_cli --players 1 --seed 17 # one random player again
+    scripts/check_demo.py build/cabal_cli --player-ticks 10800 --time-players all    # the whole target for random players
+    scripts/check_demo.py build/cabal_cli --player-ticks 10800 --time-players heavy  # only the slow stretches alone
+    scripts/check_demo.py build/cabal_cli --players 1 --seed 17 --player-ticks 5321  # the same player, up to this tick
 
 It plays the course of the play tests, all seven shots with the recorded inputs, and lets random players loose on it.
 A line is `ok`, `FAILED`, `report` for a number that depends on the computer and what else runs on it, or
 `not checked`. Only FAILED makes the script exit with 1, and `not checked` never counts as passed.
+
+Random players first play several at once, in calls of up to 30 ticks. That finds crashes, problems and refused
+rewinds. With --time-players they play the same again in calls of one tick, and the hashes at the end of every stretch
+must be those of the first time. `all` lets each play alone, with the clock on every tick. `heavy` lets them play beside
+each other once more, and repeats alone only the stretches with a tick above 12 ms: what runs beside a player can slow a
+tick down, but not speed it up. A tick in which the game goes back may take 16.6 ms. With --runs 3 a player with
+a tick above 12 ms plays those stretches up to three times alone, and the best time counts.
+Ticks of a random player count from where that player began. The game's own ticks go back with the game.
+The game puts a player who fell out of the world back in the next tick. So only calls of one tick see every fall.
 """
 
 import argparse
@@ -32,9 +44,11 @@ REWINDS = 100
 HEAP_SECONDS = 10
 STARTS = ("menu", "enter", "racks", "fire", "fallen", "ready")  # Where random players begin.
 PLAYER_TICKS = 400
+PLAYERS, LONG_TICKS = 200, 10_800  # The target: so many players, for three minutes each.
+MOST_MS, MOST_BACK_MS = 12, 16.6  # For a tick, and for one in which the game goes back.
 AXES, KEYS = ("side", "ahead", "yaw", "pitch"), ("strike", "loads", "board", "back", "help")
 BUTTONS = ("Start", "Again", *(f"Fire {letter}{number}" for letter in "ABCD" for number in "1234"))
-LOWEST = -4  # Metres. The cellar's floor is at -2.6, and nobody should fall through it.
+LOWEST = -3  # Metres. The cellar's floor is at -2.6. The rule "nobody is lost" puts whoever is below this back at the start.
 
 
 class Refused(Exception):
@@ -265,66 +279,177 @@ def compare_times(binary, previous, course, runs):
             f"{tick} / {hashes[tick - 1][0]} ({ms:.3f} ms)" for ms, tick in reversed(falling[-5:])))
 
 
-def wild_player(binary, start, seed):
-    """Somebody who does anything at all. The same start and seed do the same things."""
+def wild_player(binary, start, seed, ticks=PLAYER_TICKS, timed=(), until=None):
+    """Somebody who does anything at all. The same start and seed do the same things, however many ticks a call has.
+
+    A stretch lies between two handfuls of inputs. It is one call, or one for each tick if it begins at a tick in `timed`.
+    Then `times` has the milliseconds of its ticks, measured as in `tick_times`, and `back` those in which the game went back.
+    `wrong` says what went wrong, and after how many ticks that was first seen."""
     dice, engine = random.Random(seed), Engine(binary)
-    with open(start) as file:
-        engine.call("scene.load", scene=json.load(file))
-    player = engine.call("world.query", name="Player")["matches"][0]["entity_u64"]
-    tick, before, back = 0, engine.call("engine.status")["tick"], 0
-    while tick < PLAYER_TICKS:
-        for _ in range(dice.randint(1, 3)):
-            what = dice.random()
-            if what < 0.45:
-                engine.call("sim.set_input", name=dice.choice(AXES), value=round(dice.uniform(-1, 1), 3))
-            elif what < 0.8:
-                engine.call("sim.set_input", name=dice.choice(KEYS), value=dice.randint(0, 1))
-            else:
-                try:
-                    engine.call("ui.press", of=f"name:{dice.choice(BUTTONS)}")
-                except Refused:
-                    pass  # That button isn't there now.
-        ticks = min(dice.randint(1, 30), PLAYER_TICKS - tick)
-        answer = engine.call("sim.step", ticks=ticks)
-        if answer["problems"]:
-            raise RuntimeError(f"tick {tick}: {json.dumps(answer['problems'][:2])}")
-        back += answer["tick"] != before + ticks
-        before, tick = answer["tick"], tick + ticks
-    height = engine.call("world.inspect_entity", entity_id=player)["world_transform"]["position"]["y"]
-    if height < LOWEST:
-        raise RuntimeError(f"the player fell out of the world, to {height:.1f} m")
-    engine.end()
-    if engine.said().strip():
-        raise RuntimeError(f"the log says: {engine.said()[:300]}")
-    return back
+    found = {"ends": [], "times": [0.0] * ticks, "back": set(), "went_back": 0, "wrong": {}}
+    tick = 0
+    try:
+        with open(start) as file:
+            engine.call("scene.load", scene=json.load(file))
+        player = engine.call("world.query", name="Player")["matches"][0]["entity_u64"]
+        before = engine.call("engine.status")["tick"]
+        while tick < (until or ticks):
+            for _ in range(dice.randint(1, 3)):
+                what = dice.random()
+                if what < 0.45:
+                    engine.call("sim.set_input", name=dice.choice(AXES), value=round(dice.uniform(-1, 1), 3))
+                elif what < 0.8:
+                    engine.call("sim.set_input", name=dice.choice(KEYS), value=dice.randint(0, 1))
+                else:
+                    try:
+                        engine.call("ui.press", of=f"name:{dice.choice(BUTTONS)}")
+                    except Refused:
+                        pass  # That button isn't there now.
+            stretch, one_by_one, returned = min(dice.randint(1, 30), ticks - tick), tick in timed, False
+            for part in [1] * stretch if one_by_one else [stretch]:
+                began = time.perf_counter()
+                answer = engine.call("sim.step", ticks=part)
+                spent, tick = time.perf_counter() - began, tick + part
+                went_back = answer["tick"] != before + part
+                before, returned = answer["tick"], returned or went_back
+                if one_by_one:
+                    found["times"][tick - 1] = spent * 1000
+                    if went_back:
+                        found["back"].add(tick)
+                for problem in answer["problems"]:
+                    found["wrong"].setdefault(named(problem), tick)
+                if engine.call("world.inspect_entity", entity_id=player)["world_transform"]["position"]["y"] < LOWEST:
+                    found["wrong"].setdefault(f"the player fell out of the world, below {LOWEST} m", tick)
+            found["went_back"] += returned
+            found["ends"].append((tick, answer["tick"], answer["world_hash"], answer["physics_hash"]))
+        engine.end()
+        if engine.said().strip():
+            found["wrong"][f"the log says: {engine.said()[:300]}"] = tick
+    except Exception as error:  # Each of them is a finding, whatever it is.
+        found["wrong"][str(error)] = tick
+        engine.process.kill()
+        engine.process.wait()
+    return found
 
 
-def wild_players(binary, saves, count, seed, workers):
-    failed, back = [], 0
-    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        players = {}
-        for n in range(seed, seed + count):
-            stage = STARTS[n % len(STARTS)]
-            players[pool.submit(wild_player, binary, saves[stage], n)] = f"--players 1 --seed {n}, from '{stage}'"
-        for player in concurrent.futures.as_completed(players):
-            try:
-                back += player.result()
-            except Exception as error:  # Each of them is a finding, whatever it is.
-                failed.append(f"{players[player]}: {error}")
-    return failed, back
+def named(problem):
+    """A problem without the game's tick and without how often it occurred, so that the same one is found once."""
+    text = re.sub(r"^tick \d+: | \(\d+ times\)$", "", problem)
+    return f"refused rewind: {text}" if re.search(r"\bgo_back: (?!`carry`)", text) else text
+
+
+def slow_stretches(found):
+    """Where the stretches with a tick above 12 ms begin, and where the last of them ends."""
+    slow, start, until = set(), 0, 0
+    # A player who ended early may have begun one more.
+    for end in (*(end for end, *_ in found["ends"]), len(found["times"])):
+        if max(found["times"][start:end], default=0) > MOST_MS:
+            slow.add(start)
+            until = end
+        start = end
+    return slow, until
+
+
+def add_repeat(found, again):
+    """Adds what came of it when a player played the same again. Each tick keeps its best time."""
+    differ = next((one[0] for one, other in zip(found["ends"], again["ends"]) if one != other), None)
+    if differ:
+        found["wrong"].setdefault("played again, the state is another one", differ)
+    for text, tick in again["wrong"].items():
+        found["wrong"][text] = min(tick, found["wrong"].get(text, tick))
+    found["times"] = [min(pair) if all(pair) else max(pair) for pair in zip(found["times"], again["times"])]
+    found["back"] |= again["back"]
+
+
+def wild_players(binary, saves, given, line):
+    """Lets the random players loose, and times them if that is wanted. `line` prints."""
+    seeds, ticks, runs = range(given.seed, given.seed + given.players), given.player_ticks, given.runs
+    stages = {n: STARTS[n % len(STARTS)] for n in seeds}
+
+    def play(n, timed=(), until=None):
+        return wild_player(binary, saves[stages[n]], n, ticks, timed, until)
+
+    def together(timed=()):
+        with concurrent.futures.ThreadPoolExecutor(given.workers) as pool:
+            return dict(zip(seeds, pool.map(lambda n: play(n, timed), seeds)))
+
+    def findings():
+        return {n: one["wrong"] for n, one in found.items() if one["wrong"]}
+
+    def tell(wrong):
+        for n, all_of_it in wrong.items():
+            for text, tick in list(all_of_it.items())[:5]:
+                line("", False, f"--players 1 --seed {n}, from '{stages[n]}', after {tick} ticks: {text}")
+            if len(all_of_it) > 5:
+                line("", False, f"and {len(all_of_it) - 5} more of --seed {n}")
+
+    began = time.time()
+    found = together()
+    failed = findings()
+    line("Wild players", not failed, f"{given.players} players of {ticks} ticks in {time.time() - began:.0f} s, from {len(STARTS)} places in the game: "
+         f"{len(failed)} crashes, problems or falls out of the world. The game went back {sum(one['went_back'] for one in found.values())} times")
+    tell(failed)
+    target = f"{PLAYERS} streams of {LONG_TICKS:,} ticks, no tick above {MOST_MS} ms"
+    if not given.time_players:
+        return line("Wild players", None, target)
+
+    known = {n: dict(wrong) for n, wrong in failed.items()}
+    if given.time_players == "heavy":
+        began = time.time()
+        for n, again in together(range(ticks)).items():
+            add_repeat(found[n], again)
+        line("", "report", f"the same again in calls of one tick, {given.workers} players at once, in {time.time() - began:.0f} s: "
+             f"{sum(ms > MOST_MS for one in found.values() for ms in one['times'])} ticks above {MOST_MS} ms beside each other")
+
+    # From here on one player at a time, so that nothing of this script disturbs the clock.
+    began, alone, load = time.time(), {}, 0
+    for n, one in found.items():
+        for run in range(runs):
+            timed, until = (range(ticks), ticks) if given.time_players == "all" and not run else slow_stretches(one)
+            if not timed:
+                break
+            again = play(n, timed, until)
+            alone.setdefault(n, [ms > 0 for ms in again["times"]])
+            add_repeat(one, again)
+        load = max(load, os.getloadavg()[0])
+        mine, slowest = alone.get(n, [False] * ticks), max(one["times"])
+        tick = one["times"].index(slowest)
+        slow = [f"{ms:.1f} ms in tick {at}{' (the game goes back)' * (at in one['back'])}" for at, ms in enumerate(one["times"], 1) if ms > MOST_MS]
+        line("", "report", f"--seed {n}, from '{stages[n]}', {sum(mine)} ticks timed alone: slowest {slowest:.1f} ms in tick {tick + 1}"
+             + " (beside others)" * (not mine[tick]) + f". Above {MOST_MS} ms: {', '.join(slow)}" * bool(slow))
+
+    times = [(ms, tick in one["back"]) for one in found.values() for tick, ms in enumerate(one["times"], 1) if ms]
+    late, late_back = sum(ms > MOST_MS for ms, back in times if not back), sum(ms > MOST_BACK_MS for ms, back in times if back)
+    counted = sum(map(sum, alone.values()))
+    line("Wild players", "report", f"{counted} ticks of {len(alone)} players timed alone in {time.time() - began:.0f} s, with one thread, best of up to {runs}. "
+         f"Load of the computer: at most {load:.1f}")
+    if given.time_players == "heavy":
+        line("", "report", f"the other {len(times) - counted} ticks were timed only beside other players, and took at most {MOST_MS} ms there")
+    line("", "report", f"{late} of {sum(not back for _, back in times)} ticks above {MOST_MS} ms, "
+         f"{late_back} of {sum(back for _, back in times)} in which the game goes back above {MOST_BACK_MS} ms")
+    failed = findings()
+    tell({n: {text: tick for text, tick in wrong.items() if text not in known.get(n, {})} for n, wrong in failed.items()})
+    if given.players < PLAYERS or ticks < LONG_TICKS:
+        return line("Wild players", None, target)
+    line("Wild players", not failed and not late and not late_back, f"{given.players} streams of {ticks:,} ticks: "
+         f"{len(failed)} with a crash, a problem, a refused rewind or a fall, {late + late_back} ticks too slow")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary")
-    parser.add_argument("--players", type=int, default=200, help="how many random players")
+    parser.add_argument("--players", type=int, default=PLAYERS, help="how many random players")
+    parser.add_argument("--player-ticks", type=int, default=PLAYER_TICKS, help=f"how long each of them plays, {PLAYER_TICKS} ticks unless given")
+    parser.add_argument("--time-players", choices=("all", "heavy"), help="also time their ticks: all of them alone, or alone only where one was slow beside others")
     parser.add_argument("--seed", type=int, default=0, help="the seed of the first one; each has the next number")
-    parser.add_argument("--runs", type=int, default=1, help="how often the course is played for the tick times")
+    parser.add_argument("--runs", type=int, default=1, help="how often the course is played for the tick times, and at most a random player with a slow tick")
     parser.add_argument("--workers", type=int, default=6, help="how many random players at once")
     parser.add_argument("--compare", help="only compare tick times and hashes with a previous binary")
     given = parser.parse_args()
     if given.runs < 1:
         parser.error("--runs must be positive")
+    if given.player_ticks < 1:
+        parser.error("--player-ticks must be positive")
     if given.compare:
         return compare_times(os.path.abspath(given.binary), os.path.abspath(given.compare), Course(), given.runs)
     binary, course, failures = os.path.abspath(given.binary), Course(), 0
@@ -384,13 +509,7 @@ def main():
         line("", "report", f"given by the system: {given_first / 1e6:,.0f} MB after the first rewind, {given_last / 1e6:,.0f} MB after the last")
         line("", "report", f"a rewind takes {again['times'][REWINDS // 2] * 1000:.1f} ms, at most {again['times'][-1] * 1000:.1f} ms")
 
-        began = time.time()
-        failed, went_back = wild_players(binary, one["saves"], given.players, given.seed, given.workers)
-        line("Wild players", not failed, f"{given.players} players of {PLAYER_TICKS} ticks in {time.time() - began:.0f} s, from {len(STARTS)} places in the game: "
-             f"{len(failed)} crashes, problems or falls out of the world. The game went back {went_back} times")
-        for one in failed[:10]:
-            line("", False, one)
-        line("Wild players", None, "streams of 10,800 ticks, no tick above 12 ms")
+        wild_players(binary, one["saves"], given, line)
     for name, what in (("Pictures", "against the software renderer and the path tracer"), ("Light", "at the moment of the first hole"),
                        ("Package", "size, and source and licence of every asset"), ("Agent", "a fresh agent reinforces the mill in 8 of 10 tries")):
         line(name, None, what)
