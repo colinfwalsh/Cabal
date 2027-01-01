@@ -1,0 +1,150 @@
+namespace cabal_demo_web
+
+// Serving loop for the loopback web apps: one reactor thread for sockets and signals, and one
+// worker for everything that takes the game lock, so a long game request cannot stop `/health` or
+// a SIGTERM from being answered.
+//
+// `apps/cabal_demo_web/src/serve.blood` and `apps/cabal_cowboy_web/src/serve.blood` must stay
+// identical below the namespace line; a test in each app compares the two files.
+
+/// How long a shutdown waits for requests that are still running before it exits anyway.
+priv const DRAIN_MS: u64 = 2_000u64
+/// Game requests admitted at once (one running, the rest queued). More are answered 503.
+priv const MAX_GAME_REQUESTS: u64 = 64u64
+
+/// The web app behind the HTTP layer. It is shareable because game routes run on a worker task
+/// while the reactor thread answers the others.
+pub shareable service WebDesk {
+    /// Answers one request, security headers included.
+    fn answer(mut req: http.Request) -> http.Response;
+    /// The Content-Security-Policy of every response.
+    fn csp() -> str;
+}
+
+/// Runs `http.BodyPlan.Worker` routes on the worker.
+priv layer WebWorker: http.WorkerHandler needs { WebDesk } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(WebDesk.answer(mut req))
+    }
+}
+
+/// Serves an `http.App` and puts the security headers on the replies the HTTP layer makes itself,
+/// such as the 503 for a full worker queue.
+priv layer WebExchange: http.Exchange needs { http.App, WebDesk } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        secure_head(mut head, WebDesk.csp())
+    }
+}
+
+/// Runs `server` until SIGINT or SIGTERM. Returns the process exit code.
+priv fn run_server(move server: http.BoundServer, label: str) -> u8 needs {
+    http.Exchange,
+    http.PipeLane,
+    http.SseHub,
+    http.Ticker,
+    http.WorkerLane,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    try {
+        match (try std.sys.Signals.open(watched)) {
+            .Ok(signals) => {
+                defer { std.sys.Signals.close(move signals) ?? () }
+                server.run_on_signals(signals)?
+            },
+            // Without a watcher the signals keep their default action and end the process.
+            .Err(_) => server.run()?,
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${label}: I/O error while serving")
+            1u8
+        },
+        conflict => {
+            std.sys.Stdio.eprintln("${label}: conflicting routes: ${conflict}")
+            1u8
+        },
+    }
+}
+
+/// Serves on `server`, with the game routes on one worker. Returns the process exit code.
+priv fn serve_bound(move server: http.BoundServer, label: str) -> u8 needs {
+    http.App,
+    WebDesk,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    provide { http.SseHub.None, WebExchange, WebWorker } {
+        let config = http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: MAX_GAME_REQUESTS },
+            workers: 1u64,
+        }
+        let pool = try {
+            http.WorkerPool.new(config)?
+        } catch {
+            http.WorkerLimitExceeded { .. } => {
+                std.sys.Stdio.eprintln("${label}: cannot start the game worker")
+                server.close()
+                return 1u8
+            },
+        }
+        defer pool.release()
+        scope {
+            let worker = fork { pool.run() }
+            let code = provide { http.PipeLane.None, http.Ticker.None, http.WorkerLane.FromPool(pool) } { run_server(move server, label) }
+            if pool.in_flight() > 0u64 {
+                // Leaving the scope would wait for the running request, however long it takes.
+                std.sys.Stdio.eprintln("${label}: stopped with a game request still running")
+                std.sys.Process.exit(code)
+            }
+            pool.close()
+            std.tasks.Task.join_ok(move worker)
+            code
+        }
+    }
+}
+
+/// Serves the provided app on `127.0.0.1:port` until SIGINT or SIGTERM. Returns the process exit code.
+priv fn serve_app(port: u16, label: str, title: str) -> u8 needs {
+    http.App,
+    WebDesk,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    try {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, drain_ms: DRAIN_MS })?
+        handle.release()
+        if (try std.sys.Stdio.write_out("${title} listening on http://127.0.0.1:${port}\n")).is_err() {
+            std.sys.Stdio.eprintln("${label}: failed to write startup banner")
+        }
+        serve_bound(move server, label)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${label}: failed to bind 127.0.0.1:${port}")
+            1u8
+        },
+    }
+}
