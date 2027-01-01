@@ -362,9 +362,12 @@ def connect(port, token, process):
     raise SystemExit("the engine doesn't answer")
 
 
+TOO_LONG = re.compile(r"Error: result \(([\d,]+) characters")
+
+
 def read_log(lines):
-    """What the log of a session proves: which tools there were, which were used, what was refused, and why it ended."""
-    out = {"model": None, "version": None, "tools": [], "servers": [], "others": [], "used": {}, "refused": [], "calls": 0, "turns": 0, "ended": None, "said": "", "cost_usd": None}
+    """What the log of a session proves: which tools there were, which were used, what was refused or too long to read, and why it ended."""
+    out = {"model": None, "version": None, "tools": [], "servers": [], "others": [], "used": {}, "refused": [], "too_long": [], "calls": 0, "turns": 0, "ended": None, "said": "", "cost_usd": None}
     asked, turns = {}, set()
     for line in lines:
         try:
@@ -389,9 +392,13 @@ def read_log(lines):
                     out["said"] = part["text"]
         elif one.get("type") == "user" and isinstance(one["message"]["content"], list):
             for part in one["message"]["content"]:
-                if part.get("type") == "tool_result" and part.get("is_error"):
-                    text = part["content"] if isinstance(part["content"], str) else " ".join(each.get("text", "") for each in part["content"])
+                if part.get("type") != "tool_result":
+                    continue
+                text = part["content"] if isinstance(part["content"], str) else " ".join(each.get("text", "") for each in part["content"])
+                if part.get("is_error"):
                     out["refused"].append({**asked.get(part["tool_use_id"], {}), "error": text})
+                elif found := TOO_LONG.match(text):  # The engine answered, and Claude Code kept the answer from the agent.
+                    out["too_long"].append({**asked.get(part["tool_use_id"], {}), "characters": int(found[1].replace(",", ""))})
         elif one.get("type") == "result":
             out["ended"] = "turns" if one.get("terminal_reason") == "max_turns" else "done" if one.get("subtype") == "success" and not one.get("is_error") else f"error: {one.get('result') or one.get('subtype')}"
             out["cost_usd"] = one.get("total_cost_usd")
@@ -482,7 +489,7 @@ def one_try(binary, scene, charges, moves, out):
         log = read_log(file)
     log["ended"] = stopped or log["ended"] or "error: the session broke off"
     result = {"charges": charges, **(lost_try(trouble) if trouble else verdict(binary, scene, after, old, new, moves)), "minutes": round(seconds / 60, 1),
-              "foreign": only_the_engine(log, tools), **{key: log[key] for key in ("model", "version", "turns", "calls", "used", "refused", "ended", "said", "cost_usd")}}
+              "foreign": only_the_engine(log, tools), **{key: log[key] for key in ("model", "version", "turns", "calls", "used", "refused", "too_long", "ended", "said", "cost_usd")}}
     result["counts"] = result["saved"] and not result["broke"] and not result["foreign"]
     keep("result.json", result)
     return result
@@ -503,7 +510,7 @@ def lost_try(why):
     return {"saved": False, "broke": [why], "height": None, "steel_t": None, "lost": None, "judge": None}
 
 
-HEAD = "| Seed | Attack | Saved | Tower | Steel | Calls | Refused | Turns | Time | Ended |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+HEAD = "| Seed | Attack | Saved | Tower | Steel | Calls | Refused | Too long | Turns | Time | Ended |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
 
 
 def line(seed, result):
@@ -513,7 +520,7 @@ def line(seed, result):
     answer = ("yes" if result["counts"] else "no") + (": " + "; ".join(why) if why else "")
     metres = "-" if result["height"] is None else f"{result['height']:.1f} m"
     tons = "-" if result["steel_t"] is None else f"{result['steel_t']:.1f} t"
-    return f"| {seed} | {attack} | {answer} | {metres} | {tons} | {result['calls']} | {len(result['refused'])} | {result['turns']} | {result['minutes']} min | {result['ended']} |"
+    return f"| {seed} | {attack} | {answer} | {metres} | {tons} | {result['calls']} | {len(result['refused'])} | {len(result['too_long'])} | {result['turns']} | {result['minutes']} min | {result['ended']} |"
 
 
 # Without a session.

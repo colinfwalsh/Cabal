@@ -176,6 +176,10 @@ class Log(unittest.TestCase):
         self.assertEqual([(one["method"], one["error"]) for one in log["refused"]], [("sim.step", "no such thing")])
         self.assertEqual(fresh.only_the_engine(log, ["play", "call_engine"]), [])
 
+    def test_answers_that_never_reached_the_agent(self):
+        log = self.read(self.use(1, "mcp__cabal__call_engine", method="logic.list_rules"), self.answer(1, "Error: result (289,733 characters across 1 line) exceeds maximum allowed tokens."))
+        self.assertEqual(([(one["method"], one["characters"]) for one in log["too_long"]], log["refused"]), ([("logic.list_rules", 289733)], []))
+
     def test_why_it_ended(self):
         self.assertEqual(self.read({"type": "result", "subtype": "error_max_turns", "terminal_reason": "max_turns", "is_error": True})["ended"], "turns")
         self.assertEqual(self.read({"type": "result", "subtype": "success", "is_error": True, "result": "limit reached"})["ended"], "error: limit reached")
@@ -206,10 +210,10 @@ class Watch(unittest.TestCase):
 
 class Line(unittest.TestCase):
     RESULT = {"charges": {"B2": 30, "A1": 0}, "counts": True, "saved": True, "broke": [], "foreign": [], "height": 24.0, "steel_t": 16.33,
-              "calls": 40, "refused": [{}], "turns": 30, "minutes": 7.5, "ended": "done", "judge": {"began": True}}
+              "calls": 40, "refused": [{}], "too_long": [], "turns": 30, "minutes": 7.5, "ended": "done", "judge": {"began": True}}
 
     def test_a_row(self):
-        self.assertEqual(fresh.line(3, self.RESULT), "| 3 | A1+0 B2+30 | yes | 24.0 m | 16.3 t | 40 | 1 | 30 | 7.5 min | done |")
+        self.assertEqual(fresh.line(3, self.RESULT), "| 3 | A1+0 B2+30 | yes | 24.0 m | 16.3 t | 40 | 1 | 0 | 30 | 7.5 min | done |")
         self.assertEqual(fresh.HEAD.splitlines()[0].count("|"), fresh.line(3, self.RESULT).count("|"))
 
     def test_a_standing_mill_does_not_excuse_a_broken_rule(self):
