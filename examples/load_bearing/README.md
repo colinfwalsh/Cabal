@@ -26,7 +26,7 @@ The game was made and tested without a window: with the inputs that the keys set
 | L, held | left shoulder | show the loads in colour, first from outside, then in the hall |
 | Tab | Y | open and close the board of the sixteen charges |
 | R | X | go back, when the line at the top says so |
-| G | B | in the ruin and at the end: ask [a program](RESCUE.md) for better steel |
+| G | B | in the second ruin and at the end: ask [a program](RESCUE.md) for better steel |
 
 When there is something to see that the player can't see from where they stand, a second camera shows it: the mill as it rises, the racks as they fall, the red posts, each charge, and the collapse with the tower in the picture. The first step with W A S D gives the player their own eyes back, and so does the end of a view that leads there. In the replay of shot 5 the keys belong to the replay.
 

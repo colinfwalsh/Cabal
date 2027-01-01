@@ -234,6 +234,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- MCP clients hear that a game in `cabal play` runs by itself. Before, the server told them that the simulation only advances when they ask. `find_entities` recommends `limit` for a big game, and `cabal play --help` names the addresses for agents.
 - The MCP tool `find_entities` said that without filters it lists all. It lists the first 1000, as `world.query` always did. The description now names `limit` and `total`. Eight of ten fresh agents asked for everything and got an answer too long for them to read.
 - `sim.expect` refused a key that was given as a button, such as `"press": "back"`, and then recommended `self`, `other` and `my:KEY`, which it refuses there as well. The message now names the three forms that find a button, and says that a control is held with `name` and `value`. Two agents had run into it while they saved the mill of Load-bearing.
 - In Load-bearing and Millhands, carriers put a crate down up to 1.85 m from their shoulders instead of 1.6 m. In Load-bearing, somebody standing up to 0.4 m high on rubble could be asked to put one where they couldn't reach, which was refused, and the crate fell. Taking a crate still needs 1.6 m. A random player found it.
