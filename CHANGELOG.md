@@ -8,6 +8,11 @@ The first version meant for others. If you used an earlier state of the reposito
 
 - **[Fresh agents save the mill](examples/load_bearing/FRESH_AGENT.md):** `fresh_agent.py` gives a language model the moment before an attack on Load-bearing. It is told the attack and to use steel, and learns the rest from the engine's public description. Afterwards it carries out the attack itself, and the checks of shot 7 judge. In the [first ten tries](docs/STATUS.md#fresh-agents-save-the-mill) the mill stood ten times.
 - `./install.sh` builds a checkout-local `./cabal` and checks it against Orb Run before replacing an existing build.
+- **`cabal play GAME.json --replay RECORDING.json`** plays a recording with pictures instead of the keys, in a window, with `--hidden` or with `--no-gpu`, and together with `--bench`. Rewinds and the calls of agents in it happen again. The report has the hash at the end beside the recorded one, and the exit code is 1 if they differ. A damaged recording, one of another game and options that contradict it are refused before anything starts.
+- **`cabal play --bench OUT.json --section NAME@FROM:TO`** also measures the pictures of some ticks alone, such as a collapse: every part of a picture and every pass of the GPU. Up to 32 of them, and they may overlap.
+- The `--bench` report of `cabal play` counts the GPU pipelines made after the first picture, as `pipelines_after_first_picture`. Without a GPU the field is missing. In three plays of the whole Load-bearing shift on a GPU it was 0.
+- `scripts/gpu_runs.py --start shift` plays the whole recorded shift of Load-bearing on the GPU, hidden, and gives the times of each shot, of the collapse and of the ruin. `scripts/test_gpu_runs.py` checks the script without a GPU.
+- `scripts/check_demo_pictures.py`, part of `scripts/check.sh replay`, compares the end of a recorded Load-bearing shift in `cabal replay` and in `cabal play --no-gpu`.
 - `scripts/check.sh replay` compares all 10,800 ticks of a Load-bearing shift with a common reference at 1, 2, 4, 8 and 14 threads.
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
 - The physics solver measures each contact block as it starts relaxation, compares four round counts together and skips unused rolling inertia calculations. The [wall and pyramid benchmarks](docs/STATUS.md#solver-comparison) use less CPU time on eight threads.
@@ -249,6 +254,7 @@ The first version meant for others. If you used an earlier state of the reposito
 - `check_determinism.py`, `smoke_test.py` and `fuzz_engine.py` could hang for ever on a busy Mac: script and engine each waited for the other to read. The input comes from a file now.
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
 - With `cabal play`, a model that was imported again kept its old shape in the window. Now the next picture shows it.
+- `cabal play --ticks N` without `--bench` no longer ends early when more pictures were made than a measurement has room for, 432,600 at most.
 - The Metal driver refused frames with more than 64 pipelines, although the planner allows 128. With bounced light `walker`, `first_light` and `load_bearing` need 66 to 90, so `cabal play` couldn't have drawn them. Now all three run on a hidden screen.
 - `gpu_passes` in the report of `cabal play --bench` left out the last passes of a frame with more than 48 of them. It keeps 128 now.
 - The experimental GPU renderer drew voxels with the wrong triangles since it knows haze. On a GPU they are now within 0.3% of the software picture.

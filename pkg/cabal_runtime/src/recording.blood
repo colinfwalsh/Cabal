@@ -204,35 +204,233 @@ priv fn play(mut engine: Engine, move rec: Recording) -> ReplayResult needs { ca
     let result = ReplayResult { ok: true, calls_run: 0, end_tick: 0, expected_hash: rec.end_hash.clone(), actual_hash: "" }
     load_game(mut engine, move rec.start)?
     for i in 0u64..rec.calls.len() {
-        let method = rec.calls[i].method.clone()
-        if !is_recorded(method) {
-            fail jsonrpc.RpcError.invalid_params("calls[${i}]: ${method} is not part of a recording")
-        }
-        if (try call_shared(mut engine, method, rec.calls[i].params.encode())) is .Err(e) {
-            if e.message.starts_with("limit_exceeded") {
-                fail e
-            }
-            result.ok = false
-            result.diverged_at_call = .Some(i)
-            result.detail = "${method} was accepted when recorded, and now: ${e.message}"
+        check_is_recorded(i, rec.calls[i].method)?
+        if make_call(mut engine, rec.calls[i])? is .Some(why) {
+            result.diverged(i, why)
             break
         }
         result.calls_run += 1
         if difference(engine, rec.calls[i].world_hash, rec.calls[i].physics_hash) is .Some(what) {
-            result.ok = false
-            result.diverged_at_call = .Some(i)
-            result.detail = "${what} after ${method} on tick ${engine.world.tick}"
+            result.diverged(i, "${what} after ${rec.calls[i].method} on tick ${engine.world.tick}")
             break
         }
     }
-    result.end_tick = engine.world.tick
-    result.actual_hash = game_hash(engine)
-    if result.ok {
-        if difference(engine, rec.end_hash, "") is .Some(what) {
-            result.ok = false
-            result.detail = "${what} at the end"
+    result.ends(engine)
+    result
+}
+
+priv fn check_is_recorded(i: u64, method: str) fails { jsonrpc.RpcError } {
+    if !is_recorded(method) {
+        fail jsonrpc.RpcError.invalid_params("calls[${i}]: ${method} is not part of a recording")
+    }
+}
+
+/// Makes a call of a recording again. Returns why the game refused it, which it didn't when it was recorded. Fails
+/// where a limit of this program stands in the way, because that says nothing about the game.
+priv fn make_call(mut engine: Engine, call: RecordedCall) -> Option<str> needs { cabal_physics.Hands, cabal_render.Painter } fails { jsonrpc.RpcError } {
+    if (try call_shared(mut engine, call.method, call.params.encode())) is .Err(e) {
+        if e.message.starts_with("limit_exceeded") {
+            fail e
+        }
+        return .Some("${call.method} was accepted when recorded, and now: ${e.message}")
+    }
+    .None
+}
+
+/// The game is no longer the recorded one since the call with this number.
+priv fn ReplayResult.diverged(mut r: ReplayResult, call: u64, detail: str) {
+    r.ok = false
+    r.diverged_at_call = .Some(call)
+    r.detail = detail.clone()
+}
+
+/// Nothing more is played. Compares the end, unless the game went another way before.
+priv fn ReplayResult.ends(mut r: ReplayResult, engine: Engine) {
+    r.end_tick = engine.world.tick
+    r.actual_hash = game_hash(engine)
+    if r.ok && !r.expected_hash.is_empty() && r.actual_hash != r.expected_hash {
+        r.ok = false
+        r.detail = "the world is different at the end"
+    }
+}
+
+/// A recording that plays one tick at a time, for a program that shows the game meanwhile. It gives the same game as
+/// `sim.replay`, which plays it as fast as it can and compares the game after every call that has a hash. This one
+/// compares only the end: the hashes in between would take the time that the next picture needs, and the one at the
+/// end covers them.
+pub struct Playback {
+    priv recording: Recording
+    /// How many ticks each call lets pass one by one. A call with 0 is made whole, whatever it does.
+    priv steps: Vec<u64>
+    /// The call that is next, and how many of its ticks have passed.
+    priv at: u64 = 0
+    priv stepped: u64 = 0
+    priv passed: u64 = 0
+    /// All of `steps` together, and the most ticks that the other calls can run.
+    priv ticks: u64 = 0
+    priv inside: u64 = 0
+    priv result: ReplayResult
+    priv is_over: bool = false
+}
+
+/// Checks the whole recording, so that what can be refused is refused before anybody sees a picture. `engine` only
+/// lends its method table and stays as it is.
+pub fn Playback.new(mut engine: Engine, move recording: Recording) -> Playback fails { jsonrpc.RpcError } {
+    if !recording.complete {
+        fail invalid_scene("the recording is not complete: the session had more than ${RECORDING_MAX_COMMANDS} calls, and the rest is missing. Record a shorter one")
+    }
+    if recording.end_hash.is_empty() {
+        fail invalid_scene("the recording has no `end_hash`, so nothing can tell whether it plays as recorded. sim.stop_recording and project.save_recording write one")
+    }
+    let p = Playback {
+        steps: []
+        result: ReplayResult { ok: true, calls_run: 0, end_tick: 0, expected_hash: recording.end_hash.clone(), actual_hash: "" }
+        recording
+    }
+    let changes = engine.changes
+    let checked = try p.check_calls(mut engine)
+    engine.changes = changes
+    checked?
+    p
+}
+
+priv fn Playback.check_calls(mut p: Playback, mut engine: Engine) fails { jsonrpc.RpcError } {
+    for i in 0..p.recording.calls.len() {
+        let method = p.recording.calls[i].method.clone()
+        check_is_recorded(i, method)?
+        let given = try {
+            check_request(mut engine, method, .Some(p.recording.calls[i].params.encode()))?.encode()
+        } catch {
+            e => fail jsonrpc.RpcError.new(e.code, "calls[${i}]: ${method}: ${e.message}"),
+        }
+        let step = if method == "sim.step" { decode_req_params<SimStepParams>(.Some(given.clone()))?.ticks } else { 0 }
+        p.steps.push(step)
+        p.ticks += step
+        if method == "sim.expect" {
+            let e = decode_req_params<ExpectParams>(.Some(given))?
+            p.inside += if e.twice { e.within_ticks * 2 } else { e.within_ticks }
+        } else if method == "audio.listen" {
+            p.inside += decode_req_params<ListenParams>(.Some(given))?.ticks
         }
     }
+}
+
+/// The parts of a game file in which the loaded game isn't the one that the recording begins with. None if it is that
+/// game. Otherwise the recorded game may be the loaded one afterwards.
+pub fn Playback.differences(mut p: Playback, mut engine: Engine) -> Vec<str> fails { jsonrpc.RpcError } {
+    let name = p.recording.start.name.clone()
+    let loaded = save_game(mut engine, name)
+    if loaded == p.recording.start { return [] }
+    // Another version may have written the recording. Both are compared as this one writes them.
+    load_game(mut engine, move loaded)?
+    let here = as_json(save_game(mut engine, name))?
+    p.begin(mut engine)?
+    let there = as_json(save_game(mut engine, name))?
+    let found: Vec<str> = []
+    add_differences(here, there, mut found)
+    add_differences(there, here, mut found)
+    if found.len() < 2 { return found }
+    // The version of a file follows from what is in it.
+    let parts: Vec<str> = []
+    for name in found { if name != "version" { parts.push(name.clone()) } }
+    parts
+}
+
+/// The names in the first object whose values the second one doesn't have.
+priv fn add_differences(one: std.json.Value, other: std.json.Value, mut found: Vec<str>) {
+    let .Object { keys, .. } = one else { return }
+    for i in 0..keys.len() {
+        if one.get_view(keys[i]) != other.get_view(keys[i]) && !found.contains(keys[i]) { found.push(keys[i].clone()) }
+    }
+}
+
+priv fn as_json(game: GameFile) -> std.json.Value fails { jsonrpc.RpcError } {
+    try {
+        std.json.Value.parse(std.json.encode(game))?
+    } catch {
+        _ => fail invalid_scene("the game can't be written"),
+    }
+}
+
+/// How many ticks pass one by one.
+pub fn Playback.ticks(p: Playback) -> u64 { p.ticks }
+
+/// The most ticks that run within calls such as `sim.expect`, all at once.
+pub fn Playback.ticks_inside(p: Playback) -> u64 { p.inside }
+
+/// How many ticks are still to pass one by one.
+pub fn Playback.ticks_left(p: Playback) -> u64 { p.ticks - p.passed }
+
+/// Whether nothing is left to play, or the game has refused a call.
+pub fn Playback.is_over(p: Playback) -> bool { p.is_over }
+
+/// Loads the game that the recording begins with and goes back to the first call, also in the middle of it. Like
+/// `sim.replay` it begins without stored states.
+pub fn Playback.begin(mut p: Playback, mut engine: Engine) fails { jsonrpc.RpcError } {
+    drop_transaction(mut engine)
+    load_game(mut engine, p.recording.start.clone())?
+    forget_stored_states(mut engine)
+    p.at = 0
+    p.stepped = 0
+    p.passed = 0
+    p.is_over = false
+    p.result = ReplayResult { ok: true, calls_run: 0, end_tick: 0, expected_hash: p.recording.end_hash.clone(), actual_hash: "" }
+}
+
+/// Makes the calls that come before the next tick. After the last tick these are the last ones, and the playback is over.
+pub fn Playback.make_calls(mut p: Playback, mut engine: Engine) needs { cabal_physics.Hands, cabal_render.Painter } {
+    while !p.is_over {
+        if p.at >= p.recording.calls.len() {
+            p.stop(engine)
+            return
+        }
+        if p.steps[p.at] > 0 { return }
+        let changes = engine.changes
+        begin_request(mut engine)
+        let refused: Option<str> = match (try make_call(mut engine, p.recording.calls[p.at])) {
+            .Ok(why) => why,
+            .Err(e) => .Some(e.message),
+        }
+        if refused is .Some(why) {
+            p.result.diverged(p.at, why)
+            p.stop(engine)
+            return
+        }
+        // What a person does isn't a change of the game that they play, here as in `play_input`.
+        let method: view str = p.recording.calls[p.at].method
+        if method == "sim.set_input" || method == "ui.press" { engine.changes = changes }
+        p.result.calls_run += 1
+        p.at += 1
+    }
+}
+
+/// Lets the next tick pass. Returns whether there was one: not when calls come first, and not at the end.
+pub fn Playback.tick(mut p: Playback, mut engine: Engine) -> bool needs { cabal_physics.Hands } {
+    if p.is_over || p.at >= p.steps.len() || p.steps[p.at] == 0 { return false }
+    let _ = run_ticks(mut engine, 1, false)
+    p.passed += 1
+    p.stepped += 1
+    if p.stepped == p.steps[p.at] {
+        p.at += 1
+        p.stepped = 0
+        p.result.calls_run += 1
+    }
+    true
+}
+
+priv fn Playback.stop(mut p: Playback, engine: Engine) {
+    p.is_over = true
+    p.result.ends(engine)
+}
+
+/// How it went. Before the end the answer is that nobody knows, so it isn't `ok`.
+pub fn Playback.result(p: Playback, engine: Engine) -> ReplayResult {
+    let result = p.result.clone()
+    if p.is_over { return result }
+    result.ok = false
+    result.end_tick = engine.world.tick
+    result.actual_hash = game_hash(engine)
+    result.detail = "stopped after ${p.passed} of ${p.ticks} ticks, so the end was not compared"
     result
 }
 
@@ -265,14 +463,21 @@ priv fn check_hash_version(rec: Recording) fails { jsonrpc.RpcError } {
     }
 }
 
-/// Plays a recording. The running game comes back afterwards unless `keep` is set.
-fn replay(mut engine: Engine, document: std.json.Value, keep: bool) -> ReplayResult needs { cabal_physics.Hands, cabal_render.Painter } fails { jsonrpc.RpcError } {
-    if engine.recording is .Some(_) {
-        fail jsonrpc.RpcError.new(-32009i32, "already_recording: call sim.stop_recording first")
-    }
+/// Reads a recording, given as JSON or as a string that holds it. A recording that this engine can't compare is refused.
+pub fn read_recording(document: std.json.Value) -> Recording fails { jsonrpc.RpcError } {
     let text = if document is .Str { value } { value.clone() } else { document.encode() }
     let read: Option<std.json.Value> = try std.json.Value.parse(text)
-    if read is .Some(parsed) { refuse_unknown_fields(parsed, "Recording", RECORDING_VERSION)? }
+    if read is .Some(parsed) {
+        // A saved game, say. Its fields would be unknown ones, which says less.
+        let given = match parsed.get_view("format") {
+            .Some(format) => format.as_str() ?? RECORDING_FORMAT,
+            .None => RECORDING_FORMAT,
+        }
+        if given != RECORDING_FORMAT {
+            fail invalid_scene("expected ${RECORDING_FORMAT} version 1 to ${RECORDING_VERSION}, found ${given}")
+        }
+        refuse_unknown_fields(parsed, "Recording", RECORDING_VERSION)?
+    }
     let rec = try {
         std.json.decode<Recording>(text)?
     } catch {
@@ -282,6 +487,15 @@ fn replay(mut engine: Engine, document: std.json.Value, keep: bool) -> ReplayRes
         fail invalid_scene("expected ${RECORDING_FORMAT} version 1 to ${RECORDING_VERSION}, found ${rec.format} version ${rec.version}")
     }
     check_hash_version(rec)?
+    rec
+}
+
+/// Plays a recording. The running game comes back afterwards unless `keep` is set.
+fn replay(mut engine: Engine, document: std.json.Value, keep: bool) -> ReplayResult needs { cabal_physics.Hands, cabal_render.Painter } fails { jsonrpc.RpcError } {
+    if engine.recording is .Some(_) {
+        fail jsonrpc.RpcError.new(-32009i32, "already_recording: call sim.stop_recording first")
+    }
+    let rec = read_recording(document)?
     // Leases guard the shared game. Playback happens apart from it, so it runs without them. No
     // recorded call needs assets or networking, and without them stored states take no more room than
     // when recorded, so that none is missing.

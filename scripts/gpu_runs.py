@@ -3,12 +3,16 @@
 
     scripts/gpu_runs.py                     shows the runs and starts nothing
     scripts/gpu_runs.py --pretend STAGE     tries this script: the same runs without the GPU and without a window
-    scripts/gpu_runs.py --start STAGE       uses the GPU. Stages in their order: small, sizes, hidden, front, windows
+    scripts/gpu_runs.py --start STAGE       uses the GPU. Stages in their order: small, sizes, hidden, shift,
+                                            front, windows
 
 A mistake on the GPU can lock up the whole Mac, for every program on it. So one program runs at a time, each with
 a time limit, and before and after each this looks for training runs, GPU errors in the system log and new
 gpuEvent reports. At the first trouble it stops for good: build/gpu_runs/STOPPED says why, and nothing starts
 again until a person has read it and deleted it. Build first: scripts/check.sh build
+
+`shift` plays all of Load-bearing from a recording, which it makes before, without the GPU. A recording that ends
+differently with pictures is trouble like any other.
 """
 import argparse
 import datetime
@@ -24,6 +28,9 @@ import subprocess
 import sys
 import time
 
+from check_demo import Course, DEMO, Engine
+from check_demo_pictures import GAME, SHIFT, record
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "build", "gpu_runs")
 STOPPED = os.path.join(OUT, "STOPPED")
@@ -32,10 +39,20 @@ CLI = os.path.join(ROOT, "build", "cabal_cli")
 REPORTS = "/Library/Logs/DiagnosticReports/gpuEvent*"
 # "front" opens one window over everything else, for ten seconds: only then does a display show the pictures, so that the
 # time from a key to its picture is a real one. Ask the person at the Mac first. The windows of "windows" stay behind.
-STAGES = ["small", "sizes", "hidden", "front", "windows"]
+STAGES = ["small", "sizes", "hidden", "shift", "front", "windows"]
+# What must have passed on the same commit. The shift draws what `hidden` draws, only for longer. So it may come without
+# `sizes` and `hidden` when they passed with the same drawing code; the script says that they are missing.
+NEEDS = {"small": [], "sizes": ["small"], "hidden": ["small", "sizes"], "shift": ["small"],
+         "front": ["small", "sizes", "hidden"], "windows": ["small", "sizes", "hidden", "front"]}
 MAX_WINDOWS = 5
 # A program that takes longer has hung.
 LIMIT_S = 20
+# The shift has 9,558 ticks and shows three times for two seconds how it goes back: 166 s by the clock, on every GPU that
+# needs less than four ticks for a picture, 66 ms. With Metal's checks a picture took 47 ms while the mill rises, the
+# slowest hundredth 84 ms, and a first picture up to 12 s. 2,750 pictures as slow as that hundredth take 243 s.
+SHIFT_LIMIT_S = 200
+SHIFT_CHECKED_LIMIT_S = 300
+SHIFT_PROJECT = os.path.join("build", "gpu_runs", "load_bearing")
 GPU_ERRORS = ('(process == "kernel" AND (eventMessage CONTAINS[c] "gpu" OR eventMessage CONTAINS[c] "agx")) '
               'OR eventMessage CONTAINS[c] "GPUCommandBuffer"')
 LAYERS = {"MTL_DEBUG_LAYER": "1", "MTL_SHADER_VALIDATION": "1"}
@@ -51,6 +68,11 @@ def play(name, game, *options, environment=None, times=1):
     folder, _, file = game.rpartition("/")
     line = ["play", f"{file}.game.json", "--project", f"examples/{folder or file}", *options]
     return [{"name": name, "play": line, "environment": environment or {}}] * times
+
+
+def whole_shift(name, *options, limit, environment=None):
+    line = ["play", GAME, "--project", SHIFT_PROJECT, "--replay", SHIFT, "--hidden", "--pace", "60", *options]
+    return {"name": name, "play": line, "environment": environment or {}, "limit": limit, "memory": True}
 
 
 def runs(stage):
@@ -105,6 +127,13 @@ def runs(stage):
                 *play(f"{name}, 60 a second", game, "--hidden", "--pace", "60", *full, *more, times=2),
             ]],
         ]
+    if stage == "shift":
+        return [
+            test("the driver counts in two passes", LAYERS),
+            whole_shift("tiny shift, checked by Metal", *tiny, environment=RESIZING, limit=SHIFT_CHECKED_LIMIT_S),
+            whole_shift("tiny shift", *tiny, limit=SHIFT_LIMIT_S),
+            whole_shift("shift, 60 a second", "--width", "1920", "--height", "1080", limit=SHIFT_LIMIT_S),
+        ]
     if stage == "front":
         keys = [part for tick in range(120, 570, 30) for part in ("--press", f"d@{tick}:{tick + 6}")]
         return play("window in front, mill comes down", "mill", "--width", "960", "--height", "540", "--ticks", "600", *down, *keys)
@@ -114,6 +143,48 @@ def runs(stage):
         *play("window, mill", "mill", *small),
         *play("window, mill comes down", "mill", *small, *down, times=2),
     ]
+
+
+def sections(course, fallen):
+    """The ticks of each shot, of the first collapse from its charge on, and of the ruin until the game goes back."""
+    found, begin = {}, 0
+    for name, end in course.shots:
+        shot = "shot " + name.split(":")[0]
+        found[shot] = (found[shot][0] if shot in found else begin, end)
+        begin = end
+    found["collapse"] = (charge(course), fallen)
+    found["ruin"] = (fallen, found["shot 4"][1])
+    # The last three shots begin with going back. All pictures of that belong to one tick.
+    for shot in ("5", "6", "7"):
+        begin = found[f"shot {shot}"][0]
+        found[f"back in {shot}"] = (begin, begin + 1)
+    return found
+
+
+def charge(course):
+    return max(one["tick"] for one in course.inputs
+               if one.get("press", "").startswith("name:Fire ") and course.shot(one["tick"]) == "4")
+
+
+def prepare_shift():
+    """Copies the demo, records its shift there and gives the options that measure its parts. All on the processor."""
+    course, project = Course(), os.path.join(ROOT, SHIFT_PROJECT)
+    shutil.rmtree(project, ignore_errors=True)
+    shutil.copytree(DEMO, project)
+    tick, end = record(CLI, project, course)
+    print(f"recorded: {course.ticks} ticks, ends on tick {tick} with {end}", flush=True)
+    # The story says when the mill is down. Until then the game never went back, so its ticks are those of the course.
+    engine = Engine(CLI)
+    for _ in course.play(engine, 600, until=charge(course)):
+        pass
+    engine.call("ui.press", of=next(one["press"] for one in course.inputs if one["tick"] == charge(course)))
+    fallen = {"check": "data", "of": "name:Story", "key": "state", "op": "==", "value": "fallen"}
+    found = engine.call("sim.expect", checks=[fallen], within_ticks=600)
+    if not found["ok"]:
+        raise SystemExit(f"the mill doesn't come down after the charge at tick {charge(course)}: {found}")
+    tick = engine.call("engine.status")["tick"]
+    engine.end()
+    return [word for name, (begin, end) in sections(course, tick).items() for word in ("--section", f"{name}@{begin}:{end}")]
 
 
 class Trouble(Exception):
@@ -207,14 +278,17 @@ def one(run, number, pretend):
         for old in (bench, written):
             if os.path.exists(old):
                 os.remove(old)
+        if run.get("memory"):
+            command = ["/usr/bin/time", "-l", *command]
+    limit = run.get("limit", LIMIT_S)
     reports = set(glob.glob(REPORTS))
     start = datetime.datetime.now()
     before = time.monotonic()
-    code = execute(command, environment, LIMIT_S, stem + ".log")
+    code = execute(command, environment, limit, stem + ".log")
     took = time.monotonic() - before
     text = open(stem + ".log", errors="replace").read()
     if code is None:
-        raise Trouble(f"it didn't end within {LIMIT_S} seconds and was killed; {stem}.log")
+        raise Trouble(f"it didn't end within {limit} seconds and was killed; {stem}.log")
     if code != 0:
         raise Trouble(f"it ended with {code} after {took:.1f} s; {stem}.log:\n{text[-1500:]}")
     if "test" in run and " passed=1 " not in text:
@@ -227,7 +301,13 @@ def one(run, number, pretend):
                 print("    " + line.strip()[:230])
         return None
     shutil.move(written, bench)
-    return json.load(open(bench))
+    result = json.load(open(bench))
+    peak = re.search(r"(\d+)\s+peak memory footprint", text)
+    if peak:
+        result["peak_memory_bytes"] = int(peak[1])
+        with open(bench, "w") as f:
+            json.dump(result, f)
+    return result
 
 
 def table(results):
@@ -271,6 +351,27 @@ def table(results):
           "Processor: without waiting. For the others: the middle run, and the worst of all.")
 
 
+def parts_table(name, result):
+    """A play with sections: each of them, and the passes of the shot that takes the GPU longest."""
+    print(f"\n{name}: {result['ticks']} ticks, {result['pictures']} pictures in {result['seconds']:.1f} s, "
+          f"ends with {result['end_hash']}")
+    print(f"first picture after {result['first_picture_ms']:.0f} ms, {result.get('pipelines_after_first_picture', '-')} pipelines "
+          f"made after it, {result.get('peak_memory_bytes', 0) / 1e6:.0f} MB of memory at most, "
+          f"{result['behind_ms']:.0f} ms behind the clock")
+    print(f"{'':12}{'pictures':>9}  {'GPU, ms: median':>16} {'99 %':>7} {'worst':>7} {'>16.7':>6}  "
+          f"{'processor, ms: median':>22} {'99 %':>7} {'worst':>7} {'>16.7':>6}")
+    for one in result["sections"]:
+        gpu, processor = one["parts"]["gpu"], one["parts"]["processor"]
+        print(f"{one['name']:12}{one['pictures']:9}  {gpu['median']:16.2f} {gpu['p99']:7.2f} {gpu['worst']:7.2f} {gpu['above_16_7']:6}  "
+              f"{processor['median']:22.2f} {processor['p99']:7.2f} {processor['worst']:7.2f} {processor['above_16_7']:6}")
+    dearest = max((one for one in result["sections"] if one["name"].startswith("shot ")), key=lambda one: one["parts"]["gpu"]["median"])
+    if not dearest["gpu_passes"]:
+        return
+    print(f"passes of {dearest['name']}, which takes the GPU longest in the middle, ms: median, in the slowest twentieth")
+    for one in sorted(dearest["gpu_passes"], key=lambda one: -one["median"])[:15]:
+        print(f"  {one['name']:40}{one['median']:7.2f} {one['in_slowest']:7.2f}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--start", choices=STAGES)
@@ -296,12 +397,15 @@ def main():
         # The windows count for the person at the Mac, whatever was built.
         state = {"commit": commit, "done": [], "windows": state.get("windows", 0)}
     if not pretend:
-        for earlier in STAGES[:STAGES.index(stage)]:
+        for earlier in NEEDS[stage]:
             if earlier not in state["done"]:
                 sys.exit(f"first run the stage before it on this commit: --start {earlier}")
-    if stage in ("hidden", "front", "windows") and not os.path.exists(CLI):
+        left_out = [s for s in STAGES[:STAGES.index(stage)] if s not in state["done"]]
+        if left_out:
+            print(f"not run on this commit: {', '.join(left_out)}")
+    if stage in ("hidden", "shift", "front", "windows") and not os.path.exists(CLI):
         sys.exit("build/cabal_cli is missing: run scripts/check.sh build")
-    if stage in ("small", "sizes") and shutil.which("blood") is None:
+    if stage in ("small", "sizes", "shift") and shutil.which("blood") is None:
         sys.exit('blood is not on the PATH: export PATH="$PWD/.toolchain/blood:$PATH"')
     print(subprocess.run(["uptime"], capture_output=True, text=True).stdout.strip())
     results = []
@@ -311,9 +415,14 @@ def main():
     if pretend:
         # Once each is enough to try the script.
         todo = list({r["name"]: r for r in todo}.values())
+    if stage == "shift" and any("play" in run for run in todo):
+        if os.path.exists(STOPPED):
+            sys.exit(f"stopped earlier. Read {STOPPED}, and delete it only when it is clear what happened")
+        parts = prepare_shift()
+        todo = [{**run, "play": run["play"] + parts} if "play" in run else run for run in todo]
     for i, run in enumerate(todo):
         number = 100 * STAGES.index(stage) + i
-        print(f"{i + 1} of {len(todo)}: {run['name']}", flush=True)
+        print(f"{i + 1} of {len(todo)}: {run['name']}, load {os.getloadavg()[0]:.1f}", flush=True)
         try:
             look_before()
             if stage in ("front", "windows") and not pretend:
@@ -336,6 +445,9 @@ def main():
             results.append((run["name"], result))
     if results:
         table(results)
+    for name, result in results:
+        if result.get("sections"):
+            parts_table(name, result)
     print(subprocess.run(["uptime"], capture_output=True, text=True).stdout.strip())
     if not pretend and given.only is None:
         state["done"].append(stage)

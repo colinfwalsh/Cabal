@@ -27,6 +27,7 @@ uint64_t cabal_metal_gpu_read_bytes(uint64_t from, uint8_t *out, size_t n) { (vo
 uint64_t cabal_metal_gpu_read_words(uint64_t from, uint32_t *out, size_t n) { (void)from; (void)out; (void)n; return 1; }
 uint64_t cabal_metal_gpu_read_floats(uint64_t from, float *out, size_t n) { (void)from; (void)out; (void)n; return 1; }
 uint64_t cabal_metal_gpu_times(uint64_t *out, size_t n) { (void)out; (void)n; return 0; }
+uint64_t cabal_metal_gpu_pipelines(void) { return 0; }
 
 uint64_t cabal_metal_window_open(uint32_t w, uint32_t h, const uint8_t *t, size_t tn, uint32_t flags) {
     (void)w; (void)h; (void)t; (void)tn; (void)flags;
