@@ -8,7 +8,9 @@ The first version meant for others. If you used an earlier state of the reposito
 
 - `./install.sh` builds a checkout-local `./cabal` and checks it against Orb Run before replacing an existing build.
 - **`cabal play GAME.json --replay RECORDING.json`** plays a recording with pictures instead of the keys, in a window, with `--hidden` or with `--no-gpu`, and together with `--bench`. Rewinds and the calls of agents in it happen again. The report has the hash at the end beside the recorded one, and the exit code is 1 if they differ. A damaged recording, one of another game and options that contradict it are refused before anything starts.
+- **`cabal play --bench OUT.json --section NAME@FROM:TO`** also measures the pictures of some ticks alone, such as a collapse: every part of a picture and every pass of the GPU. Up to 32 of them, and they may overlap.
 - The `--bench` report of `cabal play` counts the GPU pipelines made after the first picture, as `pipelines_after_first_picture`. Without a GPU the field is missing. The count has not been checked on a GPU yet.
+- `scripts/gpu_runs.py --start shift` plays the whole recorded shift of Load-bearing on the GPU, hidden, and gives the times of each shot, of the collapse and of the ruin. `scripts/test_gpu_runs.py` checks the script without a GPU.
 - `scripts/check_demo_pictures.py`, part of `scripts/check.sh replay`, compares the end of a recorded Load-bearing shift in `cabal replay` and in `cabal play --no-gpu`.
 - `scripts/check.sh replay` compares all 10,800 ticks of a Load-bearing shift with a common reference at 1, 2, 4, 8 and 14 threads.
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
