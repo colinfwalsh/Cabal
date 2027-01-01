@@ -890,7 +890,8 @@ def rules(voxels, ground_floor):
         *(rule(f"no charge left: {name}", "tick", [add_data("quiet", 1)], when=[state(name), data("kept", "==", False, of="tag:charge", negate=True)]) for name in CHOOSING),
         *(end for name in CHOOSING for end in the_end(f"still there: {name}", [state(name), data("quiet", ">=", 1200)], "It still stands",
                                                       "Sixteen charges, and the mill is still there.")),
-        rule("play again", button("Again"), [{"action": "go_back", "moment": "start"}]),
+        # Only one rule can go back in a tick. Here that is G or R if it was pressed too, and a second press of the button finds the menu.
+        rule("play again", button("Again"), [set_data("state", "menu"), {"action": "go_back", "moment": "start"}], when=[state("end")]),
     ]
     return out
 
