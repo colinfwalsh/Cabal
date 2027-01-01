@@ -650,10 +650,11 @@ def rules(voxels, ground_floor):
         *(rule(f"own eyes: {name}", pressed(name), own_eyes(), when=[data("view", "!=", ""), data("state", "!=", "again")]) for name in ("side", "ahead")),
         rule("the view is over", topic("clip_finished"), own_eyes(), when=[of_self("crane", True), data("view", "!=", ""), data("returns", "==", True)]),
         rule("the dot again", topic("own eyes"), [show("Sight", True)], when=[data("open", "==", "no"), data("state", "!=", "end")]),
-        # Shot 1.
+        # Shot 1. The button can be pressed twice before one tick.
         rule("see it rise", topic("build"), view("rise"), when=STILL),
         rule("begin", button("Start"), [*go("build"), show("Menu", False), show("Goal", True), show("Numbers", True), show("Sight", True),
-                                        {"action": "build", "target": "name:Mill", "key": "mill", "ticks": BUILD_TICKS, "topic": "built"}]),
+                                        {"action": "build", "target": "name:Mill", "key": "mill", "ticks": BUILD_TICKS, "topic": "built"}],
+             when=[state("menu")]),
         *(rule(f"iron in front: {tag}", "tick", [put("self", "mesh_renderer", visible=True)], each=f"tag:{tag}", once=True,
                when=[state("build"), {"check": "voxels", "of": "name:Mill", "op": ">=", "value": ground_floor}]) for tag in IRON),
         *(rule(f"bring in: {tag}", topic("built"), [{"action": "teleport", "to": "self", "at": at(0, CELLAR, 0)}], each=f"tag:{tag}") for tag in GOODS),
