@@ -242,6 +242,8 @@ The first version meant for others. If you used an earlier state of the reposito
 - `world.set_joint` without `anchor_b` joins two bodies where they are, as its description said. It took the middle of the other body, or the origin of the world.
 - With `cabal play`, a model that was imported again kept its old shape in the window. Now the next picture shows it.
 - `cabal play --ticks N` without `--bench` no longer ends early when more pictures were made than a measurement has room for, 432,600 at most.
+- The Metal driver refused frames with more than 64 pipelines, although the planner allows 128. With bounced light `walker`, `first_light` and `load_bearing` need 66 to 90, so `cabal play` couldn't have drawn them. Now all three run on a hidden screen.
+- `gpu_passes` in the report of `cabal play --bench` left out the last passes of a frame with more than 48 of them. It keeps 128 now.
 - The experimental GPU renderer drew voxels with the wrong triangles since it knows haze. On a GPU they are now within 0.3% of the software picture.
 - What lies evenly on a building presses evenly. Several contacts in one cube of 8 voxels were added up at the one that was pushed the hardest, often a corner, so a joint could seem to carry up to four times its load.
 - Ground toward a low sun was up to 40% too dark, and the highlights of metal were too dark or too bright.
