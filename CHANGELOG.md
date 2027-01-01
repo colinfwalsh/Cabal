@@ -226,6 +226,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- MCP clients hear that a game in `cabal play` runs by itself. Before, the server told them that the simulation only advances when they ask. `find_entities` recommends `limit` for a big game, and `cabal play --help` names the addresses for agents.
 - In Load-bearing, a second look at the loads before the first charge now shows all four red posts. A short first look while the board was locked used to leave the next view outside. Walking or releasing L returns the camera to the player. The crane and coloured sleeves changed world hashes at course ticks 5,011 through 5,516. This updates nine one-second replay blocks and the `sim.expect` and `engine.status` references at tick 5,059. Simulation ticks and physics hashes matched the previous game at all 10,800 ticks.
 - Load-bearing now uses the same fracture pattern for a rescue trial and its live proof. Waiting one more tick for an answer could leave the mill standing with different damage. The rule action `explode` accepts an optional `fracture_seed` in place of the tick. Existing rules and `voxel.explode` keep their original behaviour.
 
