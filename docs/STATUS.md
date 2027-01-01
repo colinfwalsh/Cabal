@@ -56,7 +56,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
 | 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.27 ms on one thread and 2.13 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.74 ms on eight, worst 6.00 ms (targets 4 and 8 ms). |
-| 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. If the player presses L for the loads during the collapse, [six ticks usually take longer than 12 ms](#showing-the-loads). With [random players](#random-players-for-three-minutes), 32 of 200 had ticks that stayed above 12 ms in three repeats. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
+| 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. If the player presses L for the loads during the collapse, [six ticks usually take longer than 12 ms](#showing-the-loads). With [random players](#random-players-for-three-minutes), 32 of 200 had ticks that stayed above 12 ms in three repeats. After a repair it is 27. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
@@ -95,7 +95,7 @@ Earlier changes to contacts and synchronization (581eb8c to 0b5a0a0) reduced the
 
 Five other experiments changed voxel contact searches and rubble handling on 1fd0b9b. None consistently improved the worst tick. In a repeat trial a small brick index and vectorized box tests lowered the 99th percentile from 10.331 to 10.131 ms, but the worst tick rose from 12.517 to 12.646 ms. The index cost another 64 KiB per worker. These experiments stayed out of the engine.
 
-On the integrated release build (80de07c), `scripts/check_demo.py` found the same world and physics hashes at 173 checkpoints with one and eight threads. All 100 rewinds reached the same ending. Median restore time was 4.3 ms, the slowest 49.3 ms, against a 16.7 ms frame budget. Peak memory without graphics was 415 MB with one thread and 315 MB with eight. All 200 random players ran 400 ticks from one of six starting places without a crash, reported problem or fall out of the world. Three minutes of each player found [four problems and many slow ticks](#random-players-for-three-minutes).
+On the integrated release build (80de07c), `scripts/check_demo.py` found the same world and physics hashes at 173 checkpoints with one and eight threads. All 100 rewinds reached the same ending. Median restore time was 4.3 ms, the slowest 49.3 ms, against a 16.7 ms frame budget. Peak memory without graphics was 415 MB with one thread and 315 MB with eight. All 200 random players ran 400 ticks from one of six starting places without a crash, reported problem or fall out of the world. Three minutes of each player found [four problems, which are repaired, and many slow ticks, most of which are left](#random-players-for-three-minutes).
 
 ### Voxel contacts during the collapse
 
@@ -262,31 +262,44 @@ python3 scripts/check_demo.py build/cabal_cli --player-ticks 10800 --time-player
 
 Six players at a time ran first. Then each ran alone, in calls of one tick with one simulation thread, and ended in the same hashes. One-minute host load was 3.6 at the start and at most 6.1 while ticks were timed. All of it took 81 minutes.
 
-**The target is missed.** It asks for no crash, no refused rewind and no tick above 12 ms. No player crashed or fell out of the world. The game went back 447 times, and two more rewinds were refused. Four players met a problem. Each comes back at the same tick with `--players 1 --seed SEED --player-ticks TICK`. In all four the engine refused what a rule asked for, and the cause lies in the game's rules. They are still open.
+**The target is missed.** It asks for no crash, no refused rewind and no tick above 12 ms. There are still ticks above 12 ms. No player crashed or fell out of the world, and the refused rewinds are repaired.
 
-| Seed | Starts at | Tick | Problem | Cause |
-| ---: | --- | ---: | --- | --- |
-| 119 | the mill with steel in it | 4,429 | "Play again" is refused | G and "Play again" were pressed before the same tick. Both go back, only the first counts, and the press of the button is lost. |
-| 173 | the mill with steel in it | 4,946 | the same | the same |
-| 36 | the menu | 446 | a second `build` is refused | "Start" was pressed twice before one tick, and its rule doesn't ask whether the game is still in the menu. |
-| 116 | the racks | 2,328 | a carrier can't let go of a crate | The place is 1.62 m from the shoulders, and the carrier reaches 1.6 m. The carrier stands 0.34 m above the floor, and the rule takes anything below 0.4 m for the floor. The crate drops beside the rack. |
+On `f9af565` the game went back 447 times, and two more rewinds were refused. Four players met a problem. There, each comes back at the same tick with `--players 1 --seed SEED --player-ticks TICK`. In all four the engine refused what a rule asked for, and the cause lay in the game's rules. All four are repaired:
 
-Of 2,159,553 timed ticks in which the game didn't go back, 1,336 took longer than 12 ms, in 44 players. Of the 447 in which it did, six took longer than 16.6 ms. We repeated the stretches with these ticks three times, one player at a time, at a load of 1.4 to 3.3, and took the best time of each tick:
+| Seed | Starts at | Tick | Problem | Cause | Repaired in |
+| ---: | --- | ---: | --- | --- | --- |
+| 119 | the mill with steel in it | 4,429 | "Play again" is refused | G and "Play again" were pressed before the same tick. Both went back, only the first counted, and the press of the button was lost. | `7f73d3e` |
+| 173 | the mill with steel in it | 4,946 | the same | the same | `7f73d3e` |
+| 36 | the menu | 446 | a second `build` is refused | "Start" was pressed twice before one tick, and its rule didn't ask whether the game was still in the menu. | `f326ff3` |
+| 116 | the racks | 2,328 | a carrier can't let go of a crate | The place was 1.62 m from the shoulders, and the carrier reached 1.6 m. The carrier stood 0.34 m above the floor, and the rule takes anything below 0.4 m for the floor. The crate dropped beside the rack. Carriers now put a crate down up to 1.85 m away. The furthest that the rules ask for in this game is 1.84 m. | `e6a5715` |
 
-| Ticks above the limit | One run | Best of three | Slowest of the best |
-| --- | ---: | ---: | ---: |
-| Loads measured while the mill broke, in the same tick or the one before | 43 | 36 | 15.9 ms |
-| Other ticks of a collapse | 110 | 61 | 13.5 ms |
-| The ruin after the end screen, four players | 1,163 | 1,005 | 19.0 ms |
-| Loads measured in a mill that isn't falling | 17 | 14 | 15.9 ms |
-| Other ticks | 3 | 1 | 13.0 ms |
-| The game goes back, limit 16.6 ms | 6 | 3 | 18.3 ms |
+With these repairs and `28b4821`, all 200 players ran 10,800 ticks again, without timing. None crashed, met a problem or fell out of the world, no rewind was refused, and the game went back 447 times.
 
-Ticks near the limit come and go. In the repeats, 111 others of the four players in the ruin had a best time above 12 ms, at most 12.7 ms.
+On `f9af565`, of 2,159,553 timed ticks in which the game didn't go back, 1,336 took longer than 12 ms, in 44 players. Of the 447 in which it did, six took longer than 16.6 ms. We repeated the stretches with these ticks three times, one player at a time, at a load of 1.4 to 3.3, and took the best time of each tick. The last two columns are after `28b4821`, which is described below:
 
-**In the ruin,** seed 134 alone has 671 of the slow ticks. These four players start at the racks and bring the mill down with people inside. What is left is 673 to 949 bodies. In two sampled stretches of seed 134, physics took about half of the time.
+| Ticks above the limit | One run | Best of three | Left after the repair | Slowest of them |
+| --- | ---: | ---: | ---: | ---: |
+| Loads measured while the mill broke, in the same tick or the one before | 43 | 36 | 34 | 15.7 ms |
+| Other ticks of a collapse | 110 | 61 | 59 | 13.5 ms |
+| The ruin after the end screen, four players | 1,163 | 1,005 | 969 | 16.7 ms |
+| Loads measured in a mill that isn't falling | 17 | 14 | 1 | 13.1 ms |
+| Other ticks | 3 | 1 | 1 | 13.0 ms |
+| The game goes back, limit 16.6 ms | 6 | 3 | not timed again | 18.3 ms on `f9af565` |
 
-**In the mill that isn't falling,** the loads are the smaller part. In samples of four such ticks of seed 116, measuring them took 17% of the time and the check `has_way` 58%. Four rules called "on firm ground" ask every 20 ticks whether each climbing person has a way out, and each time the engine collects and sorts all spots of the goal. Every 60 ticks that falls on a tick that measures the loads. In a trial copy of the game these rules checked the person's position first. The physics hash stayed the same, and the slowest tick in these stretches of seed 116 fell from 16.0 to 10.0 ms. In the ruin of seed 134 it helped less: of the 134 ticks with these rules, 87 stayed above 12 ms instead of 111. The game doesn't have this change yet.
+Ticks near the limit come and go. In the repeats on `f9af565`, 111 others of the four players in the ruin had a best time above 12 ms, at most 12.7 ms.
+
+**In the ruin,** seed 134 alone had 671 of the slow ticks. These four players start at the racks and bring the mill down with people inside. What is left is 673 to 949 bodies. In two sampled stretches of seed 134, physics took about half of the time.
+
+**In the mill that isn't falling,** the loads were the smaller part. In samples of four such ticks of seed 116, measuring them took 17% of the time and the check `has_way` 58%. Four rules called "on firm ground" ask every 20 ticks whether each climbing person has a way out, and each time the engine collects and sorts all spots of the goal. Every 60 ticks that falls on a tick that measures the loads. Since `28b4821` these rules check the person's position first. All 173 hashes of the recorded course and all 1,391 of seeds 116 and 134 stayed the same.
+
+We then timed the stretches again in which these rules run in a slow tick, in 26 players, one at a time, best of three, at a load of 1.8 to 2.8. Ticks of the table in which the rules don't run keep their time from `f9af565`:
+
+- In the mill that isn't falling, all seven such ticks fell below 12 ms, from at most 13.5 to at most 8.7 ms. One tick of seed 195 stays above, in which the rules don't run.
+- In the ruin, 92 of 134 stay above 12 ms instead of 128. The slowest takes 15.6 instead of 19.0 ms.
+- During a collapse it makes no difference. The three ticks fewer are within what repeats vary.
+- In 3,065 other ticks of the same stretches, the median was 11.0 ms both times, and 782 instead of 778 were above 12 ms.
+
+Seed 116 isn't in these four numbers, because it plays on differently since its crate reaches the shelf. All its 10,800 ticks were timed three times, and the slowest took 10.7 ms.
 
 Why three of the rewinds take longer than a frame hasn't been looked into: seed 62 at tick 1,944, seed 100 at 4,237 and seed 118 at 2,030.
 
