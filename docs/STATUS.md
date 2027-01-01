@@ -20,7 +20,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 | Navigation | ways for people over floors, stairs, rubble and buildings of voxels, on several levels, which follow what breaks; people who make room for each other; a one-level mesh and crowds of points | walkers of several sizes in one game, ladders, jumps, ground on things that move |
 | Ground | hills from a recipe or a 16-bit picture, up to 4 million cells, rivers, roads, yards, holes and four materials. Bodies and walkers meet the surface. Patches change detail with distance. Undo, saving and rewinding keep the ground | automatic paths over hills, moving stationary objects with an edit, measuring the ground on a GPU |
 | [Valley](../examples/valley/README.md) | planted prefabs with collision, wind from the tick, trees that fall after a hard strike, smoke in haze, sparks and leaves, and a flight that hands control to a walker | trunks have box colliders and crowns have none. Visible emitters and wind require a fresh scene each tick in the player |
-| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest in [a heap of rubble that has all their mass](specs/rubble.md); characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show loose rubble with broken surfaces, scattered pieces and flying chips, plus dust and chips where something broke | GPU frame code includes loose rubble and its flying chips, checked on the CPU only. [Chip spray](specs/gpu-renderer.md#checks) passed on a house. Terrain placement still needs a hardware test and the darkest dust is too light |
+| Destructible worlds | buildings of voxels from recipes; edits; explosions that throw lumps, also from rules; layers as text, rays, loose parts; buildings that give way under their weight, whose floors, walls and columns fall, break where they land, and come to rest in [a heap of rubble that has all their mass](specs/rubble.md); characters, triggers, rays and rules that meet voxels like any other body; checks that tell a play test how much still stands; undo, saving, recordings. Screenshots show loose rubble with broken surfaces, scattered pieces and flying chips, plus dust and chips where something broke | GPU frame code includes loose rubble and its flying chips, checked on the CPU only. [Chip spray](specs/gpu-renderer.md#checks) passed on a house. Terrain placement still needs a hardware test. The darkest dust was too light on 2026-12-25; its shader has changed since, and that wasn't measured again |
 | Multiplayer | rollback, replication and packet code, tested in simulation | matches through the API, a network transport |
 | Platforms | engine: macOS arm64, Linux x86-64 and arm64. Demo games: macOS and browsers | Windows, iOS, Android, consoles, signed builds |
 | Editor | a small macOS viewer | most of an editor |
@@ -45,7 +45,7 @@ The optional [Load-bearing tile report](../examples/load_bearing/README.md#tile-
 
 ## The twelve targets
 
-The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#targets). These are separate tests. Tick times exclude drawing. The [window measurements](#a-game-in-a-window) predate the latest lighting, terrain and chip passes.
+The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#targets). These are separate tests. Tick times exclude drawing. The [window measurements](#a-game-in-a-window) and all other times of whole games on a GPU are from 2026-12-25 and predate the latest lighting, terrain and chip passes. On 2027-01-01 the small pictures passed on the current code, but [the runs stopped](specs/gpu-renderer.md#checks) before the first game.
 
 | Target | Evidence and remaining gap |
 | --- | --- |
@@ -59,7 +59,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
-| 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
+| 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max, last on 2027-01-01. The full-resolution lighting cost remains unknown. |
 | 12. Breadth | [Seven example projects and two standalone games](../README.md#example-games) exercise different features. The [platform and feature table](#compared-with-unity-and-unreal) lists unsupported areas including export, multiplayer transport and additional collision shapes. |
 
 ## The shift in Load-bearing
@@ -453,6 +453,8 @@ One centered load exposed a limit of that transfer. A symmetric 11,136 kg iron p
 `cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
 
 **On 2026-12-25 it drew on the GPU for the first time**: [runs of seven games on a screen that nobody sees](specs/gpu-renderer.md#checks) and five in windows, without an error. One of the five was in front, and 839 of its 847 pictures got to the display. Nobody has played yet. If the GPU reports an error, a person has to agree before anything runs there again.
+
+**On 2027-01-01 the current code passed the 33 small tests on the GPU.** The next stage [stopped at its first run](specs/gpu-renderer.md#checks): a test expects that an unchanged scene sends nothing, which no longer holds after things have moved and light bounces. No game ran, so everything drawn in this table is still from before bounced light, mirrors, terrain and chips, and whether games have become slower on the GPU is unknown.
 
 | Goal | Result |
 | --- | --- |

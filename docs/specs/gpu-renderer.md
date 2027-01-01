@@ -30,7 +30,7 @@
 
 ## Tables that stay
 
-`GpuScene` (`gpu_scene.blood`) keeps meshes, materials and instances on the GPU. `show` compares a scene with what is there and sends the difference: an unchanged scene sends 0 bytes, a thing that moves sends its row of 128 bytes. Things that turn up twice, such as equal meshes and materials, are there once. Positions are split into two numbers of 32 bits, so that something 4,700 km from the middle of the world is still drawn in its place.
+`GpuScene` (`gpu_scene.blood`) keeps meshes, materials and instances on the GPU. `show` compares a scene with what is there and sends the difference: an unchanged scene sends 0 bytes, a thing that moves sends its row of 128 bytes. If light [bounces](#bounced-light-in-a-frame), the next `place_light` also sends the rows of the scene's tree that changed. Things that turn up twice, such as equal meshes and materials, are there once. Positions are split into two numbers of 32 bits, so that something 4,700 km from the middle of the world is still drawn in its place.
 
 [The interface](interface.md) is one more draw at the end of the last pass, over the finished picture. In pictures from a GPU no colour is off by more than 1 of 255 ([checks](#checks)). `scripts/check_interface_shader.py` compares its shader with the software renderer on the processor, `scripts/check_texture_shader.py` does so for [textures](textures.md), and `scripts/check_skin_shader.py` for [figures](#figures). `scripts/check_shaders.sh` compiles every shader with Apple's compiler. Where that is missing, clang++ reads them with a stand-in for Metal's library, which finds wrong names and types but proves nothing about a GPU.
 
@@ -213,6 +213,7 @@ In haze, air gets light from the sky, from walls and from other air, and sends i
 - A window that a person can see: that it takes keys, mouse and gamepad, and gets through a new size, another display and sleep. So far a program pressed the keys. On 2026-12-25 four windows drew behind others, which covered them, and a fifth drew in front for ten seconds while the mill came down: 839 of its 847 pictures got to the display, which shows 85 a second, and none was late.
 - **A key that takes four pictures.** In that window 16 keys were pressed. Ten were on the display after 34 ms, which is three of its pictures, and six after 46 ms, which is four. The goal is three. A tick every 16.7 ms and a picture every 11.8 ms don't keep in step, and pictures lie between the last two ticks, so some keys wait longer.
 - An hour of drawing without growing memory. Without drawing it doesn't grow.
+- **Whole games with the passes of today.** All times of games in [Checks](#checks) are from 2026-12-25, before bounced light, mirrors, terrain and chips. The runs of 2027-01-01 stopped before the first game.
 
 ### What happens before a game begins
 
@@ -265,7 +266,7 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 | 1,000 objects with 1.1 million triangles at 1920 × 1080 take less than 8 ms of GPU time | 1.1 ms, or 4.7 ms while the GPU is in its slow state (below) |
 | The mill at 1920 × 1080 with a sun and shadows takes less than 4 ms of GPU time | 0.7 to 0.8 ms inside, 3.0 to 3.2 ms in the slow state |
 | After an explosion in the mill, preparing and sending take less than 2 ms on the processor | 0.9 to 1.1 ms in the middle. The largest change, 955 KB, took at most 1.7 ms in four of six runs and 6 and 8 ms in two. One tick took 43 ms for 2 KB. The machine was busy with other programs |
-| 100,000 instances that stay where they are | 0 bytes sent. 0.2 ms on the processor when the program says that nothing changed, 1.3 ms when the scene is compared |
+| 100,000 instances that stay where they are | 0 bytes sent. 0.2 ms on the processor when the program says that nothing changed, 1.3 ms when the scene is compared. That was before light bounced; on 2027-01-01 the same test failed with 1,000 (below) |
 | A machine without a GPU, or a program built without the headers of Metal 4, answers with a clear error | the second is tested, with `-DCABAL_NO_METAL4`. The first is written for Linux and not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
 
@@ -276,6 +277,30 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 On 2026-12-25 the small picture of a figure was stopped in the same way, on a computer with 40 programs waiting for a processor. The first of its two pictures had come back from the GPU, 0.53 % off as before, and the log has no GPU error. The time had gone into the software renderer's pictures. `scripts/gpu_runs.py` now runs all tests with `--release`, where that part takes 2 seconds instead of 9.
 
 `scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
+
+**The runs of 2027-01-01 stopped in the second stage.** They used revision `9661a80` on an M4 Max with macOS 27.3, on battery (98% at the start, 92% at the end) with low power mode off.
+
+| Stage | Load at its start | Result |
+| --- | ---: | --- |
+| `small`, with Metal's own checks on | 1.8 | all 33 runs passed |
+| `sizes` | 5.5 | the first of 3 runs, with 1,000 things, failed after 1.7 s. 10,000 and 100,000 didn't run |
+| `hidden` | | didn't run, so there are no new times of games |
+
+It was an assertion of the test that failed. The system log has no GPU error from that time, and there is no `gpuEvent` report. The test draws 1,000 things, moves a hundred of them, and expects that a later picture of the unchanged scene sends 0 bytes. Since 2026-12-26 `GpuRenderer.render` also places things for bounced light; the last run of this stage noted here is from the day before. The test moves its things without `place_light`, so the next `render` catches up and sends rows of the tree. `FrameRecorder` shows the same without a GPU: 0 bytes before anything has moved, in the next round 17,496 bytes with 1,000 things and 11,072 with 10,000, and 0 in every round with `indirect: .Open`. Nothing points to a wrong picture. The test still expects what was true before light bounced, and until that is settled `sizes` can't pass and `hidden` can't start.
+
+The test had printed one time: the GPU took 13.9 ms for its first picture at 1920 × 1080. That is a single picture with bounced light, and can't be compared with the 2.7 ms of 2026-12-25, a median without it.
+
+The small pictures gave the numbers of 2026-12-25 and 2026-12-29 again, to the digits given below and as far as the tests print them, except for these. In brackets is what the dust or the bent limbs themselves change:
+
+| Mean difference from software | Size | 2026-12-25 | 2027-01-01 |
+| --- | --- | ---: | ---: |
+| House without dust | 320 × 180 | 0.28% | 0.370% |
+| House with dust | 64 × 64 | 0.98% (2.96%) | 0.888% (2.188%) |
+| House with dust | 320 × 180 | 0.40% (1.72%) | 0.412% (1.271%) |
+| Walking figure, two moments | 64 × 64 | 0.53 and 0.58% (2.8%) | 0.526 and 0.574% (2.813 and 2.842%) |
+| Walking figure, two moments | 320 × 180 | 0.21 and 0.28% (1.7%) | 0.250 and 0.324% (1.763 and 1.789%) |
+
+So the house without dust and the figure are further off at 320 × 180 than before. Both renderers have changed since, and which change did it wasn't looked into. The dust is the torn one that came after the runs of 2026-12-25. How light its darkest quarter is wasn't measured again.
 
 **Bounced light, 2026-12-29.** The guarded small tests compared Metal to software on an M4 Max. The room with a hole differed by 1.101% at 64 × 64 and 0.268% at 320 × 180. At 320 × 180 the closed room matched the software colours exactly and the voxel room differed by 0.240%. All four agreed on entity IDs at more than 99.98% of pixels.
 
@@ -296,7 +321,7 @@ The original house comparison missed the chips at 64 × 64. At that resolution t
 | 64 × 64 | 0.668% | 0.665% | 1.133% |
 | 320 × 180 | 0.366% | 0.381% | 0.555% |
 
-**The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. That was the dust of that day; its shader has changed since and hasn't run again. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%.
+**The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. That was the dust of that day; its shader has changed since, and the runs of 2027-01-01 have the new one. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%.
 
 Haze, a sky, the eye, textures and the interface ran on it for the first time that evening. The table says how far their pictures are from the software renderer's, and how much the thing itself changes the picture, so that a missing one would be noticed. For textures the software picture has one sample a pixel, for the others it is averaged from several.
 
@@ -346,7 +371,7 @@ Each game ended with the same hash as without the GPU.
 
 The earlier eye pass took up to 2.6 ms for a single number with one thread per row. The current pass counts squares of pixels. Its time at this resolution remains unmeasured.
 
-At a load of 12 to 14 the times on the GPU were the same, but the processor's weren't: in two of five collapses the simulation got so little of it that the slowest hundredth took 55 and 72 ms and the game fell up to 0.65 s behind. The other three stayed below 14 ms. All five ended with the same hash, so the work was the same. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms.
+At a load of 12 to 14 the times on the GPU were the same, but the processor's weren't: in two of five collapses the simulation got so little of it that the slowest hundredth took 55 and 72 ms and the game fell up to 0.65 s behind. The other three stayed below 14 ms. All five ended with the same hash, so the work was the same. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms. That is without bounced light, which came the day after.
 
 Two things stopped these runs. The first picture of voxels was 3.5% off: when haze was added, its settings got the slot in a frame's list where the voxels' triangles were noted, so buildings were drawn with the settings of the haze as corners. The triangles have no slot any more, and a test without a GPU looks at every draw of a frame. Later the test of dust drew two sizes in one program and met the fault of macOS that the next paragraph describes. It is two tests now.
 

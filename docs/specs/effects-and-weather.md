@@ -164,7 +164,7 @@ A sky adds 4 to 5 %. An eye adds about 1.5 ms at 1280 × 720 with one thread. Wi
 
 ## On the GPU
 
-Everything below has run on an M4 Max, in small pictures that are [near the software's](gpu-renderer.md#checks) and in whole games, except for what came later: chips, torn dust that rolls outwards along the ground, the glare of the eye, and the way its brightness is counted now. Those four have only been checked on the processor, as all these shaders are, and Apple's compiler accepts them in CI.
+Everything below has run on an M4 Max, in small pictures that are [near the software's](gpu-renderer.md#checks) and in whole games, except for what came later. Chips, torn dust that rolls outwards along the ground, and the way the eye counts brightness now have run in small pictures, but not in a whole game. The glare of the eye has only been checked on the processor, as all these shaders are, and Apple's compiler accepts it in CI.
 
 **The air** (`gpu_air.blood`, `air_shaders.blood`). One pass computes the light on 32 steps of a ray for each corner of a square of 8 × 8 pixels: the sun with its shadow maps, lamps, sky, boxes and the shadow of dust. The passes that draw surfaces and the background read it. Three more passes count the brightness of the picture and set the eye, and with `glare` a few small ones scatter its light. Its past comes from the processor and its new state goes back there, so the window and a single picture follow the same rules as in software.
 
