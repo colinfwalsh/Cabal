@@ -9,6 +9,9 @@ namespace cabal_runtime
 // Stills are for the eye only. They are in no hash, no captured state and no saved game, and the game that goes on
 // is the same whether anybody looked or not. Voxels aren't copied but marked, like those of a captured state.
 //
+// What the film lets go of isn't freed at once. The way back may hold thousands of bricks that nobody else does, and
+// it is let go of in the tick that goes back, which has the most to do already. So it waits, and each tick frees one.
+//
 // After a rollback and a failed batch people see what they would have seen without. So a `FilmMark` holds on to what
 // the film has let go of since, as a `RewindMark` does with stored states.
 
@@ -16,8 +19,14 @@ namespace cabal_runtime
 priv const TICKS_PER_STILL: u64 = 4
 /// Stills that are kept. When there are more, those go between which the least has moved.
 pub const MAX_STILLS: u64 = 120
-/// What all stills may take together, without voxels.
+/// What the stills of the film may take together, without voxels. Those of the last way back come from the film, so
+/// they may take as much again, and its two ends besides.
 pub const MAX_STILL_BYTES: u64 = 67_108_864
+/// What the film, the last way back and the stills that wait to be freed may take together. Those that wait only get
+/// what the other two leave, so they never make it more than these two may take alone.
+pub const MAX_ALL_STILL_BYTES: u64 = 2 * MAX_STILL_BYTES
+/// Stills that may wait to be freed: as many as two ways back have.
+pub const MAX_LEAVING_STILLS: u64 = 2 * MAX_STILLS + 4
 /// How long the way back may be shown, in seconds.
 pub const MAX_BACKWARDS_SEC: f64 = 10.0
 
@@ -55,6 +64,8 @@ struct WayBack {
     /// The part of the time after which each still is reached, from 1 for the first to 0 for the last.
     reached: Vec<f64>
     seconds: f64
+    /// What its stills take.
+    bytes: u64
 }
 
 /// What it takes to put the film back as it was when a transaction or a batch began.
@@ -77,11 +88,16 @@ struct Film {
     /// By rising tick.
     stills: Vec<Still> = []
     next_serial: u64 = 1
+    /// What they take, without the way back and those that wait.
     bytes: u64 = 0
     /// The last way back, until there is another one.
     way: Option<WayBack> = .None
     /// How many there have been.
     ways: u64 = 0
+    /// Stills that nobody will see again. Each tick frees the last one. While a transaction or a batch is open none
+    /// comes and none goes, so a rollback has nothing to put back here.
+    leaving: Vec<Still> = []
+    leaving_bytes: u64 = 0
     /// What moved in this run and in the one before it. See `outlines.blood`.
     outlines: Outlines = Outlines {}
     /// One for the open transaction and one for the running batch.
@@ -116,6 +132,7 @@ fn Film.marks(film: Film) -> Vec<u64> {
     if film.way is .Some(way) {
         for s in way.stills { out.push(s.voxels) }
     }
+    for s in film.leaving { out.push(s.voxels) }
     for i in 0..film.undo.len() {
         for s in film.undo[i].dropped { out.push(s.voxels) }
         if film.undo[i].way is .Some(way) {
@@ -126,13 +143,42 @@ fn Film.marks(film: Film) -> Vec<u64> {
 }
 
 /// Every still that leaves the film comes through here. If a transaction may bring it back, the mark holds on to it.
+/// Without one it waits until a tick frees it.
 priv fn let_go_of_still(mut engine: Engine, move gone: Still) {
     let marks = engine.film.undo.len()
-    if marks > 0 && gone.serial < engine.film.undo[marks - 1].first_serial {
+    if marks == 0 {
+        engine.film.leaving_bytes += gone.bytes
+        engine.film.leaving.push(gone)
+        free_stills_without_room(mut engine)
+    } else if gone.serial < engine.film.undo[marks - 1].first_serial {
         engine.film.undo[marks - 1].dropped.push(gone)
     } else {
         release_voxels(mut engine, gone.voxels)
     }
+}
+
+/// Frees the still that came last. Those of a way back come by rising tick, so the newest goes first. Most of what is
+/// new in a collapse stays until its end, and would otherwise all go with the last still.
+priv fn free_one_still(mut engine: Engine) {
+    if (try engine.film.leaving.pop()) is .Ok(s) {
+        engine.film.leaving_bytes -= s.bytes
+        release_voxels(mut engine, s.voxels)
+    }
+}
+
+/// Going back needs no tick, and one still may show a hundred thousand things. So those that wait are limited in
+/// number, and in what they take together with the film and the way back. Call it when any of these has grown.
+priv fn free_stills_without_room(mut engine: Engine) {
+    if !engine.film.undo.is_empty() { return }
+    let others = engine.film.bytes
+    if engine.film.way is .Some(way) { others += way.bytes }
+    while engine.film.leaving.len() > MAX_LEAVING_STILLS || engine.film.leaving_bytes > MAX_ALL_STILL_BYTES.saturating_sub(others) {
+        free_one_still(mut engine)
+    }
+}
+
+fn free_leaving_stills(mut engine: Engine) {
+    while !engine.film.leaving.is_empty() { free_one_still(mut engine) }
 }
 
 priv fn let_go_of_way(mut engine: Engine, move gone: WayBack) {
@@ -149,6 +195,7 @@ fn forget_film(mut engine: Engine) {
     keep_outlines(mut engine)
     engine.film.outlines = Outlines {}
     forget_stills(mut engine)
+    if engine.film.undo.is_empty() { free_leaving_stills(mut engine) }
 }
 
 priv fn forget_stills(mut engine: Engine) {
@@ -159,6 +206,7 @@ priv fn forget_stills(mut engine: Engine) {
 
 /// Forgets all stills, also those that a rollback would bring back.
 fn give_up_stills(mut engine: Engine) {
+    free_leaving_stills(mut engine)
     for i in 0..engine.film.undo.len() {
         for s in move std.mem.replace(mut engine.film.undo[i].dropped, []) { release_voxels(mut engine, s.voxels) }
         if std.mem.replace(mut engine.film.undo[i].way, .None) is .Some(way) {
@@ -209,6 +257,7 @@ fn end_film_mark(mut engine: Engine, undo: bool) {
         if way is .Some(old) { let_go_of_way(mut engine, old) }
         let outer = engine.film.undo.len()
         if outer > 0 && engine.film.undo[outer - 1].outlines.is_none() { engine.film.undo[outer - 1].outlines = outlines }
+        free_stills_without_room(mut engine)
         return
     }
     let known = dropped
@@ -271,6 +320,7 @@ priv fn first_tick_needed(engine: Engine) -> u64 {
 /// Called after every tick.
 fn film_after_tick(mut engine: Engine) {
     if engine.rewind.resting { return }
+    if engine.film.undo.is_empty() { free_one_still(mut engine) }
     if !is_filmed(engine) {
         if !engine.film.stills.is_empty() { forget_stills(mut engine) }
         return
@@ -305,8 +355,9 @@ priv fn add_still(mut engine: Engine, move still: Still) {
     engine.film.bytes += still.bytes
     engine.film.stills.push(still)
     while engine.film.stills.len() > MAX_STILLS || engine.film.bytes > MAX_STILL_BYTES {
-        if !thin_out(mut engine) { return }
+        if !thin_out(mut engine) { break }
     }
+    free_stills_without_room(mut engine)
 }
 
 /// Takes out the still that is missed least: the one with the least movement on both sides. The first and the last
@@ -402,7 +453,7 @@ fn end_way_back(mut engine: Engine, move last: Option<Still>, seconds: Option<f6
         while !engine.film.stills.is_empty() { drop_still(mut engine, engine.film.stills.len() - 1) }
     }
     let .Some(final) = last else {
-        for s in move newer { let_go_of_still(mut engine, move s) }
+        while (try newer.pop()) is .Ok(s) { let_go_of_still(mut engine, s) }
         return
     }
     let stills: Vec<Still> = [take_still(mut engine)]
@@ -416,7 +467,10 @@ fn end_way_back(mut engine: Engine, move last: Option<Still>, seconds: Option<f6
     }
     forget_way_back(mut engine)
     engine.film.ways += 1
-    engine.film.way = .Some(WayBack { number: engine.film.ways, reached: when_reached(stills), stills, seconds: seconds ?? 0.0 })
+    let bytes: u64 = 0
+    for s in stills { bytes += s.bytes }
+    engine.film.way = .Some(WayBack { number: engine.film.ways, reached: when_reached(stills), stills, seconds: seconds ?? 0.0, bytes })
+    free_stills_without_room(mut engine)
 }
 
 /// After which part of the time each still is reached. A collapse takes a second and what rolls on afterwards may take
