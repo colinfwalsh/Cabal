@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the shader that follows mirror rays on the processor and compares it with the software renderer.
 
-    blood build cabal_bench.main --release -o build/cabal_bench
+    blood build cabal_bench.main --release --lto full -o build/cabal_bench
     scripts/check_mirror_shader.py build/cabal_bench
 
 This works like `check_ray_shader.py`, for `follow_mirror` of `pkg/cabal_metal/src/mirror_shaders.blood`: where a ray leaves

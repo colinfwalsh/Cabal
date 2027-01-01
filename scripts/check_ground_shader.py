@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the shaders of the ground on the processor and compares them with the software renderer.
 
-    blood build cabal_bench.main --release -o build/cabal_bench
+    blood build cabal_bench.main --release --lto full -o build/cabal_bench
     scripts/check_ground_shader.py build/cabal_bench
 
 `pkg/cabal_metal/src/ground_shaders.blood` calculates once more what `patches.blood`, `picture.blood` and `sun.blood` of

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the shaders of air, sky, dust and exposure on the processor and compares them with the software renderer.
 
-    blood build cabal_bench.main --release -o build/cabal_bench
+    blood build cabal_bench.main --release --lto full -o build/cabal_bench
     scripts/check_air_shader.py build/cabal_bench
 
 This compiles the whole text of the shaders as C++, with `scripts/lib/metal_that_runs.h` in the place of Metal's library,

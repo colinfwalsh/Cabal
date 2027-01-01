@@ -52,8 +52,8 @@ blood pkg fetch
 mkdir -p build
 stage="$(mktemp -d build/install.XXXXXX)"
 trap 'rm -rf "$stage"' EXIT
-echo "==> Building Cabal (the first build can take a few minutes)"
-blood build cabal_cli.main --release -o "$stage/cabal_cli"
+echo "==> Building Cabal (2 minutes on a fast computer, 5 to 10 with four cores)"
+blood build cabal_cli.main --release --lto full -o "$stage/cabal_cli"
 echo "==> Testing Orb Run without a display"
 "$stage/cabal_cli" test --project examples/orb_run
 mv -f "$stage/cabal_cli" "$binary"
