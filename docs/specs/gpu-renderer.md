@@ -161,7 +161,7 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 
 ## Bounced light in a frame
 
-`GpuScene.frame` lists these kernels in 65 passes before the picture, 96 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. [Small pictures on Metal](#checks) verify the result. The cost at full resolution remains unmeasured.
+`GpuScene.frame` lists these kernels in 65 passes before the picture, 96 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. [Small pictures on Metal](#checks) verify the result. At 1920 × 1080 the kernels for bounced light and mirrors took an M4 Max 2.9 to 6.0 ms in [seven games](#checks), and those for [the light of the air](#light-that-the-air-throws-back) another 1.9 to 3.7 ms in the two that have haze.
 
 - **When a picture has it:** with `SoftRenderOptions.indirect = .Traced`, which is the default, with shadows, and after a call of `GpuScene.place_light`. Without it, surfaces have the light of the sky as if nothing stood in its way.
 - **`place_light` is a call of its own** because it needs the meshes, which belong to the engine. A window draws on while a long call holds the engine. Its light then finds things where they were placed last; the camera and the lamps are up to date.
@@ -213,7 +213,9 @@ In haze, air gets light from the sky, from walls and from other air, and sends i
 - A window that a person can see: that it takes keys, mouse and gamepad, and gets through a new size, another display and sleep. So far a program pressed the keys. On 2026-12-25 four windows drew behind others, which covered them, and a fifth drew in front for ten seconds while the mill came down: 839 of its 847 pictures got to the display, which shows 85 a second, and none was late.
 - **A key that takes four pictures.** In that window 16 keys were pressed. Ten were on the display after 34 ms, which is three of its pictures, and six after 46 ms, which is four. The goal is three. A tick every 16.7 ms and a picture every 11.8 ms don't keep in step, and pictures lie between the last two ticks, so some keys wait longer.
 - An hour of drawing without growing memory. Without drawing it doesn't grow.
-- **Whole games with the passes of today.** All times of games in [Checks](#checks) are from 2026-12-25, before bounced light, mirrors, terrain and chips. The runs of 2027-01-01 stopped before the first game. What stopped them is repaired, and no stage has run since.
+- **A window with the passes of today.** The windows above are from 2026-12-25, before bounced light, mirrors, terrain and chips. On 2027-01-01 the games ran on a hidden screen only; the stages `front` and `windows` haven't run since.
+- **A game with terrain.** None of the seven in the list has any.
+- **`load_bearing` from its beginning to its end.** Its runs are 600 ticks long and stop while the mill rises. Its collapse has never been timed on a GPU.
 
 ### What happens before a game begins
 
@@ -264,13 +266,13 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 | Ten test scenes, two of them again 4,700 km from the middle of the world, against the software picture: mean difference below 0.4%, 1.5% for the scene full of fine textures, and the same entity on 99.8% of the pixels | at most 0.3%, and 1.2% for the textures. All ids agree |
 | The mill, whole and collapsed, inside and outside, against the software picture: mean difference below 1.5%, the same entity on 99% of the pixels | at most 0.6%, ids on 99.94% |
 | 1,000 objects with 1.1 million triangles at 1920 × 1080 take less than 8 ms of GPU time | 1.1 ms, or 4.7 ms while the GPU is in its slow state (below) |
-| The mill at 1920 × 1080 with a sun and shadows takes less than 4 ms of GPU time | 0.7 to 0.8 ms inside, 3.0 to 3.2 ms in the slow state |
+| The mill at 1920 × 1080 with a sun and shadows takes less than 4 ms of GPU time | 0.7 to 0.8 ms inside, 3.0 to 3.2 ms in the slow state. On 2027-01-01, with bounced light and mirrors, no longer: 4.3 to 7.9 ms (below) |
 | After an explosion in the mill, preparing and sending take less than 2 ms on the processor | 0.9 to 1.1 ms in the middle. The largest change, 955 KB, took at most 1.7 ms in four of six runs and 6 and 8 ms in two. One tick took 43 ms for 2 KB. The machine was busy with other programs |
-| 100,000 instances that stay where they are | 0 bytes sent. 0.2 ms on the processor when the program says that nothing changed, 1.3 ms when the scene is compared. That was before light bounced. On 2027-01-01 the same test failed with 1,000; it is repaired and hasn't run on the GPU again (below) |
+| 100,000 instances that stay where they are | 0 bytes sent, on 2027-01-01 with bounced light too. Then it took the processor 0.3 ms when the program says that nothing changed, and 1.4 ms when the scene is compared. A picture after 100 of them moved takes it 48 ms (below) |
 | A machine without a GPU, or a program built without the headers of Metal 4, answers with a clear error | the second is tested, with `-DCABAL_NO_METAL4`. The first is written for Linux and not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
 
-**The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. In the mill it didn't appear: in all runs on 2026-12-25, at 60 and 120 pictures a second and as fast as possible, the tenths of the standing mill's runs were all between 1.68 and 1.75 ms. `first_light` does change between two speeds, 6.9 and 9.3 ms, within a run. Haze, shadow maps and the search for what is visible take the same time in both; everything that goes over all pixels takes 1.7 times as long. That is more than the 0.7 to 0.8 ms above, which are of a view inside.
+**The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. In the mill it didn't appear: in all runs on 2026-12-25, at 60 and 120 pictures a second and as fast as possible, the tenths of the standing mill's runs were all between 1.68 and 1.75 ms. `first_light` does change between two speeds, 6.9 and 9.3 ms, within a run. Haze, shadow maps and the search for what is visible take the same time in both; everything that goes over all pixels takes 1.7 times as long. That is more than the 0.7 to 0.8 ms above, which are of a view inside. On 2027-01-01 the standing mill had it too: at 60 pictures a second the medians of its runs were 6.9 to 7.9 ms, at 120 and as fast as possible 4.3 to 5.8 ms. This time all larger passes took about 1.6 times as long, also the shadow maps and the search for what is visible.
 
 **The run that was stopped:** on 2026-12-24 the test with 100,000 instances didn't end within 20 seconds. It had been built without `--release`, where the processor needs 1.7 s for each copy of a picture; the same test without a GPU runs out of time too. The system log has no GPU error from that time. The test is now three, one for each number of instances, and each prints how long it waited, calculated and drew, and gives up by itself.
 
@@ -278,25 +280,66 @@ On 2026-12-25 the small picture of a figure was stopped in the same way, on a co
 
 `scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
 
-**The runs of 2027-01-01 stopped in the second stage.** They used revision `9661a80` on an M4 Max with macOS 27.3, on battery (98% at the start, 92% at the end) with low power mode off.
+**The runs of 2027-01-01** used revision `e505bd9` on an M4 Max with macOS 27.3, on mains power. The system log has no GPU error from that time, and there is no `gpuEvent` report. `front` and `windows` didn't run.
 
 | Stage | Load at its start | Result |
 | --- | ---: | --- |
-| `small`, with Metal's own checks on | 1.8 | all 33 runs passed |
-| `sizes` | 5.5 | the first of 3 runs, with 1,000 things, failed after 1.7 s. 10,000 and 100,000 didn't run |
-| `hidden` | | didn't run, so there are no new times of games |
+| `small`, with Metal's own checks on | 3.5 | all 33 runs passed |
+| `sizes` | 4.1 | all 3 runs passed |
+| `hidden` | 4.3 | all 37 runs passed |
 
-It was an assertion of the test that failed. The system log has no GPU error from that time, and there is no `gpuEvent` report. The test draws 1,000 things, moves a hundred of them, and expects that a later picture of the unchanged scene sends 0 bytes. Since 2026-12-26 `GpuRenderer.render` also places things for bounced light; the last run of this stage noted here is from the day before. The test moved its things without `place_light`, so the next `render` caught up and sent rows of the tree. `FrameRecorder` shows the same without a GPU: 0 bytes before anything has moved, in the next round 17,496 bytes with 1,000 things and 11,072 with 10,000, and 0 in every round with `indirect: .Open`. Nothing points to a wrong picture: the test was older than bounced light.
+The longest run was the first of `hidden`, a small mill with Metal's checks on: 13.4 of the 20 seconds that a run may take, 12.4 of them until its first picture.
 
-**What was repaired since, without the GPU.** None of it has run there again, neither `sizes` nor `hidden`:
+**Things that stay where they are**, at 1920 × 1080 with bounced light. An unchanged scene sent 0 bytes each time. The times are medians:
 
-- The test now calls `place_light` after the move, as `cabal play` does for each picture, inside the time it measures. An unchanged scene must still send 0 bytes, in `draw` and in `render`, and no limit has changed. A second test checks the same with `FrameRecorder`, so CI would notice it.
-- The driver took 64 pipelines in a frame, the planner 128 since light bounces. Counted on the processor at 1920 × 1080, `walker` lists 66, `first_light` 77 and `load_bearing` 90, so the driver would have refused their frames and `hidden` would have stopped at the first of them. It takes 128 now, and a test compares its limits with the planner's.
+| Things | GPU, ms | its first picture | Processor, ms: nothing changed | the scene is compared | 100 things moved | Bytes sent for the move |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 4.0 | 15.4 | 0.3 | 0.3 | 0.8 | 29,280 |
+| 10,000 | 3.8 | 20.5 | 0.3 | 0.4 | 4.1 | 23,872 |
+| 100,000 | 8.3 | 52.0 | 0.3 | 1.4 | 48.0 | 49,856 |
+
+So with 100,000 things, a picture after a move takes as long as three should. `place_light` places all things again when one has moved. The test has no limit for that time.
+
+**Games on a hidden screen** at 1920 × 1080, 600 ticks each. The median and the slowest hundredth of each run; for more than one run, the lowest and the highest:
+
+| | Runs | GPU, ms: median | the slowest hundredth | Processor, ms: median | the slowest hundredth | Pictures after the first with more than 16.7 ms on the processor |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `orb_run`, as fast as possible | 1 | 5.0 | 7.6 | 1.4 | 2.6 | none |
+| `powder_house`, as fast as possible | 1 | 5.7 | 7.5 | 1.3 | 2.4 | none |
+| The mill, as fast as possible | 5 | 4.5 to 5.8 | 6.5 to 7.8 | 1.5 to 1.9 | 2.8 to 3.6 | none of 2,995 |
+| The mill, 60 pictures a second | 6 | 6.9 to 7.9 | 11.2 to 14.7 | 2.8 to 3.0 | 4.0 to 5.1 | none of 3,606 |
+| The mill, 120 pictures a second | 5 | 4.3 to 5.0 | 6.3 to 7.4 | 1.7 to 2.0 | 3.2 to 3.7 | none of 5,991 |
+| The mill coming down, 60 a second | 5 | 6.8 to 7.4 | 9.5 to 12.4 | 8.0 to 8.3 | 13.0 to 13.2 | none of 3,005 |
+| `mill_textured`, coming down, 60 a second | 2 | 7.0 and 7.2 | 11.1 and 13.0 | 8.3 and 8.3 | 13.8 and 13.8 | 1 in each |
+| `walker`, 60 a second | 2 | 7.3 and 7.4 | 11.7 and 12.9 | 3.3 and 3.6 | 6.8 and 6.3 | 2 and none |
+| `first_light`, 60 a second | 2 | 11.6 and 10.2 | 14.4 and 11.9 | 2.3 and 2.9 | 5.4 and 5.6 | 1 in each |
+| `load_bearing`, 60 a second | 2 | 12.7 and 12.7 | 15.2 and 14.9 | 2.6 and 2.6 | 4.3 and 4.2 | 1 in each |
+
+On the GPU no picture but the first of a run took more than 16.7 ms. The medians are 1.7 to 4.8 times those of 2026-12-25 (below). Bounced light and mirrors make up more than half of them, except in `first_light` and `load_bearing`. These runs compare no picture with the software's; only the small ones do.
+
+**`load_bearing`** takes the GPU longest. Its [budget](demo.md#what-it-may-cost) is 8 ms on the GPU and 4 ms on the processor in every shot, so it misses the first by far and the second in the slowest hundredth. Start is pressed at tick 30 and the mill takes 1,200 ticks to rise, so these runs end after 570 of those. Nothing in them says what the later shots take. The medians of its passes, added up:
+
+| Passes | GPU, ms |
+| --- | ---: |
+| Bounced light and mirrors | 4.8 |
+| Scene | 2.8 |
+| Light that the air throws back | 1.9 |
+| Light in the air | 1.1 |
+| Counting the light of all pixels, for the eye | 0.6 |
+| Shadow maps | 0.4 |
+| All others together | 0.4 |
+
+Two ticks of each run began late, the slowest took 4.9 ms, and the game never fell behind. Both ended with the same hash, as did all runs of the standing mill and all of the mill coming down.
+
+**First pictures:** the mill had its first after 97 to 112 ms. `load_bearing` needed 1.77 s the first time and 0.32 s the second, `first_light` 1.14 and 0.11 s. Most of the longer times went into sending the first frame, where the driver makes its pipelines. That macOS keeps them for the next run is a guess.
+
+**An earlier try that day stopped in `sizes`**, at revision `9661a80`, after all small runs had passed. An assertion of the test with 1,000 things failed, without a GPU error. The test moved things without `place_light`, so the next `render` caught up and sent rows of the tree where it expected 0 bytes: it was older than bounced light. Three things were repaired before the runs above:
+
+- The test calls `place_light` after the move, as `cabal play` does for each picture, inside the time it measures. No limit has changed. A second test checks the same with `FrameRecorder`, so CI would notice it.
+- The driver took 64 pipelines in a frame, the planner 128 since light bounces. Counted on the processor at 1920 × 1080, `walker` lists 66, `first_light` 77 and `load_bearing` 90, so the driver would have refused their frames. It takes 128 now, and a test compares its limits with the planner's.
 - `gpu_passes` kept 48 different passes, and the same frames have up to 68 and the uploads. It left out the last ones, among them the scene itself. It keeps 128 now.
 
-The test had printed one time: the GPU took 13.9 ms for its first picture at 1920 × 1080. That is a single picture with bounced light, and can't be compared with the 2.7 ms of 2026-12-25, a median without it.
-
-The small pictures gave the numbers of 2026-12-25 and 2026-12-29 again, to the digits given below and as far as the tests print them, except for these. In brackets is what the dust or the bent limbs themselves change:
+Both times that day the small pictures gave the numbers of 2026-12-25 and 2026-12-29 again, to the digits given below and as far as the tests print them, except for these. In brackets is what the dust or the bent limbs themselves change:
 
 | Mean difference from software | Size | 2026-12-25 | 2027-01-01 |
 | --- | --- | ---: | ---: |
@@ -375,7 +418,7 @@ Each game ended with the same hash as without the GPU.
 | Dust, and the light behind it | 0.3 | 0.6 |
 | All others together | 0.8 | 1.0 |
 
-The earlier eye pass took up to 2.6 ms for a single number with one thread per row. The current pass counts squares of pixels. Its time at this resolution remains unmeasured.
+The earlier eye pass took up to 2.6 ms for a single number with one thread per row. The current pass counts squares of pixels. On 2027-01-01 it took 0.2 ms in `first_light` and 0.6 ms in `load_bearing`.
 
 At a load of 12 to 14 the times on the GPU were the same, but the processor's weren't: in two of five collapses the simulation got so little of it that the slowest hundredth took 55 and 72 ms and the game fell up to 0.65 s behind. The other three stayed below 14 ms. All five ended with the same hash, so the work was the same. Things that stay where they are, at the same size: 1,000 with 35,000 triangles take the GPU 2.7 ms, 10,000 with 283,000 take 4.9 ms and 100,000 with 2.8 million take 4.5 ms. That is without bounced light, which came the day after.
 

@@ -183,7 +183,7 @@ Everything below has run on an M4 Max, in small pictures that are [near the soft
 - Dust in haze is lit by the simpler formulas for dust in clear air. The light of the sky and of the sun on a ball is known at four points, that of a lamp at up to 40, and a roof above it doesn't hold back light of the sky.
 - Below a roof, chips lie on the ground and not on the rubble there: the map that they come to rest on is seen from above. They have no dark spot below them, only the shadows of the lights. Glass is drawn over them, and in software they are drawn over glass.
 
-**What it costs.** In `first_light` at 1920 × 1080 the haze takes 3.2 ms of an M4 Max, [more than anything else in the picture](gpu-renderer.md#checks). The estimate before it ran was 0.3 to 0.5 ms at 1280 × 720 on a GPU of the M1 class, so the budget of 0.5 ms is missed by far.
+**What it costs.** In `first_light` at 1920 × 1080 the haze takes 0.8 to 0.9 ms of an M4 Max, and [the light that it throws back](gpu-renderer.md#light-that-the-air-throws-back) another 3.2 to 3.7 ms. The estimate before it ran was 0.3 to 0.5 ms at 1280 × 720 on a GPU of the M1 class, so the budget of 0.5 ms is missed by far.
 
 ## Limits
 
