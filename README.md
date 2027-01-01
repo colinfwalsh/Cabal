@@ -33,7 +33,7 @@ git clone https://github.com/colinfwalsh/Cabal.git && cd Cabal
 
 The installer checks the pinned Blood compiler download, fetches dependencies, builds the release CLI and plays ten [Orb Run](examples/orb_run/README.md) tests without a display. It creates `./cabal` as a link to `build/cabal_cli` in this checkout. It leaves your shell settings and any system `cabal` command alone.
 
-Most of the time goes into the build. On an M4 Max it took 1 minute 43 seconds while other programs were running, and with four cores of the same Mac in a Linux container almost 5 minutes. On a slower computer with four cores, expect 5 to 10 minutes. The last step, full link-time optimization, uses only one core. It makes the slowest ticks of a game shorter and changes no result.
+Most of the time goes into the build. On an M4 Max it took 1 minute 43 seconds while other programs were running, and with four cores of the same Mac in a Linux container almost 5 minutes. On a slower computer with four cores, expect 5 to 10 minutes. The last step, full link-time optimization, uses only one core. It changes no result, and in the ruin of a collapsed mill it made the [slowest ticks](docs/STATUS.md#random-players-for-three-minutes) shorter.
 
 Run `./install.sh` again after updating the source. A failed build or test leaves the previous CLI in place.
 

@@ -262,7 +262,7 @@ python3 scripts/check_demo.py build/cabal_cli --player-ticks 10800 --time-player
 
 Six players at a time ran first. Then each ran alone, in calls of one tick with one simulation thread, and ended in the same hashes. One-minute host load was 3.6 at the start and at most 6.1 while ticks were timed. All of it took 81 minutes.
 
-**The target is missed.** It asks for no crash, no refused rewind and no tick above 12 ms. 177 ticks are still above 12 ms, 137 of them in the ruin. No player crashed or fell out of the world, and the refused rewinds are repaired.
+**The target is missed.** It asks for no crash, no refused rewind and no tick above 12 ms. 177 ticks are still above 12 ms, 137 of them in the ruin, timed before release builds used full link-time optimization. No player crashed or fell out of the world, and the refused rewinds are repaired.
 
 On `f9af565` the game went back 447 times, and two more rewinds were refused. Four players met a problem. There, each comes back at the same tick with `--players 1 --seed SEED --player-ticks TICK`. In all four the engine refused what a rule asked for, and the cause lay in the game's rules. All four are repaired:
 
@@ -318,6 +318,17 @@ All 200 players ran their 10,800 ticks on both engines without timing. The hashe
 In the ruin, 1.1 to 1.45 ms of each of these times isn't the tick but the call around it, mostly for the two hashes that it returns.
 
 Five more changes kept every hash but gained at most 0.07 ms on average, and stayed out: remembering gaps between bodies, sorting out what stands only when it is needed, a bit per brick for what is filled, picking boxes without a branch, and inlining 14 small functions.
+
+**Full link-time optimization makes the slow ticks in the ruin shorter.** Release builds use it since `739abf9`. We tried it earlier, on `2370f17`, and timed 4,363 ticks of the ruin in the games of seeds 8, 62, 86 and 134. Each build played one player at a time, once, and the load was 2.1 to 2.6 at the end of each run. The build without it ran just before and again about five minutes later:
+
+| 4,363 ticks of the ruin | Without, before | With | Without, after |
+| --- | ---: | ---: | ---: |
+| Mean | 9.89 ms | 9.55 ms | 9.88 ms |
+| Ticks above 12 ms | 242 | 136 | 230 |
+| Ticks above 14 ms | 8 | 2 | 4 |
+| Slowest | 14.8 ms | 14.2 ms | 14.9 ms |
+
+These are single runs, so they can't be compared with the best of three above. Nothing else has been timed with it: not the collapse, not the rewinds, and not the 177 ticks. All other times in this section are from builds without it.
 
 **Since `98f4698` no rewind of these players takes longer than a frame.** The tick that goes back used to free all stills that nobody will see again at once: the up to 122 of the last way back, or those of the film if this way isn't shown. In the 37 slowest rewinds that took 3.2 ms on average and up to 4.7 ms, mostly for bricks, next to the tick itself with 6.3 ms on average and up to 10.8 ms. Putting the state back took less than 1 ms. Now these stills wait, and each later tick frees one. Best of three, one game at a time, both engines in turns:
 
