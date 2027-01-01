@@ -22,10 +22,11 @@
 enum {
     MAGIC = 0xCAB40001u,
     NOTHING = 0xFFFFFFFFu,
+    // The limits of `cabal_render/src/frame_list.blood`, which `driver_tests.blood` compares.
     SLOTS = 31,
     MAX_PASSES = 256,
     MAX_RESOURCES = 1024,
-    MAX_PIPELINES = 64,
+    MAX_PIPELINES = 128,
     MAX_COLORS = 4,
     MAX_WORK = 16384,
     // Frames on their way at the same time, at most.
