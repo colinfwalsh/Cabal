@@ -35,6 +35,20 @@ pub struct BodyLink {
     pub stands_on: Option<u64> = .None
 }
 
+/// What the last exchange with physics found out, for the next one. It is no state: once a world was put back,
+/// everything is compared again.
+struct BodyExchange {
+    /// The bodies that have legs.
+    walkers: Vec<u64> = []
+    /// Those that a sweep carries to their new places.
+    driven: Vec<u64> = []
+    /// What `limbs_in_physics` said.
+    gone: Vec<u64> = []
+    kin: Map<u64, u64> = Map.new()
+    /// How many entities were compared so far. Only tests read it.
+    compared: u64 = 0
+}
+
 fn to_vec3f(v: cabal_core.Vec3Data) -> cabal_physics.Vec3f {
     // Stored and saved entities have no `-0.0`. Adding zero makes it `0.0`, so that physics gets the same bits from them.
     cabal_physics.Vec3f.new(v.x + 0.0, v.y + 0.0, v.z + 0.0)
@@ -276,77 +290,49 @@ priv fn body_transform(w: cabal_core.World, id: cabal_core.EntityId, parent: Opt
 
 /// Like `sync_ecs_to_physics`. With `drive`, a kinematic body moved by animation sweeps to its new place
 /// during the next step instead of jumping there. Gives back the bodies that have legs.
+///
+/// Most of the time only some bodies were written. Then it looks at those and at what hangs below them, and the joints
+/// are as they were.
 fn push_ecs_changes(mut engine: Engine, drive: bool) -> Vec<u64> {
-    let active: Vec<u64> = Vec.with_capacity(engine.physics.body_count())
-    let walkers: Vec<u64> = []
-    let grounds_left: Vec<u64> = []
     let gone: Vec<u64> = []
     let kin: Map<u64, u64> = Map.new()
     limbs_in_physics(engine, mut gone, mut kin)
-    for id in cabal_core.list_entities(engine.world) {
-        let rigid_body = cabal_core.get_rigid_body(engine.world, id)
-        let solid = cabal_core.get_collider(engine.world, id)
-        let volume = volume_of(engine, id)
-        if solid is .None && rigid_body is .None && volume is .None {
-            continue
-        }
-        let collider = solid ?? if volume is .Some(_) { cabal_core.ColliderComp {} } else { touches_nothing() }
-        let raw_id = id.to_u64()
-        // Its limbs are there in its place.
-        if !gone.is_empty() && gone.contains(raw_id) { continue }
-        active.push(raw_id)
-        if rigid_body is .Some(rb) && rb.step_height is .Some(_) { walkers.push(raw_id) }
-        let parent = cabal_core.parent_of(engine.world, id)
-        let transform = body_transform(engine.world, id, parent)
-        let family: Option<u64> = if !kin.is_empty() && kin.contains(raw_id) {
-            kin.lookup(raw_id)
-        } else if rigid_body is .Some(_) {
-            .Some(raw_id)
-        } else if parent is .Some(p) && carrying_body(engine.world, p) is .Some(carrier) {
-            .Some(carrier.to_u64())
-        } else {
-            .None
-        }
-        if engine.body_links.get_view(raw_id) is .Some(o) && o.transform == transform &&
-            o.rigid_body == rigid_body && o.collider == collider && o.volume == volume && o.family == family {
-            if o.driven {
-                // The sweep of the last tick is over, so the body gets its own velocity back.
-                let _ = engine.physics.set_velocity(raw_id, o.velocity)
-                let _ = engine.physics.set_angular_velocity(raw_id, o.angular_velocity)
-                let link = o.to_owned()
-                let _ = engine.body_links.insert(raw_id, BodyLink { driven: false, ..link })
-            }
-            continue
-        }
-        let old = engine.body_links.lookup(raw_id)
-        let desc = describe_body(raw_id, transform, rigid_body, collider, volume, family)
-        let next = BodyLink {
-            transform
-            rigid_body
-            collider
-            volume
-            family
-            position: desc.position
-            rotation: desc.rotation.normalized()
-            velocity: desc.velocity
-            angular_velocity: desc.angular_velocity
-            lifted: if old is .Some(o) { o.lifted } else { 0.0 }
-            sunk: if old is .Some(o) { o.sunk } else { 0.0 }
-            stands_on: if old is .Some(o) { o.stands_on } else { .None }
-        }
-        if next.stands_on is .Some(ground) && !(rigid_body is .Some(rb) && rb.step_height is .Some(_)) {
-            grounds_left.push(ground)
-            next.stands_on = .None
-        }
-        if drive && old is .Some(o) {
-            if drive_kinematic(mut engine, raw_id, o, next) {
-                let _ = engine.body_links.insert(raw_id, BodyLink { driven: true, ..next })
-                continue
-            }
-        }
-        put_body(mut engine, move desc)
-        let _ = engine.body_links.insert(raw_id, next)
+    let changes = cabal_core.take_body_changes(mut engine.world)
+    let limbs_stay = gone == engine.exchange.gone && same_kin(kin, engine.exchange.kin)
+    // Their sweep is over, whatever else has changed.
+    let ids: Vec<u64> = std.mem.replace(mut engine.exchange.driven, [])
+    engine.exchange.gone = move gone
+    engine.exchange.kin = move kin
+    let grounds_left: Vec<u64> = []
+    if changes.everything || !limbs_stay {
+        push_everything(mut engine, drive, mut grounds_left)
+    } else {
+        for id in changes.ids { ids.push(id.to_u64()) }
+        ids.sort()
+        ids.dedup()
+        for raw in ids { let _ = exchange_body(mut engine, raw, drive, mut grounds_left) }
+        wake_grounds(mut engine, mut grounds_left)
     }
+    engine.exchange.walkers.clone()
+}
+
+priv fn same_kin(a: Map<u64, u64>, b: Map<u64, u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let same = true
+    a.for_each { limb, carrier => if b.lookup(limb) != .Some(carrier) { same = false } }
+    same
+}
+
+priv fn push_everything(mut engine: Engine, drive: bool, mut grounds_left: Vec<u64>) {
+    let active: Vec<u64> = Vec.with_capacity(engine.physics.body_count())
+    let walkers: Vec<u64> = []
+    for id in cabal_core.list_entities(engine.world) {
+        let raw_id = id.to_u64()
+        if !exchange_body(mut engine, raw_id, drive, mut grounds_left) { continue }
+        active.push(raw_id)
+        if cabal_core.get_rigid_body(engine.world, id) is .Some(rb) && rb.step_height is .Some(_) { walkers.push(raw_id) }
+    }
+    engine.exchange.walkers = move walkers
 
     // list_entities and the physics bodies are both in increasing raw ID order.
     let stale: Vec<u64> = []
@@ -363,11 +349,80 @@ fn push_ecs_changes(mut engine: Engine, drive: bool) -> Vec<u64> {
         }
         engine.body_links.retain { id, _ => in_sorted(active, id) }
     }
+    wake_grounds(mut engine, mut grounds_left)
+    push_joints(mut engine)
+}
+
+priv fn wake_grounds(mut engine: Engine, mut grounds_left: Vec<u64>) {
     grounds_left.sort()
     for ground in grounds_left { let _ = engine.physics.wake_body(ground) }
+}
 
-    push_joints(mut engine)
-    walkers
+/// Puts the body of an entity into physics if it isn't there as the entity has it. Returns whether it has one.
+priv fn exchange_body(mut engine: Engine, raw_id: u64, drive: bool, mut grounds_left: Vec<u64>) -> bool {
+    let id = cabal_core.EntityId.from_u64(raw_id)
+    let rigid_body = cabal_core.get_rigid_body(engine.world, id)
+    let solid = cabal_core.get_collider(engine.world, id)
+    let volume = volume_of(engine, id)
+    if solid is .None && rigid_body is .None && volume is .None {
+        return false
+    }
+    engine.exchange.compared += 1
+    let collider = solid ?? if volume is .Some(_) { cabal_core.ColliderComp {} } else { touches_nothing() }
+    // Its limbs are there in its place.
+    if !engine.exchange.gone.is_empty() && engine.exchange.gone.contains(raw_id) { return false }
+    let parent = cabal_core.parent_of(engine.world, id)
+    let transform = body_transform(engine.world, id, parent)
+    let family: Option<u64> = if !engine.exchange.kin.is_empty() && engine.exchange.kin.contains(raw_id) {
+        engine.exchange.kin.lookup(raw_id)
+    } else if rigid_body is .Some(_) {
+        .Some(raw_id)
+    } else if parent is .Some(p) && carrying_body(engine.world, p) is .Some(carrier) {
+        .Some(carrier.to_u64())
+    } else {
+        .None
+    }
+    if engine.body_links.get_view(raw_id) is .Some(o) && o.transform == transform &&
+        o.rigid_body == rigid_body && o.collider == collider && o.volume == volume && o.family == family {
+        if o.driven {
+            // The sweep of the last tick is over, so the body gets its own velocity back.
+            let _ = engine.physics.set_velocity(raw_id, o.velocity)
+            let _ = engine.physics.set_angular_velocity(raw_id, o.angular_velocity)
+            let link = o.to_owned()
+            let _ = engine.body_links.insert(raw_id, BodyLink { driven: false, ..link })
+        }
+        return true
+    }
+    let old = engine.body_links.lookup(raw_id)
+    let desc = describe_body(raw_id, transform, rigid_body, collider, volume, family)
+    let next = BodyLink {
+        transform
+        rigid_body
+        collider
+        volume
+        family
+        position: desc.position
+        rotation: desc.rotation.normalized()
+        velocity: desc.velocity
+        angular_velocity: desc.angular_velocity
+        lifted: if old is .Some(o) { o.lifted } else { 0.0 }
+        sunk: if old is .Some(o) { o.sunk } else { 0.0 }
+        stands_on: if old is .Some(o) { o.stands_on } else { .None }
+    }
+    if next.stands_on is .Some(ground) && !(rigid_body is .Some(rb) && rb.step_height is .Some(_)) {
+        grounds_left.push(ground)
+        next.stands_on = .None
+    }
+    if drive && old is .Some(o) {
+        if drive_kinematic(mut engine, raw_id, o, next) {
+            let _ = engine.body_links.insert(raw_id, BodyLink { driven: true, ..next })
+            engine.exchange.driven.push(raw_id)
+            return true
+        }
+    }
+    put_body(mut engine, move desc)
+    let _ = engine.body_links.insert(raw_id, next)
+    true
 }
 
 priv fn put_body(mut engine: Engine, move desc: cabal_physics.BodyDesc) {
@@ -516,13 +571,15 @@ pub fn sync_physics_to_ecs(mut engine: Engine) {
     }
     moved.sort()
 
-    let carries_others = false
+    let before = cabal_core.body_writes(engine.world)
+    let carriers: Vec<cabal_core.EntityId> = []
     for (_, slot) in moved {
         if write_back(mut engine.world, mut engine.body_links, engine.physics.bodies[slot]) {
-            carries_others = true
+            carriers.push(cabal_core.EntityId.from_u64(engine.physics.bodies[slot].entity_id))
         }
     }
-    if carries_others {
+    cabal_core.know_body_writes(mut engine.world, before, carriers)
+    if !carriers.is_empty() {
         // Colliders below a moved body follow it at once, so that a tick ends in the same state
         // whether or not another one follows in the same call.
         let _ = push_ecs_changes(mut engine, false)
