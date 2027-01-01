@@ -609,8 +609,8 @@ def working(shift, ids):
         *(rule(f"up again, to the door, {mode}", topic("risen"), [*LONG_STEPS, *keep(mode="leave", pose="-", doing="-", upper="-"), *later(5, "run")], when=[own("mode", mode)]) for mode in ("leave", "door", "guide", "fallen", "help")),
         # Not among racks that have tipped: one that holds somebody again who stands in it throws them down.
         *(rule(f"on firm ground{side}", {"event": "every", "ticks": 20}, [put("self", "rigid_body", step_height=STEP), put("self", "collider", mask=EVERYTHING), *keep(climbs=False, stuck=0)], each=ALL,
-               when=[own("climbs", True), STANDS, {"check": "has_way", "of": "self", "to": "tag:outside", "within": AROUND},
-                     {"check": "position", "of": "self", "axis": "y", "op": "<", "value": 0.1}, *beside])
+               when=[own("climbs", True), STANDS, {"check": "position", "of": "self", "axis": "y", "op": "<", "value": 0.1}, *beside,
+                     {"check": "has_way", "of": "self", "to": "tag:outside", "within": AROUND}])  # Last, because it searches and the others only look.
           for side, beside in ([(f", {n}", [is_at(line)]) for n, line in enumerate(beside_the_racks(shift))] if shift.racks_tip else [("", [])])),
     ]
     # Whoever lies pinned or has tried often enough wriggles out: until firm ground, racks and crates don't hold them any more.
