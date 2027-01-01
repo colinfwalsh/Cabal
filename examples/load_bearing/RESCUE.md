@@ -1,18 +1,20 @@
 # A program saves the mill
 
-When the mill lies in ruins, press G. A program joins the running game through the same methods as everybody else, tries sixteen ways to put in steel while you walk about, and builds the lightest that holds with at least 10% to spare before and after the blast. Then you set off your charges again and see whether it was right.
+When the mill lies in ruins for the second time, or at the end, press G. A program joins the running game through the same methods as everybody else, tries sixteen ways to put in steel while you walk about, and builds the lightest that holds with at least 10% to spare before and after the blast. Then you set off your charges again and see whether it was right.
 
 ```sh
 examples/load_bearing/agent.py --play                                        # starts the game and the program
-build/cabal_cli play load_bearing.game.json --project examples/load_bearing --http 7777   # or both by hand: this prints a token
-CABAL_TOKEN=... examples/load_bearing/agent.py --port 7777
+./cabal play load_bearing.game.json --project examples/load_bearing --http 7777   # or both by hand: this prints a token
+CABAL_TOKEN=... examples/load_bearing/agent.py --port 7777                   # in a second terminal, before you press G
 ```
 
-The game needs no program. If none joins within six seconds, the fixed frame goes in, as with R.
+`--play` keeps the token to itself. To [let your own agent in](../../README.md#connect-your-own-agent-to-the-demo) as well, start both by hand.
+
+The game needs no program. If none joins within six seconds, the fixed frame goes in, as with R. G does nothing after the first collapse: press R, press R again and blow up a different post.
 
 | Key | Gamepad | Does |
 | --- | --- | --- |
-| G | B | in the ruin and at the end: ask a program |
+| G | B | in the second ruin and at the end: ask a program |
 | R | X | while it looks: don't wait, put in the fixed frame. At the end: go back and put in the fixed frame |
 
 ## What the program does
