@@ -10,7 +10,8 @@ tables that a frame would send, and the software's probes, their light and what 
 
 It asks four things:
 
-    places  Do the kernels put probes on the same places of the picture, and find the same walls between them?
+    places  Do the kernels put probes on the same places of the picture, and find the same walls between them? `cuts` are the
+            squares where only the software's probes are given and the kernels find a wall between others of them.
     shared  Given what the software's rays have found, does each probe know the same in the end?
     pixels  Given the software's probes, does the same light arrive at a pixel? The software sends rays to see which probes
             are behind a wall. The shader asks the looks beside the pixel.
@@ -35,7 +36,7 @@ static double all_of(float3 a) { return double(a.x) + a.y + a.z; }
 /// The buffers of the probes, and their passes.
 struct Finder : Kernels {
     std::vector<LightLook> seen;
-    std::vector<uint> asked, shiny, squares, extras, blocks, packed;
+    std::vector<uint> asked, shiny, squares, extras, ties, blocks, packed;
     std::vector<ProbeLit> lit;
     std::vector<float4> loose;
 
@@ -51,14 +52,15 @@ struct Finder : Kernels {
         make(shiny, p.tiles * LOOKS_OF_TILE);
         make(squares, (p.columns + 1) * (p.rows + 1));
         make(extras, p.tiles * EXTRAS_OF_TILE);
+        make(ties, p.probes * TIE_WORDS);
         make(blocks, blocks_of(p.tiles * EXTRAS_OF_TILE));
         make(lit, p.probes);
         make(loose, 3 * p.tiles);
-        make(packed, (sizeof(LightPlan) + p.probes * sizeof(ProbeLit)) / 4 + squares_of() + p.tiles * (EXTRAS_OF_TILE + LOOKS_OF_TILE * sizeof(LightLook) / 4));
+        make(packed, (sizeof(LightPlan) + p.probes * sizeof(ProbeLit)) / 4 + squares_of() + p.tiles * (EXTRAS_OF_TILE + LOOKS_OF_TILE * sizeof(WallLook) / 4));
     }
     uint squares_of() const { return (p.columns + 1) * (p.rows + 1); }
     bool all_whole() const {
-        return are_whole() && is_whole(seen) && is_whole(shiny) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
+        return are_whole() && is_whole(seen) && is_whole(shiny) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(ties) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
     }
 
     void look() {
@@ -89,11 +91,25 @@ struct Finder : Kernels {
         for (uint round = 0; round < EXTRAS_OF_TILE; round++) { add(round); }
         dispatch(blocks_of(p.tiles * EXTRAS_OF_TILE), [&](uint t) { count_extras(t, p, asked.data(), blocks.data()); });
         dispatch(p.tiles * EXTRAS_OF_TILE, [&](uint t) { number_extras(t, p, seen.data(), asked.data(), extras.data(), blocks.data(), probes.data()); });
+        tie();
+        hide();
+    }
+    void tie() {
+        dispatch(p.probes, [&](uint t) {
+            tie_probes(t, w.n, w.nodes, w.order, w.items, w.mesh_nodes, w.triangles, w.volumes, w.places, w.chunks, w.bricks, l.n, p,
+                       (atomic_uint*)squares.data(), extras.data(), ties.data(), probes.data());
+        });
+    }
+    void hide() {
+        dispatch(p.tiles * LOOKS_OF_TILE, [&](uint t) {
+            hide_probes(t, w.n, w.nodes, w.order, w.items, w.mesh_nodes, w.triangles, w.volumes, w.places, w.chunks, w.bricks, l.n, p, seen.data(),
+                        squares.data(), extras.data(), packed.data(), ties.data(), probes.data());
+        });
     }
     void share() {
         const GlowPlan dark = {};
         const uint no_glow[4] = {};
-        dispatch(p.probes, [&](uint t) { share_light(t, l.n, l.air, p, dark, no_glow, squares.data(), found.data(), lit.data(), loose.data(), probes.data()); });
+        dispatch(p.probes, [&](uint t) { share_light(t, l.n, l.air, p, dark, no_glow, squares.data(), extras.data(), found.data(), lit.data(), loose.data(), ties.data(), probes.data()); });
         for (uint round = 0; round < SPREAD_ROUNDS; round++) {
             dispatch(p.tiles, [&](uint t) { spread_light(t, p, round, lit.data(), loose.data()); });
         }
@@ -102,7 +118,7 @@ struct Finder : Kernels {
     /// Brings all that pixels need into the one table that they read.
     void pack() {
         const uint threads = max(max(uint(sizeof(LightPlan) / 4), p.probes), max(squares_of(), p.tiles * LOOKS_OF_TILE));
-        dispatch(threads, [&](uint t) { pack_light(t, p, (const uint*)seen.data(), (const uint*)lit.data(), squares.data(), extras.data(), packed.data()); });
+        dispatch(threads, [&](uint t) { pack_light(t, p, (const uint*)lit.data(), squares.data(), extras.data(), packed.data()); });
     }
     Arriving arriving(const LitPixel& q) const { return arriving_light(uint2(q.x, q.y), q.at, q.normal, probe_field(packed.data())); }
 
@@ -112,7 +128,7 @@ struct Finder : Kernels {
     /// All that a pass after these could read.
     std::vector<uint> all_bits() const {
         std::vector<uint> out;
-        add_bits(out, seen); add_bits(out, squares); add_bits(out, extras); add_bits(out, probes); add_bits(out, found); add_bits(out, lit); add_bits(out, packed);
+        add_bits(out, seen); add_bits(out, squares); add_bits(out, extras); add_bits(out, ties); add_bits(out, probes); add_bits(out, found); add_bits(out, lit); add_bits(out, packed);
         return out;
     }
 };
@@ -140,16 +156,27 @@ static const float FAR_APART = 0.004f;
 struct Limits { double shared, pixels, pixels_sum, few, whole, whole_sum; };
 static const Limits LIMITS[3] = {{0.001, 0.005, 0.002, 0.003, 0.1, 0.05}, {0.001, 0.005, 0.002, 0.003, 0.02, 0.005}, {0.001, 0.005, 0.002, 0.003, 0.02, 0.005}};
 
+/// The same for the 200 loose pieces and for the rooms with posts and balls. Most of these are smaller than the distance
+/// between two looks, so for more pixels no look says what hides a probe from them.
+static Limits limits_of(uint scene, uint plain) {
+    Limits m = LIMITS[plain];
+    if (scene == 19 || scene == 25) { m.pixels = 0.012; m.pixels_sum = m.whole_sum = 0.007; m.few = 0.007; }
+    return m;
+}
+
 /// How many probes and squares may differ. Inside a round shape that is drawn with triangles, many of them lie close to
 /// what still counts as one surface, so there it is more.
 static double other_places(uint scene) { return scene == 24 ? 0.025 : 0.012; }
+
+/// How many squares may be cut by a wall in one renderer only. Today none is.
+static const uint MOST_OTHER_CUTS = 2;
 
 static int run(int count, char** args) {
     Words w(args[1]);
     const bool tells = count > 2;
     bool good = true;
     uint scene = 0;
-    printf("     scene  tiles  further | places: other probes  squares  further | shared: other   mean     sum | pixels  other   mean     sum | whole: other   mean     sum\n");
+    printf("     scene  tiles  further | places: other probes  squares     cuts  further | shared: other   mean     sum | pixels  other   mean     sum | whole: other   mean     sum\n");
     while (w.next() == 1) {
         WorldTables tables(w);
         const RayWorld world = tables.world();
@@ -192,7 +219,7 @@ static int run(int count, char** args) {
 
         std::vector<uint> bits[3];
         bool is_whole = true, is_sound = true;
-        uint other_probes = 0, other_squares = 0, other_extras = 0, my_extras = 0;
+        uint other_probes = 0, other_squares = 0, other_cuts = 0, other_extras = 0, my_extras = 0;
         Apart shared, near, whole;
         for (order_of_threads = 0; order_of_threads < 3; order_of_threads++) {
             // The kernels alone.
@@ -211,7 +238,7 @@ static int run(int count, char** args) {
                 for (uint n = 0; n < of_squares; n++) {
                     const uint a = c.squares[n] & 255, b = squares[n] & 255;
                     // The numbers of the groups don't matter.
-                    bool is_other = (c.squares[n] >= IS_SPLIT) != (squares[n] >= 256);
+                    bool is_other = ((c.squares[n] & IS_SPLIT) != 0) != ((squares[n] & 256) != 0);
                     for (uint i = 0; i < 4; i++) { for (uint k = 0; k < i; k++) {
                         is_other = is_other || ((((a >> 2 * i) ^ (a >> 2 * k)) & 3) == 0) != ((((b >> 2 * i) ^ (b >> 2 * k)) & 3) == 0);
                     } }
@@ -242,7 +269,16 @@ static int run(int count, char** args) {
             // With what the software's rays have found.
             Finder g(world, lights, plan, its_probes);
             g.look();
-            for (uint n = 0; n < of_squares; n++) { g.squares[n] = (squares[n] & 255) | (squares[n] >= 256 ? IS_SPLIT : 0); }
+            for (uint n = 0; n < of_squares; n++) { g.squares[n] = (squares[n] & 255) | ((squares[n] & 256) != 0 ? IS_SPLIT : 0); }
+            for (uint tile = 0; tile < p.tiles; tile++) {
+                for (uint i = 0; i < EXTRAS_OF_TILE; i++) {
+                    const uint number = extras[tile * EXTRAS_OF_TILE + i];
+                    g.extras[i * p.tiles + tile] = number;
+                    if (number != NO_PROBE) { g.probes[number].is_used = tile + 1; }
+                }
+            }
+            g.tie();
+            for (uint n = 0; n < of_squares; n++) { other_cuts += ((g.squares[n] & IS_CUT) != 0) != ((squares[n] & 512) != 0); }
             __builtin_memcpy((void*)g.found.data(), its_found.data(), of_found * sizeof(FoundRay));
             g.share();
             for (uint n = 0; n < many; n++) {
@@ -252,23 +288,8 @@ static int run(int count, char** args) {
                 g.lit[n].light = its;
                 g.lit[n].visible = answers[n].visible;
             }
-            // With the software's probes. Its further ones lie on looks too.
-            for (uint& a : g.asked) { a = 0; }
-            g.cover();
-            for (uint round = 0; round < EXTRAS_OF_TILE; round++) {
-                for (uint tile = 0; tile < p.tiles; tile++) {
-                    const uint number = extras[tile * EXTRAS_OF_TILE + round];
-                    uint best = NO_PROBE;
-                    for (uint k = 0; k < LOOKS_OF_TILE && number != NO_PROBE; k++) {
-                        const LightLook& look = g.seen[tile * LOOKS_OF_TILE + k];
-                        if (look.weight < 0.0f) { continue; }
-                        if (best == NO_PROBE || length(float3(look.origin) - float3(probes[number].origin)) < length(float3(g.seen[tile * LOOKS_OF_TILE + best].origin) - float3(probes[number].origin))) { best = k; }
-                    }
-                    g.asked[round * p.tiles + tile] = best;
-                    g.extras[round * p.tiles + tile] = number;
-                }
-                g.add(round);
-            }
+            // With the software's probes.
+            g.hide();
             g.pack();
             for (uint n = 0; n < of_pixels; n++) {
                 const Arriving a = g.arriving(pixels[n]);
@@ -277,19 +298,20 @@ static int run(int count, char** args) {
                 if (tells && __builtin_fabs(mine - its) > 0.1 * (its + 0.1 * usual)) {
                     const uint tile = pixels[n].y / p.spacing * p.columns + pixels[n].x / p.spacing;
                     const GridPlace place = grid_place(uint2(pixels[n].x, pixels[n].y), p);
-                    printf("pixel %u %u: %g, not %g; tile %u, split %u, first further %d\n", pixels[n].x, pixels[n].y, mine, its, tile,
-                           g.squares[place.square.y * (p.columns + 1) + place.square.x] >= IS_SPLIT, int(g.extras[tile]));
+                    printf("pixel %u %u: %g, not %g; tile %u, walls %u, first further %d\n", pixels[n].x, pixels[n].y, mine, its, tile,
+                           g.squares[place.square.y * (p.columns + 1) + place.square.x] >> 30, int(g.extras[tile]));
                 }
             }
         }
         const bool one_order = bits[0] == bits[1] && bits[0] == bits[2];
-        const Limits& m = LIMITS[plain];
+        const Limits m = limits_of(scene, plain);
         const char* bad = !is_whole ? "a kernel wrote behind the end of a table" : !one_order ? "the order of the threads matters" : !is_sound ? "a pixel has an impossible light"
             : other_probes + other_squares + other_extras > other_places(scene) * (p.tiles + of_squares + many) ? "probes lie elsewhere"
+            : other_cuts > MOST_OTHER_CUTS ? "walls stand elsewhere"
             : shared.mean() > m.shared ? "probes share their light otherwise" : near.mean() > m.pixels || near.other > m.few * of_pixels || __builtin_fabs(near.sum()) > m.pixels_sum ? "pixels mix probes otherwise"
             : whole.mean() > m.whole || __builtin_fabs(whole.sum()) > m.whole_sum ? "other light arrives" : "";
-        printf("%s  %6u %6u  %3u %3u | %20u %8u %8u | %13u %6.2f %% %+6.2f %% | %6u %6u %6.2f %% %+6.2f %% | %12u %6.2f %% %+6.2f %%  %s\n", bad[0] == 0 ? "ok " : "BAD", scene, p.tiles,
-               many - p.tiles, my_extras, other_probes, other_squares, other_extras, shared.other, 100 * shared.mean(), 100 * shared.sum(), of_pixels, near.other, 100 * near.mean(), 100 * near.sum(),
+        printf("%s  %6u %6u  %3u %3u | %20u %8u %8u %8u | %13u %6.2f %% %+6.2f %% | %6u %6u %6.2f %% %+6.2f %% | %12u %6.2f %% %+6.2f %%  %s\n", bad[0] == 0 ? "ok " : "BAD", scene, p.tiles,
+               many - p.tiles, my_extras, other_probes, other_squares, other_cuts, other_extras, shared.other, 100 * shared.mean(), 100 * shared.sum(), of_pixels, near.other, 100 * near.mean(), 100 * near.sum(),
                whole.other, 100 * whole.mean(), 100 * whole.sum(), bad);
         good = good && bad[0] == 0;
         scene++;
