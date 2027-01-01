@@ -1,6 +1,6 @@
 # A fresh agent saves the mill
 
-Can a language model that has never seen the mill save it, with nothing but what the engine says about itself? `fresh_agent.py` lets one try, and the play test judges. [RESCUE.md](RESCUE.md) is about something else: a program that was written for this task, without a language model.
+Can a language model that has never seen the mill save it, with nothing but what the engine says about itself? `fresh_agent.py` lets one try, and the play test judges. [RESCUE.md](RESCUE.md) is about something else: a program that was written for this task, without a language model. [The first ten tries](../../docs/STATUS.md#fresh-agents-save-the-mill) are in the status.
 
 ```sh
 examples/load_bearing/fresh_agent.py build/cabal_cli --check                              # does the judge work? Uses no session
@@ -10,6 +10,8 @@ examples/load_bearing/fresh_agent.py build/cabal_cli --out build/fresh_agent/fir
 ```
 
 A try starts `claude -p` and uses the plan of whoever is logged in there. It takes the default model, and the last line of the table says which one that was. `--at-once 3` lets three agents work at the same time, each with an engine of its own. The tries don't run in CI; `test_fresh_agent.py` does, and needs neither engine nor agent.
+
+"Refused" counts the calls that the engine refused. "Too long" counts the answers of the engine that were longer than Claude Code passes on. The agent then reads only that there was one.
 
 `--out` has to be a new folder, so no try can replace another. For each seed it keeps the question, the whole session, the game before and after, and the result. `build/` isn't committed.
 
