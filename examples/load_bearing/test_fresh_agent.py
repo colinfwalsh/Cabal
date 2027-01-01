@@ -92,6 +92,12 @@ class Rules(unittest.TestCase):
         found = fresh.verdict("no engine", scene(), scene(), building(), None, frozenset())
         self.assertEqual((found["saved"], found["broke"]), (False, ["the mill is missing"]))
 
+    def test_a_game_that_cannot_be_judged_is_lost(self):
+        found = fresh.verdict("/no/such/engine", scene(), scene(), building(), building(), frozenset())
+        self.assertFalse(found["saved"])
+        self.assertIn("the game can't be judged", found["broke"][0])
+        self.assertIn("| no: the game can't be judged", fresh.line(1, {**Line.RESULT, **found, "counts": False}))
+
 
 class WhatTheAgentGets(unittest.TestCase):
     def test_the_solution_is_taken_out_of_the_game(self):

@@ -468,16 +468,20 @@ def one_try(binary, scene, charges, moves, out):
                 session.stdin.close()
                 stopped = watch(session, path, tools, MINUTES)
             seconds = time.monotonic() - began
-            game = connect(port, token, engine)  # The old connection may have been closed meanwhile.
-            after = saved(game.call)
-            new = about(game.call, mill) if agent.find(game.call, "name:Mill") else None
+            after, new, trouble = None, None, None
+            try:
+                game = connect(port, token, engine)  # The old connection may have been closed meanwhile.
+                after = saved(game.call)
+                new = about(game.call, mill) if agent.find(game.call, "name:Mill") else None
+            except (Exception, SystemExit) as error:  # The agent may have brought down the engine. That is a failed try, not the end of all tries.
+                trouble = f"the game can't be read any more: {error}"
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     keep("after.json", after)
     with open(path) as file:
         log = read_log(file)
     log["ended"] = stopped or log["ended"] or "error: the session broke off"
-    result = {"charges": charges, **verdict(binary, scene, after, old, new, moves), "minutes": round(seconds / 60, 1),
+    result = {"charges": charges, **(lost_try(trouble) if trouble else verdict(binary, scene, after, old, new, moves)), "minutes": round(seconds / 60, 1),
               "foreign": only_the_engine(log, tools), **{key: log[key] for key in ("model", "version", "turns", "calls", "used", "refused", "ended", "said", "cost_usd")}}
     result["counts"] = result["saved"] and not result["broke"] and not result["foreign"]
     keep("result.json", result)
@@ -487,9 +491,16 @@ def one_try(binary, scene, charges, moves, out):
 def verdict(binary, before, after, old, new, moves):
     """Judges a game that somebody left."""
     if new is None:
-        return {"saved": False, "broke": ["the mill is missing"], "height": None, "steel_t": None, "lost": None, "judge": None}
-    found = judge(binary, after)
+        return lost_try("the mill is missing")
+    try:
+        found = judge(binary, after)
+    except Exception as error:
+        return lost_try(f"the game can't be judged: {error}")
     return {"saved": found["saved"], "broke": broken(before, after, old, new, moves), "height": found["height"], "steel_t": new["steel_t"], "lost": round(lost(old, new), 2), "judge": found}
+
+
+def lost_try(why):
+    return {"saved": False, "broke": [why], "height": None, "steel_t": None, "lost": None, "judge": None}
 
 
 HEAD = "| Seed | Attack | Saved | Tower | Steel | Calls | Refused | Turns | Time | Ended |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
@@ -619,9 +630,11 @@ def tries(binary, moments, seeds, out, at_once):
     pool = concurrent.futures.ThreadPoolExecutor(at_once)
     try:
         waiting = [pool.submit(go, seed) for seed in seeds]
-        for one in concurrent.futures.as_completed(waiting):
-            one.result()
+        failed = [f"seed {seed}: {one.exception()!r}" for seed, one in zip(seeds, waiting) if one.exception()]  # Waits for all: one failure doesn't stop the others.
         write(f"\nRan: {', '.join(sorted(ran))}")
+        if failed:
+            write(f"\nNo result, because the script failed: {'; '.join(failed)}")
+            raise SystemExit(1)
     finally:
         stop_all()
         pool.shutdown(cancel_futures=True)
