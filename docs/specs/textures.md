@@ -147,7 +147,7 @@ A face of a voxel is inside exactly if the voxel that once lay before it was sol
 
 ### On the GPU
 
-Small pictures from an M4 Max are [near the software's](gpu-renderer.md#checks): 0.54 % off for models and 1.24 % for voxels, where the textures themselves change 19 and 18 %. The mill with textures, coming down at 1920 × 1080, takes 4.2 ms of GPU time.
+Small pictures from an M4 Max are [near the software's](gpu-renderer.md#checks): 0.54 % off for models and 1.24 % for voxels, where the textures themselves change 19 and 18 %. The mill with textures, coming down at 1920 × 1080, takes 7.0 to 7.2 ms of GPU time, about as much as without them.
 
 - **Textures are plain buffers,** and the shader reads and mixes the texels itself with the arithmetic above. The sampler of the hardware would be faster, but no two makers filter alike, and nothing could be checked without a GPU. A slanted, bumpy surface can cost 64 texels for each picture. In the mill it is fast enough; a wall that fills the picture at a slant hasn't been measured.
 - Only textures of materials that are shown are sent. A gap that a removed one leaves is closed before the buffer grows.
