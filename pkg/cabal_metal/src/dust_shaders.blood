@@ -3,8 +3,9 @@ namespace cabal_metal
 // The shaders for dust. `gpu_dust.blood` in `pkg/cabal_render` describes the passes and the tables, and the formulas are
 // those of `soft_dust.blood` and `soft_billows.blood` there: change both or neither. `scripts/check_air_shader.py` compares
 // them. Some things differ, because the GPU has shadow maps and no rays. It doesn't know whether a roof is above some dust,
-// and a place within a wall counts as one in the shade. A third is missing: in air, the software's dust also scatters light
-// that has gone astray in it. And a lamp that adds almost nothing to a ball gets one ray from the software.
+// and a place within a wall counts as one in the shade. In haze both find out along each ray where the sun reaches the
+// dust. But here the dust has the formulas for clear air there too, without the light that has gone astray in it. And a
+// lamp that adds almost nothing to a ball gets one ray from the software.
 
 priv const DUST_SHADERS: str = """
 // ---------------------------------------------------------------------------------------------- dust
@@ -137,7 +138,8 @@ kernel void light_dust(uint t [[thread_position_in_grid]],
         if (k == head.sun) {
             float3 dir = head.toward;
             float sunny = 1.0;
-            if (light.map_count > 0) {
+            // In haze the rays find out themselves where the sun reaches the dust: `dust_fragment`.
+            if (light.map_count > 0 && ((const device AirHead*)air)->is_hazy == 0) {
                 sunny = 0.0;
                 for (uint n = 0; n < 4; n++) {
                     float3 at = center + DUST_POINTS[n] * radius;
@@ -195,6 +197,39 @@ static uint dust_slice_at(const device DustHead& h, float z) {
     return min(uint(2.0 * u / (h.even + sqrt(h.even * h.even + 4.0 * (1.0 - h.even) * u)) * float(DUST_SLICES)), DUST_SLICES - 1);
 }
 
+// The part of each stretch of a ray that the sun reaches, for those with dust and the ones next to them. As in
+// `find_dust_light`, the sun may shine on the back of a thin gate, and a stretch is much longer than the gate is thick:
+// so the stretch with the surface ends there. The ones behind it aren't asked for.
+static void sun_on_dust(const device DustHead& h, constant Light& light, constant View* views, depth2d_array<float> maps,
+                        float3 dir, float upto, uint limit, const thread float4* ways, thread float* sunny) {
+    SunOnRay r = sun_on_ray(maps, views, light, dir, h.near);
+    bool is_known = false; // whether `open` belongs to the place where this stretch begins
+    bool open = false;
+    for (uint s = 0; s < DUST_SLICES; s++) {
+        sunny[s] = 0.0;
+        if (s > limit) { continue; }
+        bool is_asked = ways[s].w > 0.0 || (s > 0 && ways[s - 1].w > 0.0) || (s < limit && ways[s + 1].w > 0.0);
+        if (!is_asked) { is_known = false; continue; }
+        float from = s == 0 ? h.near : dust_slice_end(h, s - 1);
+        float to = min(dust_slice_end(h, s), upto);
+        if (!is_known) { open = is_sunny(maps, views, light, dir, r, from); }
+        is_known = true;
+        if (!(to > from)) { sunny[s] = open ? 1.0 : 0.0; continue; }
+        // A beam could lie between two looks.
+        uint looks = clamp(uint(ceil((to - from) / DUST_LOOK)), 1u, DUST_LOOKS);
+        float stretch = (to - from) / float(looks);
+        float lit = 0.0;
+        for (uint n = 0; n < DUST_LOOKS; n++) {
+            if (n >= looks) { break; }
+            float begins = from + stretch * float(n);
+            bool open_next = is_sunny(maps, views, light, dir, r, begins + stretch);
+            lit += open == open_next ? (open ? 1.0 : 0.0) : share_in_light(maps, views, light, dir, r, begins, begins + stretch, open);
+            open = open_next;
+        }
+        sunny[s] = lit / float(looks);
+    }
+}
+
 // The pixel of the whole picture that one of the small picture looks through.
 static uint2 dust_pixel(uint2 p, uint cell, texture2d_array<float> whole) {
     return min(p * cell + cell / 2, uint2(whole.get_width(), whole.get_height()) - 1);
@@ -204,8 +239,12 @@ static uint2 dust_pixel(uint2 p, uint cell, texture2d_array<float> whole) {
 // added up for each stretch of the ray, and then the billows tear what there is: `cross_ball` and `tear_dust`.
 fragment float4 dust_fragment(float4 at [[position]],
                               constant Frame& f [[buffer(3)]],
+                              constant Light* lights [[buffer(6)]],
+                              constant View* views [[buffer(7)]],
+                              const device uint* air [[buffer(27)]],
                               const device uint* dust [[buffer(28)]],
                               const device DustLight* shine [[buffer(29)]],
+                              depth2d_array<float> shadow_maps [[texture(3)]],
                               texture2d_array<float> hdr [[texture(4)]],
                               texture2d_array<float> billows [[texture(6)]]) {
     const device DustHead& head = *(const device DustHead*)dust;
@@ -282,6 +321,11 @@ fragment float4 dust_fragment(float4 at [[position]],
         }
     }
 
+    // In haze the dust shows the beams that the haze shows. Without it each ball knows its light.
+    bool has_beams = ((const device AirHead*)air)->is_hazy != 0 && head.sun < f.lights && lights[min(head.sun, 31u)].map_count > 0;
+    float reached[DUST_SLICES];
+    if (has_beams) { sun_on_dust(head, lights[min(head.sun, 31u)], views, shadow_maps, dir, upto, limit, ways, reached); }
+
     float so_far = 0.0;
     for (uint s = 0; s < DUST_SLICES; s++) {
         if (s > limit || so_far > ALL_HIDDEN) { break; }
@@ -295,7 +339,7 @@ fragment float4 dust_fragment(float4 at [[position]],
         float ends = dust_slice_end(head, s);
         float apart = (ends - begins) / float(DUST_STEPS);
         // The dust in front hides the dust behind it, also within one stretch.
-        float much = 0.0, seen = 0.0, left = 1.0, sunny = 0.0;
+        float much = 0.0, seen = 0.0, left = 1.0, sunny = 0.0, depth = 0.0;
         for (uint i = 0; i < DUST_STEPS; i++) {
             float deep = evens[s].w * one + (float(i) - 0.5 * float(DUST_STEPS - 1)) * apart;
             float3 here = start + dir * deep;
@@ -311,9 +355,19 @@ fragment float4 dust_fragment(float4 at [[position]],
             // The side of a lump toward the light is brighter, and the creases are darker.
             float ahead = billow(billows, here + toward * 0.9, LARGE_BILLOWS);
             seen += share;
+            depth += share * deep;
             sunny += share * clamp(1.0 + RELIEF * (ahead - large), 0.3, 1.7) * (0.4 + 0.6 * (1.0 - CREASES * bumps * inner));
         }
         if (!(much > 0.0) || !(seen > 0.0)) { continue; }
+        if (has_beams) {
+            // The light is known in the middle of each stretch, and this dust is somewhere between two of them. Behind
+            // the surface the light may be another one.
+            depth /= seen;
+            float middle = 0.5 * (begins + ends);
+            uint next = depth < middle ? (s > 0 ? s - 1 : 0) : min(s + 1, limit);
+            float other = next == 0 ? 0.5 * (head.near + dust_slice_end(head, 0)) : 0.5 * (dust_slice_end(head, next - 1) + dust_slice_end(head, next));
+            sunny *= next == s ? reached[s] : mix(reached[s], reached[next], saturate((depth - middle) / (other - middle)));
+        }
         // Of the stretch with the surface, only the part in front of it counts.
         float shown = s == limit ? saturate((upto - begins) / (ends - begins)) : 1.0;
         float held = shown * (1.0 - left);

@@ -282,6 +282,9 @@ static bool check_dust(Words& w) {
         __builtin_memcpy(aligned_views.data(), views.data(), views.size() * 4);
         __builtin_memcpy(aligned_air.data(), air.data(), air.size() * 4);
         const Frame& f = *(const Frame*)aligned_frame.data();
+        const View* v = (const View*)aligned_views.data();
+        const uint* a = (const uint*)aligned_air.data();
+        const bool in_haze = ((const AirHead*)a)->is_hazy != 0;
         const DustHead& head = *as<DustHead>(dust);
         texture2d_array<float> billows, hdr;
         billows.width = billows.height = billows.layers = BILLOW_SIDE;
@@ -302,7 +305,7 @@ static bool check_dust(Words& w) {
         std::vector<DustLight> shine(balls);
         __builtin_memset((void*)shine.data(), 255, shine.size() * sizeof(DustLight));
         for (uint t = 0; t < balls + 3; t++) {
-            light_dust(t, f, as<Light>(lights), (const View*)aligned_views.data(), (const uint*)aligned_air.data(), dust.data(), shine.data(), maps);
+            light_dust(t, f, as<Light>(lights), v, a, dust.data(), shine.data(), maps);
         }
         Tally even{"light of the sky and of lamps"}, lit{"light of the sun"}, light{"light of the dust"}, clear{"what the dust lets through"};
         for (uint i = 0; i < balls; i++) { even.see(shine[i].even.xyz, w.three()); lit.see(shine[i].lit.xyz, w.three()); }
@@ -310,7 +313,7 @@ static bool check_dust(Words& w) {
             uint2 p; p.x = w.next(); p.y = w.next();
             behind[dust_pixel(p, head.cell, hdr).y * hdr.width + dust_pixel(p, head.cell, hdr).x].w = 1 / w.number();
             float4 at = {float(p.x) + 0.5f, float(p.y) + 0.5f, 0, 1};
-            float4 got = dust_fragment(at, f, dust.data(), shine.data(), hdr, billows);
+            float4 got = dust_fragment(at, f, as<Light>(lights), v, a, dust.data(), shine.data(), maps, hdr, billows);
             float3 light_there = w.three();
             float clear_there = w.number();
             // Rays that meet no dust would make the average small, and any difference large beside it.
@@ -322,7 +325,8 @@ static bool check_dust(Words& w) {
         bool mapped = maps.layers > 0;
         good &= even.tell(mapped ? 0.0002 : 0.0001, mapped ? 0.02 : 0.001, true);
         if (head.sun != NONE) { good &= lit.tell(0.0001, 0.001, true); }
-        good &= light.tell(0.002, 0.02, true);
+        // In haze each ray looks into the map, and one that runs along the edge of a beam is in the sun or not by a texel.
+        good &= light.tell(in_haze ? 0.01 : 0.002, in_haze ? 6.0 : 0.02, true);
         good &= clear.tell(0.001, 0.01, false);
     }
     return good;
