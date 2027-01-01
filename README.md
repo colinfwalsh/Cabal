@@ -74,7 +74,7 @@ With G you ask a program for better steel than the game's own. It has to be ther
 CABAL_TOKEN=TOKEN examples/load_bearing/agent.py --port 7777
 ```
 
-G does nothing until the screen offers it. That is after the second collapse: blow up the mill, press R to see the same collapse again, press R once more and blow up a different post. At the end of the game it is offered again. Then press G.
+It prints nothing until you ask. G does nothing until the screen offers it. That is after the second collapse: blow up the mill, press R to see the same collapse again, press R once more and blow up a different post. At the end of the game it is offered again. Then press G.
 
 The program copies the game, tries sixteen ways to put in steel in worlds of its own, and builds the lightest that holds. You see its tries as pictures. When the steel is in, press R: your charges go off again, and you see whether it was right.
 
