@@ -1111,6 +1111,9 @@ uint64_t cabal_metal_gpu_times(uint64_t *out, size_t out_len) {
     return n;
 }
 
+// Every pipeline that was made stays in the dictionary until the GPU is closed.
+uint64_t cabal_metal_gpu_pipelines(void) { return gpu ? gpu->pipelines.count : 0; }
+
 #else
 #include "metal_none.c"
 #endif
