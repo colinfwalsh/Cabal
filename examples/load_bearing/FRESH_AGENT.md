@@ -1,6 +1,8 @@
 # A fresh agent saves the mill
 
-Can a language model that has never seen the mill save it, with nothing but what the engine says about itself? `fresh_agent.py` lets one try, and the play test judges. [RESCUE.md](RESCUE.md) is about something else: a program that was written for this task, without a language model. [The first ten tries](../../docs/STATUS.md#fresh-agents-save-the-mill) are in the status.
+Can a language model that has never seen the mill save it? `fresh_agent.py` lets one try, and the play test judges. The task tells the agent that sixteen posts in four rows carry the mill, with a charge at each, which charges go off and when, that steel in the mill saves it and the game has that steel, and how the result is judged. How the engine works, where the posts stand, how steel is put in and how to test it, the agent has to find out from what the engine says about itself.
+
+[RESCUE.md](RESCUE.md) is about something else: a program that was written for this task, without a language model. [The first ten tries](../../docs/STATUS.md#fresh-agents-save-the-mill) are in the status.
 
 ```sh
 examples/load_bearing/fresh_agent.py build/cabal_cli --check                              # does the judge work? Uses no session

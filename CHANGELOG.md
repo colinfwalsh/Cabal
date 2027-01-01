@@ -6,7 +6,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Added
 
-- **[Fresh agents save the mill](examples/load_bearing/FRESH_AGENT.md):** `fresh_agent.py` gives a language model that knows only the engine's public description the moment before an attack on Load-bearing. Afterwards it carries out the attack itself, and the checks of shot 7 judge. In the [first ten tries](docs/STATUS.md#fresh-agents-save-the-mill) the mill stood ten times.
+- **[Fresh agents save the mill](examples/load_bearing/FRESH_AGENT.md):** `fresh_agent.py` gives a language model the moment before an attack on Load-bearing. It is told the attack and to use steel, and learns the rest from the engine's public description. Afterwards it carries out the attack itself, and the checks of shot 7 judge. In the [first ten tries](docs/STATUS.md#fresh-agents-save-the-mill) the mill stood ten times.
 - `./install.sh` builds a checkout-local `./cabal` and checks it against Orb Run before replacing an existing build.
 - `scripts/check.sh replay` compares all 10,800 ticks of a Load-bearing shift with a common reference at 1, 2, 4, 8 and 14 threads.
 - When a collapse leaves too many changes for the physics trees to help, a crowd can share one list of body bounds. Each walker checks the bodies below its feet in their original order.
