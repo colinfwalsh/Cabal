@@ -56,7 +56,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
 | 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.27 ms on one thread and 2.13 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.74 ms on eight, worst 6.00 ms (targets 4 and 8 ms). |
-| 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
+| 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. If the player presses L for the loads during the collapse, [six ticks usually take longer than 12 ms](#showing-the-loads). In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
@@ -222,6 +222,35 @@ We then ran the same release binary five times in succession on AC power, starti
 Tick 6,488 and its replay at 7,314 took at most 10.954 ms. In a separate check we restored four ticks earlier and timed the fourth step in 100 pairs per location. Neither build exceeded 12 ms. At 6,488 both wall-time medians were 10.833 ms. The small differences changed sign with the order of the builds.
 
 These five runs met the simulation budgets on this M4 Max. The slowest ordinary step left 0.129 ms to spare. The [full frame test](research/targets-and-demo.md#when-is-the-demo-finished) still needs rendering and presentation timings.
+
+### Showing the loads
+
+While L is held or the board is open, rules measure the loads of the mill and colour the gauges. The engine now keeps the calculated loads until something changes that they depend on, also across a rewind. Before, each look calculated the mill twice. At the racks, each of about 179 colour changes in a tick also posed the carriers and their crates again.
+
+We compared `150e627` and `e965957` on the same M4 Max on AC power, with one simulation thread and no drawing. Each of five pairs per row used two fresh release processes that took turns. The collapse had ten pairs: five pressed L on every even tick and five on every odd one. Both hashes matched on every step of the course, the collapse and the ruin. The random player reached the same final state in both builds. One-minute host load at the start of a pair ranged from 1.8 to 4.5. Times include each step's RPC and hashes.
+
+| Steps | Above 12 ms before → after | Slowest before → after |
+| --- | ---: | ---: |
+| The 52 steps of the recorded course that measure the loads | 0 → 0 of 260 | 11.593 → 5.772 ms |
+| Random player 2 at the racks, 300 ticks | 49 → 0 of 1,500 | 17.5 → 5.4 ms |
+| The ruin right after loading, L held for 130 ticks | 0 → 0 of 650 | 11.444 → 11.132 ms |
+| Collapse and replay, 5,518 to 7,540, steps with a press of L | 220 → 52 of 10,110 | 14.862 → 13.011 ms |
+| The same stretch, steps without a press | 0 → 0 of 10,120 | 11.941 → 11.672 ms |
+
+Course tick 7,542, the first after the second rewind, took 5.4 to 5.8 ms.
+
+**The 12 ms target is still missed when L is pressed during the collapse.** The mill has just changed there, so its loads have to be calculated once, on top of a tick that already takes 8.9 to 11.3 ms. At six simulation ticks the median of ten presses is above 12 ms. Ticks 6,086, 6,095, 6,096 and 6,424 exceeded it in one or two of ten.
+
+| Simulation tick | Median without a press | With a press, before | With a press, after | Above 12 ms after |
+| ---: | ---: | ---: | ---: | ---: |
+| 6,085 | 8.920 ms | 14.265 ms | 12.138 ms | 7 of 10 |
+| 6,089 | 9.683 ms | 14.001 ms | 12.153 ms | 9 of 10 |
+| 6,090 | 9.739 ms | 13.738 ms | 12.009 ms | 5 of 10 |
+| 6,093 | 10.047 ms | 13.710 ms | 12.162 ms | 8 of 10 |
+| 6,094 | 10.995 ms | 14.354 ms | 12.827 ms | 10 of 10 |
+| 6,177 | 11.347 ms | 12.496 ms | 12.110 ms | 8 of 10 |
+
+In the five pairs over the whole course we also pressed L at 25 selected steps of the collapse and its replay. The slowest of these took 13.780 ms, at tick 6,094 of the replay. The first tick of the ruin after loading took between 10.5 and 11.2 ms. Its ticks that don't measure the loads took up to 10.7 ms.
 
 ## What is tested, and how
 
