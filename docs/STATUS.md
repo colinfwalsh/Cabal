@@ -6,7 +6,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 189 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 195 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
@@ -56,7 +56,7 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
 | 6. Light follows a hole | [First Light](../examples/mill/README.md#first-light) checks brightness and a sunbeam. It does not measure whether 90% of the reference change appears in one frame or within eight with history. |
 | 7. Solver speed | In [paired runs](#solver-comparison) the pyramid averaged 6.27 ms on one thread and 2.13 ms on eight (targets 9.5 and 2 ms). The wall averaged 4.74 ms on eight, worst 6.00 ms (targets 4 and 8 ms). |
-| 8. Destruction | In [five consecutive headless shifts](#projecting-voxel-columns), all 8,595 collapse and replay ticks stayed below 12 ms. An earlier paired comparison had one miss. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. If the player presses L for the loads during the collapse, [six ticks usually take longer than 12 ms](#showing-the-loads). With [random players](#random-players-for-three-minutes), 32 of 200 had ticks that stayed above 12 ms in three repeats. Since physics and rubble do less work it is 17, and the slowest tick takes 14.7 ms. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
+| 8. Destruction | [The 12 ms target](#the-12-ms-target) was met in one check of five headless shifts in a row, with little to spare. Later builds still missed it at times. [Isolated trials](#voxel-contacts-during-the-collapse) also show little margin at tick 6,177. If the player presses L for the loads during the collapse, [six ticks usually take longer than 12 ms](#showing-the-loads). With [random players](#random-players-for-three-minutes), 32 of 200 had ticks that stayed above 12 ms in three repeats. Since physics and rubble do less work it is 17, and the slowest tick takes 14.7 ms. In the [mill trials](#known-limits), all 256 collapses conserved mass and 54 took longer than 15 seconds to reach first rest. |
 | 9. Size and start | The release CLI including the player is 15.8 MB on this Mac, below 25 MB. Time to first picture of the full demo is unmeasured. Its [own budget](specs/demo.md#what-it-may-cost) is 2 s, tighter than the 3 s target. |
 | 10. Geometry | No result for one million instances and 300 million source triangles in 2.2 ms. [144 mills](specs/gpu-renderer.md#voxels) took 8 to 22 ms in an earlier test. |
 | 11. Lamps and bounced light | The GPU path takes 32 lamps. The targets are 4,096 in 2.4 ms and bounced light in 2.2 ms. The [small Metal comparisons](specs/gpu-renderer.md#checks) passed on an M4 Max. The full-resolution lighting cost remains unknown. |
@@ -82,7 +82,7 @@ During a collapse, so many bodies can change at once that physics stops using it
 | 2 | 2.0 | 2 → 0 | 12.571 → 11.530 ms | 6,177 |
 | 3 | 1.8 | 2 → 1 | 12.136 → 12.512 ms | 6,520 |
 
-Taking each tick's best time across the runs, the slowest collapse tick fell from 12.122 to 11.477 ms. The work median went from 1.712 to 1.710 ms, the collapse median from 7.579 to 7.590 ms and the 99th percentile excluding rewinds from 9.922 to 9.925 ms. The best times hide the delay at course tick 7,346 in run 3. The target of 12 ms throughout a collapse remains open.
+Taking each tick's best time across the runs, the slowest collapse tick fell from 12.122 to 11.477 ms. The work median went from 1.712 to 1.710 ms, the collapse median from 7.579 to 7.590 ms and the 99th percentile excluding rewinds from 9.922 to 9.925 ms. The best times hide the delay at course tick 7,346 in run 3.
 
 To isolate the two recurring slow ticks, we saved the course four ticks before each one, restored it and ran three warmup ticks before timing the fourth. No inputs change in these intervals. In 100 alternating pairs per tick (cf1e202 and 1d0452a), both hashes, contact counts and mass by material matched. Total mass was 7,814,998.96 kg. The filter helped at 6,094. At 6,177 the two builds split the wins evenly.
 
@@ -96,6 +96,16 @@ Earlier changes to contacts and synchronization (581eb8c to 0b5a0a0) reduced the
 Five other experiments changed voxel contact searches and rubble handling on 1fd0b9b. None consistently improved the worst tick. In a repeat trial a small brick index and vectorized box tests lowered the 99th percentile from 10.331 to 10.131 ms, but the worst tick rose from 12.517 to 12.646 ms. The index cost another 64 KiB per worker. These experiments stayed out of the engine.
 
 On the integrated release build (80de07c), `scripts/check_demo.py` found the same world and physics hashes at 173 checkpoints with one and eight threads. All 100 rewinds reached the same ending. Median restore time was 4.3 ms, the slowest 49.3 ms, against a 16.7 ms frame budget. Peak memory without graphics was 415 MB with one thread and 315 MB with eight. All 200 random players ran 400 ticks from one of six starting places without a crash, reported problem or fall out of the world. Three minutes of each player found [four problems, which are repaired, and many slow ticks, of which 177 are left](#random-players-for-three-minutes).
+
+### The 12 ms target
+
+This is the present status. The other sections hold the measurements behind it. [The check](research/targets-and-demo.md#when-is-the-demo-finished) asks for five runs in a row on mains power with no tick above 12 ms.
+
+**Met once, without drawing, on one computer and with little to spare.** Build `4b0ea58` passed [five runs in a row](#projecting-voxel-columns), recorded on 2026-12-29, on an M4 Max with one simulation thread, at a load of 1.99 to 2.44. The slowest ordinary step took 11.871 ms, the slowest during the collapse and its replay 11.574 ms.
+
+**Not yet reliable.** No later build has a five-run check recorded here. In five paired comparisons recorded on 2026-12-30 the newer builds had [7](#building-rewind-checkpoints), [0](#recording-the-collapse), [15](#children-of-a-shared-parent), [0](#looking-up-rubble-supports) and [1](#writing-bodies-back-and-following-rubble-supports) collapse and replay steps above 12 ms, out of 5,157 to 8,595 each. The last of these is the newest measurement: one step of 6,876 took 12.005 ms.
+
+**Not measured:** the whole demo with pictures.
 
 ### Voxel contacts during the collapse
 
@@ -119,7 +129,7 @@ Even without drawing, the mill records a still every fourth tick so it can play 
 
 The engine now reads a root entity's transform directly without allocating a list of ancestors. Counting allocations during simulation and both hashes through course tick 7,540, this saved 8,174,623 calls (13.8%) and 523 MB of cumulative allocation. Peak resident memory showed no consistent change.
 
-In three paired release runs against `8d72a00`, all 9,558 step replies matched each time. Total time for the shift fell by 0.50%, 0.24% and 0.40%. Over 5,157 collapse and replay steps the median moved from 7.666 to 7.661 ms and the worst from 12.122 to 11.924 ms. The fourth ticks in the interval above showed no clear speedup. In 64 repeats of four steps starting at each of 6,176, 6,424 and 6,488 after restoring and advancing three ticks, 8 of 768 steps exceeded 12 ms before and 11 after. The target remains open.
+In three paired release runs against `8d72a00`, all 9,558 step replies matched each time. Total time for the shift fell by 0.50%, 0.24% and 0.40%. Over 5,157 collapse and replay steps the median moved from 7.666 to 7.661 ms and the worst from 12.122 to 11.924 ms. The fourth ticks in the interval above showed no clear speedup. In 64 repeats of four steps starting at each of 6,176, 6,424 and 6,488 after restoring and advancing three ticks, 8 of 768 steps exceeded 12 ms before and 11 after.
 
 ### Looking up rubble supports
 
@@ -127,7 +137,7 @@ When a contact list is at least as long as the list of bodies in a rubble ground
 
 In two paired one-thread probes against `88bf831`, the median saving per support calculation in simulation ticks 6,350–6,500 was 10–11 µs before physics and 11–13 µs for the picture. A separate comparison checked the ordered supports, hanging IDs and all fields of 251,682 flying chips, including the position and time bits.
 
-Three paired release shifts matched all 9,558 step replies each time. Collapse time fell 0.77%, 0.98% and 0.67%. This whole-step difference exceeds the measured saving in support lookup alone. Neither build exceeded 12 ms during those collapses. Repeating ticks 6,421–6,480 sixteen times gave 2 misses before and 3 after, with worst times of 16.628 and 15.489 ms. CLI CPU stayed below 11 ms in that comparison. Two copies of the old release also missed 4 and 6 times in 32 repeats. The per-tick target remains open.
+Three paired release shifts matched all 9,558 step replies each time. Collapse time fell 0.77%, 0.98% and 0.67%. This whole-step difference exceeds the measured saving in support lookup alone. Neither build exceeded 12 ms during those collapses. Repeating ticks 6,421–6,480 sixteen times gave 2 misses before and 3 after, with worst times of 16.628 and 15.489 ms. CLI CPU stayed below 11 ms in that comparison. Two copies of the old release also missed 4 and 6 times in 32 repeats.
 
 ### Writing bodies back and following rubble supports
 
@@ -135,7 +145,7 @@ The runtime borrows each moved body's link until it has built the replacement. I
 
 We compared both changes together against `ce9cec9` on a 14-core M4 Max, reversing clean build order and alternating one-thread processes. With the `scripts/check_rewind.py --ticks` workload, median paired CLI CPU time fell 2.91% with 1,000 awake boxes and 3.74% with 5,000 across 224 calls of 30 ticks per scene. Switching every four calls gave 2.46% and 3.36% savings. On six mill heap starts (west 43 and east 21, 110, 46, 120 and 23), 21 of 24 fresh pairs used less CPU, with a median saving of 1.28%. Peak RSS medians were 60.49 and 60.91 MiB.
 
-Four paired Load-bearing shifts matched all 38,232 step replies and both hashes. Total CLI CPU fell 0.28% over the full shifts and 0.61% during collapse and replay. The median collapse round trip fell from 7.765 to 7.720 ms. Of 6,876 collapse steps per build, two exceeded 12 ms before and one after. The slowest collapse steps took 12.194 and 12.005 ms. In a separate check of seven four-step windows repeated 24 times, 36 of 672 steps exceeded 12 ms before and 26 after. The per-tick target remains open.
+Four paired Load-bearing shifts matched all 38,232 step replies and both hashes. Total CLI CPU fell 0.28% over the full shifts and 0.61% during collapse and replay. The median collapse round trip fell from 7.765 to 7.720 ms. Of 6,876 collapse steps per build, two exceeded 12 ms before and one after. The slowest collapse steps took 12.194 and 12.005 ms. In a separate check of seven four-step windows repeated 24 times, 36 of 672 steps exceeded 12 ms before and 26 after.
 
 ### Walking ground after rewind
 
@@ -194,7 +204,7 @@ We then ran five consecutive 10,800-tick shifts on AC power without drawing, wit
 | 4 | 2.34 | 11.909 | 12.590 | 9.154 | 12.590 | 1 |
 | 5 | 2.09 | 12.010 | 11.571 | 9.076 | 12.010 | 1 |
 
-All 15 rewinds met 16.6 ms. Across 53,985 ordinary ticks, 4 exceeded 12 ms. The five-run target remains open. These measurements exclude rendering.
+All 15 rewinds met 16.6 ms. Across 53,985 ordinary ticks, 4 exceeded 12 ms, so this build missed the five-run target. These measurements exclude rendering.
 
 ### Projecting voxel columns
 
@@ -457,7 +467,7 @@ The engine now keeps the first eight handles in a local array and uses a vector 
 
 All eight 900-tick windows with history were faster across two clean build orders. The first four improved by a median 5.03%. In reverse order `1d94c0a` took 5.68% longer. Against `8d72a00` the median improvement was 4.70% across three pairs, with both builds charging 166,047,656 bytes for 31 checkpoints. With 1,000 children the median improvement against `1d94c0a` was 4.85%. In three pairs at each of two, five and nine levels above 1,500 moving children, the median improvements were 4.31%, 2.91% and 3.48%. With no parents, ordinary ticks changed by −0.95% for 1,000 boxes and +0.46% for 5,000.
 
-Across five paired Load-bearing shifts, all 47,790 step replies matched. The median collapse time changed from 7.584 to 7.586 ms. Of 8,595 collapse and replay steps per build, 1 exceeded 12 ms before and 15 after. The 15 misses occurred in two 60-step blocks in different runs. In separate repeated four-step windows near the collapse peaks, 6 of 1,536 steps missed before and 5 after. Two copies of the unmodified release also showed clustered delays, with 5 and 14 misses in 1,920 steps each when repeating ticks 6,421–6,480. The 12 ms target remains open.
+Across five paired Load-bearing shifts, all 47,790 step replies matched. The median collapse time changed from 7.584 to 7.586 ms. Of 8,595 collapse and replay steps per build, 1 exceeded 12 ms before and 15 after. The 15 misses occurred in two 60-step blocks in different runs. In separate repeated four-step windows near the collapse peaks, 6 of 1,536 steps missed before and 5 after. Two copies of the unmodified release also showed clustered delays, with 5 and 14 misses in 1,920 steps each when repeating ticks 6,421–6,480.
 
 ### Building rewind checkpoints
 
@@ -475,7 +485,7 @@ With checkpoints every 30 ticks, six pairs of fresh sessions gave these median p
 
 In the mill, replacing the checkpoint at tick 6,640 used 8,618 allocations, down from 12,732. Over the whole 900-tick window this saved 19.85 MB of cumulative allocations, only 0.38% of the total. In two paired trials per scene all 600 restores matched both hashes and fit one frame. Checkpoint charges and sampled live heap with history agreed. Peak RSS rose by up to 6.6 MB across these sessions, which also included replay and clearing history.
 
-Five pairs of full Load-bearing recordings matched every step reply, including both hashes, on all 9,558 ticks. The comparison alternated 60-tick sections and kept only one section of replies at a time. Collapse ticks over 12 ms numbered 1, 0, 0, 0 and 6 before, and 0, 0, 6, 0 and 1 after. The worst individual times were 13.0795 and 13.0545 ms. Taking each tick’s fastest time across the five runs brought those maxima to 11.410 and 11.450 ms. The 12 ms target for every collapse tick remains open.
+Five pairs of full Load-bearing recordings matched every step reply, including both hashes, on all 9,558 ticks. The comparison alternated 60-tick sections and kept only one section of replies at a time. Collapse ticks over 12 ms numbered 1, 0, 0, 0 and 6 before, and 0, 0, 6, 0 and 1 after. The worst individual times were 13.0795 and 13.0545 ms. Taking each tick’s fastest time across the five runs brought those maxima to 11.410 and 11.450 ms.
 
 ## Speed
 

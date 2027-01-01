@@ -1,6 +1,6 @@
 # Architecture
 
-Cabal is a library of engine packages with one door: 189 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
+Cabal is a library of engine packages with one door: 195 described methods over JSON-RPC, and a smaller set of tools over MCP. The command line, the test runner, the editor and the demo games go through the same runtime. For what works and what is missing, see [STATUS.md](STATUS.md).
 
 ## The layers
 
@@ -28,15 +28,17 @@ Blood     std  math  shader  materials  graph  noise  timeline  motion  audio  l
 
 ## What happens to a request
 
-`dispatch_rpc_line` in `rpc_dispatch.blood` is the only way in. For each call:
+Every described method except `project.*` runs through `dispatch_method` in `rpc_dispatch.blood`, also inside a `tx.batch`. Programs have three ways to it: `handle_rpc` takes a JSON-RPC message as text, `call_method` takes one method by name, and `call_shared` does the same for a program that lends several threads. `cabal_host` answers `project.*` itself, because those methods need files, after `check_request` has done steps 2 and 3. For each call:
 
-1. **Parse** JSON-RPC, alone or as a batch.
+1. **Parse** JSON-RPC, alone or as a batch. Only `handle_rpc` needs this step.
 2. **Check the parameters** against the method's description (`api_schema.blood`). Unknown names, wrong types, numbers out of range and missing values are refused with the path, the reason and the nearest valid name. `engine.describe` prints the same descriptions, so documentation and checks can't drift apart.
-3. **Ask permission** (`write_gate.blood`). Every method declares what it writes: nothing, an entity, a subsystem or the coordination state. Someone else's transaction or lease refuses the write.
+3. **Ask permission** (`write_gate.blood`). Every method declares what it writes: nothing, an entity, a subsystem or the coordination state. Someone else's transaction or lease refuses the write. Leases on an entity or a place are checked by the method itself, before it writes.
 4. **Run** the method.
-5. **Record** it, if a recording is on and it succeeded.
+5. **Record** it, if a recording is on, the call succeeded and its method may change something. `is_recorded` in `recording.blood` names what is left out all the same, such as `loom.*`.
 
 **A refused call changes nothing**, not even an id counter. The fuzzer checks this by comparing state hashes and by replaying sessions that contain refused calls.
+
+**Not every tick comes from a call.** `cabal play` gives the player's ticks, inputs and presses to `play_ticks`, `play_input` and `play_press`, which record them as `sim.step`, `sim.set_input` and `ui.press`. `cabal_studio` and `cabal_arena` also step the engine directly with `step_simulation`, which asks for no permission and records nothing.
 
 ### Add a method
 
