@@ -129,7 +129,9 @@ This is the present status. The other sections hold the measurements behind it. 
 
 **Met once, without drawing, on one computer and with little to spare.** Build `4b0ea58` passed [five runs in a row](#projecting-voxel-columns), recorded on 2026-12-29, on an M4 Max with one simulation thread, at a load of 1.99 to 2.44. The slowest ordinary step took 11.871 ms, the slowest during the collapse and its replay 11.574 ms.
 
-**Not yet reliable.** No later build has a five-run check recorded here. In five paired comparisons recorded on 2026-12-30 the newer builds had [7](#building-rewind-checkpoints), [0](#recording-the-collapse), [15](#children-of-a-shared-parent), [0](#looking-up-rubble-supports) and [1](#writing-bodies-back-and-following-rubble-supports) collapse and replay steps above 12 ms, out of 5,157 to 8,595 each. The last of these is the newest measurement: one step of 6,876 took 12.005 ms.
+**Not yet reliable.** No later build has a five-run check recorded here. In five paired comparisons recorded on 2026-12-30 the newer builds had [7](#building-rewind-checkpoints), [0](#recording-the-collapse), [15](#children-of-a-shared-parent), [0](#looking-up-rubble-supports) and [1](#writing-bodies-back-and-following-rubble-supports) collapse and replay steps above 12 ms, out of 5,157 to 8,595 each. In the last of these, one step of 6,876 took 12.005 ms.
+
+**Missed in other ways of playing,** both measured on 2027-01-01. If the player [presses L during the collapse](#showing-the-loads), six ticks usually take longer than 12 ms. Among [200 random players](#random-players-for-three-minutes), 177 ticks are still above it, 137 of them in the ruin, and the slowest takes 14.7 ms.
 
 **Not measured:** the whole demo with pictures.
 
