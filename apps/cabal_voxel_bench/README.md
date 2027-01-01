@@ -4,7 +4,7 @@ This opt-in CPU diagnostic compares the load verdict used by `voxel.check` with 
 
 ```sh
 mkdir -p build
-blood build cabal_voxel_bench.main --release -o build/cabal_voxel_bench
+blood build cabal_voxel_bench.main --release --lto full -o build/cabal_voxel_bench
 python3 scripts/voxel_rooms.py build/cabal_voxel_bench
 ```
 
@@ -41,7 +41,7 @@ git archive 422d39e pkg apps package.lock workspace.blood | tar -x -C "$ref"
 cp apps/cabal_voxel_bench/src/{main,rooms}.blood "$ref/apps/cabal_voxel_bench/src/"
 mkdir "$ref/.blood"
 cp -R .blood/pkgs "$ref/.blood/"
-(cd "$ref" && blood build cabal_voxel_bench.main --release -o cabal_voxel_bench)
+(cd "$ref" && blood build cabal_voxel_bench.main --release --lto full -o cabal_voxel_bench)
 python3 scripts/voxel_rooms.py "$ref/cabal_voxel_bench" --verify-reference
 ```
 

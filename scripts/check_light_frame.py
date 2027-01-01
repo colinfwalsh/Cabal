@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the passes that find bounced light in a frame on the processor, just as the frame lists them.
 
-    blood build cabal_bench.main --release -o build/cabal_bench
+    blood build cabal_bench.main --release --lto full -o build/cabal_bench
     scripts/check_light_frame.py build/cabal_bench
 
 `check_light_shader.py`, `check_cell_shader.py` and `check_probe_shader.py` call each kernel by hand and make its buffers

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the shaders of textures on the processor and compares them with the software renderer.
 
-    blood build cabal_bench.main --release -o build/cabal_bench
+    blood build cabal_bench.main --release --lto full -o build/cabal_bench
     scripts/check_texture_shader.py build/cabal_bench
 
 `pkg/cabal_metal/src/texture_shaders.blood` calculates once more what `texture_sample.blood`, `surface_material.blood`,

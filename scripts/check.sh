@@ -99,7 +99,7 @@ build() {
   local app
   for app in "${APPS[@]}"; do
     echo "$app"
-    blood build "$app.main" --release -o "$OUT/$app" >"$LOGS/build-$app.log" 2>&1 || { tail -40 "$LOGS/build-$app.log"; return 1; }
+    blood build "$app.main" --release --lto full -o "$OUT/$app" >"$LOGS/build-$app.log" 2>&1 || { tail -40 "$LOGS/build-$app.log"; return 1; }
   done
 }
 

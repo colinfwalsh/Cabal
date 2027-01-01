@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the shader that follows rays of light on the processor and compares it with the software renderer.
 
-    blood build cabal_bench.main --release -o build/cabal_bench
+    blood build cabal_bench.main --release --lto full -o build/cabal_bench
     scripts/check_light_shader.py build/cabal_bench
 
 This works like `check_ray_shader.py`, for `follow_light` of `pkg/cabal_metal/src/light_shaders.blood`: what a ray of light

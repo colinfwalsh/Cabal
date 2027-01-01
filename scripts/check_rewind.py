@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure the 900-tick rewind window on a one-thread release CLI.
 
-    blood build cabal_cli.main --release -o build/cabal_cli
+    blood build cabal_cli.main --release --lto full -o build/cabal_cli
     python3 scripts/check_rewind.py build/cabal_cli [another-build]
     python3 scripts/check_rewind.py --mill build/cabal_cli
     python3 scripts/check_rewind.py --strict build/cabal_cli
