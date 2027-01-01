@@ -225,6 +225,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- In Load-bearing and Millhands, carriers put a crate down up to 1.85 m from their shoulders instead of 1.6 m. In Load-bearing, somebody standing up to 0.4 m high on rubble could be asked to put one where they couldn't reach, which was refused, and the crate fell. Taking a crate still needs 1.6 m. A random player found it.
 - In Load-bearing, pressing "Start" twice before one tick no longer asks for the mill a second time, which was refused. A random player found it.
 - In Load-bearing, "Play again" pressed twice before one tick, or together with G, no longer asks for a second rewind in the same tick, which was refused. With G, the game goes back to ask a program. Two random players found it.
 - In Load-bearing, a second look at the loads before the first charge now shows all four red posts. A short first look while the board was locked used to leave the next view outside. Walking or releasing L returns the camera to the player. The crane and coloured sleeves changed world hashes at course ticks 5,011 through 5,516. This updates nine one-second replay blocks and the `sim.expect` and `engine.status` references at tick 5,059. Simulation ticks and physics hashes matched the previous game at all 10,800 ticks.
