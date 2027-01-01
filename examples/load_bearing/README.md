@@ -13,6 +13,7 @@ python3 examples/load_bearing/check_shift.py build/cabal_cli --pictures build/sh
 python3 scripts/check_demo.py build/cabal_cli --runs 5 --players 1       # replay, timing, memory and a random player
 python3 scripts/check_demo_posts.py build/cabal_cli --pictures build/posts  # shot 4 in wide and tall frames
 python3 scripts/check_demo_replay.py ./cabal                            # all 10,800 ticks with 1, 2, 4, 8 and 14 threads
+python3 scripts/check_demo_pictures.py ./cabal                          # the recorded shift again, with small pictures that nobody draws
 ```
 
 The game was made and tested without a window: with the inputs that the keys set, the buttons on the screen, and pictures of the software renderer. Nobody has played it with a mouse yet.
@@ -25,7 +26,7 @@ The game was made and tested without a window: with the inputs that the keys set
 | L, held | left shoulder | show the loads in colour, first from outside, then in the hall |
 | Tab | Y | open and close the board of the sixteen charges |
 | R | X | go back, when the line at the top says so |
-| G | B | in the ruin and at the end: ask [a program](RESCUE.md) for better steel |
+| G | B | in the second ruin and at the end: ask [a program](RESCUE.md) for better steel |
 
 When there is something to see that the player can't see from where they stand, a second camera shows it: the mill as it rises, the racks as they fall, the red posts, each charge, and the collapse with the tower in the picture. The first step with W A S D gives the player their own eyes back, and so does the end of a view that leads there. In the replay of shot 5 the keys belong to the replay.
 
@@ -181,6 +182,12 @@ Each shot has one to three tests that play the recorded inputs and check what is
 [`check_demo_posts.py`](../../scripts/check_demo_posts.py) follows the recorded inputs through the early look while the charges are locked and the longer look in shot 4. At three points it checks that the four red gauges are fully visible and separate in both wide and tall pictures. It also checks that walking takes control back from the crane.
 
 `scripts/check_demo_replay.py` continues the shift for 1,242 ticks after the final shot with no further inputs. It records both the elapsed tick and the simulation tick because rewinding changes only the latter. Every 60 ticks it compares a digest of all 60 pairs of world and physics hashes and their tick numbers against [the reference](../../tests/determinism/load_bearing.txt). A failure names the first differing interval. To repeat a single run, pass `--threads 4` or the thread count that failed. After an intentional change, `--write` updates the reference only if all five runs agree.
+
+`scripts/check_demo_pictures.py` records the 9,558 ticks with their three rewinds and compares the hash at the end with `cabal replay` and with `cabal play --replay --no-gpu`, which prepares a picture of 320 × 180 for every tick and draws none. `--keep shift.json` keeps the recording. Copied into the project folder, it plays in a window:
+
+```sh
+build/cabal_cli play load_bearing.game.json --project examples/load_bearing --replay shift.json
+```
 
 To time five consecutive plays, use a release build on mains power.
 
