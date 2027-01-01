@@ -239,7 +239,7 @@ The shader reads 4 × 4 texels around a point and compares each with the depth t
 
 ## Dust and chips
 
-Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked.
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Since then the second of them looks into the sun's shadow maps where a game has haze. That has only run on the processor.
 
 The chips of what broke are placed by one pass of the GPU, on up to four maps of the ground of 1024 × 1024 that are drawn before it, and then drawn like everything else. The placement maps include terrain and its holes. They clip surfaces above the landing range so a roof cannot catch chips falling below it. The house test [compares the chip spray on Metal](#checks) with the software renderer. The terrain placement maps still need a hardware test.
 
