@@ -44,9 +44,9 @@ class Refused(Exception):
 class Engine:
     no_count = None  # Why the memory in use can't be counted, once that is known.
 
-    def __init__(self, binary, threads=1):
+    def __init__(self, binary, threads=1, project=DEMO):
         self.log = tempfile.TemporaryFile(mode="w+")
-        self.process = subprocess.Popen([binary, "serve", "--project", DEMO, "--threads", str(threads)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.process = subprocess.Popen([binary, "serve", "--project", project, "--threads", str(threads)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.log, text=True)
         self.peak = 0
 
@@ -112,9 +112,12 @@ class Course:
                 self.shots.append((test["name"], tick))
         self.ticks = tick
 
-    def play(self, engine, stride, until=None):
-        """Yields the tick, the answer and the seconds of each call, at most `stride` ticks at a time."""
+    def play(self, engine, stride, until=None, before=None):
+        """Yields the tick, the answer and the seconds of each call, at most `stride` ticks at a time. `before` runs when
+        the game is loaded."""
         engine.call("scene.load", scene=self.scene)
+        if before:
+            before()
         ends, waiting, tick = {end for _, end in self.shots}, list(self.inputs), 0
         until = until or self.ticks
         while tick < until:

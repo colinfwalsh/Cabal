@@ -49,8 +49,8 @@ The [roadmap](ROADMAP.md) uses [twelve targets](research/targets-and-demo.md#tar
 
 | Target | Evidence and remaining gap |
 | --- | --- |
-| 1. Even frames | The complete demo still needs CPU and GPU frame times, with 99% within 16.6 ms, 99.9% within 20 ms, none above 33 ms and no new pipelines after the first frame. The headless check below measures simulation ticks. |
-| 2. Same result everywhere | [Three minutes of Load-bearing](../examples/load_bearing/README.md) matched at every tick with 1, 2, 4, 8 and 14 threads on an M4 Max. CI compares this headless replay to the same reference on three platforms, alongside 721 checks at 1 and 8 threads. Replay with each renderer remains unverified. |
+| 1. Even frames | The complete demo still needs CPU and GPU frame times, with 99% within 16.6 ms, 99.9% within 20 ms, none above 33 ms and no new pipelines after the first frame. `cabal play --replay` with `--bench` can play the whole demo, time its pictures and count those pipelines; on a GPU that has not run yet. The headless check below measures simulation ticks. |
+| 2. Same result everywhere | [Three minutes of Load-bearing](../examples/load_bearing/README.md) matched at every tick with 1, 2, 4, 8 and 14 threads on an M4 Max. CI compares this headless replay to the same reference on three platforms, alongside 721 checks at 1 and 8 threads. A recorded shift also ends the same with pictures prepared but not drawn. Replay while a renderer draws remains unverified. |
 | 3. Rewind and rollback | [Packed snapshots](#rewind-memory) keep 15 seconds with 5,000 freely falling boxes or the mill collapse. All 300 restores fit one frame in the latest comparison. Earlier runs under load exceeded 16.7 ms. Copying 1,500 boxes and simulating eight ticks took 6.35 ms while landing and 5.91 ms at rest on one thread (B10), within 8 ms. |
 | 4. Change to proof | `scripts/check_proof.py` times one process from launch to a rule firing at tick 600. The budgets are 3 s for Load-bearing and 1 s for 1,000 resting entities. |
 | 5. Agents finish correct work | [Rescue trials](../examples/load_bearing/RESCUE.md) exercise a specific program. The five-run comparison with Godot and its ten-point lead target are untested. |
@@ -236,6 +236,7 @@ These five runs met the simulation budgets on this M4 Max. The slowest ordinary 
 | `smoke_test.py` | the finished binary over stdio, HTTP and MCP, with eight agents at once |
 | `check_determinism.py` | 721 answers of six sessions checked against the same file with 1 and 8 threads, computed sounds and hazy pictures included. 38 cover the course of [load_bearing](../examples/load_bearing/README.md) |
 | `check_demo_replay.py` | all 10,800 ticks of Load-bearing, including 1,242 ticks after the last shot. Each of 180 reference digests covers 60 consecutive pairs of world and physics hashes and their tick numbers. |
+| `check_demo_pictures.py` | a recorded shift of Load-bearing, 9,558 ticks with its three rewinds, ends with the same hash in `cabal replay` and in `cabal play --replay --no-gpu`. The second prepares a picture of 320 × 180 for every tick: camera, what is seen, materials. Nothing draws it, so the GPU isn't covered. |
 | `check_unknown_fields.py` | a field that doesn't exist is refused at every kind of place that the example games have, and a game of the first version still loads |
 | `check_saves.py` | 16 moments of a collapse, 8 of an evacuation and 6 of a roll down hills: saved there and loaded into another engine, the game goes on with the same hashes |
 | `fuzz_engine.py` | random and hostile calls; undo, saving, replay and going back restore every hash |
@@ -450,7 +451,7 @@ One centered load exposed a limit of that transfer. A symmetric 11,136 kg iron p
 
 ### A game in a window
 
-`cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
+`cabal play` runs a game for a person, with sound and on request with agents in it. It was tested without a window: the same keys at the same ticks give the same hash as fast as possible, at 60 and at 120 pictures a second, with and without sound and in the replay, and a pretended GPU loses pictures and fails. A recording played with `--replay` ends as `cabal replay` finds, without a GPU. With the real GPU, pictures went to a screen that nobody sees and matched the software picture within 0.3%.
 
 **On 2026-12-25 it drew on the GPU for the first time**: [runs of seven games on a screen that nobody sees](specs/gpu-renderer.md#checks) and five in windows, without an error. One of the five was in front, and 839 of its 847 pictures got to the display. Nobody has played yet. If the GPU reports an error, a person has to agree before anything runs there again.
 
