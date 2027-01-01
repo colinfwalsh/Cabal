@@ -454,7 +454,7 @@ One centered load exposed a limit of that transfer. A symmetric 11,136 kg iron p
 
 **On 2026-12-25 it drew on the GPU for the first time**: [runs of seven games on a screen that nobody sees](specs/gpu-renderer.md#checks) and five in windows, without an error. One of the five was in front, and 839 of its 847 pictures got to the display. Nobody has played yet. If the GPU reports an error, a person has to agree before anything runs there again.
 
-**On 2027-01-01 the current code passed the 33 small tests on the GPU.** The next stage [stopped at its first run](specs/gpu-renderer.md#checks): a test expects that an unchanged scene sends nothing, which no longer holds after things have moved and light bounces. No game ran, so everything drawn in this table is still from before bounced light, mirrors, terrain and chips, and whether games have become slower on the GPU is unknown.
+**On 2027-01-01 the current code passed the 33 small tests on the GPU.** The next stage [stopped at its first run](specs/gpu-renderer.md#checks): a test moved things without placing them for bounced light, as the game does for each picture. The test is repaired, and so is a limit of the driver that would have refused the frames of three games. The stage hasn't run again. No game ran, so everything drawn in this table is still from before bounced light, mirrors, terrain and chips, and whether games have become slower on the GPU is unknown.
 
 | Goal | Result |
 | --- | --- |

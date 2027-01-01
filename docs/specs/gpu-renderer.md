@@ -213,7 +213,7 @@ In haze, air gets light from the sky, from walls and from other air, and sends i
 - A window that a person can see: that it takes keys, mouse and gamepad, and gets through a new size, another display and sleep. So far a program pressed the keys. On 2026-12-25 four windows drew behind others, which covered them, and a fifth drew in front for ten seconds while the mill came down: 839 of its 847 pictures got to the display, which shows 85 a second, and none was late.
 - **A key that takes four pictures.** In that window 16 keys were pressed. Ten were on the display after 34 ms, which is three of its pictures, and six after 46 ms, which is four. The goal is three. A tick every 16.7 ms and a picture every 11.8 ms don't keep in step, and pictures lie between the last two ticks, so some keys wait longer.
 - An hour of drawing without growing memory. Without drawing it doesn't grow.
-- **Whole games with the passes of today.** All times of games in [Checks](#checks) are from 2026-12-25, before bounced light, mirrors, terrain and chips. The runs of 2027-01-01 stopped before the first game.
+- **Whole games with the passes of today.** All times of games in [Checks](#checks) are from 2026-12-25, before bounced light, mirrors, terrain and chips. The runs of 2027-01-01 stopped before the first game. What stopped them is repaired, and no stage has run since.
 
 ### What happens before a game begins
 
@@ -266,7 +266,7 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 | 1,000 objects with 1.1 million triangles at 1920 × 1080 take less than 8 ms of GPU time | 1.1 ms, or 4.7 ms while the GPU is in its slow state (below) |
 | The mill at 1920 × 1080 with a sun and shadows takes less than 4 ms of GPU time | 0.7 to 0.8 ms inside, 3.0 to 3.2 ms in the slow state |
 | After an explosion in the mill, preparing and sending take less than 2 ms on the processor | 0.9 to 1.1 ms in the middle. The largest change, 955 KB, took at most 1.7 ms in four of six runs and 6 and 8 ms in two. One tick took 43 ms for 2 KB. The machine was busy with other programs |
-| 100,000 instances that stay where they are | 0 bytes sent. 0.2 ms on the processor when the program says that nothing changed, 1.3 ms when the scene is compared. That was before light bounced; on 2027-01-01 the same test failed with 1,000 (below) |
+| 100,000 instances that stay where they are | 0 bytes sent. 0.2 ms on the processor when the program says that nothing changed, 1.3 ms when the scene is compared. That was before light bounced. On 2027-01-01 the same test failed with 1,000; it is repaired and hasn't run on the GPU again (below) |
 | A machine without a GPU, or a program built without the headers of Metal 4, answers with a clear error | the second is tested, with `-DCABAL_NO_METAL4`. The first is written for Linux and not tested there |
 | `check_determinism.py` gives the same answers with and without GPU drawing | not measured. The simulation has finished before the GPU draws |
 
@@ -286,7 +286,13 @@ On 2026-12-25 the small picture of a figure was stopped in the same way, on a co
 | `sizes` | 5.5 | the first of 3 runs, with 1,000 things, failed after 1.7 s. 10,000 and 100,000 didn't run |
 | `hidden` | | didn't run, so there are no new times of games |
 
-It was an assertion of the test that failed. The system log has no GPU error from that time, and there is no `gpuEvent` report. The test draws 1,000 things, moves a hundred of them, and expects that a later picture of the unchanged scene sends 0 bytes. Since 2026-12-26 `GpuRenderer.render` also places things for bounced light; the last run of this stage noted here is from the day before. The test moves its things without `place_light`, so the next `render` catches up and sends rows of the tree. `FrameRecorder` shows the same without a GPU: 0 bytes before anything has moved, in the next round 17,496 bytes with 1,000 things and 11,072 with 10,000, and 0 in every round with `indirect: .Open`. Nothing points to a wrong picture. The test still expects what was true before light bounced, and until that is settled `sizes` can't pass and `hidden` can't start.
+It was an assertion of the test that failed. The system log has no GPU error from that time, and there is no `gpuEvent` report. The test draws 1,000 things, moves a hundred of them, and expects that a later picture of the unchanged scene sends 0 bytes. Since 2026-12-26 `GpuRenderer.render` also places things for bounced light; the last run of this stage noted here is from the day before. The test moved its things without `place_light`, so the next `render` caught up and sent rows of the tree. `FrameRecorder` shows the same without a GPU: 0 bytes before anything has moved, in the next round 17,496 bytes with 1,000 things and 11,072 with 10,000, and 0 in every round with `indirect: .Open`. Nothing points to a wrong picture: the test was older than bounced light.
+
+**What was repaired since, without the GPU.** None of it has run there again, neither `sizes` nor `hidden`:
+
+- The test now calls `place_light` after the move, as `cabal play` does for each picture, inside the time it measures. An unchanged scene must still send 0 bytes, in `draw` and in `render`, and no limit has changed. A second test checks the same with `FrameRecorder`, so CI would notice it.
+- The driver took 64 pipelines in a frame, the planner 128 since light bounces. Counted on the processor at 1920 × 1080, `walker` lists 66, `first_light` 77 and `load_bearing` 90, so the driver would have refused their frames and `hidden` would have stopped at the first of them. It takes 128 now, and a test compares its limits with the planner's.
+- `gpu_passes` kept 48 different passes, and the same frames have up to 68 and the uploads. It left out the last ones, among them the scene itself. It keeps 128 now.
 
 The test had printed one time: the GPU took 13.9 ms for its first picture at 1920 × 1080. That is a single picture with bounced light, and can't be compared with the 2.7 ms of 2026-12-25, a median without it.
 
