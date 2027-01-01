@@ -31,9 +31,6 @@ enum {
     MAX_WORK = 16384,
     // Frames on their way at the same time, at most.
     FRAMES = 3,
-    // The memory for what only the GPU writes grows in steps of this many bytes, so that a frame which needs a
-    // little more than the one before it finds room.
-    SCRATCH_STEP = 16 << 20,
     // The window's pictures: `Bgra8` in FORMATS.
     SCREEN_FORMAT = 1,
     // A frame that takes longer has gone wrong. The system itself ends one after a few seconds.
@@ -508,35 +505,36 @@ static uint64_t placeTextures(CabalGpu *g, NSArray<CabalResource *> *all, uint32
     return 0;
 }
 
+// Memory of `room` bytes for buffers of one frame, nil when there is none. `gpu_device.blood` decides how large it is.
+static id<MTLBuffer> makeRoom(CabalGpu *g, uint64_t room, MTLResourceOptions storage, NSString *label) {
+    id<MTLBuffer> b = room > g->device.maxBufferLength ? nil : [g->device newBufferWithLength:room options:storage | MTLResourceHazardTrackingModeUntracked];
+    if (!b) {
+        failWith([NSString stringWithFormat:@"the GPU has no room for the buffers of this frame (%llu MB); draw a smaller picture or a smaller scene, or upload it in parts", (unsigned long long)(room >> 20)]);
+        return nil;
+    }
+    b.label = label;
+    [g->residents addAllocation:b];
+    return b;
+}
+
 // Memory for what only the GPU writes. All frames use the same, as they do with the blocks of textures. A
 // frame on its way may still need the old one.
-static uint64_t placeScratch(CabalGpu *g, uint64_t bytes) {
-    uint64_t have = g->scratch.length;
-    if (have >= bytes && have / 2 <= MAX(bytes, (uint64_t)SCRATCH_STEP)) return 0;
-    uint64_t most = g->device.maxBufferLength, size = MIN((bytes + SCRATCH_STEP - 1) / SCRATCH_STEP * SCRATCH_STEP, most);
+static uint64_t placeScratch(CabalGpu *g, uint64_t room) {
+    if (g->scratch.length == room) return 0;
     if (g->scratch) retire(g, g->scratch);
     g->scratch = nil;
-    if (bytes == 0) return 0;
-    if (bytes <= most) g->scratch = [g->device newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-    if (!g->scratch) return failWith([NSString stringWithFormat:@"the GPU has no room for the buffers of this frame (%llu MB); draw a smaller picture or a smaller scene", (unsigned long long)(bytes >> 20)]);
-    g->scratch.label = @"scratch";
-    [g->residents addAllocation:g->scratch];
-    return 0;
+    if (room > 0) g->scratch = makeRoom(g, room, MTLResourceStorageModePrivate, @"scratch");
+    return room > 0 && !g->scratch ? 1 : 0;
 }
 
 // The memory of `now`, which no frame on its way uses.
-static uint64_t growArena(CabalGpu *g, uint64_t bytes) {
+static uint64_t placeArena(CabalGpu *g, uint64_t room, uint64_t bytes) {
     CabalFrame *f = g->now;
-    if (!f->arena || f->arena.length < bytes) {
-        uint64_t size = f->arena ? f->arena.length : 1 << 20;
-        while (size < bytes) size *= 2;
-        size = MIN(size, (uint64_t)g->device.maxBufferLength);
-        id<MTLBuffer> b = size < bytes ? nil : [g->device newBufferWithLength:size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        if (!b) return failWith([NSString stringWithFormat:@"the GPU has no room for the buffers of this frame (%llu MB); draw a smaller scene or upload it in parts", (unsigned long long)(bytes >> 20)]);
-        b.label = @"frame buffers";
+    if (f->arena.length != room) {
         if (f->arena) [g->residents removeAllocation:f->arena];
-        [g->residents addAllocation:b];
-        f->arena = b;
+        f->arena = nil;
+        f->arena = makeRoom(g, room, MTLResourceStorageModeShared, @"frame buffers");
+        if (!f->arena) return 1;
     }
     f->arenaUsed = bytes;
     return 0;
@@ -1048,9 +1046,14 @@ uint64_t cabal_metal_gpu_send(const uint32_t *words, size_t words_len, const uin
         if (next(&w) != MAGIC) return badWords(@"the first word");
         uint32_t resourceCount = nextBelow(&w, MAX_RESOURCES + 1), pipelineCount = nextBelow(&w, MAX_PIPELINES + 1), uploadCount = next(&w);
         uint32_t passCount = nextBelow(&w, MAX_PASSES + 1), givenUp = next(&w), blockCount = nextBelow(&w, MAX_RESOURCES + 1), stagingWords = next(&w);
-        uint64_t arenaBytes = nextLong(&w), scratchBytes = nextLong(&w);
+        uint64_t arenaBytes = nextLong(&w), arenaRoom = nextLong(&w), scratchBytes = nextLong(&w), scratchRoom = nextLong(&w);
         uint32_t copiesUploads = next(&w);
-        if (w.bad || stagingWords != staging_len || (uint64_t)staging_len * 4 > arenaBytes) return badWords(@"the counts");
+        if (w.bad || stagingWords != staging_len || (uint64_t)staging_len * 4 > arenaBytes || arenaBytes > arenaRoom || scratchBytes > scratchRoom) return badWords(@"the counts");
+
+        // Room to spare must not be what a small GPU refuses.
+        uint64_t longest = g->device.maxBufferLength;
+        arenaRoom = MIN(arenaRoom, MAX(arenaBytes, longest));
+        scratchRoom = MIN(scratchRoom, MAX(scratchBytes, longest));
 
         NSMutableArray<CabalResource *> *all = [NSMutableArray arrayWithCapacity:resourceCount];
         NSMutableArray<CabalPipeline *> *pipes = [NSMutableArray arrayWithCapacity:pipelineCount];
@@ -1059,8 +1062,8 @@ uint64_t cabal_metal_gpu_send(const uint32_t *words, size_t words_len, const uin
         for (uint32_t i = 0; i < resourceCount && !failed; i++) failed = readResource(g, &w, arenaBytes, scratchBytes, blockCount, all, made);
         for (uint32_t i = 0; i < pipelineCount && !failed; i++) failed = readPipeline(g, &w, pipes);
         if (!failed) failed = placeTextures(g, all, blockCount);
-        if (!failed) failed = placeScratch(g, scratchBytes);
-        if (!failed) failed = growArena(g, MAX(arenaBytes, 4));
+        if (!failed) failed = placeScratch(g, scratchRoom);
+        if (!failed) failed = placeArena(g, arenaRoom, arenaBytes);
         if (!failed && (size_t)(w.end - w.at) < (uint64_t)uploadCount * 6) failed = badWords(@"the uploads");
         if (!failed) {
             if (staging_len > 0) memcpy(f->arena.contents, staging, staging_len * 4);
