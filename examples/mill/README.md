@@ -37,7 +37,7 @@ No more than 160 pieces are to move at once, where those that hardly stir count 
 From the repository root, run the release benchmark for both sides.
 
 ```sh
-blood build cabal_voxel_bench.main --release -o build/cabal_voxel_bench
+blood build cabal_voxel_bench.main --release --lto full -o build/cabal_voxel_bench
 build/cabal_voxel_bench heap examples/mill/mill.game.json west 1 128 --follow
 build/cabal_voxel_bench heap examples/mill/mill.game.json east 1 128 --follow
 ```

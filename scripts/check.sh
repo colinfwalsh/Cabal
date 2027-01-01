@@ -15,6 +15,7 @@ set -euo pipefail
 #   JOBS=4          test packages at once
 #   FUZZ_SECONDS=40 time for random calls; damaged files get half as much on top
 #   FUZZ_SEED=1     another seed covers other calls
+#   LTO=full        link-time optimization of the programs, as in ./install.sh; with off the builds take about a third of the time
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -101,7 +102,7 @@ build() {
   local app
   for app in "${APPS[@]}"; do
     echo "$app"
-    blood build "$app.main" --release -o "$OUT/$app" >"$LOGS/build-$app.log" 2>&1 || { tail -40 "$LOGS/build-$app.log"; return 1; }
+    blood build "$app.main" --release --lto "${LTO:-full}" -o "$OUT/$app" >"$LOGS/build-$app.log" 2>&1 || { tail -40 "$LOGS/build-$app.log"; return 1; }
   done
 }
 

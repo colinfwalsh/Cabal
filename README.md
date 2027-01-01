@@ -33,6 +33,8 @@ git clone https://github.com/colinfwalsh/Cabal.git && cd Cabal
 
 The installer checks the pinned Blood compiler download, fetches dependencies, builds the release CLI and plays ten [Orb Run](examples/orb_run/README.md) tests without a display. It creates `./cabal` as a link to `build/cabal_cli` in this checkout. It leaves your shell settings and any system `cabal` command alone.
 
+Most of the time goes into the build. On an M4 Max it took 1 minute 43 seconds while other programs were running, and with four cores of the same Mac in a Linux container almost 5 minutes. On a slower computer with four cores, expect 5 to 10 minutes. The last step, full link-time optimization, uses only one core. It changes no result, and in the ruin of a collapsed mill it made the [slowest ticks](docs/STATUS.md#random-players-for-three-minutes) shorter.
+
 Run `./install.sh` again after updating the source. A failed build or test leaves the previous CLI in place.
 
 ## Start the demo
@@ -214,8 +216,8 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 
 ```sh
 export PATH="$PWD/.toolchain/blood:$PATH"  # compiler from ./install.sh
-blood build cabal_cowboy_web.main --release -o build/cabal_cowboy_web && build/cabal_cowboy_web 8080
-blood build cabal_demo_web.main --release -o build/cabal_demo_web && build/cabal_demo_web 8081
+blood build cabal_cowboy_web.main --release --lto full -o build/cabal_cowboy_web && build/cabal_cowboy_web 8080
+blood build cabal_demo_web.main --release --lto full -o build/cabal_demo_web && build/cabal_demo_web 8081
 scripts/build-cowboy-mac-app.sh && open dist/HighNoonCabal.app
 scripts/build-mac-app.sh && open dist/CabalDemo.app
 ```
