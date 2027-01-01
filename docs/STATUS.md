@@ -6,7 +6,7 @@ As of 0.1, December 2026. **Cabal is not yet a replacement for Unity or Unreal.*
 
 | Area | Cabal today | What is missing |
 | --- | --- | --- |
-| Agent interface | 189 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
+| Agent interface | 195 described methods, 19 MCP tools, stdio and HTTP, errors that say how to fix the call | |
 | Verification | play tests with conditions per tick, recordings, undo of the whole engine, going back up to 15 seconds, bit-identical results on three platforms | |
 | Several agents at once | leases, named agents, messages | tokens per agent, leases on files |
 | Game logic | rules as data, behavior trees; Blood code for games that link the engine | a scripting language for games that don't |
