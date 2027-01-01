@@ -1,0 +1,660 @@
+namespace cabal_render
+
+/// Most vertices and triangles one meshlet may hold (the usual mesh-shader limits).
+pub const MESHLET_MAX_VERTICES: u64 = 64
+pub const MESHLET_MAX_TRIANGLES: u64 = 124
+
+/// How a `mesh_asset` name was matched to geometry.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MeshSource {
+    /// The exact name was registered with `register_glb` or `register_mesh`.
+    Registered
+    /// The name denotes a built-in unit primitive.
+    Primitive
+    /// Nothing matched. A box stands in for the missing asset.
+    Unresolved
+}
+
+/// Result of looking up a `mesh_asset` name.
+@derive(Eq, Show, std.Json)
+pub struct MeshResolution {
+    /// Name of the mesh that will be drawn: the registered name, or a primitive's canonical name.
+    pub mesh_name: str
+    pub source: MeshSource
+}
+
+/// Measured facts about one mesh in a library.
+@derive(Eq, Show, std.Json)
+pub struct MeshStats {
+    pub mesh_name: str
+    pub source: MeshSource
+    pub triangles: u64
+    pub vertices: u64
+    pub submeshes: u64
+    pub meshlets: u64
+    pub bounds_min: Vec3r
+    pub bounds_max: Vec3r
+    /// True when the mesh is authored in the unit cube `[-1, 1]` and scales to an instance's
+    /// `half_extents`. Registered meshes keep their own size and use only the instance's `scale`.
+    pub scales_to_half_extents: bool
+    /// What the importer ignored or approximated, e.g. textures or line primitives.
+    pub warnings: Vec<str>
+}
+
+/// Run of triangles that share one material.
+priv struct SoftSubmesh {
+    material_name: str
+    first_triangle: u64
+    triangle_count: u64
+    material: PbrMaterial
+    emissive: RgbColor
+    double_sided: bool
+}
+
+/// Cluster of up to 64 vertices and 124 consecutive triangles, with culling bounds.
+@derive(Copy)
+priv struct Meshlet {
+    first_triangle: u32
+    triangle_count: u32
+    center: Vec3r
+    radius: f64
+    submesh: u32
+}
+
+/// Exact occluder shape used for shadow rays. Built-in primitives are tested analytically, which is
+/// both faster and smoother than their tessellation.
+@derive(Copy, Eq)
+priv enum ShadowShape {
+    Box
+    Sphere
+    Capsule
+    Cylinder
+    Cone
+    PlaneXz
+    QuadXy
+    Triangles
+}
+
+priv struct SoftMesh {
+    name: str
+    positions: Vec<f32>
+    normals: Vec<f32>
+    indices: Vec<u32>
+    submeshes: Vec<SoftSubmesh>
+    meshlets: Vec<Meshlet>
+    bounds_min: Vec3r
+    bounds_max: Vec3r
+    /// Bounding sphere about the centre of the bounds.
+    center: Vec3r
+    radius: f64
+    unit_space: bool
+    shape: ShadowShape
+    /// Capsules only: vertices before this one belong to the upper cap and move up with the
+    /// half-length of the shaft, the rest move down. Zero for every other mesh.
+    upper_cap_vertices: u64
+    /// Triangle hierarchy for shadow rays; empty for analytic shapes.
+    bvh: Bvh
+    warnings: Vec<str>
+}
+
+priv const MESH_BOX: u64 = 0
+priv const MESH_SPHERE: u64 = 1
+priv const MESH_CAPSULE: u64 = 2
+priv const MESH_CYLINDER: u64 = 3
+priv const MESH_CONE: u64 = 4
+priv const MESH_PLANE: u64 = 5
+priv const MESH_QUAD: u64 = 6
+
+/// Tessellation of the round primitives. A 48-gon silhouette covers 99.7% of its circle.
+priv const ROUND_SLICES: u64 = 48
+priv const ROUND_STACKS: u64 = 24
+
+/// Maps `mesh_asset` names to triangle meshes. A new library already holds the unit primitives
+/// `box`, `sphere`, `capsule`, `cylinder`, `cone`, `plane` (XZ, facing +Y) and `quad` (XY, facing +Z).
+pub struct MeshLibrary {
+    priv meshes: Vec<SoftMesh>
+    priv registered: Map<str, u64>
+}
+
+/// Growable triangle soup used while generating a primitive.
+priv struct MeshBuilder {
+    positions: Vec<f32>
+    normals: Vec<f32>
+    indices: Vec<u32>
+}
+
+priv fn add_vertex(mut b: MeshBuilder, p: Vec3r, n: Vec3r) -> u32 {
+    let id = (b.positions.len() / 3u64).to_u32()
+    push_vec3(mut b.positions, p)
+    push_vec3(mut b.normals, n)
+    id
+}
+
+/// Unit direction for slice `i` of `ROUND_SLICES`, measured from +X toward +Z.
+priv fn slice_direction(i: u64) -> Vec3r {
+    let (s, c) = std.f64.sin_cos((i % ROUND_SLICES).to_f64() * 2.0 * std.f64.PI / ROUND_SLICES.to_f64())
+    Vec3r.new(c, 0.0, s)
+}
+
+/// Adds the ring of a unit sphere at `stack` (0 = north pole) and returns its first vertex.
+priv fn add_sphere_ring(mut b: MeshBuilder, stack: u64) -> u32 {
+    let (s, c) = std.f64.sin_cos(stack.to_f64() * std.f64.PI / ROUND_STACKS.to_f64())
+    let first = (b.positions.len() / 3u64).to_u32()
+    // The exact equator keeps cap seams and bounds free of rounding.
+    let y = if stack * 2u64 == ROUND_STACKS { 0.0 } else { c }
+    for i in 0u64..ROUND_SLICES {
+        let d = slice_direction(i)
+        let n = Vec3r.new(d.x * s, y, d.z * s)
+        add_vertex(mut b, n, n)
+    }
+    first
+}
+
+/// Joins two rings of `ROUND_SLICES` vertices, `upper` above `lower`, facing outward.
+priv fn add_band(mut b: MeshBuilder, upper: u32, lower: u32) {
+    for i in 0u64..ROUND_SLICES {
+        let j = (i + 1u64) % ROUND_SLICES
+        let u0 = upper + i.to_u32()
+        let u1 = upper + j.to_u32()
+        let l0 = lower + i.to_u32()
+        let l1 = lower + j.to_u32()
+        push_tri_idx(mut b.indices, u0, u1, l1)
+        push_tri_idx(mut b.indices, u0, l1, l0)
+    }
+}
+
+/// Closes a ring with a fan to `hub`. `faces_up` picks the winding.
+priv fn add_fan(mut b: MeshBuilder, hub: u32, ring: u32, faces_up: bool) {
+    for i in 0u64..ROUND_SLICES {
+        let r0 = ring + i.to_u32()
+        let r1 = ring + ((i + 1u64) % ROUND_SLICES).to_u32()
+        if faces_up { push_tri_idx(mut b.indices, hub, r1, r0) } else { push_tri_idx(mut b.indices, hub, r0, r1) }
+    }
+}
+
+/// Adds a flat disc of radius 1 at height `y`.
+priv fn add_disc(mut b: MeshBuilder, y: f64, faces_up: bool) {
+    let n = Vec3r.new(0.0, if faces_up { 1.0 } else { -1.0 }, 0.0)
+    let hub = add_vertex(mut b, Vec3r.new(0.0, y, 0.0), n)
+    let ring = hub + 1u32
+    for i in 0u64..ROUND_SLICES {
+        let d = slice_direction(i)
+        add_vertex(mut b, Vec3r.new(d.x, y, d.z), n)
+    }
+    add_fan(mut b, hub, ring, faces_up)
+}
+
+priv fn build_sphere() -> MeshBuilder {
+    let b = MeshBuilder { positions: [], normals: [], indices: [] }
+    let up = Vec3r.new(0.0, 1.0, 0.0)
+    let north = add_vertex(mut b, up, up)
+    let prev = add_sphere_ring(mut b, 1)
+    add_fan(mut b, north, prev, true)
+    for stack in 2u64..ROUND_STACKS {
+        let ring = add_sphere_ring(mut b, stack)
+        add_band(mut b, prev, ring)
+        prev = ring
+    }
+    let south = add_vertex(mut b, up.scale(-1.0), up.scale(-1.0))
+    add_fan(mut b, south, prev, false)
+    b
+}
+
+/// Builds two hemispheres joined by a zero-length shaft, and returns the upper cap's vertex count.
+/// Drawing moves the caps apart, so one mesh serves every capsule length with round caps.
+priv fn build_capsule() -> (MeshBuilder, u64) {
+    let b = MeshBuilder { positions: [], normals: [], indices: [] }
+    let up = Vec3r.new(0.0, 1.0, 0.0)
+    let half = ROUND_STACKS / 2u64
+    let north = add_vertex(mut b, up, up)
+    let prev = add_sphere_ring(mut b, 1)
+    add_fan(mut b, north, prev, true)
+    for stack in 2u64..half + 1u64 {
+        let ring = add_sphere_ring(mut b, stack)
+        add_band(mut b, prev, ring)
+        prev = ring
+    }
+    let upper_vertices = b.positions.len() / 3u64
+    for stack in half..ROUND_STACKS {
+        let ring = add_sphere_ring(mut b, stack)
+        add_band(mut b, prev, ring)
+        prev = ring
+    }
+    let south = add_vertex(mut b, up.scale(-1.0), up.scale(-1.0))
+    add_fan(mut b, south, prev, false)
+    (b, upper_vertices)
+}
+
+priv fn build_cylinder() -> MeshBuilder {
+    let b = MeshBuilder { positions: [], normals: [], indices: [] }
+    let rings: Vec<u32> = []
+    for level in 0u64..2u64 {
+        let y = if level == 0u64 { 1.0 } else { -1.0 }
+        rings.push((b.positions.len() / 3u64).to_u32())
+        for i in 0u64..ROUND_SLICES {
+            let d = slice_direction(i)
+            add_vertex(mut b, Vec3r.new(d.x, y, d.z), d)
+        }
+    }
+    add_band(mut b, rings[0], rings[1])
+    add_disc(mut b, 1.0, true)
+    add_disc(mut b, -1.0, false)
+    b
+}
+
+/// Builds a cone with its apex at `+Y`. The apex is split per slice so each facet has its own normal.
+priv fn build_cone() -> MeshBuilder {
+    let b = MeshBuilder { positions: [], normals: [], indices: [] }
+    let ring: u32 = 0
+    for i in 0u64..ROUND_SLICES {
+        let d = slice_direction(i)
+        add_vertex(mut b, Vec3r.new(d.x, -1.0, d.z), Vec3r.new(d.x * 2.0, 1.0, d.z * 2.0).normalize())
+    }
+    for i in 0u64..ROUND_SLICES {
+        let mid = slice_direction(i).add(slice_direction(i + 1u64)).normalize()
+        let n = Vec3r.new(mid.x * 2.0, 1.0, mid.z * 2.0).normalize()
+        let apex = add_vertex(mut b, Vec3r.new(0.0, 1.0, 0.0), n)
+        push_tri_idx(mut b.indices, apex, ring + ((i + 1u64) % ROUND_SLICES).to_u32(), ring + i.to_u32())
+    }
+    add_disc(mut b, -1.0, false)
+    b
+}
+
+priv fn build_plane() -> MeshBuilder {
+    let b = MeshBuilder { positions: [], normals: [], indices: [] }
+    push_box_face(
+        mut b.positions, mut b.normals, mut b.indices,
+        Vec3r.new(-1.0, 0.0, 1.0), Vec3r.new(1.0, 0.0, 1.0), Vec3r.new(1.0, 0.0, -1.0), Vec3r.new(-1.0, 0.0, -1.0),
+        Vec3r.new(0.0, 1.0, 0.0),
+    )
+    b
+}
+
+priv fn build_quad() -> MeshBuilder {
+    let b = MeshBuilder { positions: [], normals: [], indices: [] }
+    push_box_face(
+        mut b.positions, mut b.normals, mut b.indices,
+        Vec3r.new(-1.0, -1.0, 0.0), Vec3r.new(1.0, -1.0, 0.0), Vec3r.new(1.0, 1.0, 0.0), Vec3r.new(-1.0, 1.0, 0.0),
+        Vec3r.new(0.0, 0.0, 1.0),
+    )
+    b
+}
+
+priv fn build_box() -> MeshBuilder {
+    let asset = make_box_mesh(1.0, 1.0, 1.0, PbrMaterial {})
+    let p: view MeshPrimitive = asset.primitives[0]
+    MeshBuilder { positions: p.positions.clone(), normals: p.normals.clone(), indices: p.indices.clone() }
+}
+
+/// Splitting falls back to halving a run at this depth, which bounds the work on hostile meshes.
+priv const MESHLET_SPLIT_DEPTH: u64 = 40
+
+@derive(Copy)
+priv struct MeshletTask {
+    first: u64
+    count: u64
+    depth: u64
+}
+
+/// Splits each submesh into compact meshlets and reorders `indices` so that every meshlet is one run.
+/// A run of triangles is halved at the middle of its longest side until it fits the limits.
+priv fn build_meshlets(positions: [f32], mut indices: Vec<u32>, submeshes: [SoftSubmesh]) -> Vec<Meshlet> {
+    let out: Vec<Meshlet> = []
+    let boxes = triangle_boxes(positions, indices)
+    let order: Vec<u32> = Vec.with_capacity(boxes.len())
+    for t in 0..boxes.len() { order.push(t.to_u32()) }
+    // `owner[v]` is the run (1-based) that last counted vertex `v`.
+    let owner: Vec<u32> = Vec.filled(positions.len() / 3u64, 0u32)
+    let tag: u32 = 0
+    let runs: Vec<MeshletTask> = []
+    let run_submesh: Vec<u32> = []
+    for si in 0..submeshes.len() {
+        let tasks: Vec<MeshletTask> = [MeshletTask { first: submeshes[si].first_triangle, count: submeshes[si].triangle_count, depth: 0 }]
+        while tasks.len() > 0u64 {
+            let task = tasks[tasks.len() - 1u64]
+            tasks.truncate(tasks.len() - 1u64)
+            let end = task.first + task.count
+            if task.count <= MESHLET_MAX_TRIANGLES {
+                tag += 1u32
+                let verts: u64 = 0
+                for k in task.first..end {
+                    let t = order[k].to_u64()
+                    for c in 0u64..3u64 {
+                        let v = indices[t * 3u64 + c].to_u64()
+                        if owner[v] != tag {
+                            owner[v] = tag
+                            verts += 1u64
+                        }
+                    }
+                }
+                if verts <= MESHLET_MAX_VERTICES {
+                    runs.push(task)
+                    run_submesh.push(si.to_u32())
+                    continue
+                }
+            }
+            let mid = split_run(boxes, mut order, task)
+            tasks.push(MeshletTask { first: mid, count: end - mid, depth: task.depth + 1u64 })
+            tasks.push(MeshletTask { first: task.first, count: mid - task.first, depth: task.depth + 1u64 })
+        }
+    }
+
+    let sorted: Vec<u32> = Vec.with_capacity(indices.len())
+    for t in order {
+        for c in 0u64..3u64 { sorted.push(indices[t.to_u64() * 3u64 + c]) }
+    }
+    indices = sorted
+    for i in 0..runs.len() { out.push(finish_meshlet(positions, indices, runs[i], run_submesh[i])) }
+    out
+}
+
+/// Partitions a run of at least two triangles about the middle of its centroids and returns where the
+/// second part starts. Both parts are non-empty.
+priv fn split_run(boxes: [Aabb], mut order: Vec<u32>, task: MeshletTask) -> u64 {
+    let end = task.first + task.count
+    let half = task.first + task.count / 2u64
+    if task.depth >= MESHLET_SPLIT_DEPTH { return half }
+    let c = aabb_empty()
+    for k in task.first..end {
+        let b = boxes[order[k].to_u64()]
+        c = aabb_grow(c, Vec3r.new(aabb_centroid_axis(b, 0), aabb_centroid_axis(b, 1), aabb_centroid_axis(b, 2)))
+    }
+    let size = Vec3r.new(c.max_x - c.min_x, c.max_y - c.min_y, c.max_z - c.min_z)
+    let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+    let cut = aabb_centroid_axis(c, axis)
+    let mid = task.first
+    for k in task.first..end {
+        let t = order[k]
+        if aabb_centroid_axis(boxes[t.to_u64()], axis) < cut {
+            order[k] = order[mid]
+            order[mid] = t
+            mid += 1u64
+        }
+    }
+    if mid == task.first || mid == end { half } else { mid }
+}
+
+priv fn finish_meshlet(positions: [f32], indices: [u32], run: MeshletTask, submesh: u32) -> Meshlet {
+    let corners = indices[run.first * 3u64..(run.first + run.count) * 3u64]
+    let bounds = aabb_empty()
+    for v in corners { bounds = aabb_grow(bounds, vec3_at(positions, v.to_u64())) }
+    let center = Vec3r.new(aabb_centroid_axis(bounds, 0), aabb_centroid_axis(bounds, 1), aabb_centroid_axis(bounds, 2))
+    let r2: f64 = 0.0
+    for v in corners { r2 = std.f64.max(r2, vec3_at(positions, v.to_u64()).sub(center).length_sq()) }
+    Meshlet {
+        first_triangle: run.first.to_u32()
+        triangle_count: run.count.to_u32()
+        center
+        radius: std.f64.sqrt(r2)
+        submesh
+    }
+}
+
+priv fn triangle_boxes(positions: [f32], indices: [u32]) -> Vec<Aabb> {
+    let out: Vec<Aabb> = Vec.with_capacity(indices.len() / 3u64)
+    for t in 0..indices.len() / 3u64 {
+        let b = aabb_empty()
+        for k in 0u64..3u64 { b = aabb_grow(b, vec3_at(positions, indices[t * 3u64 + k].to_u64())) }
+        out.push(b)
+    }
+    out
+}
+
+/// Computes bounds, meshlets and (for triangle occluders) the shadow hierarchy. The indices must be
+/// in range and the positions finite.
+priv fn finish_soft_mesh(
+    name: str,
+    move positions: Vec<f32>,
+    move normals: Vec<f32>,
+    move indices: Vec<u32>,
+    move submeshes: Vec<SoftSubmesh>,
+    shape: ShadowShape,
+    upper_cap_vertices: u64,
+    move warnings: Vec<str>,
+) -> SoftMesh {
+    let bounds = aabb_empty()
+    let vertex_count = positions.len() / 3u64
+    for v in 0..vertex_count { bounds = aabb_grow(bounds, vec3_at(positions, v)) }
+    let bounds_min = Vec3r.new(bounds.min_x, bounds.min_y, bounds.min_z)
+    let bounds_max = Vec3r.new(bounds.max_x, bounds.max_y, bounds.max_z)
+    let center = bounds_min.add(bounds_max).scale(0.5)
+    let r2: f64 = 0.0
+    for v in 0..vertex_count { r2 = std.f64.max(r2, vec3_at(positions, v).sub(center).length_sq()) }
+    let meshlets = build_meshlets(positions, mut indices, submeshes)
+    let bvh = if shape == ShadowShape.Triangles {
+        build_bvh(triangle_boxes(positions, indices))
+    } else {
+        Bvh { nodes: [], order: [] }
+    }
+    SoftMesh {
+        name: name.clone()
+        positions
+        normals
+        indices
+        submeshes
+        meshlets
+        bounds_min
+        bounds_max
+        center
+        radius: std.f64.sqrt(r2)
+        unit_space: shape != ShadowShape.Triangles
+        shape
+        upper_cap_vertices
+        bvh
+        warnings
+    }
+}
+
+priv fn primitive_mesh(name: str, move b: MeshBuilder, shape: ShadowShape, upper_cap_vertices: u64) -> SoftMesh {
+    let MeshBuilder { positions, normals, indices } = b
+    let submeshes: Vec<SoftSubmesh> = [
+        SoftSubmesh {
+            material_name: ""
+            first_triangle: 0
+            triangle_count: indices.len() / 3u64
+            material: PbrMaterial { roughness: 0.6 }
+            emissive: RgbColor {}
+            double_sided: shape == ShadowShape.PlaneXz || shape == ShadowShape.QuadXy
+        },
+    ]
+    finish_soft_mesh(name, positions, normals, indices, submeshes, shape, upper_cap_vertices, [])
+}
+
+/// Returns a library that holds the built-in unit primitives.
+pub fn MeshLibrary.new() -> MeshLibrary {
+    let (capsule, upper) = build_capsule()
+    // Order must match the `MESH_*` constants.
+    let meshes: Vec<SoftMesh> = [
+        primitive_mesh("box", build_box(), ShadowShape.Box, 0),
+        primitive_mesh("sphere", build_sphere(), ShadowShape.Sphere, 0),
+        primitive_mesh("capsule", capsule, ShadowShape.Capsule, upper),
+        primitive_mesh("cylinder", build_cylinder(), ShadowShape.Cylinder, 0),
+        primitive_mesh("cone", build_cone(), ShadowShape.Cone, 0),
+        primitive_mesh("plane", build_plane(), ShadowShape.PlaneXz, 0),
+        primitive_mesh("quad", build_quad(), ShadowShape.QuadXy, 0),
+    ]
+    MeshLibrary { meshes, registered: Map.new() }
+}
+
+/// Built-in primitive for an already normalized name.
+priv fn primitive_for_alias(name: str) -> Option<u64> {
+    match name {
+        "box" | "cube" | "cuboid" | "block" => .Some(MESH_BOX)
+        "sphere" | "ball" | "uv_sphere" | "uvsphere" | "icosphere" => .Some(MESH_SPHERE)
+        "capsule" | "pill" => .Some(MESH_CAPSULE)
+        "cylinder" => .Some(MESH_CYLINDER)
+        "cone" => .Some(MESH_CONE)
+        "plane" => .Some(MESH_PLANE)
+        "quad" => .Some(MESH_QUAD)
+        _ => .None
+    }
+}
+
+/// Reduces a path-like asset name to its bare lowercase stem: `primitives/Unit_Sphere.glb` becomes
+/// `sphere`.
+priv fn primitive_stem(mesh_asset: str) -> str {
+    let s = std.text.ascii_lower_str(mesh_asset.trim())
+    let cut: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        // Folder separators: slash, backslash and colon.
+        if c == 47u8 || c == 92u8 || c == 58u8 { cut = i + 1u64 }
+    }
+    let stem = s[cut..s.len()].clone()
+    let dot = std.text.find(stem, ".") ?? stem.len()
+    stem = stem[0u64..dot].clone()
+    for prefix in ["mesh_", "mesh-", "unit_", "unit-", "primitive_", "primitive-", "prim_", "prim-"] {
+        if stem.starts_with(prefix) { stem = stem[prefix.len()..stem.len()].clone() }
+    }
+    for suffix in ["_mesh", "-mesh"] {
+        if stem.ends_with(suffix) { stem = stem[0u64..stem.len() - suffix.len()].clone() }
+    }
+    stem
+}
+
+/// Finds the mesh to draw for `mesh_asset`: exact registered name, then primitive, then a box.
+priv fn resolve_mesh_index(lib: MeshLibrary, mesh_asset: str) -> (u64, MeshSource) {
+    if lib.registered.get_view(mesh_asset) is .Some(id) { return (id.to_owned(), MeshSource.Registered) }
+    if primitive_for_alias(primitive_stem(mesh_asset)) is .Some(id) { return (id, MeshSource.Primitive) }
+    (MESH_BOX, MeshSource.Unresolved)
+}
+
+/// Reports which mesh `mesh_asset` resolves to, and whether it is a stand-in for a missing asset.
+///
+/// Registered names match exactly. Primitive names ignore case, folders, extensions and a `mesh_`,
+/// `unit_` or `prim_` prefix, so `mesh/cube`, `unit_cube` and `primitives/sphere.glb` all resolve.
+pub fn MeshLibrary.resolve(lib: MeshLibrary, mesh_asset: str) -> MeshResolution {
+    let (id, source) = resolve_mesh_index(lib, mesh_asset)
+    MeshResolution { mesh_name: lib.meshes[id].name.clone(), source }
+}
+
+/// Measures the mesh that `mesh_asset` resolves to.
+pub fn MeshLibrary.mesh_stats(lib: MeshLibrary, mesh_asset: str) -> MeshStats {
+    let (id, source) = resolve_mesh_index(lib, mesh_asset)
+    stats_for_mesh(lib.meshes[id], source)
+}
+
+priv fn stats_for_mesh(mesh: SoftMesh, source: MeshSource) -> MeshStats {
+    MeshStats {
+        mesh_name: mesh.name.clone()
+        source
+        triangles: mesh.indices.len() / 3u64
+        vertices: mesh.positions.len() / 3u64
+        submeshes: mesh.submeshes.len()
+        meshlets: mesh.meshlets.len()
+        bounds_min: mesh.bounds_min
+        bounds_max: mesh.bounds_max
+        scales_to_half_extents: mesh.unit_space
+        warnings: mesh.warnings.clone()
+    }
+}
+
+/// Names registered so far, sorted; built-in primitives are not listed.
+pub fn MeshLibrary.registered_names(lib: MeshLibrary) -> Vec<str> {
+    let names: Vec<str> = []
+    for mesh in lib.meshes {
+        if !mesh.unit_space { names.push(mesh.name.clone()) }
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    names
+}
+
+/// Imports a binary glTF under the default budget and registers it as `name`, replacing any mesh
+/// already registered under that name. A failure leaves the library unchanged.
+pub fn MeshLibrary.register_glb(
+    mut lib: MeshLibrary,
+    name: str,
+    bytes: [u8],
+) -> MeshStats fails { MeshImportError } {
+    lib.register_glb_with(name, bytes, GlbImportBudget {})?
+}
+
+/// Like `register_glb`, with explicit limits on file size, triangles, decoded bytes and nodes.
+pub fn MeshLibrary.register_glb_with(
+    mut lib: MeshLibrary,
+    name: str,
+    bytes: [u8],
+    budget: GlbImportBudget,
+) -> MeshStats fails { MeshImportError } {
+    let ImportedGlb { asset, warnings, .. } = import_glb(name, bytes, budget)?
+    for prim in asset.primitives {
+        if prim.material.is_glass || prim.material.base_a < 1.0 {
+            push_warning(mut warnings, "transparent material '${prim.material_name}' is drawn opaque")
+        }
+    }
+    store_mesh(mut lib, name, asset, warnings)
+}
+
+/// Registers an already decoded mesh as `name`, replacing any mesh registered under that name.
+/// Fails when an index is out of range, a buffer has the wrong length, or a position is not finite.
+pub fn MeshLibrary.register_mesh(
+    mut lib: MeshLibrary,
+    name: str,
+    asset: MeshAsset,
+) -> MeshStats fails { MeshImportError } {
+    let triangles: u64 = 0
+    for pi in 0..asset.primitives.len() {
+        let p: view MeshPrimitive = asset.primitives[pi]
+        let verts = p.positions.len() / 3u64
+        if p.positions.len() % 3u64 != 0u64 || p.indices.len() % 3u64 != 0u64 || p.normals.len() != p.positions.len() {
+            fail MeshImportError.OutOfBounds {
+                detail: "primitive $pi has ${p.positions.len()} position, ${p.normals.len()} normal and ${p.indices.len()} index values"
+            }
+        }
+        for i in p.indices {
+            if i.to_u64() >= verts { fail MeshImportError.OutOfBounds { detail: "primitive $pi index $i of $verts vertices" } }
+        }
+        for v in p.positions {
+            if !(v.to_f64().abs() < 1.0e30) {
+                fail MeshImportError.NonFiniteData { detail: "primitive $pi has an unusable position" }
+            }
+        }
+        for v in p.normals {
+            if !std.f32.is_finite(v) { fail MeshImportError.NonFiniteData { detail: "primitive $pi has an unusable normal" } }
+        }
+        triangles += p.indices.len() / 3u64
+    }
+    if triangles == 0u64 { fail MeshImportError.NoGeometry { detail: "mesh '$name' has no triangles" } }
+    let budget = GlbImportBudget {}
+    if triangles > budget.max_triangles {
+        fail MeshImportError.BudgetExceeded {
+            what: "triangles"
+            limit: budget.max_triangles
+            actual: triangles
+        }
+    }
+    store_mesh(mut lib, name, asset, [])
+}
+
+/// Merges a validated asset's primitives into one mesh and stores it.
+priv fn store_mesh(mut lib: MeshLibrary, name: str, asset: MeshAsset, move warnings: Vec<str>) -> MeshStats {
+    let positions: Vec<f32> = []
+    let normals: Vec<f32> = []
+    let indices: Vec<u32> = []
+    let submeshes: Vec<SoftSubmesh> = []
+    for p in asset.primitives {
+        if p.indices.len() == 0u64 { continue }
+        let base = (positions.len() / 3u64).to_u32()
+        submeshes.push(SoftSubmesh {
+            material_name: p.material_name.clone()
+            first_triangle: indices.len() / 3u64
+            triangle_count: p.indices.len() / 3u64
+            material: p.material
+            emissive: p.emissive
+            double_sided: p.double_sided
+        })
+        for x in p.positions { positions.push(x) }
+        for x in p.normals { normals.push(x) }
+        for i in p.indices { indices.push(base + i) }
+    }
+    let mesh = finish_soft_mesh(name, positions, normals, indices, submeshes, ShadowShape.Triangles, 0, warnings)
+    let stats = stats_for_mesh(mesh, MeshSource.Registered)
+    if lib.registered.get_view(name) is .Some(id) {
+        let slot: u64 = id.to_owned()
+        lib.meshes[slot] = mesh
+    } else {
+        lib.registered.insert(name.clone(), lib.meshes.len())
+        lib.meshes.push(mesh)
+    }
+    stats
+}
