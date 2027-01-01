@@ -346,8 +346,8 @@ Two ticks of each run began late, the slowest took 4.9 ms, and the game never fe
 
 - **The same result.** All three ended with the hash of the recording, which is also that of `cabal replay` and of `cabal play --no-gpu`.
 - **No pipeline was made after the first picture,** in any of them.
-- **Memory is over its [budget](demo.md#what-it-may-cost) of 2 GB,** also at 64 × 64. It is what the system counts for the process at its highest, memory for the GPU included.
-- **The times at 1920 × 1080 can't be compared with the budget, in either direction.** Another program began to compile and test during that play. The game fell 24 seconds behind the clock, and 3.6 at 64 × 64. It has to be measured again on a quiet computer.
+- **Memory was over its [budget](demo.md#what-it-may-cost) of 2 GB,** also at 64 × 64. It is what the system counts for the process at its highest, memory for the GPU included. Since then [it takes less](#the-shift-with-less-memory).
+- **The times at 1920 × 1080 can't be compared with the budget, in either direction.** Another program began to compile and test during that play. The game fell 24 seconds behind the clock, and 3.6 at 64 × 64. The next play, [below](#the-shift-with-less-memory), had a quieter computer.
 - **One play is a first look.** The measurement for the demo will be five runs on the finished engine.
 
 The play at 1920 × 1080, in milliseconds. The pictures shown while the game goes back belong to the shot after. The processor's time includes the ticks, up to four for each picture when the game is late. The last column is the median of the play at 64 × 64:
@@ -484,3 +484,34 @@ Two things stopped these runs. The first picture of voxels was 3.5% off: when ha
 The GPU takes four samples a pixel and the software renderer one. Where a small picture is full of edges, that alone makes 1.9%, so the tests of dust compare with a software picture that is drawn four times as wide and high and averaged.
 
 After a change to the shaders or the driver, first run the test "a small picture" with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. In macOS 27.3 the second of these stops a program whose textures get other sizes from one frame to the next, with `unrecognized selector … enumerateBufferIndices`; `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` avoids it and keeps the other checks.
+
+### The shift with less memory
+
+2027-01-01, revision `12084b3`, the same M4 Max and the same recording. `cabal play` now uses the memory for the GPU and for its lists again from picture to picture, and gives back what only the first pictures need. `small` ran before on the same commit, and all 33 runs passed. The log was read while each program ran: no GPU error and no dropped message, and there was no new `gpuEvent` report.
+
+| Run | It took | Load at its start | at its end | Pictures | First picture | Most memory | before, at `420d070` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 × 64 with Metal's own checks | 232 s | 2.3 | 2.0 | 2,574 | 1.33 s | 1.84 GB | 2.33 GB |
+| 64 × 64 | 167 s | 2.0 | 3.4 | 9,153 | 1.21 s | 1.65 GB | 2.17 GB |
+| 1920 × 1080 | 166 s | 3.4 | 4.8 | 6,639 | 0.38 s | 1.83 GB | 2.48 GB |
+
+- **The same result.** All three ended with the hash of the recording. The 56 pictures that `small` writes, half of them from the GPU, are the same files, byte for byte, as with the code from before these changes (`61adec5`).
+- **Sharing memory costs the GPU no time that one play would show.** At 64 × 64, where the earlier play also began on a quiet computer, the medians of the nine sections went from 15 % less to 1 % more.
+- **The GPU is still far over its budget of 8 ms,** in every shot. At 1920 × 1080 the game wasn't behind the clock at the end this time.
+- **This too is one play.** While it ran, another program read its memory every five seconds. No sample of the sound was missing.
+
+The play at 1920 × 1080, in milliseconds, as above:
+
+| | Pictures | GPU: median | slowest hundredth | worst | over 16.7 | Processor: median | slowest hundredth | worst | over 16.7 | GPU at 64 × 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shot 1 | 1,289 | 12.6 | 15.0 | 16.6 | 0 | 2.6 | 4.3 | 40.7 | 1 | 8.5 |
+| Shot 2 | 1,451 | 28.5 | 36.0 | 38.8 | 1,196 | 6.1 | 10.1 | 13.5 | 0 | 16.4 |
+| Shot 3 | 804 | 30.8 | 51.5 | 54.3 | 801 | 7.3 | 13.9 | 18.5 | 2 | 18.9 |
+| Shot 4 | 1,003 | 22.2 | 46.1 | 49.2 | 991 | 9.9 | 28.1 | 29.3 | 238 | 14.1 |
+| Shot 5 | 729 | 23.7 | 35.7 | 52.4 | 564 | 15.0 | 30.3 | 38.9 | 319 | 15.3 |
+| Shot 6 | 446 | 31.0 | 41.5 | 55.5 | 446 | 12.0 | 20.2 | 22.9 | 67 | 18.8 |
+| Shot 7 | 915 | 23.8 | 47.1 | 50.8 | 869 | 5.3 | 11.5 | 25.4 | 1 | 15.8 |
+| The collapse, in shot 4 | 306 | 22.0 | 47.1 | 49.2 | 294 | 12.5 | 25.2 | 29.3 | 63 | 13.9 |
+| The ruin, in shot 4 | 256 | 20.9 | 28.1 | 28.5 | 256 | 17.4 | 28.8 | 29.1 | 175 | 13.2 |
+
+**Where the memory is**, at the highest of 33 readings at 1920 × 1080, 1,824 MB: 603 MB are the heap, 1,212 MB graphics memory, 9 MB the rest. Our frame lists plan at most 516 MB of the graphics memory, counted without a GPU, and planned up to 881 MB before. So at least 696 MB are in none of our lists, and at least 580 MB at 64 × 64. Most of it is there after the first five seconds. It is probably the driver's own, but the system's list doesn't say what it is for.
