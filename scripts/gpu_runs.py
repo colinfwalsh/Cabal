@@ -7,9 +7,11 @@
                                             front, windows
 
 A mistake on the GPU can lock up the whole Mac, for every program on it. So one program runs at a time, each with
-a time limit, and before and after each this looks for training runs, GPU errors in the system log and new
-gpuEvent reports. At the first trouble it stops for good: build/gpu_runs/STOPPED says why, and nothing starts
-again until a person has read it and deleted it. Build first: scripts/check.sh build
+a time limit. Before each this looks for training runs, and after each for new gpuEvent reports. Beside each it
+reads the system log as it is written, because the kernel's lines can be read for only a second or two. A program
+starts when the log has given a line of the kernel, and it is ended when the log has a GPU error, drops messages or
+ends. At the first trouble this stops for good: build/gpu_runs/STOPPED says why, and nothing starts again, in no
+worktree of this repository, until a person has read it and deleted it. Build first: scripts/check.sh build
 
 `shift` plays all of Load-bearing from a recording, which it makes before, without the GPU. A recording that ends
 differently with pictures is trouble like any other.
@@ -26,6 +28,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 from check_demo import Course, DEMO, Engine
@@ -53,8 +56,14 @@ LIMIT_S = 20
 SHIFT_LIMIT_S = 200
 SHIFT_CHECKED_LIMIT_S = 300
 SHIFT_PROJECT = os.path.join("build", "gpu_runs", "load_bearing")
-GPU_ERRORS = ('(process == "kernel" AND (eventMessage CONTAINS[c] "gpu" OR eventMessage CONTAINS[c] "agx")) '
-              'OR eventMessage CONTAINS[c] "GPUCommandBuffer"')
+# All lines of the kernel, because they also show that the log still comes, and what programs say about failed work.
+WATCHED = 'process == "kernel" OR eventMessage CONTAINS[c] "GPUCommandBuffer"'
+# The system writes about an error a little later.
+LATER_S = 2
+# In four minutes of 2027-01-01 the kernel was never silent for longer than 1.0 s, on a busy computer.
+QUIET_S = 20
+# The kernel writes about 10 KB/s. What goes beyond this is checked but not kept.
+MAX_LOG_BYTES = 8_000_000
 LAYERS = {"MTL_DEBUG_LAYER": "1", "MTL_SHADER_VALIDATION": "1"}
 # macOS 27.3 stops a program whose textures change their size under this one check.
 RESIZING = {**LAYERS, "MTL_SHADER_VALIDATION_RESOURCE_USAGE": "0"}
@@ -203,10 +212,22 @@ def who_trains():
             if re.search(r"train|torch|mlx", line, re.I) and not compiler.match(line) and " grep " not in line]
 
 
+def worktrees():
+    """The folders of all worktrees of this repository. They share one GPU."""
+    listed = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=ROOT, capture_output=True, text=True).stdout
+    return [line.removeprefix("worktree ") for line in listed.splitlines() if line.startswith("worktree ")]
+
+
+def stopped():
+    """The first STOPPED file, here or in another worktree, or None."""
+    paths = [STOPPED] + [os.path.join(path, "build", "gpu_runs", "STOPPED") for path in worktrees()]
+    return next((path for path in paths if os.path.exists(path)), None)
+
+
 def look_before():
-    if os.path.exists(STOPPED):
-        raise NotNow(f"stopped earlier. Read {STOPPED}, and delete it only when it is clear what happened:\n"
-                     + open(STOPPED).read())
+    stop = stopped()
+    if stop:
+        raise NotNow(f"stopped earlier. Read {stop}, and delete it only when it is clear what happened:\n" + open(stop).read())
     busy = who_trains()
     if busy:
         raise NotNow("somebody else computes on the GPU, so try again when it has ended:\n  " + "\n  ".join(busy))
@@ -220,37 +241,149 @@ def look_before():
                 raise NotNow("another Cabal program uses the GPU; wait until it has ended")
 
 
-def look_after(start, reports):
-    # The system writes both a little later.
-    time.sleep(2)
+def log_stream(seconds):
+    # It ends by itself in case this script is killed and can't end it.
+    return ["/usr/bin/log", "stream", "--style", "compact", "--timeout", f"{seconds + 120}s", "--predicate", WATCHED]
+
+
+class Watch:
+    """The system log while a program runs. Only its compact style says when it drops messages."""
+    LINE = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) \S+ +(.+?)\[(\d+):[0-9a-f]+\] (.*)")
+    DROPPED = re.compile(r"=== .*dropped|.*\blost (realtime|\S+ unreliable) messages from ")
+    # The sandbox forbids something to a program with GPU in its name, such as com.apple.WebKit.GPU.
+    SANDBOX = re.compile(r"\[com\.apple\.sandbox\.reporting:\w+\] Sandbox:")
+    # `log` writes down with what it was called, so a search for GPU errors looks like one.
+    OWN = re.compile(r"\[com\.apple\.log:\] log run noninteractively")
+
+    def __init__(self, path, seconds):
+        self.path, self.seconds = path, seconds
+        self.errors, self.left_out, self.dropped, self.ended = [], [], None, False
+        self.newest = ""  # When the newest line of the kernel was written, as the log says it.
+        self.kernel = self.harmless = False  # Of the message that the last line belongs to.
+
+    def __enter__(self):
+        self.file = open(self.path, "w")
+        self.process = subprocess.Popen(log_stream(self.seconds), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+        return self
+
+    def __exit__(self, *_):
+        """Ends this stream and no other."""
+        self.process.terminate()
+        try:
+            self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.reader.join()
+        self.process.stdout.close()
+        self.file.close()
+
+    def read(self):
+        size = 0
+        try:
+            for line in self.process.stdout:
+                self.check(line)
+                if size < MAX_LOG_BYTES:
+                    self.file.write(line)
+                    size += len(line.encode())
+                    if size >= MAX_LOG_BYTES:
+                        self.file.write("The rest was checked too, but it isn't kept.\n")
+        finally:
+            self.ended = True
+
+    def check(self, line):
+        line = line.rstrip("\n")
+        if self.DROPPED.match(line):
+            self.dropped = self.dropped or line
+            return
+        found = self.LINE.match(line)
+        text = line
+        if found:
+            when, name, pid, text = found.groups()
+            self.kernel = name == "kernel" and pid == "0"
+            self.harmless = bool(self.kernel and self.SANDBOX.match(text) or name == "log" and self.OWN.match(text))
+            if self.kernel:
+                self.newest = when
+        elif line.startswith("Filtering the log data using "):
+            return
+        if re.search("gpu|agx" if self.kernel else "GPUCommandBuffer", text, re.I):
+            (self.left_out if self.harmless else self.errors).append(line)
+
+    def trouble(self):
+        """Why nobody may go on, or None."""
+        if self.errors:
+            return "GPU errors in the system log:\n  " + "\n  ".join(line[:300] for line in self.errors[:10])
+        if self.dropped:
+            return f"the system log dropped messages, so nobody can say that there was no GPU error: {self.dropped}"
+        if self.ended:
+            return f"the stream of the system log ended early, so nobody can say that there was no GPU error; {self.path}"
+        return None
+
+    def delivers(self, since=""):
+        """Waits for a line of the kernel, if given a time for one that was written then or later."""
+        end = time.monotonic() + QUIET_S
+        while not (self.newest and self.newest >= since):
+            if time.monotonic() > end or self.trouble():
+                return False
+            time.sleep(0.02)
+        return True
+
+    def start(self):
+        delivers = self.delivers()
+        if self.errors:
+            raise Trouble(self.trouble())
+        if self.trouble() or not delivers:
+            raise NotNow("nothing was started, because nobody would see a GPU error: "
+                         + (self.trouble() or f"the system log gave no line of the kernel in {QUIET_S} seconds; {self.path}"))
+
+    def finish(self):
+        """What the log had against the program that has just ended, or None."""
+        time.sleep(LATER_S)
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        delivers = self.delivers(now)
+        if self.trouble() or delivers:
+            return self.trouble()
+        return (f"the system log gave no line of the kernel in the {QUIET_S} seconds after the program, so nobody can say that "
+                f"there was no GPU error; {self.path}")
+
+
+def look_after(watch, reports):
+    """Everything that the system has against the program that has just ended."""
+    wrong = [watch.finish()]
+    if watch.left_out:
+        print(f"  lines of the log left out, because they are no GPU errors: {len(watch.left_out)}; {watch.path}")
+        for line in watch.left_out[:20]:
+            print("    " + line[:230])
     new = sorted(set(glob.glob(REPORTS)) - reports)
     if new:
-        raise Trouble("new reports of a GPU fault: " + ", ".join(new))
-    form = "%Y-%m-%d %H:%M:%S"
-    end = datetime.datetime.now() + datetime.timedelta(seconds=1)
-    log = subprocess.run(["/usr/bin/log", "show", "--start", start.strftime(form), "--end", end.strftime(form),
-                          "--style", "compact", "--predicate", GPU_ERRORS], capture_output=True, text=True, timeout=60)
-    if log.returncode != 0:
-        raise Trouble("the system log can't be read, so nobody would see an error: " + log.stderr[:300])
-    lines = [line for line in log.stdout.splitlines() if re.match(r"\d{4}-", line)]
-    if lines:
-        raise Trouble("GPU errors in the system log:\n  " + "\n  ".join(line[:300] for line in lines[:10]))
+        wrong.append("new reports of a GPU fault: " + ", ".join(new))
+    return [text for text in wrong if text]
 
 
-def execute(command, environment, limit, output):
-    """Runs a program and ends it, with everything it started, when it takes too long."""
+def execute(command, environment, limit, output, watch=None):
+    """Runs a program and ends it, with everything it started, when it takes too long or the watch has seen trouble."""
     clean = {k: v for k, v in os.environ.items() if k != "CABAL_GPU" and not k.startswith("MTL_")}
     with open(output, "w") as f:
         p = subprocess.Popen(command, cwd=ROOT, env={**clean, **environment}, stdin=subprocess.DEVNULL, stdout=f,
                              stderr=subprocess.STDOUT, start_new_session=True)
+        end = time.monotonic() + limit
         try:
-            return p.wait(timeout=limit)
-        except BaseException as e:
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait()
-            if isinstance(e, subprocess.TimeoutExpired):
-                return None
-            raise
+            while time.monotonic() < end and not (watch and watch.trouble()):
+                try:
+                    return p.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+            return None
+        finally:
+            if p.returncode is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass  # It has just ended by itself.
+                p.wait()
 
 
 def one(run, number, pretend):
@@ -282,18 +415,24 @@ def one(run, number, pretend):
             command = ["/usr/bin/time", "-l", *command]
     limit = run.get("limit", LIMIT_S)
     reports = set(glob.glob(REPORTS))
-    start = datetime.datetime.now()
-    before = time.monotonic()
-    code = execute(command, environment, limit, stem + ".log")
-    took = time.monotonic() - before
-    text = open(stem + ".log", errors="replace").read()
-    if code is None:
-        raise Trouble(f"it didn't end within {limit} seconds and was killed; {stem}.log")
-    if code != 0:
-        raise Trouble(f"it ended with {code} after {took:.1f} s; {stem}.log:\n{text[-1500:]}")
-    if "test" in run and " passed=1 " not in text:
-        raise Trouble(f"not exactly one test passed; {stem}.log:\n{text[-800:]}")
-    look_after(start, reports)
+    wrong = []
+    with Watch(stem + ".system.log", limit) as watch:
+        watch.start()
+        before = time.monotonic()
+        code = execute(command, environment, limit, stem + ".log", watch)
+        took = time.monotonic() - before
+        text = open(stem + ".log", errors="replace").read()
+        if code is None and watch.trouble():
+            wrong.append(f"it was killed after {took:.1f} s because of the system log; {stem}.log")
+        elif code is None:
+            wrong.append(f"it didn't end within {limit} seconds and was killed; {stem}.log")
+        elif code != 0:
+            wrong.append(f"it ended with {code} after {took:.1f} s; {stem}.log:\n{text[-1500:]}")
+        elif "test" in run and " passed=1 " not in text:
+            wrong.append(f"not exactly one test passed; {stem}.log:\n{text[-800:]}")
+        wrong += look_after(watch, reports)
+    if wrong:
+        raise Trouble("\n".join(wrong))
     print(f"  ok, {took:.1f} s", flush=True)
     if "test" in run:
         for line in text.splitlines():
@@ -416,8 +555,9 @@ def main():
         # Once each is enough to try the script.
         todo = list({r["name"]: r for r in todo}.values())
     if stage == "shift" and any("play" in run for run in todo):
-        if os.path.exists(STOPPED):
-            sys.exit(f"stopped earlier. Read {STOPPED}, and delete it only when it is clear what happened")
+        stop = stopped()
+        if stop:
+            sys.exit(f"stopped earlier. Read {stop}, and delete it only when it is clear what happened")
         parts = prepare_shift()
         todo = [{**run, "play": run["play"] + parts} if "play" in run else run for run in todo]
     for i, run in enumerate(todo):

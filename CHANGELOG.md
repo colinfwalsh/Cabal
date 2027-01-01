@@ -234,6 +234,7 @@ The first version meant for others. If you used an earlier state of the reposito
 
 ### Fixed
 
+- `scripts/gpu_runs.py` looked for GPU errors in the system log only after each program. The kernel's lines can be read back for only a second or two, so it could miss one from the middle of a run. It now reads the log while the program runs, starts nothing before the log has delivered a line of the kernel, and stops for good if the log has an error, drops messages or ends early. Lines of the sandbox about programs with GPU in their name are shown, but no longer count as errors.
 - In Load-bearing and Millhands, carriers put a crate down up to 1.85 m from their shoulders instead of 1.6 m. In Load-bearing, somebody standing up to 0.4 m high on rubble could be asked to put one where they couldn't reach, which was refused, and the crate fell. Taking a crate still needs 1.6 m. A random player found it.
 - In Load-bearing, pressing "Start" twice before one tick no longer asks for the mill a second time, which was refused. A random player found it.
 - In Load-bearing, "Play again" pressed twice before one tick, or together with G, no longer asks for a second rewind in the same tick, which was refused. With G, the game goes back to ask a program. Two random players found it.
