@@ -336,6 +336,10 @@ STEP, CLIMB = 0.35, 1.2
 BESIDE = 0.85  # How near they come to what they take: half a rack, half a person, and one cell of the ground.
 # From the feet to a place that is in reach: 1.1 m along the floor at the most, to the low shelf as to the other places.
 IN_REACH = {"rack_a": 1.2, "rack_b": 1.5, "cart_a": 1.5, "cart_b": 1.5}
+TAKE = 1.6  # From the shoulders to what they take.
+# And to where they put it. The largest of them is 1.84 m from the low shelf with their feet just below ON_THE_FLOOR and as far away as IN_REACH lets them be.
+PUT = 1.85
+ON_THE_FLOOR = 0.4
 ROUND_TRIP = ("cart_a", "rack_a", "cart_b", "rack_b", "rack_a", "cart_a", "rack_b", "cart_b")  # Where the eight legs of a carrier end.
 # Metres in a second for four kinds of people when they have to get out: from a trot to a run.
 PACES = (2.0, 2.4, 2.8, 3.2)
@@ -540,7 +544,7 @@ def door_blocked():
 
 def on_the_floor(shift, yes=True):
     """Whoever stands on a rack that has come down has their feet near a place and their shoulders too far above it."""
-    return [{"check": "position", "of": "self", "axis": "y", "op": "<" if yes else ">=", "value": 0.4}] if shift.racks_tip else []
+    return [{"check": "position", "of": "self", "axis": "y", "op": "<" if yes else ">=", "value": ON_THE_FLOOR}] if shift.racks_tip else []
 
 
 def carrying(shift):
@@ -554,7 +558,7 @@ def carrying(shift):
         out.append(rule(f"carry {k}: otherwise", topic("now"), [add("leg", 1 if fetches else -1), *later(1, "go")], when=now("go", "work", mine, leg, holds(fetches))))
         spot = ROUND_TRIP[k]
         out.append(rule(f"carry {k}: there", topic("there"), keep(pose="stoop" if spot == "rack_a" else "lean", doing=spot), when=[AT_WORK, mine, leg]))
-        reach = {"to": f"my:t{k}", "within": 1.6, "seconds": 0.35}
+        reach = {"to": f"my:t{k}", "within": TAKE if fetches else PUT, "seconds": 0.35}
         out.append(rule(f"carry {k}: hands", topic("hands"), [{"action": "take" if fetches else "let_go", **reach}],
                         when=[AT_WORK, mine, leg, holds(not fetches), {"check": "near", "of": "self", "to": f"my:t{k}", "within": IN_REACH[spot]}, *on_the_floor(shift)]))
         done = [holds()] if fetches else []
@@ -605,8 +609,8 @@ def working(shift, ids):
         *(rule(f"up again, to the door, {mode}", topic("risen"), [*LONG_STEPS, *keep(mode="leave", pose="-", doing="-", upper="-"), *later(5, "run")], when=[own("mode", mode)]) for mode in ("leave", "door", "guide", "fallen", "help")),
         # Not among racks that have tipped: one that holds somebody again who stands in it throws them down.
         *(rule(f"on firm ground{side}", {"event": "every", "ticks": 20}, [put("self", "rigid_body", step_height=STEP), put("self", "collider", mask=EVERYTHING), *keep(climbs=False, stuck=0)], each=ALL,
-               when=[own("climbs", True), STANDS, {"check": "has_way", "of": "self", "to": "tag:outside", "within": AROUND},
-                     {"check": "position", "of": "self", "axis": "y", "op": "<", "value": 0.1}, *beside])
+               when=[own("climbs", True), STANDS, {"check": "position", "of": "self", "axis": "y", "op": "<", "value": 0.1}, *beside,
+                     {"check": "has_way", "of": "self", "to": "tag:outside", "within": AROUND}])  # Last, because it searches and the others only look.
           for side, beside in ([(f", {n}", [is_at(line)]) for n, line in enumerate(beside_the_racks(shift))] if shift.racks_tip else [("", [])])),
     ]
     # Whoever lies pinned or has tried often enough wriggles out: until firm ground, racks and crates don't hold them any more.
@@ -721,7 +725,7 @@ def leaving(shift):
         # Whoever stands with a crate where it belongs or where it has just been puts it there, everybody else down in front of
         # them. In front of a rack that would be under its lowest shelf, and the crate would lift the rack. A broom just falls.
         # On an even leg it is in their hands because they have just taken it: what `t0` fetched stood at `t5`, `t2` at `t7`…
-        *(rule(f"put it there {k}: {place}", topic("now"), [{"action": "let_go", "to": f"my:t{place}", "within": 1.6, "seconds": 0.35}, *keep(doing="put")],
+        *(rule(f"put it there {k}: {place}", topic("now"), [{"action": "let_go", "to": f"my:t{place}", "within": PUT, "seconds": 0.35}, *keep(doing="put")],
                when=now("leave", "leave", own("job", "carry"), own("leg", k), own("doing", "put", "!="), holds(), {"check": "near", "of": "self", "to": f"my:t{place}", "within": IN_REACH[ROUND_TRIP[place]]}, *on_the_floor(shift)))
           for k in range(8) for place in ((k, (k + 4) % 8) if k % 2 else ((k + 5) % 8,))),
         rule("put it down", topic("now"), [{"action": "let_go", "to": "self", "at": at(0, CRATE / 2 + 0.01, -0.62)}],
