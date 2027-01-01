@@ -31,6 +31,9 @@ enum {
     MAX_WORK = 16384,
     // Frames on their way at the same time, at most.
     FRAMES = 3,
+    // The memory for what only the GPU writes grows in steps of this many bytes, so that a frame which needs a
+    // little more than the one before it finds room.
+    SCRATCH_STEP = 16 << 20,
     // The window's pictures: `Bgra8` in FORMATS.
     SCREEN_FORMAT = 1,
     // A frame that takes longer has gone wrong. The system itself ends one after a few seconds.
@@ -56,6 +59,8 @@ typedef struct {
     Shape shape;
     uint32_t block;
     BOOL tileOnly, used, isScreen;
+    // A buffer of one frame that lies in `CabalGpu.scratch` instead of the frame's arena.
+    BOOL inScratch;
     NSString *name;
     id<MTLBuffer> buffer;
     id<MTLTexture> texture;
@@ -94,7 +99,7 @@ typedef struct {
     id<MTL4CommandAllocator> allocator;
     id<MTL4CommandBuffer> commands;
     id<MTL4CounterHeap> stamps;
-    // The frame's own buffers, one after the other, with the staging words in front.
+    // What the processor writes and reads: the staging words, and behind them the answers.
     id<MTLBuffer> arena;
     uint64_t arenaUsed;
     // Everything the frame uses. The GPU doesn't keep it alive, so this does until the frame is done.
@@ -141,6 +146,8 @@ typedef struct {
     // Memory for textures of one frame, by block, and the textures made in it so far.
     NSMutableArray<id<MTLHeap>> *blocks;
     NSMutableArray<CabalResource *> *textures;
+    // Memory for the buffers of one frame that only the GPU uses.
+    id<MTLBuffer> scratch;
     // Which slots of `table` the pass before filled.
     uint32_t boundBuffers, boundTextures;
     // Why nothing more can be drawn, once a frame went wrong.
@@ -501,6 +508,22 @@ static uint64_t placeTextures(CabalGpu *g, NSArray<CabalResource *> *all, uint32
     return 0;
 }
 
+// Memory for what only the GPU writes. All frames use the same, as they do with the blocks of textures. A
+// frame on its way may still need the old one.
+static uint64_t placeScratch(CabalGpu *g, uint64_t bytes) {
+    uint64_t have = g->scratch.length;
+    if (have >= bytes && have / 2 <= MAX(bytes, (uint64_t)SCRATCH_STEP)) return 0;
+    uint64_t most = g->device.maxBufferLength, size = MIN((bytes + SCRATCH_STEP - 1) / SCRATCH_STEP * SCRATCH_STEP, most);
+    if (g->scratch) retire(g, g->scratch);
+    g->scratch = nil;
+    if (bytes == 0) return 0;
+    if (bytes <= most) g->scratch = [g->device newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    if (!g->scratch) return failWith([NSString stringWithFormat:@"the GPU has no room for the buffers of this frame (%llu MB); draw a smaller picture or a smaller scene", (unsigned long long)(bytes >> 20)]);
+    g->scratch.label = @"scratch";
+    [g->residents addAllocation:g->scratch];
+    return 0;
+}
+
 // The memory of `now`, which no frame on its way uses.
 static uint64_t growArena(CabalGpu *g, uint64_t bytes) {
     CabalFrame *f = g->now;
@@ -664,7 +687,7 @@ static void waitFor(id<MTL4CommandEncoder> e, Wait a) {
 // The buffer of a resource and where the resource begins in it.
 static id<MTLBuffer> bufferOf(CabalGpu *g, CabalResource *r, uint64_t *from) {
     *from = r->key == 0 ? r->from : 0;
-    return r->key == 0 ? g->now->arena : r->buffer;
+    return r->key != 0 ? r->buffer : r->inScratch ? g->scratch : g->now->arena;
 }
 
 typedef struct {
@@ -903,7 +926,7 @@ static uint64_t encodePass(CabalGpu *g, Words *w, uint32_t p, NSArray<CabalResou
 
 // ------------------------------------------------------------------------------------------- the frame
 
-static uint64_t readResource(CabalGpu *g, Words *w, uint64_t arenaBytes, uint32_t blockCount, NSMutableArray<CabalResource *> *all, NSMutableArray<NSNumber *> *made) {
+static uint64_t readResource(CabalGpu *g, Words *w, uint64_t arenaBytes, uint64_t scratchBytes, uint32_t blockCount, NSMutableArray<CabalResource *> *all, NSMutableArray<NSNumber *> *made) {
     CabalResource *r = [CabalResource new];
     r->key = nextLong(w);
     uint32_t type = nextBelow(w, 3);
@@ -928,7 +951,9 @@ static uint64_t readResource(CabalGpu *g, Words *w, uint64_t arenaBytes, uint32_
     } else {
         r->bytes = nextLong(w);
         r->from = nextLong(w);
-        if (r->bytes == 0 || (r->key == 0 && (r->from > arenaBytes || r->bytes > arenaBytes - r->from))) w->bad = YES;
+        r->inScratch = next(w) != 0;
+        uint64_t room = r->inScratch ? scratchBytes : arenaBytes;
+        if (r->bytes == 0 || (r->key == 0 && (r->from > room || r->bytes > room - r->from))) w->bad = YES;
     }
     r->name = nextText(w);
     if (w->bad) return badWords(@"a resource");
@@ -1023,7 +1048,7 @@ uint64_t cabal_metal_gpu_send(const uint32_t *words, size_t words_len, const uin
         if (next(&w) != MAGIC) return badWords(@"the first word");
         uint32_t resourceCount = nextBelow(&w, MAX_RESOURCES + 1), pipelineCount = nextBelow(&w, MAX_PIPELINES + 1), uploadCount = next(&w);
         uint32_t passCount = nextBelow(&w, MAX_PASSES + 1), givenUp = next(&w), blockCount = nextBelow(&w, MAX_RESOURCES + 1), stagingWords = next(&w);
-        uint64_t arenaBytes = nextLong(&w);
+        uint64_t arenaBytes = nextLong(&w), scratchBytes = nextLong(&w);
         uint32_t copiesUploads = next(&w);
         if (w.bad || stagingWords != staging_len || (uint64_t)staging_len * 4 > arenaBytes) return badWords(@"the counts");
 
@@ -1031,9 +1056,10 @@ uint64_t cabal_metal_gpu_send(const uint32_t *words, size_t words_len, const uin
         NSMutableArray<CabalPipeline *> *pipes = [NSMutableArray arrayWithCapacity:pipelineCount];
         NSMutableArray<NSNumber *> *made = [NSMutableArray new];
         uint64_t failed = 0;
-        for (uint32_t i = 0; i < resourceCount && !failed; i++) failed = readResource(g, &w, arenaBytes, blockCount, all, made);
+        for (uint32_t i = 0; i < resourceCount && !failed; i++) failed = readResource(g, &w, arenaBytes, scratchBytes, blockCount, all, made);
         for (uint32_t i = 0; i < pipelineCount && !failed; i++) failed = readPipeline(g, &w, pipes);
         if (!failed) failed = placeTextures(g, all, blockCount);
+        if (!failed) failed = placeScratch(g, scratchBytes);
         if (!failed) failed = growArena(g, MAX(arenaBytes, 4));
         if (!failed && (size_t)(w.end - w.at) < (uint64_t)uploadCount * 6) failed = badWords(@"the uploads");
         if (!failed) {
