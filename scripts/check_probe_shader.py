@@ -36,7 +36,7 @@ static double all_of(float3 a) { return double(a.x) + a.y + a.z; }
 /// The buffers of the probes, and their passes.
 struct Finder : Kernels {
     std::vector<LightLook> seen;
-    std::vector<uint> asked, shiny, squares, extras, ties, blocks, packed;
+    std::vector<uint> asked, shiny, squares, extras, asks, ties, blocks, packed;
     std::vector<ProbeLit> lit;
     std::vector<float4> loose;
 
@@ -53,6 +53,7 @@ struct Finder : Kernels {
         make(squares, (p.columns + 1) * (p.rows + 1));
         make(extras, p.tiles * EXTRAS_OF_TILE);
         make(ties, p.probes * TIE_WORDS);
+        make(asks, ASK_COUNTS + p.probes * ASKS_OF_PROBE);
         make(blocks, blocks_of(p.tiles * EXTRAS_OF_TILE));
         make(lit, p.probes);
         make(loose, 3 * p.tiles);
@@ -60,7 +61,7 @@ struct Finder : Kernels {
     }
     uint squares_of() const { return (p.columns + 1) * (p.rows + 1); }
     bool all_whole() const {
-        return are_whole() && is_whole(seen) && is_whole(shiny) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(ties) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
+        return are_whole() && is_whole(seen) && is_whole(shiny) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(asks) && is_whole(ties) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
     }
 
     void look() {
@@ -89,15 +90,16 @@ struct Finder : Kernels {
         });
         cover();
         for (uint round = 0; round < EXTRAS_OF_TILE; round++) { add(round); }
-        dispatch(blocks_of(p.tiles * EXTRAS_OF_TILE), [&](uint t) { count_extras(t, p, asked.data(), blocks.data()); });
+        dispatch(blocks_of(p.tiles * EXTRAS_OF_TILE), [&](uint t) { count_extras(t, p, asked.data(), asks.data(), blocks.data()); });
         dispatch(p.tiles * EXTRAS_OF_TILE, [&](uint t) { number_extras(t, p, seen.data(), asked.data(), extras.data(), blocks.data(), probes.data()); });
         tie();
         hide();
     }
     void tie() {
-        dispatch(p.probes, [&](uint t) {
+        dispatch(p.probes, [&](uint t) { pair_probes(t, l.n, p, squares.data(), extras.data(), (atomic_uint*)asks.data(), ties.data(), probes.data()); });
+        dispatch(p.probes * PAIRS_AT_ONCE, [&](uint t) {
             tie_probes(t, w.n, w.nodes, w.order, w.items, w.mesh_nodes, w.triangles, w.volumes, w.places, w.chunks, w.bricks, l.n, p,
-                       (atomic_uint*)squares.data(), extras.data(), ties.data(), probes.data());
+                       (atomic_uint*)squares.data(), extras.data(), asks.data(), (atomic_uint*)ties.data(), probes.data());
         });
     }
     void hide() {
@@ -277,6 +279,7 @@ static int run(int count, char** args) {
                     if (number != NO_PROBE) { g.probes[number].is_used = tile + 1; }
                 }
             }
+            g.asks[PAIRS_OF_PROBES] = 0;
             g.tie();
             for (uint n = 0; n < of_squares; n++) { other_cuts += ((g.squares[n] & IS_CUT) != 0) != ((squares[n] & 512) != 0); }
             __builtin_memcpy((void*)g.found.data(), its_found.data(), of_found * sizeof(FoundRay));

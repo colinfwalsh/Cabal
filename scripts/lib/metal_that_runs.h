@@ -122,6 +122,7 @@ static uint atomic_fetch_or_explicit(volatile atomic_uint* a, uint other, memory
     return before;
 }
 static uint atomic_load_explicit(const volatile atomic_uint* a, memory_order) { return a->kept; }
+static void atomic_store_explicit(volatile atomic_uint* a, uint wanted, memory_order) { a->kept = wanted; }
 // Every fifth try fails for no reason, as it may on a GPU.
 static bool atomic_compare_exchange_weak_explicit(volatile atomic_uint* a, uint* expected, uint wanted, memory_order, memory_order) {
     static uint tries = 0;

@@ -42,6 +42,14 @@ constant float LEAST_TURN = 0.01f;
 /// one that would match doesn't see it.
 constant uint TIE_WORDS = 3;
 constant uint NEAR_WALL = 0x80000000;
+/// What has to ask a ray stands in a list, so that each thread of the next pass can follow a ray of its own: threads that
+/// run together wait for the one with the most. First in its buffer comes how long the list is.
+constant uint ASK_COUNTS = 1;
+constant uint PAIRS_OF_PROBES = 0;
+/// A probe has 80 others around it at most, and each pair is there once.
+constant uint ASKS_OF_PROBE = 40;
+/// So many threads for each probe follow the rays. In four pictures of two games none of them had a second one.
+constant uint PAIRS_AT_ONCE = 2;
 
 /// The number of a triangle of a mesh, or 1. A probe of the grid has it in `is_used`. A further one has its tile there,
 /// counted from 1.
@@ -87,18 +95,14 @@ static bool sees_around(float3 at, float3 n, float3 other, float3 other_n, float
     return sees_above(at, n, other, other_n, 0.5f * slack + 0.3f * bend * length(other - at), w);
 }
 
-/// The groups of a square, also while threads mark it.
-static uint groups_of(const device uint* squares, uint n) { return squares[n]; }
-static uint groups_of(const device atomic_uint* squares, uint n) { return atomic_load_explicit(&squares[n], memory_order_relaxed); }
-
 /// Whether two probes of the grid side by side, also diagonally, lie on one surface and see each other. Two in one row or
 /// column have a square on either side of them.
-template <class Square> static bool is_connected(uint2 a, uint2 b, const device Square* squares, const device LightPlan& p) {
+static bool is_connected(uint2 a, uint2 b, const device uint* squares, const device LightPlan& p) {
     const uint2 first = max(a, b);
     for (uint n = 0; n < 2; n++) {
         if (n == 1 && a.x != b.x && a.y != b.y) { break; }
         const uint2 square = n == 0 ? first : a.y == b.y ? first + uint2(0, 1) : first + uint2(1, 0);
-        const uint groups = groups_of(squares, square.y * (p.columns + 1) + square.x);
+        const uint groups = squares[square.y * (p.columns + 1) + square.x];
         // The probe left above the square is the first of the four.
         const uint2 of_a = a + 1 - square, of_b = b + 1 - square;
         if (((groups >> (2 * (of_a.y * 2 + of_a.x))) & 3) == ((groups >> (2 * (of_b.y * 2 + of_b.x))) & 3)) { return true; }
@@ -342,11 +346,14 @@ kernel void add_extras(uint t [[thread_position_in_grid]],
     if (!(sum > LEAST_WEIGHT)) { atomic_fetch_min_explicit(&founders[(round + 1) * p.tiles + tile], own, memory_order_relaxed); }
 }
 
-// How many further probes there are in each 256 of the places for them: the first of all tiles, then the second ones.
+// How many further probes there are in each 256 of the places for them: the first of all tiles, then the second ones. The
+// list of what has to ask a ray is still empty.
 kernel void count_extras(uint t [[thread_position_in_grid]],
                          const device LightPlan& p [[buffer(20)]],
                          const device uint* founders [[buffer(24)]],
+                         device uint* asks [[buffer(27)]],
                          device uint* sums [[buffer(29)]]) {
+    if (t < ASK_COUNTS) { asks[t] = 0; }
     const uint first = t * COUNTED_AT_ONCE, all = p.tiles * EXTRAS_OF_TILE;
     if (first >= all) { return; }
     uint count = 0;
@@ -402,8 +409,54 @@ static float2 tie_of(const device LightProbe& a, const device LightProbe& b, flo
 /// The tile of a probe that is used.
 static uint tile_of(uint number, const device LightProbe* probes, const device LightPlan& p) { return number < p.tiles ? number : probes[number].is_used - 1; }
 
-// Ties each probe to those of its tile and of the eight around that lie on the same surface and see it. Two that would
-// match but don't see each other show that a wall cuts the squares between their tiles.
+/// Puts something into the list of what has to ask a ray.
+static void ask_ray(uint what, device atomic_uint* asks, const device LightPlan& p) {
+    const uint row = atomic_fetch_add_explicit(&asks[PAIRS_OF_PROBES], 1, memory_order_relaxed);
+    if (row < p.probes * ASKS_OF_PROBE) { atomic_store_explicit(&asks[ASK_COUNTS + row], what, memory_order_relaxed); }
+}
+
+/// The bit of probe `i` of the tile `m` of the nine around, in word `m / 3` of the ties.
+static uint tie_bit(uint m, uint i) { return 1u << (m % 3 * (EXTRAS_OF_TILE + 1) + i); }
+
+// Ties each probe to those of the grid around it that lie on the same surface for certain. Pairs of others that would match
+// have to ask a ray whether they see each other. The one with the smaller number lists the pair.
+kernel void pair_probes(uint t [[thread_position_in_grid]],
+                        const device LightSizes& light_sizes [[buffer(10)]],
+                        const device LightPlan& p [[buffer(20)]],
+                        const device uint* squares [[buffer(25)]],
+                        const device uint* extras [[buffer(26)]],
+                        device atomic_uint* asks [[buffer(27)]],
+                        device uint* ties [[buffer(29)]],
+                        const device LightProbe* probes [[buffer(30)]]) {
+    if (t >= p.probes) { return; }
+    uint words[TIE_WORDS] = {0, 0, 0};
+    if (probes[t].is_used != 0) {
+        const float3 shift = light_sizes.shift.xyz;
+        const uint tile = tile_of(t, probes, p);
+        const uint2 own = uint2(tile % p.columns, tile / p.columns);
+        uint place = 0;
+        while (place < EXTRAS_OF_TILE && probe_near(tile, place, extras, p) != t) { place++; }
+        for (uint m = 0; m < 9; m++) {
+            // Left of the first column comes the largest number.
+            const uint2 there = own + uint2(m % 3, m / 3) - 1;
+            if (there.x >= p.columns || there.y >= p.rows) { continue; }
+            for (uint i = 0; i <= EXTRAS_OF_TILE; i++) {
+                const uint other = probe_near(there.y * p.columns + there.x, i, extras, p);
+                if (other >= p.probes) { break; }
+                if (other == t || probes[other].is_used == 0) { continue; }
+                // Both say the same of each other.
+                const device LightProbe& a = probes[min(t, other)];
+                const device LightProbe& b = probes[max(t, other)];
+                if (max(t, other) < p.tiles && is_connected(own, there, squares, p) && lie_together(a, b, reach_of(a, shift, p))) { words[m / 3] |= tie_bit(m, i); }
+                else if (t < other && tie_of(a, b, shift).x > 0.0f) { ask_ray(((t * 9 + m) * 9 + i) * 9 + place, asks, p); }
+            }
+        }
+    }
+    for (uint k = 0; k < TIE_WORDS; k++) { ties[t * TIE_WORDS + k] = words[k]; }
+}
+
+// Asks whether the two probes of a pair see each other, and ties them if they do. Two that would match but don't see each
+// other show that a wall cuts the squares between their tiles.
 kernel void tie_probes(uint t [[thread_position_in_grid]],
                        const device TraceSizes& ray_sizes [[buffer(0)]],
                        const device RayNode* ray_nodes [[buffer(1)]],
@@ -419,47 +472,35 @@ kernel void tie_probes(uint t [[thread_position_in_grid]],
                        const device LightPlan& p [[buffer(20)]],
                        device atomic_uint* squares [[buffer(25)]],
                        const device uint* extras [[buffer(26)]],
-                       device uint* ties [[buffer(29)]],
+                       const device uint* asks [[buffer(27)]],
+                       device atomic_uint* ties [[buffer(29)]],
                        const device LightProbe* probes [[buffer(30)]]) {
-    if (t >= p.probes) { return; }
-    uint words[TIE_WORDS] = {0, 0, 0};
-    if (probes[t].is_used != 0) {
-        const TraceSizes ray_n = ray_sizes;
-        const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
-        const float3 shift = light_sizes.shift.xyz;
-        const uint tile = tile_of(t, probes, p);
-        const uint2 own = uint2(tile % p.columns, tile / p.columns);
-        uint count = 0;
-        for (uint m = 0; m < 9; m++) {
-            // Left of the first column comes the largest number.
-            const uint2 there = own + uint2(m % 3, m / 3) - 1;
-            if (there.x >= p.columns || there.y >= p.rows) { continue; }
-            for (uint i = 0; i <= EXTRAS_OF_TILE; i++) {
-                const uint other = probe_near(there.y * p.columns + there.x, i, extras, p);
-                if (other >= p.probes) { break; }
-                if (other == t || probes[other].is_used == 0) { continue; }
-                // Both say the same of each other.
-                const device LightProbe& a = probes[min(t, other)];
-                const device LightProbe& b = probes[max(t, other)];
-                if (max(t, other) >= p.tiles || !is_connected(own, there, squares, p) || !lie_together(a, b, reach_of(a, shift, p))) {
-                    const float2 tie = tie_of(a, b, shift);
-                    if (!(tie.x > 0.0f)) { continue; }
-                    if (!sees_around(a.origin, a.normal, b.origin, b.normal, plane_slack(a.origin, shift), w)) {
-                        words[0] |= NEAR_WALL;
-                        const uint2 first = max(own, there), last = min(own, there) + 1;
-                        for (uint y = first.y; y <= last.y; y++) {
-                            for (uint x = first.x; x <= last.x; x++) { atomic_fetch_or_explicit(&squares[y * (p.columns + 1) + x], IS_CUT, memory_order_relaxed); }
-                        }
-                        continue;
-                    }
-                    if (!(tie.y > 0.0f)) { continue; }
-                }
-                if (count < MOST_TIES) { words[m / 3] |= 1u << (m % 3 * 9 + i); }
-                count++;
+    const uint threads = p.probes * PAIRS_AT_ONCE, pairs = min(asks[PAIRS_OF_PROBES], p.probes * ASKS_OF_PROBE);
+    if (t >= threads || t >= pairs) { return; }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    const float3 shift = light_sizes.shift.xyz;
+    for (uint row = t; row < pairs; row += threads) {
+        // What `pair_probes` wrote: the probe, the tile beside it, which one it is there, and which one the first is in its own.
+        const uint pair = asks[ASK_COUNTS + row];
+        const uint first = pair / 729, m = pair / 81 % 9, i = pair / 9 % 9, place = pair % 9;
+        const uint tile = tile_of(first, probes, p);
+        const uint2 own = uint2(tile % p.columns, tile / p.columns), there = own + uint2(m % 3, m / 3) - 1;
+        const uint second = min(probe_near(there.y * p.columns + there.x, i, extras, p), p.probes - 1);
+        const device LightProbe& a = probes[first];
+        const device LightProbe& b = probes[second];
+        if (!sees_around(a.origin, a.normal, b.origin, b.normal, plane_slack(a.origin, shift), w)) {
+            atomic_fetch_or_explicit(&ties[first * TIE_WORDS], NEAR_WALL, memory_order_relaxed);
+            atomic_fetch_or_explicit(&ties[second * TIE_WORDS], NEAR_WALL, memory_order_relaxed);
+            const uint2 from = max(own, there), to = min(own, there) + 1;
+            for (uint y = from.y; y <= to.y; y++) {
+                for (uint x = from.x; x <= to.x; x++) { atomic_fetch_or_explicit(&squares[y * (p.columns + 1) + x], IS_CUT, memory_order_relaxed); }
             }
+        } else if (tie_of(a, b, shift).y > 0.0f) {
+            atomic_fetch_or_explicit(&ties[first * TIE_WORDS + m / 3], tie_bit(m, i), memory_order_relaxed);
+            atomic_fetch_or_explicit(&ties[second * TIE_WORDS + (8 - m) / 3], tie_bit(8 - m, place), memory_order_relaxed);
         }
     }
-    for (uint k = 0; k < TIE_WORDS; k++) { ties[t * TIE_WORDS + k] = words[k]; }
 }
 
 // Which probes each look doesn't see, for the pixels beside it. In a square that is only cut those near a wall are asked.
