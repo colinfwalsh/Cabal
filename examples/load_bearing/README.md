@@ -13,6 +13,7 @@ python3 examples/load_bearing/check_shift.py build/cabal_cli --pictures build/sh
 python3 scripts/check_demo.py build/cabal_cli --runs 5 --players 1       # replay, timing, memory and a random player
 python3 scripts/check_demo_posts.py build/cabal_cli --pictures build/posts  # shot 4 in wide and tall frames
 python3 scripts/check_demo_replay.py ./cabal                            # all 10,800 ticks with 1, 2, 4, 8 and 14 threads
+python3 scripts/check_demo_pictures.py ./cabal                          # the recorded shift again, with small pictures that nobody draws
 ```
 
 The game was made and tested without a window: with the inputs that the keys set, the buttons on the screen, and pictures of the software renderer. Nobody has played it with a mouse yet.
@@ -25,7 +26,7 @@ The game was made and tested without a window: with the inputs that the keys set
 | L, held | left shoulder | show the loads in colour, first from outside, then in the hall |
 | Tab | Y | open and close the board of the sixteen charges |
 | R | X | go back, when the line at the top says so |
-| G | B | in the ruin and at the end: ask [a program](RESCUE.md) for better steel |
+| G | B | in the second ruin and at the end: ask [a program](RESCUE.md) for better steel |
 
 When there is something to see that the player can't see from where they stand, a second camera shows it: the mill as it rises, the racks as they fall, the red posts, each charge, and the collapse with the tower in the picture. The first step with W A S D gives the player their own eyes back, and so does the end of a view that leads there. In the replay of shot 5 the keys belong to the replay.
 
@@ -78,7 +79,7 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
   Posts that are already gone change this. The same tick and the same posts always give the same collapse.
 - **The steel** is a beam with an H profile beside each post that carries more than 20 % of what breaks it. `build.py` measures the posts, puts it in, sets off all sixteen charges and refuses to save a mill that falls. 96 random attacks with 1 to 16 charges all left it standing, with at least 99 % of its voxels. In the end it carried at most 92 % of what breaks it, for a moment up to 185 %. The advice of `reinforce.py` isn't used here: on this mill, with its corner standing apart, it found nothing that holds.
 - **The shift** has twelve carriers, six press operators, six sweepers, five groups of three who talk, and a foreman. The hall has two carts, 147 crates, five racks and nine lamps on chains. The line shaft turns above the six presses. The winches and hoists are in [Millhands](../millhands/README.md).
-- **The budget** is a 4 ms median at work, at most 12 ms per tick during the collapse on one thread, and 2 GB including the saved moments. `scripts/check_demo.py` times the calls including hashes and measures memory without drawing. In the [latest comparison](../../docs/STATUS.md#the-shift-in-load-bearing) on a 14-core Mac, two runs stayed within the collapse budget and one tick in the third took 12.512 ms. Taking each tick's best of three times gave a work median of 1.710 ms. In an earlier test at load 34, even the best of five runs missed the budget on 652 of 1,719 ticks. Peak memory in that test was 298 MB with one thread.
+- **The budget** is a 4 ms median at work, at most 12 ms per tick during the collapse on one thread, and 2 GB including the saved moments. `scripts/check_demo.py` times the calls including hashes and measures memory without drawing. On a 14-core Mac one check of five runs in a row [met the collapse budget](../../docs/STATUS.md#the-12-ms-target) with little to spare. Later builds still missed it at times. In [another comparison](../../docs/STATUS.md#the-shift-in-load-bearing), taking each tick's best of three times gave a work median of 1.710 ms. In an earlier test at load 34, even the best of five runs missed the budget on 652 of 1,719 ticks. Peak memory in that test was 298 MB with one thread.
 - **The scenery** comes from formulas and seeded generators in `make_look.py`. The [asset records](#asset-origins) also cover the figures from Millhands.
 - **Everything one hears is made here too.** Bricks, beams, steel, charges, steps and the walls that rise have no recordings: the engine calculates their sound from what they are made of and how hard they meet, and the hall echoes as long as it has a roof. What it can't know comes from `make_sounds.py`, which makes the wind, bell, sliding door, lamps, switch, fuse and hammer blows. Millhands supplies the horn and presses.
 - **What is still poor:** there is no music, and it is silent for the two seconds in which time runs backwards. A blow with the hammer that first meets the bricks beside a shutter sounds of brick, also where the shutter is what one sees. When the mill has come down, its dust hides the ruin until the shot ends. Close to a charge the dust is a large even area, and it hides the post that breaks. The text beside a hash can still change after the hash is taken: "all but the corner fell" becomes "everything fell" when the corner follows some seconds later. The windows of the upper floors are plain holes. A tree is a picture on a card, which shows when the mill's shadow falls straight across it. The hammer floats without hands. Dust flows through the mill's walls. In a tall window the camera sees as much from top to bottom as in a wide one, so the mill is cut off at its sides. The lines of the run before stay in the picture until the game ends.
@@ -97,6 +98,7 @@ Instead of R in shot 7 you can press G: [a program joins the game](RESCUE.md), t
 | `play.py` | plays the game like a person, with inputs and buttons only. `--write` turns that into the play tests, `--pictures` and `--frames` draw it, `--sounds` writes what one hears |
 | `tests/story.test.json` | the course: each shot goes on where the one above it ended |
 | `agent.py`, `rescue.py`, `tests/rescue_*.test.json` and others | [the program that saves the mill](RESCUE.md) |
+| `fresh_agent.py`, `test_fresh_agent.py` | [tries in which a language model that has never seen the mill saves it](FRESH_AGENT.md) |
 
 ## Asset origins
 
@@ -180,6 +182,12 @@ Each shot has one to three tests that play the recorded inputs and check what is
 [`check_demo_posts.py`](../../scripts/check_demo_posts.py) follows the recorded inputs through the early look while the charges are locked and the longer look in shot 4. At three points it checks that the four red gauges are fully visible and separate in both wide and tall pictures. It also checks that walking takes control back from the crane.
 
 `scripts/check_demo_replay.py` continues the shift for 1,242 ticks after the final shot with no further inputs. It records both the elapsed tick and the simulation tick because rewinding changes only the latter. Every 60 ticks it compares a digest of all 60 pairs of world and physics hashes and their tick numbers against [the reference](../../tests/determinism/load_bearing.txt). A failure names the first differing interval. To repeat a single run, pass `--threads 4` or the thread count that failed. After an intentional change, `--write` updates the reference only if all five runs agree.
+
+`scripts/check_demo_pictures.py` records the 9,558 ticks with their three rewinds and compares the hash at the end with `cabal replay` and with `cabal play --replay --no-gpu`, which prepares a picture of 320 × 180 for every tick and draws none. `--keep shift.json` keeps the recording. Copied into the project folder, it plays in a window:
+
+```sh
+build/cabal_cli play load_bearing.game.json --project examples/load_bearing --replay shift.json
+```
 
 To time five consecutive plays, use a release build on mains power.
 

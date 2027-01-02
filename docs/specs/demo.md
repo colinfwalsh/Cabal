@@ -76,7 +76,7 @@ On an M4 Max at 1920 × 1080, with 60 pictures a second:
 - **Memory:** at most 2 GB, with the moments kept for going back.
 - **The start:** at most 2 seconds until the first picture.
 
-`check_demo.py` measures time per tick and memory without drawing. It reports the best time for each tick across the requested runs. Picture time, startup and memory with graphics need separate measurements.
+`check_demo.py` measures time per tick and memory without drawing. It reports the best time for each tick across the requested runs. Picture time, startup and memory with graphics need separate measurements: `scripts/gpu_runs.py --start shift` plays the recorded shift on the GPU. [Its last play](gpu-renderer.md#the-shift-with-less-memory) took up to 1.83 GB.
 
 ## What it won't claim
 

@@ -23,8 +23,8 @@ class Install(unittest.TestCase):
         self.executable(".toolchain/blood/blood", """
 case "$*" in
     "pkg fetch") test "${FAIL:-}" != fetch ;;
-    "build cabal_cli.main --release -o "*)
-        cp sample-cli "$5"
+    "build cabal_cli.main --release --lto full -o "*)
+        cp sample-cli "$7"
         test "${FAIL:-}" != build ;;
     *) exit 1 ;;
 esac""")

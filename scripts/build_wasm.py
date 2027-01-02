@@ -34,6 +34,7 @@ def stage(work, testing):
 def build(work, entry, output):
     env = os.environ.copy()
     env.pop("BLOOD_DB", None)
+    # Blood 0.0.19 refuses --lto full for WebAssembly, where release builds always use ThinLTO.
     subprocess.run(["blood", "build", entry, "--release", "--target", "wasm32-unknown-unknown",
                     "-o", str(output)], cwd=work, env=env, check=True)
 

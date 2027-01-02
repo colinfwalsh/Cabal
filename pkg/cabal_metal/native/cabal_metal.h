@@ -44,6 +44,9 @@ uint64_t cabal_metal_gpu_read_floats(uint64_t from, float *out, size_t out_len);
 // from the first of them, 0 and 0 for what didn't run. Returns how many numbers it wrote.
 uint64_t cabal_metal_gpu_times(uint64_t *out, size_t out_len);
 
+// How many pipelines have been made since the GPU was opened. A frame that makes one waits for the compiler.
+uint64_t cabal_metal_gpu_pipelines(void);
+
 // --- the window, and the pictures it shows
 // Opens a window with a picture of this size in pixels, as far as it fits on the display.
 uint64_t cabal_metal_window_open(uint32_t width, uint32_t height, const uint8_t *title, size_t title_len, uint32_t flags);

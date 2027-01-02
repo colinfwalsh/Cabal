@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the shader of the interface on the processor and compares it with the software renderer.
 
-    blood build cabal_ui_bench.main --release -o build/cabal_ui_bench
+    blood build cabal_ui_bench.main --release --lto full -o build/cabal_ui_bench
     scripts/check_interface_shader.py build/cabal_ui_bench
 
 The shader and `pkg/cabal_ui/src/draw.blood` calculate the same thing twice. This compiles the text of the shader

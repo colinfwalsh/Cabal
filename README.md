@@ -33,9 +33,58 @@ git clone https://github.com/colinfwalsh/Cabal.git && cd Cabal
 
 The installer checks the pinned Blood compiler download, fetches dependencies, builds the release CLI and plays ten [Orb Run](examples/orb_run/README.md) tests without a display. It creates `./cabal` as a link to `build/cabal_cli` in this checkout. It leaves your shell settings and any system `cabal` command alone.
 
+Most of the time goes into the build. On an M4 Max it took 1 minute 43 seconds while other programs were running, and with four cores of the same Mac in a Linux container almost 5 minutes. On a slower computer with four cores, expect 5 to 10 minutes. The last step, full link-time optimization, uses only one core. It changes no result, and in the ruin of a collapsed mill it made the [slowest ticks](docs/STATUS.md#random-players-for-three-minutes) shorter.
+
 Run `./install.sh` again after updating the source. A failed build or test leaves the previous CLI in place.
 
+## Start the demo
+
+Load-bearing is a shift in a brick mill: break a hole for the light, sound the horn, blow up a post, then go back in time and try to save the mill with steel. In this folder:
+
+```sh
+./cabal play load_bearing.game.json --project examples/load_bearing --http 7777
+```
+
+This opens a window, on a Mac with macOS 26 and Metal 4. Click **Start**. The text at the bottom of the picture says what to do next, and the game's own page has [all keys](examples/load_bearing/README.md). `--http 7777` lets agents in. Without it you play alone.
+
+`--no-gpu` plays without a window, on any computer that runs Cabal. The clock runs all the same, and an agent can press the buttons and keys, and take pictures. Ctrl-C in the terminal ends the game.
+
+### Connect your own agent to the demo
+
+The game prints a token and its addresses. Leave it running. In a second terminal, put the token in place of `TOKEN`. For Claude Code:
+
+```sh
+claude mcp add --transport http cabal http://127.0.0.1:7777/mcp \
+  --header "Authorization: Bearer TOKEN" --header "Cabal-Agent: visitor"
+```
+
+Any other MCP client needs the same: the address `http://127.0.0.1:7777/mcp`, streamable HTTP, and the two headers. `Cabal-Agent` is a name of your choice. Every start makes a new token. To keep one, set `CABAL_TOKEN` (16 characters or more) before you start the game.
+
+Then start the agent and ask it for something that you can see:
+
+> Look at the game that is running on the cabal server and tell me what the player sees. Then drop a big blue ball into the yard, in front of the player.
+
+- **It sees** everything in the game: entities, rules, events, what each part of the mill carries, and your view with the keys you hold (`sim.player`). Its `screenshot` tool draws its own picture, from your eyes or from anywhere else, and needs no window.
+- **It can change** everything too: put things in, move and remove them, change rules, press the game's buttons and keys, pause it. You see it at once. The game file stays as it is unless the agent saves over it, and it can read and write files only below `examples/load_bearing`.
+- **The game doesn't wait for it.** It runs on at 60 ticks a second while the agent thinks. Ticks that the agent runs with its `play` tool come on top, so your game jumps ahead. `sim.pause` makes the game stand still.
+
+### Let a program save the mill
+
+With G you ask a program for better steel than the game's own. It has to be there when you press G, so start it first. `agent.py` is such a program, in plain Python 3 and without a language model. In another terminal, in this folder:
+
+```sh
+CABAL_TOKEN=TOKEN examples/load_bearing/agent.py --port 7777
+```
+
+It prints nothing until you ask. G does nothing until the screen offers it. That is after the second collapse: blow up the mill, press R to see the same collapse again, press R once more and blow up a different post. At the end of the game it is offered again. Then press G.
+
+The program copies the game, tries sixteen ways to put in steel in worlds of its own, and builds the lightest that holds. You see its tries as pictures. When the steel is in, press R: your charges go off again, and you see whether it was right.
+
+If no program joins within six seconds, or it takes longer than a minute, the game puts in its own steel. An agent that has to think between its calls is too slow for that; let it write a program instead. [A program saves the mill](examples/load_bearing/RESCUE.md) says how the game asks and what an answer looks like.
+
 ## Connect an agent
+
+This starts an engine for an agent that builds a game of its own. `/path/to/my-game` is the folder for it. It can be empty, but it has to exist.
 
 Over stdio, for one agent (`--project` is the only folder it can read or write):
 
@@ -81,7 +130,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"engine.status"}' | ./cabal serve
 
 ## Example games
 
-Start with **Load-bearing** for a full shift at the mill or **Orb Run** for a small game you can [build through the API](examples/orb_run/build.py). The seven projects include ten game files. The [two standalone demos](#demo-games) also run in a browser.
+Start with [**Load-bearing**](#start-the-demo) for a full shift at the mill or **Orb Run** for a small game you can [build through the API](examples/orb_run/build.py). The seven projects include ten game files. The [two standalone demos](#demo-games) also run in a browser.
 
 From the repository root, use the file and project from the same row. These commands run without a display.
 
@@ -118,11 +167,12 @@ For an interactive window on macOS 26 with Metal 4, use `play` with the same fil
 
 It prints which keys, mouse buttons and gamepad controls the game has. A game says so itself with `sim.set_controls`, which is saved in the game file; without that, inputs with usual names such as `move_x`, `jump` or `fire` get the usual keys. A game without a player has a free camera: click, then fly with the mouse, W A S D, Q and E. Escape opens a menu with go on, start again, volume and quit. F1 shows the frame time and the last error, F2 stops the game and lets it go on, F3 is the free camera. Where a game has buttons, click them, or choose with the arrow keys or the gamepad and press Enter or A; Tab gives the keys to the buttons and back to the game.
 
-- **`--http PORT`** lets agents call the same game while you play, with the token and the rules of `serve --http`. They see what you do, and you see at once what they change.
+- **`--http PORT`** lets agents call the same game while you play, with the token and the rules of `serve --http`: MCP at `/mcp`, JSON-RPC at `/rpc`. [Connect your own agent to the demo](#connect-your-own-agent-to-the-demo) shows how. They see what you do, and you see at once what they change.
 - **`--record FILE.json`** writes what happened, and `cabal replay FILE.json` plays it to the same state hash. It holds 100,000 commands, about 14 minutes of steering with the mouse; then it is saved and the game goes on.
 - **`--volume 30`** makes it quieter, `--volume 0` mutes it. A game that stands still is silent.
 - **`--no-gpu`** plays without a window; the game still sounds. A computer that has nothing to draw with or no sound card plays without them and says so.
 - **`--press west@30:90`** holds an input of the game or a key from one tick to another, for tries without hands.
+- **`--replay FILE.json`** plays a recording of this game with pictures, instead of the keys and the mouse. Its path counts from the project folder, as with `cabal replay`. At the end it compares the state hash with the recorded one, and the exit code is 1 if they differ or if you close the window early. It can't be combined with `--press`, `--record`, `--ticks` or `--http`.
 
 The last line that it prints is a report as JSON: the ticks, how late they were, the sound, and the state hash at the end.
 
@@ -166,8 +216,8 @@ The last line that it prints is a report as JSON: the ticks, how late they were,
 
 ```sh
 export PATH="$PWD/.toolchain/blood:$PATH"  # compiler from ./install.sh
-blood build cabal_cowboy_web.main --release -o build/cabal_cowboy_web && build/cabal_cowboy_web 8080
-blood build cabal_demo_web.main --release -o build/cabal_demo_web && build/cabal_demo_web 8081
+blood build cabal_cowboy_web.main --release --lto full -o build/cabal_cowboy_web && build/cabal_cowboy_web 8080
+blood build cabal_demo_web.main --release --lto full -o build/cabal_demo_web && build/cabal_demo_web 8081
 scripts/build-cowboy-mac-app.sh && open dist/HighNoonCabal.app
 scripts/build-mac-app.sh && open dist/CabalDemo.app
 ```

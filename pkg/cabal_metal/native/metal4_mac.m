@@ -56,6 +56,8 @@ typedef struct {
     Shape shape;
     uint32_t block;
     BOOL tileOnly, used, isScreen;
+    // A buffer of one frame that lies in `CabalGpu.scratch` instead of the frame's arena.
+    BOOL inScratch;
     NSString *name;
     id<MTLBuffer> buffer;
     id<MTLTexture> texture;
@@ -94,7 +96,7 @@ typedef struct {
     id<MTL4CommandAllocator> allocator;
     id<MTL4CommandBuffer> commands;
     id<MTL4CounterHeap> stamps;
-    // The frame's own buffers, one after the other, with the staging words in front.
+    // What the processor writes and reads: the staging words, and behind them the answers.
     id<MTLBuffer> arena;
     uint64_t arenaUsed;
     // Everything the frame uses. The GPU doesn't keep it alive, so this does until the frame is done.
@@ -141,6 +143,8 @@ typedef struct {
     // Memory for textures of one frame, by block, and the textures made in it so far.
     NSMutableArray<id<MTLHeap>> *blocks;
     NSMutableArray<CabalResource *> *textures;
+    // Memory for the buffers of one frame that only the GPU uses.
+    id<MTLBuffer> scratch;
     // Which slots of `table` the pass before filled.
     uint32_t boundBuffers, boundTextures;
     // Why nothing more can be drawn, once a frame went wrong.
@@ -501,19 +505,36 @@ static uint64_t placeTextures(CabalGpu *g, NSArray<CabalResource *> *all, uint32
     return 0;
 }
 
+// Memory of `room` bytes for buffers of one frame, nil when there is none. `gpu_device.blood` decides how large it is.
+static id<MTLBuffer> makeRoom(CabalGpu *g, uint64_t room, MTLResourceOptions storage, NSString *label) {
+    id<MTLBuffer> b = room > g->device.maxBufferLength ? nil : [g->device newBufferWithLength:room options:storage | MTLResourceHazardTrackingModeUntracked];
+    if (!b) {
+        failWith([NSString stringWithFormat:@"the GPU has no room for the buffers of this frame (%llu MB); draw a smaller picture or a smaller scene, or upload it in parts", (unsigned long long)(room >> 20)]);
+        return nil;
+    }
+    b.label = label;
+    [g->residents addAllocation:b];
+    return b;
+}
+
+// Memory for what only the GPU writes. All frames use the same, as they do with the blocks of textures. A
+// frame on its way may still need the old one.
+static uint64_t placeScratch(CabalGpu *g, uint64_t room) {
+    if (g->scratch.length == room) return 0;
+    if (g->scratch) retire(g, g->scratch);
+    g->scratch = nil;
+    if (room > 0) g->scratch = makeRoom(g, room, MTLResourceStorageModePrivate, @"scratch");
+    return room > 0 && !g->scratch ? 1 : 0;
+}
+
 // The memory of `now`, which no frame on its way uses.
-static uint64_t growArena(CabalGpu *g, uint64_t bytes) {
+static uint64_t placeArena(CabalGpu *g, uint64_t room, uint64_t bytes) {
     CabalFrame *f = g->now;
-    if (!f->arena || f->arena.length < bytes) {
-        uint64_t size = f->arena ? f->arena.length : 1 << 20;
-        while (size < bytes) size *= 2;
-        size = MIN(size, (uint64_t)g->device.maxBufferLength);
-        id<MTLBuffer> b = size < bytes ? nil : [g->device newBufferWithLength:size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        if (!b) return failWith([NSString stringWithFormat:@"the GPU has no room for the buffers of this frame (%llu MB); draw a smaller scene or upload it in parts", (unsigned long long)(bytes >> 20)]);
-        b.label = @"frame buffers";
+    if (f->arena.length != room) {
         if (f->arena) [g->residents removeAllocation:f->arena];
-        [g->residents addAllocation:b];
-        f->arena = b;
+        f->arena = nil;
+        f->arena = makeRoom(g, room, MTLResourceStorageModeShared, @"frame buffers");
+        if (!f->arena) return 1;
     }
     f->arenaUsed = bytes;
     return 0;
@@ -664,7 +685,7 @@ static void waitFor(id<MTL4CommandEncoder> e, Wait a) {
 // The buffer of a resource and where the resource begins in it.
 static id<MTLBuffer> bufferOf(CabalGpu *g, CabalResource *r, uint64_t *from) {
     *from = r->key == 0 ? r->from : 0;
-    return r->key == 0 ? g->now->arena : r->buffer;
+    return r->key != 0 ? r->buffer : r->inScratch ? g->scratch : g->now->arena;
 }
 
 typedef struct {
@@ -903,7 +924,7 @@ static uint64_t encodePass(CabalGpu *g, Words *w, uint32_t p, NSArray<CabalResou
 
 // ------------------------------------------------------------------------------------------- the frame
 
-static uint64_t readResource(CabalGpu *g, Words *w, uint64_t arenaBytes, uint32_t blockCount, NSMutableArray<CabalResource *> *all, NSMutableArray<NSNumber *> *made) {
+static uint64_t readResource(CabalGpu *g, Words *w, uint64_t arenaBytes, uint64_t scratchBytes, uint32_t blockCount, NSMutableArray<CabalResource *> *all, NSMutableArray<NSNumber *> *made) {
     CabalResource *r = [CabalResource new];
     r->key = nextLong(w);
     uint32_t type = nextBelow(w, 3);
@@ -928,7 +949,9 @@ static uint64_t readResource(CabalGpu *g, Words *w, uint64_t arenaBytes, uint32_
     } else {
         r->bytes = nextLong(w);
         r->from = nextLong(w);
-        if (r->bytes == 0 || (r->key == 0 && (r->from > arenaBytes || r->bytes > arenaBytes - r->from))) w->bad = YES;
+        r->inScratch = next(w) != 0;
+        uint64_t room = r->inScratch ? scratchBytes : arenaBytes;
+        if (r->bytes == 0 || (r->key == 0 && (r->from > room || r->bytes > room - r->from))) w->bad = YES;
     }
     r->name = nextText(w);
     if (w->bad) return badWords(@"a resource");
@@ -1023,18 +1046,24 @@ uint64_t cabal_metal_gpu_send(const uint32_t *words, size_t words_len, const uin
         if (next(&w) != MAGIC) return badWords(@"the first word");
         uint32_t resourceCount = nextBelow(&w, MAX_RESOURCES + 1), pipelineCount = nextBelow(&w, MAX_PIPELINES + 1), uploadCount = next(&w);
         uint32_t passCount = nextBelow(&w, MAX_PASSES + 1), givenUp = next(&w), blockCount = nextBelow(&w, MAX_RESOURCES + 1), stagingWords = next(&w);
-        uint64_t arenaBytes = nextLong(&w);
+        uint64_t arenaBytes = nextLong(&w), arenaRoom = nextLong(&w), scratchBytes = nextLong(&w), scratchRoom = nextLong(&w);
         uint32_t copiesUploads = next(&w);
-        if (w.bad || stagingWords != staging_len || (uint64_t)staging_len * 4 > arenaBytes) return badWords(@"the counts");
+        if (w.bad || stagingWords != staging_len || (uint64_t)staging_len * 4 > arenaBytes || arenaBytes > arenaRoom || scratchBytes > scratchRoom) return badWords(@"the counts");
+
+        // Room to spare must not be what a small GPU refuses.
+        uint64_t longest = g->device.maxBufferLength;
+        arenaRoom = MIN(arenaRoom, MAX(arenaBytes, longest));
+        scratchRoom = MIN(scratchRoom, MAX(scratchBytes, longest));
 
         NSMutableArray<CabalResource *> *all = [NSMutableArray arrayWithCapacity:resourceCount];
         NSMutableArray<CabalPipeline *> *pipes = [NSMutableArray arrayWithCapacity:pipelineCount];
         NSMutableArray<NSNumber *> *made = [NSMutableArray new];
         uint64_t failed = 0;
-        for (uint32_t i = 0; i < resourceCount && !failed; i++) failed = readResource(g, &w, arenaBytes, blockCount, all, made);
+        for (uint32_t i = 0; i < resourceCount && !failed; i++) failed = readResource(g, &w, arenaBytes, scratchBytes, blockCount, all, made);
         for (uint32_t i = 0; i < pipelineCount && !failed; i++) failed = readPipeline(g, &w, pipes);
         if (!failed) failed = placeTextures(g, all, blockCount);
-        if (!failed) failed = growArena(g, MAX(arenaBytes, 4));
+        if (!failed) failed = placeScratch(g, scratchRoom);
+        if (!failed) failed = placeArena(g, arenaRoom, arenaBytes);
         if (!failed && (size_t)(w.end - w.at) < (uint64_t)uploadCount * 6) failed = badWords(@"the uploads");
         if (!failed) {
             if (staging_len > 0) memcpy(f->arena.contents, staging, staging_len * 4);
@@ -1111,6 +1140,9 @@ uint64_t cabal_metal_gpu_times(uint64_t *out, size_t out_len) {
     memcpy(out, gpu->last->times, n * 8);
     return n;
 }
+
+// Every pipeline that was made stays in the dictionary until the GPU is closed.
+uint64_t cabal_metal_gpu_pipelines(void) { return gpu ? gpu->pipelines.count : 0; }
 
 #else
 #include "metal_none.c"
