@@ -23,7 +23,7 @@
 
 `plan_frame_list` (`frame_plan.blood`) refuses a list that can't be right and says which pass has to change: something is read that nobody wrote, an index or a size is out of range, a pass reads what it writes, a limit is passed. From a list that is right it works out who has to wait for whom, and which textures of the frame can share memory. `FrameRecorder` runs a list without a GPU and keeps what the buffers would hold. CI tests with it, and `render.plan` tells any agent what the frame of its game would be.
 
-`GpuDevice` (`cabal_metal`) runs a checked list. It compares the slots of each pipeline with what the compiled shader really uses and keeps the time of each pass. `run` waits for the frame. `send` hands it over and goes on, with up to three frames on their way; each has its own copy of what is uploaded, and `finish` waits for the oldest. A buffer or texture that is no longer needed stays until the last frame that uses it has ended.
+`GpuDevice` (`cabal_metal`) runs a checked list. It compares the slots of each pipeline with what the compiled shader really uses and keeps the time of each pass. `run` waits for the frame. `send` hands it over and goes on, with up to three frames on their way; each has its own copy of what is uploaded and of the answers that the processor reads. Buffers that only the GPU writes lie in the same memory for all frames, because each frame waits for the one before it. `GpuDevice` gives memory back that is more than twice as large as a frame needs, as after the first uploads of a game; up to 8 MiB always stay. `finish` waits for the oldest. A buffer or texture that is no longer needed stays until the last frame that uses it has ended.
 
 - **A frame that fails or takes longer than 5 seconds ends the use of the GPU** in this program. Every later call answers with the same error, and nothing is tried again.
 - **Only one Cabal program at a time gets the GPU.** The next one says after a second that it waits and gives up after eight. The lock is a file that the system frees when its owner ends, however it ends (`turn.c`).
@@ -275,13 +275,15 @@ Before a changed shader gets near a GPU, `scripts/check_shaders.sh build/cabal_b
 
 **The slow state:** the same frame takes about four times as long in some runs as in others, with this driver and with the one before it. The GPU lowers its clock when a program sends it a short frame now and then; that this is the cause is a guess. In the mill it didn't appear: in all runs on 2026-12-25, at 60 and 120 pictures a second and as fast as possible, the tenths of the standing mill's runs were all between 1.68 and 1.75 ms. `first_light` does change between two speeds, 6.9 and 9.3 ms, within a run. Haze, shadow maps and the search for what is visible take the same time in both; everything that goes over all pixels takes 1.7 times as long. That is more than the 0.7 to 0.8 ms above, which are of a view inside. On 2027-01-01 the standing mill had it too: at 60 pictures a second the medians of its runs were 6.9 to 7.9 ms, at 120 and as fast as possible 4.3 to 5.8 ms. This time all larger passes took about 1.6 times as long, also the shadow maps and the search for what is visible. `load_bearing` shows no sign of it at 1920 × 1080 ([the whole shift](#checks)).
 
-**The run that was stopped:** on 2026-12-24 the test with 100,000 instances didn't end within 20 seconds. It had been built without `--release`, where the processor needs 1.7 s for each copy of a picture; the same test without a GPU runs out of time too. The system log has no GPU error from that time. The test is now three, one for each number of instances, and each prints how long it waited, calculated and drew, and gives up by itself.
+**The run that was stopped:** on 2026-12-24 the test with 100,000 instances didn't end within 20 seconds. It had been built without `--release`, where the processor needs 1.7 s for each copy of a picture; the same test without a GPU runs out of time too. The system log, read afterwards, showed no GPU error. The test is now three, one for each number of instances, and each prints how long it waited, calculated and drew, and gives up by itself.
 
-On 2026-12-25 the small picture of a figure was stopped in the same way, on a computer with 40 programs waiting for a processor. The first of its two pictures had come back from the GPU, 0.53 % off as before, and the log has no GPU error. The time had gone into the software renderer's pictures. `scripts/gpu_runs.py` now runs all tests with `--release`, where that part takes 2 seconds instead of 9.
+On 2026-12-25 the small picture of a figure was stopped in the same way, on a computer with 40 programs waiting for a processor. The first of its two pictures had come back from the GPU, 0.53 % off as before, and the log, read afterwards, showed no GPU error. The time had gone into the software renderer's pictures. `scripts/gpu_runs.py` now runs all tests with `--release`, where that part takes 2 seconds instead of 9.
 
-`scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs, errors in the system log and new `gpuEvent` reports between any two programs, ends each after 20 seconds, and starts nothing more after the first trouble. The stage `shift` plays all 9,558 ticks of Load-bearing from a recording, three times by the clock. Each of these takes about 166 seconds and may take 200, and 300 with Metal's own checks on. It needs `small` on the same commit and says if `sizes` or `hidden` are missing. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
+`scripts/gpu_runs.py` runs everything that needs a GPU, from 64 × 64 pixels to a window. It looks for training runs before each program and for new `gpuEvent` reports before and after it, and once more ten seconds after the last. It ends each after 20 seconds, and starts nothing more after the first trouble, in no worktree of the repository. Beside each program it reads the system log as it is written. The program starts only when a line of the kernel has come, and is ended when the log has a GPU error, says that it dropped messages, or ends early. All three count as trouble. The stage `shift` plays all 9,558 ticks of Load-bearing from a recording, three times by the clock. Each of these takes about 166 seconds and may take 200, and 300 with Metal's own checks on. It needs `small` on the same commit and says if `sizes` or `hidden` are missing. Without `--start` it only shows the list. `--pretend` goes through the list without the GPU.
 
-**The runs of 2027-01-01** used revision `e505bd9` on an M4 Max with macOS 27.3, on mains power. The system log has no GPU error from that time, and there is no `gpuEvent` report. `front` and `windows` didn't run.
+**What the log couldn't show before:** in all runs up to those of revision `420d070`, the script read the log only after each program. On 2027-01-01, on the same Mac, lines of the kernel were gone after a second or two: read back right after a minute, the log gave 14 of them, all from its last second, where reading along had given 2,713. So nobody knows whether the kernel wrote an error during those runs. How long its lines stayed in December isn't known either.
+
+**The runs of 2027-01-01** used revision `e505bd9` on an M4 Max with macOS 27.3, on mains power. Every program ended by itself with the right result, and there was no new `gpuEvent` report after any of them. The log was read only after each (above). `front` and `windows` didn't run.
 
 | Stage | Load at its start | Result |
 | --- | ---: | --- |
@@ -334,7 +336,7 @@ Two ticks of each run began late, the slowest took 4.9 ms, and the game never fe
 
 **First pictures:** the mill had its first after 97 to 112 ms. `load_bearing` needed 1.77 s the first time and 0.32 s the second, `first_light` 1.14 and 0.11 s. Most of the longer times went into sending the first frame, where the driver makes its pipelines. That macOS keeps them for the next run is a guess.
 
-**The whole shift of `load_bearing`**, 2027-01-01, revision `420d070`, on the same M4 Max on mains power: the stage `shift` plays the recording of 9,558 ticks with its three rewinds on a hidden screen, by the clock at 60 pictures a second. `small` ran before it on the same commit, and all 33 runs passed. `sizes` and `hidden` were left out, because they had passed that day with the same drawing code. The system log has no GPU error from before, between or after the runs, and there is no `gpuEvent` report.
+**The whole shift of `load_bearing`**, 2027-01-01, revision `420d070`, on the same M4 Max on mains power: the stage `shift` plays the recording of 9,558 ticks with its three rewinds on a hidden screen, by the clock at 60 pictures a second. `small` ran before it on the same commit, and all 33 runs passed. `sizes` and `hidden` were left out, because they had passed that day with the same drawing code. Every program ended by itself with the right result, and there was no new `gpuEvent` report after any of them. The log was read only after each ([above](#checks)).
 
 | Run | It took | and may take | Load at its start | Pictures | First picture | Most memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -344,8 +346,8 @@ Two ticks of each run began late, the slowest took 4.9 ms, and the game never fe
 
 - **The same result.** All three ended with the hash of the recording, which is also that of `cabal replay` and of `cabal play --no-gpu`.
 - **No pipeline was made after the first picture,** in any of them.
-- **Memory is over its [budget](demo.md#what-it-may-cost) of 2 GB,** also at 64 × 64. It is what the system counts for the process at its highest, memory for the GPU included.
-- **The times at 1920 × 1080 can't be compared with the budget, in either direction.** Another program began to compile and test during that play. The game fell 24 seconds behind the clock, and 3.6 at 64 × 64. It has to be measured again on a quiet computer.
+- **Memory was over its [budget](demo.md#what-it-may-cost) of 2 GB,** also at 64 × 64. It is what the system counts for the process at its highest, memory for the GPU included. Since then [it takes less](#the-shift-with-less-memory).
+- **The times at 1920 × 1080 can't be compared with the budget, in either direction.** Another program began to compile and test during that play. The game fell 24 seconds behind the clock, and 3.6 at 64 × 64. The next play, [below](#the-shift-with-less-memory), had a quieter computer.
 - **One play is a first look.** The measurement for the demo will be five runs on the finished engine.
 
 The play at 1920 × 1080, in milliseconds. The pictures shown while the game goes back belong to the shot after. The processor's time includes the ticks, up to four for each picture when the game is late. The last column is the median of the play at 64 × 64:
@@ -388,7 +390,7 @@ What the reports can't show: the clock of the GPU, which none of them records; w
 
 One run would decide it: the 600 ticks of `load_bearing` above once more, as fast as possible instead of 60 pictures a second, on a quiet computer. Both show one picture for each tick, so the pictures are the same. If the median stays near 12.7 ms and `bright` near 0.064, the work costs that much. If all passes get shorter by the same factor, it was the pace. This run hasn't been made.
 
-**An earlier try that day stopped in `sizes`**, at revision `9661a80`, after all small runs had passed. An assertion of the test with 1,000 things failed, without a GPU error. The test moved things without `place_light`, so the next `render` caught up and sent rows of the tree where it expected 0 bytes: it was older than bounced light. Three things were repaired before the runs above:
+**An earlier try that day stopped in `sizes`**, at revision `9661a80`, after all small runs had passed. An assertion of the test with 1,000 things failed, and the mistake was in the test. It moved things without `place_light`, so the next `render` caught up and sent rows of the tree where it expected 0 bytes: it was older than bounced light. Three things were repaired before the runs above:
 
 - The test calls `place_light` after the move, as `cabal play` does for each picture, inside the time it measures. No limit has changed. A second test checks the same with `FrameRecorder`, so CI would notice it.
 - The driver took 64 pipelines in a frame, the planner 128 since light bounces. Counted on the processor at 1920 × 1080, `walker` lists 66, `first_light` 77 and `load_bearing` 90, so the driver would have refused their frames. It takes 128 now, and a test compares its limits with the planner's.
@@ -425,7 +427,7 @@ The original house comparison missed the chips at 64 × 64. At that resolution t
 | 64 × 64 | 0.668% | 0.665% | 1.133% |
 | 320 × 180 | 0.366% | 0.381% | 0.555% |
 
-**The runs of 2026-12-25** all passed in the end, and no GPU error was logged. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. That was the dust of that day; its shader has changed since, and the runs of 2027-01-01 have the new one. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%.
+**The runs of 2026-12-25** all passed in the end. The log, read after each program, showed no GPU error. In the small ones Metal's own checks were on. They cover the driver's tests, a hidden screen, a ball (0.11% off) and voxels (0.28% off, with the same entity on 99.95% of the pixels). A house without dust is 0.81% off at 64 × 64 and 0.28% at 320 × 180, nearly all of it at edges. With dust it is 0.98% off at 64 × 64, where the dust itself changes the picture by 2.96%; the darkest quarter of the dust is too light, 148 of 255 instead of 135. At 320 × 180 it is 0.40% off, where the dust makes 1.72%. That was the dust of that day; its shader has changed since, and the runs of 2027-01-01 have the new one. A walking figure is 0.53 and 0.58% off at 64 × 64 and 0.21 and 0.28% at 320 × 180, with the same entity on every pixel; its bent limbs change the picture by 2.8 and 1.7%.
 
 Haze, a sky, the eye, textures and the interface ran on it for the first time that evening. The table says how far their pictures are from the software renderer's, and how much the thing itself changes the picture, so that a missing one would be noticed. For textures the software picture has one sample a pixel, for the others it is averaged from several.
 
@@ -482,3 +484,34 @@ Two things stopped these runs. The first picture of voxels was 3.5% off: when ha
 The GPU takes four samples a pixel and the software renderer one. Where a small picture is full of edges, that alone makes 1.9%, so the tests of dust compare with a software picture that is drawn four times as wide and high and averaged.
 
 After a change to the shaders or the driver, first run the test "a small picture" with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. In macOS 27.3 the second of these stops a program whose textures get other sizes from one frame to the next, with `unrecognized selector … enumerateBufferIndices`; `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` avoids it and keeps the other checks.
+
+### The shift with less memory
+
+2027-01-01, revision `12084b3`, the same M4 Max and the same recording. `cabal play` now uses the memory for the GPU and for its lists again from picture to picture, and gives back what only the first pictures need. `small` ran before on the same commit, and all 33 runs passed. The log was read while each program ran: no GPU error and no dropped message, and there was no new `gpuEvent` report.
+
+| Run | It took | Load at its start | at its end | Pictures | First picture | Most memory | before, at `420d070` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 × 64 with Metal's own checks | 232 s | 2.3 | 2.0 | 2,574 | 1.33 s | 1.84 GB | 2.33 GB |
+| 64 × 64 | 167 s | 2.0 | 3.4 | 9,153 | 1.21 s | 1.65 GB | 2.17 GB |
+| 1920 × 1080 | 166 s | 3.4 | 4.8 | 6,639 | 0.38 s | 1.83 GB | 2.48 GB |
+
+- **The same result.** All three ended with the hash of the recording. The 56 pictures that `small` writes, half of them from the GPU, are the same files, byte for byte, as with the code from before these changes (`61adec5`).
+- **Sharing memory costs the GPU no time that one play would show.** At 64 × 64, where the earlier play also began on a quiet computer, the medians of the nine sections went from 15 % less to 1 % more.
+- **The GPU is still far over its budget of 8 ms,** in every shot. At 1920 × 1080 the game wasn't behind the clock at the end this time.
+- **This too is one play.** While it ran, another program read its memory every five seconds. No sample of the sound was missing.
+
+The play at 1920 × 1080, in milliseconds, as above:
+
+| | Pictures | GPU: median | slowest hundredth | worst | over 16.7 | Processor: median | slowest hundredth | worst | over 16.7 | GPU at 64 × 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shot 1 | 1,289 | 12.6 | 15.0 | 16.6 | 0 | 2.6 | 4.3 | 40.7 | 1 | 8.5 |
+| Shot 2 | 1,451 | 28.5 | 36.0 | 38.8 | 1,196 | 6.1 | 10.1 | 13.5 | 0 | 16.4 |
+| Shot 3 | 804 | 30.8 | 51.5 | 54.3 | 801 | 7.3 | 13.9 | 18.5 | 2 | 18.9 |
+| Shot 4 | 1,003 | 22.2 | 46.1 | 49.2 | 991 | 9.9 | 28.1 | 29.3 | 238 | 14.1 |
+| Shot 5 | 729 | 23.7 | 35.7 | 52.4 | 564 | 15.0 | 30.3 | 38.9 | 319 | 15.3 |
+| Shot 6 | 446 | 31.0 | 41.5 | 55.5 | 446 | 12.0 | 20.2 | 22.9 | 67 | 18.8 |
+| Shot 7 | 915 | 23.8 | 47.1 | 50.8 | 869 | 5.3 | 11.5 | 25.4 | 1 | 15.8 |
+| The collapse, in shot 4 | 306 | 22.0 | 47.1 | 49.2 | 294 | 12.5 | 25.2 | 29.3 | 63 | 13.9 |
+| The ruin, in shot 4 | 256 | 20.9 | 28.1 | 28.5 | 256 | 17.4 | 28.8 | 29.1 | 175 | 13.2 |
+
+**Where the memory is**, at the highest of 33 readings at 1920 × 1080, 1,824 MB: 603 MB are the heap, 1,212 MB graphics memory, 9 MB the rest. Our frame lists plan at most 516 MB of the graphics memory, counted without a GPU, and planned up to 881 MB before. So at least 696 MB are in none of our lists, and at least 580 MB at 64 × 64. Most of it is there after the first five seconds. It is probably the driver's own, but the system's list doesn't say what it is for.
