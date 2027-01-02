@@ -44,12 +44,18 @@ constant uint TIE_WORDS = 3;
 constant uint NEAR_WALL = 0x80000000;
 /// What has to ask a ray stands in a list, so that each thread of the next pass can follow a ray of its own: threads that
 /// run together wait for the one with the most. First in its buffer comes how long the list is.
-constant uint ASK_COUNTS = 1;
+/// The list has one length for pairs of probes and two for the rounds of looks, which use the same places one after the other.
+constant uint ASK_COUNTS = 3;
 constant uint PAIRS_OF_PROBES = 0;
-/// A probe has 80 others around it at most, and each pair is there once.
-constant uint ASKS_OF_PROBE = 40;
+constant uint LOOKS_ASK = 1;
+/// The looks of four tiles may ask about a probe. Of the 80 probes around it each pair is there once, which is less.
+constant uint ASKS_OF_PROBE = 256;
 /// So many threads for each probe follow the rays. In four pictures of two games none of them had a second one.
 constant uint PAIRS_AT_ONCE = 2;
+/// Where a `WallLook` has its bits, and the bit for a look that sees any of those that it asks about in the second round.
+constant uint HIDDEN_WORD = 3;
+constant uint FURTHER_WORD = 7;
+constant uint SEES_ANY = 0x80000000;
 
 /// The number of a triangle of a mesh, or 1. A probe of the grid has it in `is_used`. A further one has its tile there,
 /// counted from 1.
@@ -90,9 +96,12 @@ static bool sees_probe(float3 at, float3 n, float3 other, float3 other_n, float 
 }
 
 /// The same for two points that `bent_fit` lets match. The surface may rise between them, so the way is higher.
-static bool sees_around(float3 at, float3 n, float3 other, float3 other_n, float slack, const thread RayWorld& w) {
+static float lift_around(float3 at, float3 n, float3 other, float3 other_n, float slack) {
     const float bend = sqrt(max(0.5f - 0.5f * dot(n, other_n), 0.0f));
-    return sees_above(at, n, other, other_n, 0.5f * slack + 0.3f * bend * length(other - at), w);
+    return 0.5f * slack + 0.3f * bend * length(other - at);
+}
+static bool sees_around(float3 at, float3 n, float3 other, float3 other_n, float slack, const thread RayWorld& w) {
+    return sees_above(at, n, other, other_n, lift_around(at, n, other, other_n, slack), w);
 }
 
 /// Whether two probes of the grid side by side, also diagonally, lie on one surface and see each other. Two in one row or
@@ -347,7 +356,7 @@ kernel void add_extras(uint t [[thread_position_in_grid]],
 }
 
 // How many further probes there are in each 256 of the places for them: the first of all tiles, then the second ones. The
-// list of what has to ask a ray is still empty.
+// lists of what has to ask a ray are still empty.
 kernel void count_extras(uint t [[thread_position_in_grid]],
                          const device LightPlan& p [[buffer(20)]],
                          const device uint* founders [[buffer(24)]],
@@ -409,9 +418,9 @@ static float2 tie_of(const device LightProbe& a, const device LightProbe& b, flo
 /// The tile of a probe that is used.
 static uint tile_of(uint number, const device LightProbe* probes, const device LightPlan& p) { return number < p.tiles ? number : probes[number].is_used - 1; }
 
-/// Puts something into the list of what has to ask a ray.
-static void ask_ray(uint what, device atomic_uint* asks, const device LightPlan& p) {
-    const uint row = atomic_fetch_add_explicit(&asks[PAIRS_OF_PROBES], 1, memory_order_relaxed);
+/// The first of `count` free places in the list of what has to ask a ray. `length` says which of its lengths counts.
+static uint places_for(uint count, uint length, device atomic_uint* asks) { return atomic_fetch_add_explicit(&asks[length], count, memory_order_relaxed); }
+static void ask_ray(uint row, uint what, device atomic_uint* asks, const device LightPlan& p) {
     if (row < p.probes * ASKS_OF_PROBE) { atomic_store_explicit(&asks[ASK_COUNTS + row], what, memory_order_relaxed); }
 }
 
@@ -448,7 +457,7 @@ kernel void pair_probes(uint t [[thread_position_in_grid]],
                 const device LightProbe& a = probes[min(t, other)];
                 const device LightProbe& b = probes[max(t, other)];
                 if (max(t, other) < p.tiles && is_connected(own, there, squares, p) && lie_together(a, b, reach_of(a, shift, p))) { words[m / 3] |= tie_bit(m, i); }
-                else if (t < other && tie_of(a, b, shift).x > 0.0f) { ask_ray(((t * 9 + m) * 9 + i) * 9 + place, asks, p); }
+                else if (t < other && tie_of(a, b, shift).x > 0.0f) { ask_ray(places_for(1, PAIRS_OF_PROBES, asks), ((t * 9 + m) * 9 + i) * 9 + place, asks, p); }
             }
         }
     }
@@ -503,7 +512,65 @@ kernel void tie_probes(uint t [[thread_position_in_grid]],
     }
 }
 
-// Which probes each look doesn't see, for the pixels beside it. In a square that is only cut those near a wall are asked.
+// Which probes each look has to ask a ray about, for the pixels beside it. In a square that is only cut those near a wall
+// are asked. In the second round looks that see hardly any of those that match them ask about all others too.
+kernel void ask_probes(uint t [[thread_position_in_grid]],
+                       const device LightSizes& light_sizes [[buffer(10)]],
+                       const device LightPlan& p [[buffer(20)]],
+                       const device uint& round [[buffer(21)]],
+                       device uint* second [[buffer(22)]],
+                       const device LightLook* seen [[buffer(23)]],
+                       const device uint* squares [[buffer(25)]],
+                       const device uint* extras [[buffer(26)]],
+                       device atomic_uint* asks [[buffer(27)]],
+                       device uint* table [[buffer(28)]],
+                       const device uint* ties [[buffer(29)]],
+                       const device LightProbe* probes [[buffer(30)]]) {
+    if (t >= p.tiles * LOOKS_OF_TILE) { return; }
+    device WallLook& look = ((device WallLook*)(table + packed_light(p).seen))[t];
+    const bool shows_any = seen[t].weight >= 0.0f;
+    if (round == 0) {
+        const WallLook sees_all = {seen[t].origin, shows_any ? 0 : NO_PROBE, seen[t].normal, 0};
+        look = sees_all;
+        second[t * 2] = 0;
+        second[t * 2 + 1] = 0;
+    }
+    if (!shows_any) { return; }
+    const GridPlace place = grid_place(pixel_of_look(t / LOOKS_OF_TILE, t % LOOKS_OF_TILE, p), p);
+    const uint walls = squares[place.square.y * (p.columns + 1) + place.square.x];
+    if ((walls & (IS_SPLIT | IS_CUT)) == 0) { return; }
+    const uint4 tiles = probes_around(place.square, p);
+    const float4 shares = shares_at(place.way);
+    const float3 at = seen[t].origin, n = seen[t].normal, shift = light_sizes.shift.xyz;
+    const float slack = plane_slack(at, shift), reach = reach_at(at, shift, p);
+    const uint hidden = look.hidden, further = look.further;
+    uint asked[4] = {0, 0, 0, 0}, count = 0;
+    float sum = 0.0f;
+    for (uint k = 0; k < 4; k++) {
+        for (uint i = 0; i <= EXTRAS_OF_TILE; i++) {
+            const uint number = probe_near(tiles[k], i, extras, p);
+            if (number >= p.probes) { break; }
+            if (probes[number].is_used == 0 || is_hidden(hidden, further, k, i)) { continue; }
+            const float3 position = probes[number].origin, normal = probes[number].normal;
+            const float weight = part_near(position, i, shares[k], at, reach) * bent_fit(position, normal, at, n, slack);
+            if (weight > 0.0f) { sum += weight; }
+            if (round != 0 || (weight > 0.0f && ((walls & IS_SPLIT) != 0 || (ties[number * TIE_WORDS] & NEAR_WALL) != 0))) {
+                asked[k] |= 1u << i;
+                count++;
+            }
+        }
+    }
+    if (count == 0 || (round != 0 && !(sum < LEAST_WEIGHT))) { return; }
+    uint row = places_for(count, LOOKS_ASK + min(round, 1u), asks);
+    for (uint k = 0; k < 4; k++) {
+        for (uint i = 0; i <= EXTRAS_OF_TILE; i++) {
+            if (((asked[k] >> i) & 1) != 0) { ask_ray(row++, (t * 4 + k) * 9 + i, asks, p); }
+        }
+    }
+}
+
+// Asks whether a look sees a probe. What the second round finds only counts if the look sees any of those that it asks
+// about, so that lies in `second` until `pack_light` knows. If it sees none, those that don't see it have to do.
 kernel void hide_probes(uint t [[thread_position_in_grid]],
                        const device TraceSizes& ray_sizes [[buffer(0)]],
                        const device RayNode* ray_nodes [[buffer(1)]],
@@ -517,62 +584,33 @@ kernel void hide_probes(uint t [[thread_position_in_grid]],
                        const device uint2* bricks [[buffer(9)]],
                        const device LightSizes& light_sizes [[buffer(10)]],
                        const device LightPlan& p [[buffer(20)]],
+                       const device uint& round [[buffer(21)]],
+                       device atomic_uint* second [[buffer(22)]],
                        const device LightLook* seen [[buffer(23)]],
-                       const device uint* squares [[buffer(25)]],
                        const device uint* extras [[buffer(26)]],
-                       device uint* table [[buffer(28)]],
-                       const device uint* ties [[buffer(29)]],
+                       const device uint* asks [[buffer(27)]],
+                       device atomic_uint* table [[buffer(28)]],
                        const device LightProbe* probes [[buffer(30)]]) {
-    if (t >= p.tiles * LOOKS_OF_TILE) { return; }
-    WallLook out = {seen[t].origin, NO_PROBE, seen[t].normal, 0};
-    if (seen[t].weight >= 0.0f) {
-        out.hidden = 0;
-        const GridPlace place = grid_place(pixel_of_look(t / LOOKS_OF_TILE, t % LOOKS_OF_TILE, p), p);
-        const uint walls = squares[place.square.y * (p.columns + 1) + place.square.x];
-        if ((walls & (IS_SPLIT | IS_CUT)) != 0) {
-            const TraceSizes ray_n = ray_sizes;
-            const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
-            const uint4 tiles = probes_around(place.square, p);
-            const float4 shares = shares_at(place.way);
-            const float3 at = seen[t].origin, n = seen[t].normal, shift = light_sizes.shift.xyz;
-            const float slack = plane_slack(at, shift), reach = reach_at(at, shift, p);
-            float sum = 0.0f;
-            for (uint k = 0; k < 4; k++) {
-                for (uint i = 0; i <= EXTRAS_OF_TILE; i++) {
-                    const uint number = probe_near(tiles[k], i, extras, p);
-                    if (number >= p.probes) { break; }
-                    if (probes[number].is_used == 0) { continue; }
-                    const float3 position = probes[number].origin, normal = probes[number].normal;
-                    const float weight = part_near(position, i, shares[k], at, reach) * bent_fit(position, normal, at, n, slack);
-                    if (!(weight > 0.0f)) { continue; }
-                    const bool is_asked = (walls & IS_SPLIT) != 0 || (ties[number * TIE_WORDS] & NEAR_WALL) != 0;
-                    if (!is_asked || sees_around(at, n, position, normal, slack, w)) { sum += weight; }
-                    else if (i == 0) { out.hidden |= 1u << k; }
-                    else { out.further |= 1u << (k * EXTRAS_OF_TILE + i - 1); }
-                }
-            }
-            if (sum < LEAST_WEIGHT) {
-                // The similar ones count too. If the look sees none of them, those that don't see it have to do.
-                uint hidden = out.hidden, further = out.further;
-                bool sees_any = false;
-                for (uint k = 0; k < 4; k++) {
-                    for (uint i = 0; i <= EXTRAS_OF_TILE; i++) {
-                        const uint number = probe_near(tiles[k], i, extras, p);
-                        if (number >= p.probes) { break; }
-                        if (probes[number].is_used == 0 || is_hidden(hidden, further, k, i)) { continue; }
-                        if (sees_probe(at, n, probes[number].origin, probes[number].normal, slack, w)) { sees_any = true; }
-                        else if (i == 0) { hidden |= 1u << k; }
-                        else { further |= 1u << (k * EXTRAS_OF_TILE + i - 1); }
-                    }
-                }
-                if (sees_any) {
-                    out.hidden = hidden;
-                    out.further = further;
-                }
-            }
+    const uint threads = p.tiles * LOOKS_OF_TILE, rays = min(asks[LOOKS_ASK + min(round, 1u)], p.probes * ASKS_OF_PROBE);
+    if (t >= threads || t >= rays) { return; }
+    const TraceSizes ray_n = ray_sizes;
+    const RayWorld w = {ray_n, ray_nodes, ray_order, ray_items, mesh_nodes, triangles, volumes, places, chunks, bricks};
+    for (uint row = t; row < rays; row += threads) {
+        // What `ask_probes` wrote: the look, the tile of the four around it, and which probe of that tile.
+        const uint ask = asks[ASK_COUNTS + row];
+        const uint look = min(ask / 36, threads - 1), k = ask / 9 % 4, i = ask % 9;
+        const GridPlace place = grid_place(pixel_of_look(look / LOOKS_OF_TILE, look % LOOKS_OF_TILE, p), p);
+        const uint number = min(probe_near(probes_around(place.square, p)[k], i, extras, p), p.probes - 1);
+        const float3 at = seen[look].origin, n = seen[look].normal, position = probes[number].origin, normal = probes[number].normal;
+        const float slack = plane_slack(at, light_sizes.shift.xyz);
+        const bool is_seen = sees_above(at, n, position, normal, round == 0 ? lift_around(at, n, position, normal, slack) : 0.5f * slack, w);
+        const uint bit = i == 0 ? 1u << k : 1u << (k * EXTRAS_OF_TILE + i - 1);
+        if (round != 0) { atomic_fetch_or_explicit(&second[look * 2 + (is_seen || i == 0 ? 0 : 1)], is_seen ? SEES_ANY : bit, memory_order_relaxed); }
+        else if (!is_seen) {
+            const uint words = packed_light(p).seen + look * (sizeof(WallLook) / 4);
+            atomic_fetch_or_explicit(&table[words + (i == 0 ? HIDDEN_WORD : FURTHER_WORD)], bit, memory_order_relaxed);
         }
     }
-    ((device WallLook*)(table + packed_light(p).seen))[t] = out;
 }
 
 /// How little a few rays say about light that hardly any of them brings: 0 when many do, up to 1 when one does.
@@ -745,9 +783,10 @@ kernel void finish_probes(uint t [[thread_position_in_grid]],
     lit[t].visible += change.w;
 }
 
-/// Puts what pixels ask into one buffer. What `hide_probes` found lies there already.
+/// Puts what pixels ask into one buffer. What `hide_probes` found in its first round lies there already.
 kernel void pack_light(uint t [[thread_position_in_grid]],
                        const device LightPlan& p [[buffer(20)]],
+                       const device uint* second [[buffer(22)]],
                        const device uint* lit [[buffer(24)]],
                        const device uint* squares [[buffer(25)]],
                        const device uint* extras [[buffer(26)]],
@@ -760,5 +799,10 @@ kernel void pack_light(uint t [[thread_position_in_grid]],
     }
     if (t < (p.columns + 1) * (p.rows + 1)) { table[at.squares + t] = squares[t]; }
     if (t < p.tiles * EXTRAS_OF_TILE) { table[at.extras + t] = extras[t]; }
+    if (t < p.tiles * LOOKS_OF_TILE && (second[t * 2] & SEES_ANY) != 0) {
+        device WallLook& look = ((device WallLook*)(table + at.seen))[t];
+        look.hidden |= second[t * 2] & ~SEES_ANY;
+        look.further |= second[t * 2 + 1];
+    }
 }
 """

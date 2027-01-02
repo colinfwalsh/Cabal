@@ -36,7 +36,7 @@ static double all_of(float3 a) { return double(a.x) + a.y + a.z; }
 /// The buffers of the probes, and their passes.
 struct Finder : Kernels {
     std::vector<LightLook> seen;
-    std::vector<uint> asked, shiny, squares, extras, asks, ties, blocks, packed;
+    std::vector<uint> asked, shiny, squares, extras, asks, second, ties, blocks, packed;
     std::vector<ProbeLit> lit;
     std::vector<float4> loose;
 
@@ -54,6 +54,7 @@ struct Finder : Kernels {
         make(extras, p.tiles * EXTRAS_OF_TILE);
         make(ties, p.probes * TIE_WORDS);
         make(asks, ASK_COUNTS + p.probes * ASKS_OF_PROBE);
+        make(second, p.tiles * LOOKS_OF_TILE * 2);
         make(blocks, blocks_of(p.tiles * EXTRAS_OF_TILE));
         make(lit, p.probes);
         make(loose, 3 * p.tiles);
@@ -61,7 +62,7 @@ struct Finder : Kernels {
     }
     uint squares_of() const { return (p.columns + 1) * (p.rows + 1); }
     bool all_whole() const {
-        return are_whole() && is_whole(seen) && is_whole(shiny) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(asks) && is_whole(ties) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
+        return are_whole() && is_whole(seen) && is_whole(shiny) && is_whole(asked) && is_whole(squares) && is_whole(extras) && is_whole(asks) && is_whole(second) && is_whole(ties) && is_whole(blocks) && is_whole(lit) && is_whole(loose) && is_whole(packed);
     }
 
     void look() {
@@ -103,10 +104,15 @@ struct Finder : Kernels {
         });
     }
     void hide() {
-        dispatch(p.tiles * LOOKS_OF_TILE, [&](uint t) {
-            hide_probes(t, w.n, w.nodes, w.order, w.items, w.mesh_nodes, w.triangles, w.volumes, w.places, w.chunks, w.bricks, l.n, p, seen.data(),
-                        squares.data(), extras.data(), packed.data(), ties.data(), probes.data());
-        });
+        for (uint round = 0; round < 2; round++) {
+            dispatch(p.tiles * LOOKS_OF_TILE, [&](uint t) {
+                ask_probes(t, l.n, p, round, second.data(), seen.data(), squares.data(), extras.data(), (atomic_uint*)asks.data(), packed.data(), ties.data(), probes.data());
+            });
+            dispatch(p.tiles * LOOKS_OF_TILE, [&](uint t) {
+                hide_probes(t, w.n, w.nodes, w.order, w.items, w.mesh_nodes, w.triangles, w.volumes, w.places, w.chunks, w.bricks, l.n, p, round,
+                            (atomic_uint*)second.data(), seen.data(), extras.data(), asks.data(), (atomic_uint*)packed.data(), probes.data());
+            });
+        }
     }
     void share() {
         const GlowPlan dark = {};
@@ -120,7 +126,7 @@ struct Finder : Kernels {
     /// Brings all that pixels need into the one table that they read.
     void pack() {
         const uint threads = max(max(uint(sizeof(LightPlan) / 4), p.probes), max(squares_of(), p.tiles * LOOKS_OF_TILE));
-        dispatch(threads, [&](uint t) { pack_light(t, p, (const uint*)lit.data(), squares.data(), extras.data(), packed.data()); });
+        dispatch(threads, [&](uint t) { pack_light(t, p, second.data(), (const uint*)lit.data(), squares.data(), extras.data(), packed.data()); });
     }
     Arriving arriving(const LitPixel& q) const { return arriving_light(uint2(q.x, q.y), q.at, q.normal, probe_field(packed.data())); }
 
@@ -279,7 +285,7 @@ static int run(int count, char** args) {
                     if (number != NO_PROBE) { g.probes[number].is_used = tile + 1; }
                 }
             }
-            g.asks[PAIRS_OF_PROBES] = 0;
+            for (uint n = 0; n < ASK_COUNTS; n++) { g.asks[n] = 0; }
             g.tie();
             for (uint n = 0; n < of_squares; n++) { other_cuts += ((g.squares[n] & IS_CUT) != 0) != ((squares[n] & 512) != 0); }
             __builtin_memcpy((void*)g.found.data(), its_found.data(), of_found * sizeof(FoundRay));
