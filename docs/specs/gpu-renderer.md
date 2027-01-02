@@ -162,7 +162,7 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 
 ## Bounced light in a frame
 
-`GpuScene.frame` lists these kernels in 67 passes before the picture, 98 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. [Small pictures on Metal](#checks) verify the result. At 1920 × 1080 the kernels for bounced light and mirrors took an M4 Max 2.9 to 6.0 ms in [seven games](#checks), and those for [the light of the air](#light-that-the-air-throws-back) another 1.9 to 3.7 ms in the two that have haze. That was before probes shared around bends. Two kernels came with that, `tie_probes` and `hide_probes`, which **haven't run on a GPU yet**.
+`GpuScene.frame` lists these kernels in 67 passes before the picture, 98 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. [Small pictures on Metal](#checks) verify the result. At 1920 × 1080 the kernels for bounced light and mirrors took an M4 Max 2.9 to 6.0 ms in [seven games](#checks), and those for [the light of the air](#light-that-the-air-throws-back) another 1.9 to 3.7 ms in the two that have haze. That was before probes shared around bends. Two kernels came with that, `tie_probes` and `hide_probes`. They take [another 4.4 ms in `load_bearing` and 2.0 ms in `first_light`](#checks).
 
 - **When a picture has it:** with `SoftRenderOptions.indirect = .Traced`, which is the default, with shadows, and after a call of `GpuScene.place_light`. Without it, surfaces have the light of the sky as if nothing stood in its way.
 - **`place_light` is a call of its own** because it needs the meshes, which belong to the engine. A window draws on while a long call holds the engine. Its light then finds things where they were placed last; the camera and the lamps are up to date.
@@ -240,7 +240,7 @@ The shader reads 4 × 4 texels around a point and compares each with the depth t
 
 ## Dust and chips
 
-Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Since then the second of them looks into the sun's shadow maps where a game has haze, and takes the light from around and the haze in front of the dust from the tables of the air. The first has run on a GPU, in the tests of a dusty gate on 2027-01-02. The second has only run on the processor.
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Since then the second of them looks into the sun's shadow maps where a game has haze, and takes the light from around and the haze in front of the dust from the tables of the air. Both have run on a GPU, in the tests of a dusty gate and in games on a hidden screen, on 2027-01-02. In `first_light` at 1920 × 1080 the second pass takes 4.5 ms, and took 1.4 ms before.
 
 The chips of what broke are placed by one pass of the GPU, on up to four maps of the ground of 1024 × 1024 that are drawn before it, and then drawn like everything else. The placement maps include terrain and its holes. They clip surfaces above the landing range so a roof cannot catch chips falling below it. The house test [compares the chip spray on Metal](#checks) with the software renderer. The terrain placement maps still need a hardware test.
 
@@ -378,6 +378,22 @@ Shot 6 takes the GPU longest. The medians of its passes, added up, and those of 
 | All others together, dust among them | 1.7 | 0.4 | 0.5 | 0.2 |
 
 In shot 6 at 1920 × 1080 two passes take more than a third of the time: rays from places in the air 6.9 ms, rays from cells 4.8 ms.
+
+**With the new light on people and on dust in haze**, 2027-01-02, revision `4171161`, on the same M4 Max: all 35 small tests, `sizes` and the 38 runs of `hidden` ended with the right result. Both games ended with the same hashes as on 2027-01-01. The medians at 1920 × 1080, 600 ticks by the clock at 60 pictures a second, in milliseconds:
+
+| | `load_bearing`: 2027-01-01 | 2027-01-02 | `first_light`: 2027-01-01 | 2027-01-02 |
+| --- | ---: | ---: | ---: | ---: |
+| The whole picture | 12.67 | 17.02 | 11.62 | 15.23 |
+| Slowest hundredth | 15.19 | 19.79 | 14.38 | 16.68 |
+| Dust | 0.00 | 0.00 | 1.39 | 4.53 |
+| `tie_probes` | – | 2.54 | – | 0.78 |
+| `hide_probes` | – | 1.83 | – | 1.26 |
+| `share_light` | 0.07 | 0.46 | 0.09 | 0.28 |
+| Scene | 2.80 | 3.13 | 0.86 | 0.94 |
+| `count_mirrors` | 0.00 | 0.23 | 0.00 | 0.23 |
+| `send_probe_rays` | 0.63 | 0.00 | 0.44 | 0.00 |
+
+In `load_bearing` 385 of 580 pictures took the GPU more than 16.7 ms, and 1 of 600 before. The whole shift hasn't run through with this light: the play at 64 × 64 with Metal's own checks didn't end within its 300 seconds and was stopped.
 
 **Is 12.7 ms what the work costs, or is the GPU slow because pictures come only 60 times a second?** The reports speak for the work:
 
