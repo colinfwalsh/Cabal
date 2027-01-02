@@ -3,9 +3,9 @@ namespace cabal_metal
 // The shaders for dust. `gpu_dust.blood` in `pkg/cabal_render` describes the passes and the tables, and the formulas are
 // those of `soft_dust.blood` and `soft_billows.blood` there: change both or neither. `scripts/check_air_shader.py` compares
 // them. Some things differ, because the GPU has shadow maps and no rays. It doesn't know whether a roof is above some dust,
-// and a place within a wall counts as one in the shade. In haze both find out along each ray where the sun reaches the
-// dust. But here the dust has the formulas for clear air there too, without the light that has gone astray in it. And a
-// lamp that adds almost nothing to a ball gets one ray from the software.
+// and a place within a wall counts as one in the shade. In haze both find out along each ray how much light the dust gets
+// from the sun and from around, and what the air in front of it does. But here nothing knows the light that has gone astray
+// in dust. And a lamp that adds almost nothing to a ball gets one ray from the software.
 
 priv const DUST_SHADERS: str = """
 // ---------------------------------------------------------------------------------------------- dust
@@ -31,8 +31,8 @@ struct DustBall {
 };
 
 struct DustLight {
-    float4 even; // from the sky and from lamps
-    float4 lit;  // from the main light
+    float4 even; // from the sky and from lamps; in haze only from lamps
+    float4 lit;  // from the main light; in haze before anything has dimmed it
 };
 
 constant float3 DUST_POINTS[4] = {
@@ -129,17 +129,25 @@ kernel void light_dust(uint t [[thread_position_in_grid]],
     float3 center = balls[t].center;
     float3 color = balls[t].color;
     float radius = balls[t].radius;
-    float3 around = ((const device AirHead*)air)->has_sky != 0 ? blurred_sky(air, float3(0.0, 1.0, 0.0), 0.2, 0.0) : f.ambient.rgb * surroundings(0.3, 1.0);
-    float3 even = color * around * (0.55 + 0.45 * exp(-0.35 * dust_ahead(balls, head.balls, t, float3(0.0, 1.0, 0.0))));
+    const device AirHead& h = *(const device AirHead*)air;
+    float3 even = float3(0.0);
+    if (h.is_hazy == 0) {
+        float3 around = h.has_sky != 0 ? blurred_sky(air, float3(0.0, 1.0, 0.0), 0.2, 0.0) : f.ambient.rgb * surroundings(0.3, 1.0);
+        even = color * around * (0.55 + 0.45 * exp(-0.35 * dust_ahead(balls, head.balls, t, float3(0.0, 1.0, 0.0))));
+    }
     float3 lit = float3(0.0);
     for (uint k = 0; k < 32; k++) {
         if (k >= f.lights) { break; }
         constant Light& light = lights[k];
         if (k == head.sun) {
+            // In haze the rays find out themselves how much of it reaches the dust, and what comes from around: `dust_in_haze`.
+            if (h.is_hazy != 0) {
+                lit = sent_on(color, h.color.w) * float3(light.color) * 0.25;
+                continue;
+            }
             float3 dir = head.toward;
             float sunny = 1.0;
-            // In haze the rays find out themselves where the sun reaches the dust: `dust_fragment`.
-            if (light.map_count > 0 && ((const device AirHead*)air)->is_hazy == 0) {
+            if (light.map_count > 0) {
                 sunny = 0.0;
                 for (uint n = 0; n < 4; n++) {
                     float3 at = center + DUST_POINTS[n] * radius;
@@ -230,6 +238,65 @@ static void sun_on_dust(const device DustHead& h, constant Light& light, constan
     }
 }
 
+// The light on the dust of a ray in haze, in the middle of each stretch.
+struct DustInHaze {
+    float sun[DUST_SLICES];     // how much of the sun's light a grain sends to the viewer
+    float again[DUST_SLICES];   // and how much after it met other grains
+    float wanders[DUST_SLICES]; // how much of it wanders into the dust here, and through how much dust
+    float through[DUST_SLICES];
+    float3 around[DUST_SLICES]; // light from everywhere else
+};
+
+// As in `find_dust_light`, where the software doesn't know what light dust has turned aside. `reached` is the part of
+// each stretch that the sun reaches.
+static DustInHaze dust_in_haze(constant Frame& f, const device uint* air, const device DustHead& head, const device GlowPlan& g,
+                               const device uint* glow, float2 at, float3 dir, uint limit, const thread float4* ways, const thread float* reached) {
+    const device AirHead& h = *(const device AirHead*)air;
+    float3 look = normalize(dir);
+    float c = head.sun != NONE ? dot(look, float3(head.toward)) : 0.0;
+    float once = scattered_onward(h.color.w, c);
+    float twice = AGAIN_PART * scattered_onward(AGAIN_FORWARD * h.color.w, c);
+    float3 knots[AIR_KNOTS];
+    if (g.wide > 0) {
+        // As far as there is dust and light gets through it. Behind that it may be outdoors.
+        uint last = 0;
+        float much = 0.0;
+        for (uint s = 0; s <= limit && !(much > NO_FARTHER); s++) {
+            if (!(ways[s].w > 0.0)) { continue; }
+            much += ways[s].w;
+            last = min(s + 1, limit);
+        }
+        GlowCorners corners = corners_of_glow(at, dust_slice_end(head, last), g, glow);
+        for (uint k = 0; k < AIR_KNOTS; k++) { knots[k] = glow_at_knot(GLOW_SEEN, k, corners, g, glow); }
+    } else {
+        knots[0] = sky_in_air(air, look, f.ambient.rgb);
+        for (uint k = 1; k < AIR_KNOTS; k++) { knots[k] = knots[0]; }
+    }
+    DustInHaze out;
+    uint knot = 1;
+    for (uint s = 0; s < DUST_SLICES; s++) {
+        out.sun[s] = 0.0;
+        out.again[s] = 0.0;
+        out.wanders[s] = 0.0;
+        out.through[s] = 0.0;
+        out.around[s] = float3(0.0);
+        if (s > limit || !(ways[s].w > 0.0 || (s > 0 && ways[s - 1].w > 0.0) || (s < limit && ways[s + 1].w > 0.0))) { continue; }
+        float middle = 0.5 * ((s == 0 ? head.near : dust_slice_end(head, s - 1)) + dust_slice_end(head, s));
+        if (reached[s] > 0.0) {
+            float2 crossed = dust_on_way(air, dir * middle);
+            float thick = 1.0 - exp(-AGAIN_NEEDS * crossed.y);
+            out.sun[s] = reached[s] * once * exp(-crossed.x);
+            out.again[s] = reached[s] * twice * exp(-AGAIN_LEFT * crossed.x) * thick;
+            out.wanders[s] = reached[s] * WANDERS_PART * thick;
+            out.through[s] = crossed.x;
+        }
+        while (knot + 1 < AIR_KNOTS && depth_of_knot(knot) < middle) { knot++; }
+        float before = depth_of_knot(knot - 1);
+        out.around[s] = mix(knots[knot - 1], knots[knot], clamp((middle - before) / (depth_of_knot(knot) - before), 0.0, 1.0));
+    }
+    return out;
+}
+
 // The pixel of the whole picture that one of the small picture looks through.
 static uint2 dust_pixel(uint2 p, uint cell, texture2d_array<float> whole) {
     return min(p * cell + cell / 2, uint2(whole.get_width(), whole.get_height()) - 1);
@@ -244,6 +311,9 @@ fragment float4 dust_fragment(float4 at [[position]],
                               const device uint* air [[buffer(27)]],
                               const device uint* dust [[buffer(28)]],
                               const device DustLight* shine [[buffer(29)]],
+                              const device AirRay* rays [[buffer(30)]],
+                              const device GlowPlan& g [[buffer(22)]],
+                              const device uint* glow [[buffer(23)]],
                               depth2d_array<float> shadow_maps [[texture(3)]],
                               texture2d_array<float> hdr [[texture(4)]],
                               texture2d_array<float> billows [[texture(6)]]) {
@@ -269,15 +339,19 @@ fragment float4 dust_fragment(float4 at [[position]],
     // The stretch in which the surface is. Nobody sees the dust behind it.
     uint limit = dust_slice_at(head, upto);
 
+    bool is_hazy = ((const device AirHead*)air)->is_hazy != 0;
+
     // Sums, in which each ball counts by how much dust it has there.
     float4 ways[DUST_SLICES];     // how far it has moved, and how much dust there is
     float4 evens[DUST_SLICES];    // the light from the sky and from lamps, and the depth
     float4 lits[DUST_SLICES];     // the main light, and the height above the ground
+    float3 colors[DUST_SLICES];   // the colour of the dust
     float outside[DUST_SLICES];   // not a sum: 1 at the edges of the balls, 0 in the middle of one of them
     for (uint s = 0; s < DUST_SLICES; s++) {
         ways[s] = float4(0.0);
         evens[s] = float4(0.0);
         lits[s] = float4(0.0);
+        colors[s] = float3(0.0);
         outside[s] = 1.0;
     }
     for (uint n = 0; n < MAX_DUST_TILE_BALLS; n++) {
@@ -297,7 +371,8 @@ fragment float4 dust_fragment(float4 at [[position]],
         float most = b.thick * part * sqrt(a);
         if (2.4 * most * q * sqrt(q) < LEAST_VEIL) { continue; }
 
-        float side = head.sun != NONE ? 0.68 + 0.32 * dot(dir * (middle - 0.5 * part) - center, toward) / b.radius : 1.0;
+        // In haze, the shadow of the dust makes the difference between the sides.
+        float side = head.sun != NONE && !is_hazy ? 0.68 + 0.32 * dot(dir * (middle - 0.5 * part) - center, toward) / b.radius : 1.0;
         float3 even = shine[i].even.rgb;
         float3 lit = shine[i].lit.rgb * side;
         uint last = dust_slice_at(head, middle + part);
@@ -317,14 +392,22 @@ fragment float4 dust_fragment(float4 at [[position]],
             ways[s] += float4(float3(b.moved), 1.0) * much;
             evens[s] += float4(even, deep) * much;
             lits[s] += float4(lit, dir.y * deep - b.floor) * much;
+            colors[s] += float3(b.color) * much;
             outside[s] *= 1.0 - q * (1.0 - u * u);
         }
     }
 
     // In haze the dust shows the beams that the haze shows. Without it each ball knows its light.
-    bool has_beams = ((const device AirHead*)air)->is_hazy != 0 && head.sun < f.lights && lights[min(head.sun, 31u)].map_count > 0;
-    float reached[DUST_SLICES];
-    if (has_beams) { sun_on_dust(head, lights[min(head.sun, 31u)], views, shadow_maps, dir, upto, limit, ways, reached); }
+    float2 place = float2(pixel) + 0.5;
+    DustInHaze in_haze;
+    if (is_hazy) {
+        float reached[DUST_SLICES];
+        for (uint s = 0; s < DUST_SLICES; s++) { reached[s] = head.sun < f.lights ? 1.0 : 0.0; }
+        if (head.sun < f.lights && lights[min(head.sun, 31u)].map_count > 0) {
+            sun_on_dust(head, lights[min(head.sun, 31u)], views, shadow_maps, dir, upto, limit, ways, reached);
+        }
+        in_haze = dust_in_haze(f, air, head, g, glow, place, dir, limit, ways, reached);
+    }
 
     float so_far = 0.0;
     for (uint s = 0; s < DUST_SLICES; s++) {
@@ -339,7 +422,7 @@ fragment float4 dust_fragment(float4 at [[position]],
         float ends = dust_slice_end(head, s);
         float apart = (ends - begins) / float(DUST_STEPS);
         // The dust in front hides the dust behind it, also within one stretch.
-        float much = 0.0, seen = 0.0, left = 1.0, sunny = 0.0, depth = 0.0;
+        float much = 0.0, seen = 0.0, left = 1.0, sunny = 0.0, ahead_of = 0.0, dim = 0.0, depth = 0.0;
         for (uint i = 0; i < DUST_STEPS; i++) {
             float deep = evens[s].w * one + (float(i) - 0.5 * float(DUST_STEPS - 1)) * apart;
             float3 here = start + dir * deep;
@@ -354,24 +437,45 @@ fragment float4 dust_fragment(float4 at [[position]],
             much += here_is;
             // The side of a lump toward the light is brighter, and the creases are darker.
             float ahead = billow(billows, here + toward * 0.9, LARGE_BILLOWS);
+            float open = 1.0 - CREASES * bumps * inner;
+            float relief = clamp(1.0 + RELIEF * (ahead - large), 0.3, 1.7);
             seen += share;
             depth += share * deep;
-            sunny += share * clamp(1.0 + RELIEF * (ahead - large), 0.3, 1.7) * (0.4 + 0.6 * (1.0 - CREASES * bumps * inner));
+            sunny += share * relief * (0.4 + 0.6 * open);
+            ahead_of += share * (0.4 + 0.6 * relief) * open;
+            dim += share * open;
         }
         if (!(much > 0.0) || !(seen > 0.0)) { continue; }
-        if (has_beams) {
+        float3 lit = lits[s].rgb * one;
+        float3 color = evens[s].rgb * one;
+        if (is_hazy) {
             // The light is known in the middle of each stretch, and this dust is somewhere between two of them. Behind
             // the surface the light may be another one.
             depth /= seen;
             float middle = 0.5 * (begins + ends);
             uint next = depth < middle ? (s > 0 ? s - 1 : 0) : min(s + 1, limit);
             float other = next == 0 ? 0.5 * (head.near + dust_slice_end(head, 0)) : 0.5 * (dust_slice_end(head, next - 1) + dust_slice_end(head, next));
-            sunny *= next == s ? reached[s] : mix(reached[s], reached[next], saturate((depth - middle) / (other - middle)));
+            float part = next == s ? 0.0 : saturate((depth - middle) / (other - middle));
+            sunny *= mix(in_haze.sun[s], in_haze.sun[next], part);
+            float forward = ((const device AirHead*)air)->color.w;
+            float3 looks = colors[s] * one;
+            float3 share = sent_on(looks, forward);
+            float3 fades = WANDERS_FADE * sqrt(3.0 * (1.0 - share) * (1.0 - forward * share));
+            float3 again = mix(in_haze.again[s], in_haze.again[next], part)
+                + looks * exp(-fades * mix(in_haze.through[s], in_haze.through[next], part)) * mix(in_haze.wanders[s], in_haze.wanders[next], part);
+            color += share * mix(in_haze.around[s], in_haze.around[next], part) * (dim / seen) + lit * again * (ahead_of / seen);
+        }
+        color += lit * (sunny / seen);
+        if (is_hazy) {
+            // The air is in the picture already, and behind this dust it gets dimmer. So the dust brings the air in front
+            // of it along. Half of a stretch's dust is in front of its air.
+            float4 in_front = 0.5 * (air_until(air, rays, place, begins) + air_until(air, rays, place, ends));
+            color = color * in_front.w + in_front.rgb;
         }
         // Of the stretch with the surface, only the part in front of it counts.
         float shown = s == limit ? saturate((upto - begins) / (ends - begins)) : 1.0;
         float held = shown * (1.0 - left);
-        light += (evens[s].rgb * one + lits[s].rgb * (one * sunny / seen)) * (clear * held);
+        light += color * (clear * held);
         clear *= 1.0 - held;
         so_far += much;
     }
