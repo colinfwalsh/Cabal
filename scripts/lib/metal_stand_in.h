@@ -120,7 +120,9 @@ struct atomic_uint { uint kept; };
 enum memory_order { memory_order_relaxed };
 static uint atomic_fetch_add_explicit(volatile device atomic_uint*, uint, memory_order);
 static uint atomic_fetch_min_explicit(volatile device atomic_uint*, uint, memory_order);
+static uint atomic_fetch_or_explicit(volatile device atomic_uint*, uint, memory_order);
 static uint atomic_load_explicit(const volatile device atomic_uint*, memory_order);
+static void atomic_store_explicit(volatile device atomic_uint*, uint, memory_order);
 static bool atomic_compare_exchange_weak_explicit(volatile device atomic_uint*, thread uint*, uint, memory_order, memory_order);
 #define INFINITY __builtin_inff()
 

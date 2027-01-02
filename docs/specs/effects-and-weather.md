@@ -81,6 +81,8 @@ A lamp counts only where the air can show it: if the densest air in its reach wo
 
 **The dust of a break** takes part where a game has haze: the beam lights it, it dims the beam behind it, and it throws its shadow into the air and onto what the sun would have lit. Without haze it looks as it did.
 
+**The sun lights dust only as far as one sees.** A ray knows the dust on it in 24 stretches, and for each the share that lies in the sun. The stretch in which the ray meets a surface counts up to there, and nothing behind it lights the dust before it. Otherwise a closed shutter of 2.4 cm with the sun behind it has a shaft of light in front of it, because a stretch is longer than that.
+
 **Light goes astray in dust** (`spread_in_dust` in `air_dust.blood`). Of the light that a grain takes out of a beam, most goes on in nearly the same direction, and after a few grains it is somewhere beside the beam. The shadow of the dust is a grid across the sun's direction, and layer by layer a part of what the dust took from a place of it moves on to the places around. So a narrow beam ends in thick dust and leaves a soft glow, while a wide one gets through much deeper. Red, green and blue fade each at their own speed, so brick dust glows red where little light gets, and light stays longer in pale dust than in dark. How fast it fades and how long it stays follows from the theory of diffusion and the mean colour of the dust in the picture. Where light enters a cloud, much of it soon leaves again, so the sunny side has less of it than the inside. The grid begins with what the walls let in: the edge of a hole is an edge there too.
 
 ## The eye
@@ -120,8 +122,8 @@ The path tracer has the same air, sky and dust and is the judge. Light is the me
 | A house in haze at noon | 0.748 | 0.745 | 2.2 % | 0.05 (0.03) | hardly anything |
 | The same with a low sun | 0.480 | 0.490 | 4.0 % | 0.09 (0.04) | rooms behind the hole and the windows are too bright |
 | Dust that falls through a beam | 0.020 | 0.022 | 34 % | 0.13 (0.11) | the glow around the hole is too weak, more so than in haze |
-| Mirrors under a sky | 0.246 | 0.247 | 3.5 % | 0.05 (0.02) | a rough golden ball is a little too bright |
-| A room lit by the sky through a hole | 0.014 | 0.014 | 6.2 % | 0.03 (0.03) | nothing that stands out from the noise |
+| Mirrors under a sky | 0.246 | 0.247 | 3.4 % | 0.05 (0.02) | a rough golden ball is a little too bright |
+| A room lit by the sky through a hole | 0.014 | 0.014 | 6.1 % | 0.03 (0.03) | nothing that stands out from the noise |
 | The mill under a sky, noon | 0.264 | 0.264 | 0.1 % | 0.01 (0.01) | nothing |
 | The same with a low sun | 0.067 | 0.067 | 0.2 % | 0.01 (0.01) | nothing |
 
@@ -144,7 +146,7 @@ The same in [Load-bearing](../../examples/load_bearing/README.md), whose hall ha
 | the mill falls, half a second after its walls break | 0.115 | 0.114 | 5.9 % | 0.11 (0.05) | chips, which only the software shows |
 | the same six seconds later, when dust covers the yard | 0.100 | 0.094 | 15 % | 0.15 (0.05) | the dust is about a fifth too bright and its edge is too sharp |
 
-The two tables of moments are older than the last change of the bounced light, which chose other directions for its rays. Dark rooms may be a few points better or worse today.
+The two tables of moments are older than the last change of the bounced light, which chose other directions for its rays, and older than the rule that the sun lights dust only as far as one sees. Dark rooms may be a few points better or worse today, and dust before closed shutters is better.
 
 `cabal_bench calm` moves the camera, or a brick through the beam, and compares pictures that follow each other. In the mill with a hole in its wall the mean FLIP value between neighbours is 0.014 with haze and 0.021 without while the camera moves, and 0.006 and 0.003 while the brick falls. In a room that is lit through a hole the bounced light holds still while the brick falls, 0.004 with haze and 0.001 without. While the camera moves it still flickers more than anything else, 0.032 and 0.034.
 
@@ -170,7 +172,15 @@ Everything below has run on an M4 Max, in small pictures that are [near the soft
 
 `scripts/check_air_shader.py`, a part of `scripts/check.sh smoke`, compiles the text of these shaders as C++, runs them over four scenes and compares them with the software renderer. The light of the sky on surfaces and in mirrors, what haze leaves of a lamp, the eye and its glare agree to 5 or 6 digits. The light in the air differs by 0.2 to 3 % on average: a step of these rays can reach through a wall, where the software ends them at the surface. The light that a low sun's sky sends into open air differs by 11 % on average. About 20 mistakes made on purpose in the text were found.
 
-**The dust** (`gpu_dust.blood`). It places the balls with the code of the software renderer and plans three passes: the light on each ball, all balls in a small picture, and the small picture over the scene. The small picture has half the width and height, with more dust a third or a quarter. If the balls then still cover more than four whole pictures, the smallest are left out, and the last ones fade. In the mill at 1280 × 720 the boxes around the balls cover 1 to 6 whole pictures from outside and 5 to 33 from the yard. That needs half the size from outside and a third in the thickest dust, and no ball is left out. For each pixel of the small picture the shader adds up the balls at 24 distances and tears the sum with the same billows as the software. In six scenes, `scripts/check_air_shader.py` compares the shader on the processor with the software renderer. It measures each difference as a fraction of the mean software value for that scene. For the light on the balls the largest difference was under 0.00002. For the colour of pixels with dust the difference averaged under 0.001 in each scene and peaked at 0.007.
+**The dust** (`gpu_dust.blood`). It places the balls with the code of the software renderer and plans three passes: the light on each ball, all balls in a small picture, and the small picture over the scene. The small picture has half the width and height, with more dust a third or a quarter. If the balls then still cover more than four whole pictures, the smallest are left out, and the last ones fade. In the mill at 1280 × 720 the boxes around the balls cover 1 to 6 whole pictures from outside and 5 to 33 from the yard. That needs half the size from outside and a third in the thickest dust, and no ball is left out. For each pixel of the small picture the shader adds up the balls at 24 distances and tears the sum with the same billows as the software. In eight scenes, `scripts/check_air_shader.py` compares the shader on the processor with the software renderer. It measures each difference as a fraction of the mean software value for that scene. For the light on the balls the largest difference was under 0.00002. In the six scenes without haze the difference for the colour of pixels with dust averaged under 0.001 in each and peaked at 0.007.
+
+**In haze each pixel of the dust looks for the sun itself,** in the shadow maps and up to its own surface, as in software. It looks every 0.3 m, at most four times in a stretch, and only where there is dust or next to it. Where the shadow begins between two looks, it halves the way up to three times.
+
+**What it finds is lit by the formulas of the software for haze:** the sun and the light from around as the air gets them, in the colour that dust sends on, and dimmed by the air and the dust in front of it. The last two scenes have a closed gate of 2 cm with the sun behind it and a hole beside it, and the last also has light that surfaces throw back. There the colour is off by 0.008 and 0.003 on average, and by 2.1 and 0.9 in the worst pixel, at the edge of the beam, where the texels of the map decide. On an M4 Max, on 2027-01-02, the change that dust makes at a gate was off from the software's by at most 0.13 % of white in each colour behind the closed gate and 0.16 % in the beam at 320 × 180, and by 0.21 % and 0.31 % at 64 × 64. In `first_light` at 1920 × 1080 the pass took 4.5 ms, and 1.4 ms before it had these formulas.
+
+Since then it finds the same light with less work: the depths of the 24 stretches and what belongs to them come in a table, the air is looked up once at each border between two stretches, and the light is found stretch by stretch, only as far as it is needed. Counted on the processor at the densest of three moments of the falling mill in `first_light`, that is 11,400 instructions for each pixel of the small picture instead of 16,900. The arrays in the shader take 1,536 bytes for each pixel instead of 2,640, and a test holds them there. How long the pass takes now hasn't been measured on a GPU.
+
+Until 2027-01-02 the dust in haze had the formulas for clear air, and all the haze in front of it was dimmed as if it were behind it. That took the blue from the picture: two tests of a dusty gate on an M4 Max showed yellowish dust where the software's is nearly white. In the scene without light from surfaces that shader is off by 0.44 on average. Both tests passed, because they compared the mean of the three colours. Now they compare each colour, with limits that those pictures would miss.
 
 **The chips** (`gpu_chips.blood`, `chip_shaders.blood`). The processor sends one row for each record and nothing for a chip. A pass places all of them: it throws the same dice as the software, follows the same curves, and reads what a chip comes to rest on from a map of the ground, which is the scene seen from above. A picture has at most four such maps, each for records whose ground differs by at most half a metre; chips of further records lie on the ground that the record knows. Then chips are drawn into the shadow maps and the scene like everything else. In software, chips took 6.5 to 16.5 ms of a processor for each picture of the falling mill at 640 × 360. The [small house comparisons](gpu-renderer.md#checks) passed on an M4 Max. The cost of the chip passes during the mill collapse remains unmeasured.
 
@@ -179,11 +189,13 @@ Everything below has run on an M4 Max, in small pictures that are [near the soft
 **What differs from the software on purpose or for now:**
 
 - **No light that walls send back, and nothing holds back the light of the sky.** So a closed room isn't dark on the GPU, and "first light" won't look there as it does in a screenshot. This is the largest gap.
-- Light doesn't go astray in dust: its shadow is one number between that of a wide cloud and that of a narrow beam, so a narrow beam gets through too much.
-- Dust in haze is lit by the simpler formulas for dust in clear air. The light of the sky and of the sun on a ball is known at four points, that of a lamp at up to 40, and a roof above it doesn't hold back light of the sky.
+- Light doesn't go astray in dust: its shadow is one number between that of a wide cloud and that of a narrow beam, so a narrow beam gets through too much. And what the dust turns aside doesn't light the room around it. At the dusty gate the picture lacks up to 0.12 % of white in red, 0.08 in green and 0.03 in blue for that, on average over a half of it, calculated on the processor.
+- Without haze a roof above a ball of dust doesn't hold back light of the sky. As in software, the light of the sun on a ball is known at four points there, and that of a lamp everywhere at up to 40.
 - Below a roof, chips lie on the ground and not on the rubble there: the map that they come to rest on is seen from above. They have no dark spot below them, only the shadows of the lights. Glass is drawn over them, and in software they are drawn over glass.
 
 **What it costs.** In `first_light` at 1920 × 1080 the haze takes 0.8 to 0.9 ms of an M4 Max, and [the light that it throws back](gpu-renderer.md#light-that-the-air-throws-back) another 3.2 to 3.7 ms. The estimate before it ran was 0.3 to 0.5 ms at 1280 × 720 on a GPU of the M1 class, so the budget of 0.5 ms is missed by far.
+
+What the sun's light on dust in haze costs since each pixel looks for it hasn't been measured on a GPU. Counted on the processor for 1920 × 1080, it reads the shadow maps 2.7 million times in the dark mill of Load-bearing and 3.2 million times after its fall. The pass for the air reads them 17 and 13.5 million times there.
 
 ## Limits
 
@@ -207,6 +219,7 @@ Everything below has run on an M4 Max, in small pictures that are [near the soft
 - Chips stop at walls that stood still when it broke, not at what falls or comes later. A wall lower than the break doesn't stop them, one that is only a little higher does so at every height, and between the eight directions a wall counts as straight.
 - Dust flows through walls, isn't pushed by wind or by later explosions, and throws a shadow only where the game has haze.
 - With the camera right in the dust, large parts of the picture are smooth.
+- Where a game has no haze, the sun lights a ball of dust as a whole. One that reaches through a closed shutter is then lit on the dark side too.
 - Mirrors don't show chips, dust and haze. Neither do the views for depth, normals and ids, `render.pick` and the reports: they tell what is there, not what hides it.
 - How much dust a blow grinds out of a surface is a matter of looks, not of physics.
 - **The haze of open land doesn't dim the sun,** neither here nor in the path tracer: the colour and strength of a light from far away are what arrives below the haze. Boxes of denser air do dim it, and a sky reddens and dims it.
@@ -232,6 +245,7 @@ Everything below has run on an M4 Max, in small pictures that are [near the soft
 | Even fog leaves `exp(-density × distance)` of a lamp, sunlit fog is as bright as the formula says, and air that only scatters can't be seen in an evenly glowing room, in the path tracer and in software | `air_tests.blood`, `air_picture_tests.blood` |
 | Shadow maps find what rays find | `sun_map_tests.blood` |
 | Dust holds back light, throws its shadow into a beam, spreads a narrow one more than a wide one, and colours the room | `air_dust_tests.blood` |
+| No sun gets through a closed gate into the dust before it, however thin it is and from wherever one looks, and the beam through the hole beside it stays | `air_dust_tests.blood` |
 | The sky is as bright as 12,000 paths of light make it; the sun reddens as it sinks | `sky_tests.blood` |
 | The eye is quick or slow however many pictures there are, and a viewer's eye goes by the time of the game | `eye_tests.blood`, `session_tests.blood` |
 | Scattered light has a soft edge, the same shape at every size of picture, and makes no picture brighter | `glare_tests.blood` |

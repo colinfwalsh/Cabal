@@ -62,7 +62,7 @@ struct Tally {
     void see(float3 got, float3 want) { for (int k = 0; k < 3; k++) { see(got[k], want[k]); } }
     // `mean` and `most` are shares of the average of the right answers, or numbers if `share` is false.
     bool tell(double mean, double most, bool share) const {
-        double unit = share ? right / count : 1;
+        double unit = share && right > 0 ? right / count : 1;
         bool good = count > 0 && off / count <= mean * unit && worst <= most * unit;
         printf("%-4s %-34s %6ld numbers, off by %.6f on average (at most %.6f) and %.6f at worst (at most %.6f); all together %.4f of what is right\n",
                good ? "ok" : "BAD", name, count, off / count / unit, mean, worst / unit, most, right != 0 ? sum / right : 1);
@@ -282,6 +282,9 @@ static bool check_dust(Words& w) {
         __builtin_memcpy(aligned_views.data(), views.data(), views.size() * 4);
         __builtin_memcpy(aligned_air.data(), air.data(), air.size() * 4);
         const Frame& f = *(const Frame*)aligned_frame.data();
+        const View* v = (const View*)aligned_views.data();
+        const uint* a = (const uint*)aligned_air.data();
+        const bool in_haze = ((const AirHead*)a)->is_hazy != 0;
         const DustHead& head = *as<DustHead>(dust);
         texture2d_array<float> billows, hdr;
         billows.width = billows.height = billows.layers = BILLOW_SIDE;
@@ -291,6 +294,11 @@ static bool check_dust(Words& w) {
         }
         if (lumps.size() != BILLOW_SIDE * BILLOW_SIDE * BILLOW_SIDE) { printf("BAD  the frame sends no billows\n"); return false; }
         billows.texels = lumps.data();
+        GlowPlan glow = {};
+        glow.wide = w.next(); glow.high = w.next();
+        std::vector<uint> glows = w.table();
+        std::vector<float4> aligned_glows(glows.size() / 4 + 1);
+        __builtin_memcpy(aligned_glows.data(), glows.data(), glows.size() * 4);
         std::vector<float> depths;
         depth2d_array<float> maps = shadow_maps_of(w, depths);
         hdr.width = w.next(); hdr.height = w.next(); hdr.layers = 1;
@@ -302,15 +310,23 @@ static bool check_dust(Words& w) {
         std::vector<DustLight> shine(balls);
         __builtin_memset((void*)shine.data(), 255, shine.size() * sizeof(DustLight));
         for (uint t = 0; t < balls + 3; t++) {
-            light_dust(t, f, as<Light>(lights), (const View*)aligned_views.data(), (const uint*)aligned_air.data(), dust.data(), shine.data(), maps);
+            light_dust(t, f, as<Light>(lights), v, a, dust.data(), shine.data(), maps);
         }
+        const AirHead& h = *(const AirHead*)a;
+        glow.corners_wide = h.wide; glow.corners_high = h.high; glow.side = h.side;
+        glow.width = hdr.width; glow.height = hdr.height;
+        std::vector<AirRay> rays(h.wide * h.high);
+        // Only the dust sees the light that is thrown back, not the air.
+        const GlowPlan dark = {};
+        const uint no_glow[4] = {};
+        for (uint t = 0; in_haze && t < rays.size(); t++) { light_air(t, f, as<Light>(lights), v, a, rays.data(), dark, no_glow, maps); }
         Tally even{"light of the sky and of lamps"}, lit{"light of the sun"}, light{"light of the dust"}, clear{"what the dust lets through"};
         for (uint i = 0; i < balls; i++) { even.see(shine[i].even.xyz, w.three()); lit.see(shine[i].lit.xyz, w.three()); }
         for (uint n = w.next(); n > 0; n--) {
             uint2 p; p.x = w.next(); p.y = w.next();
             behind[dust_pixel(p, head.cell, hdr).y * hdr.width + dust_pixel(p, head.cell, hdr).x].w = 1 / w.number();
             float4 at = {float(p.x) + 0.5f, float(p.y) + 0.5f, 0, 1};
-            float4 got = dust_fragment(at, f, dust.data(), shine.data(), hdr, billows);
+            float4 got = dust_fragment(at, f, as<Light>(lights), v, a, dust.data(), shine.data(), rays.data(), glow, (const uint*)aligned_glows.data(), maps, hdr, billows);
             float3 light_there = w.three();
             float clear_there = w.number();
             // Rays that meet no dust would make the average small, and any difference large beside it.
@@ -322,7 +338,8 @@ static bool check_dust(Words& w) {
         bool mapped = maps.layers > 0;
         good &= even.tell(mapped ? 0.0002 : 0.0001, mapped ? 0.02 : 0.001, true);
         if (head.sun != NONE) { good &= lit.tell(0.0001, 0.001, true); }
-        good &= light.tell(0.002, 0.02, true);
+        // In haze each ray looks into the map, and one that runs along the edge of a beam is in the sun or not by a texel.
+        good &= light.tell(in_haze ? 0.01 : 0.002, in_haze ? 3.0 : 0.02, true);
         good &= clear.tell(0.001, 0.01, false);
     }
     return good;

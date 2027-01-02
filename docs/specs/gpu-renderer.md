@@ -129,24 +129,25 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 - **The same bits every time.** Threads of a GPU come in any order, so a cell isn't founded by the first ray that gets there but by the one with the lowest number, in four rounds, one for each kind of place that a cell may take. The check runs every kernel with its threads forwards, backwards and shuffled and wants the same bits.
 - **Light doesn't leak.** Two ends share a cell only if a ray between them meets nothing, so the two sides of a thin wall never do. An end that gets no cell has the light that falls on it from lamps, but none that bounced before.
 - **The dust in the air** dims light between places too. For that a frame sends a tree of balls, one for each of its at most 256 puffs, as the software does. A tree of 600 balls takes the processor 0.13 ms. Frames without bounced light don't make it.
-- **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 30 scenes, about 977,000. They found about 14,200 cells.
-  - *Who shares a cell:* at most 33 rays of a scene are in another cell than in software.
+- **Checked without a GPU:** `scripts/check_cell_shader.py` starts with the rays of the software's probes in the same 30 scenes, about 976,000. They found about 14,100 cells.
+  - *Who shares a cell:* at most 26 rays of a scene are in another cell than in software.
   - *The light in the cells* agrees within 0.1 % for each scene as a whole. The scene of patterned coats is 1 % off, because the shader takes mean colours.
   - *Everything together,* from the first ray to the last bounce, agrees within 0.5 %. The scene of patterned coats is 4.5 % off.
   - Too few places for cells do no harm: nothing is written outside of the tables.
   - 90 faults were put into the shader on purpose and 83 were found. Of the other seven, four change nothing that a picture could show, two matter only if two different places get the same 32-bit number, and one only in thicker dust than any scene has.
 
-**Where the rays start and how pixels get the light** is the fourth part, the kernels in `probe_shaders.blood`. It works like the software's: *probes* lie on what the picture shows, one in each tile, and up to eight further ones where a tile shows more than one surface, at most 1,024 in all. Where few rays of a probe find light, neighbours on the same surface share what they found. A pixel mixes the light of the probes around it that lie on its surface.
+**Where the rays start and how pixels get the light** is the fourth part, the kernels in `probe_shaders.blood`. It works like the software's: *probes* lie on what the picture shows, one in each tile, and up to eight further ones where a tile shows more than one surface, at most 1,024 in all. Probes near each other on one surface share what their rays found, also around a bend, such as that of an arm. Where few of all these rays find light, those of the tiles spread it further among themselves. A pixel mixes the probes of the four tiles around it, 36 at most. Each counts the less the further it lies from the pixel or its surface and the more it faces elsewhere, and nothing any more where its tile drops out. So no edge of a tile shows.
 
 - **The shaders look ahead with rays,** 69 for each tile, because they need the places before the picture is drawn. They see through glass and holes to what is behind.
-- **No ray for each pixel.** The software asks with a ray whether a pixel sees a probe, where a tile shows more than one surface. For two million pixels that is too much. Here 64 places of a tile ask, and a pixel goes by the four around it.
-- **So light can get through a thin wall where a gap is narrow,** less wide than about two of those places, which are 6 pixels apart in a picture of 1920 × 1080. In a picture of 960 × 540, where they are 3 pixels apart, 9 of 4,263 pixels are more than a tenth off around a row of boards with gaps of eleven pixels.
-- **Checked without a GPU:** `scripts/check_probe_shader.py` runs every kernel in the 29 scenes, with 26,680 tiles.
-  - *The places:* 31 of the tiles' probes and 191 of about 5,300 further ones lie elsewhere than in software. Most of these differences come from edges that a ray meets or passes by a hair.
+- **No ray for each pixel.** The software asks with a ray whether a pixel sees a probe, where a tile shows more than one surface. It asks the probes that count most first, and leaves out the rest once they make up less than 2 %. For two million pixels even that is too much. Here 64 places of a tile ask, and a pixel goes by the four around it. They ask only where a wall may matter: rays between the probes of neighbouring tiles find out where one stands.
+- **So light can get through a thin wall where a gap is narrow,** less wide than about two of those places, which are 6 pixels apart in a picture of 1920 × 1080. In a picture of 960 × 540, where they are 3 pixels apart, 29 of 4,263 pixels are more than a tenth off around a row of boards with gaps of eleven pixels.
+- **Checked without a GPU:** `scripts/check_probe_shader.py` runs every kernel in 31 scenes, with 28,520 tiles.
+  - *The places:* 31 of the tiles' probes and 169 of about 5,900 further ones lie elsewhere than in software. Most of these differences come from edges that a ray meets or passes by a hair.
   - *The light that probes share* is the same for the same rays.
-  - *The pixels,* 85,052 of them: 25 are more than a tenth off, and the mean of each scene is within 0.1 %.
-  - *Everything together,* from the first ray to the pixel: the light of each scene agrees within 0.3 %, and that of a single pixel within 1 % in the mean. In the scene of patterned coats it is 2 % and 4 %.
-  - 62 faults were put into the shader on purpose and 55 were found. Of the other seven, two back each other up, so that leaving out one of them does no harm, and five make no difference in any scene.
+  - *The walls* that rays between probes find stand in the same places, if the probes are the same.
+  - *The pixels,* 90,457 of them: 66 are more than a tenth off, 29 of them around the row of boards. There a pixel is 1.1 % off in the mean, and the scene has 0.6 % less light. In all others a pixel is at most 0.3 % off in the mean, and the light of the scene 0.14 %.
+  - *Everything together,* from the first ray to the pixel: the light of each scene agrees within 0.3 %, and that of a single pixel within 1 % in the mean. Around the row of boards it is 0.6 % and 1.2 %, and in the scene of patterned coats 2 % and 4 %.
+  - 62 faults were put into the shader on purpose and 55 were found. Of the other seven, two back each other up, so that leaving out one of them does no harm, and five make no difference in any scene. That was before probes shared around bends. Of 52 faults in what came with that, 45 were found. Of the other seven, two change nothing at all, and five change a few pixels by less than the check allows.
 
 **What shiny surfaces mirror** is the fifth part, the kernels in `mirror_shaders.blood`. It works like the software's: the picture is divided into blocks of one to a few pixels, and each block on a shiny surface sends a ray, up to three surfaces far, whose light comes from the cells. Up to 16 rays go from a block without neighbours like it, so that small rough things aren't speckled. Neighbours on the same surface share what they found, the more the rougher it is. Where a sharp mirror shows an edge, each pixel sends a ray of its own.
 
@@ -161,8 +162,9 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 
 ## Bounced light in a frame
 
-`GpuScene.frame` lists these kernels in 65 passes before the picture, 96 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. [Small pictures on Metal](#checks) verify the result. At 1920 × 1080 the kernels for bounced light and mirrors took an M4 Max 2.9 to 6.0 ms in [seven games](#checks), and those for [the light of the air](#light-that-the-air-throws-back) another 1.9 to 3.7 ms in the two that have haze.
+`GpuScene.frame` lists these kernels in 71 passes before the picture, 102 with haze, and up to 8 more after figures moved, and the last one packs what pixels need into one buffer, because the shaders of surfaces have a single slot left. `gpu_bounce.blood` has the list. [Small pictures on Metal](#checks) verify the result. At 1920 × 1080 the kernels for bounced light and mirrors took an M4 Max 2.9 to 6.0 ms in [seven games](#checks), and those for [the light of the air](#light-that-the-air-throws-back) another 1.9 to 3.7 ms in the two that have haze. That was before probes shared around bends. Since then `tie_probes` finds which probes belong together and `hide_probes` which of them a pixel doesn't see. They took [another 4.4 ms in `load_bearing` and 2.0 ms in `first_light`](#checks), before the next point changed them.
 
+- **A ray for each thread.** Threads of a GPU run in groups, and a group is done when its slowest thread is. `tie_probes` followed up to 23 rays in one thread, and a group took up to 6,700 steps through the trees of the scene where no single ray takes more than 164. Now `pair_probes` lists the pairs of probes that need a ray, each of them once, and each thread of `tie_probes` follows one ray. That is half the rays. `hide_probes` followed up to 40 in one thread, and a group took up to 5,000 steps. Now `ask_probes` lists them for it, in two rounds: looks at the picture that see hardly any of the probes that match them ask about the others too. The slowest groups of the two rounds take 362 steps together at most. What pixels read has the same bits as before, counted and compared on the processor in two pictures each of `load_bearing` and `first_light`. It hasn't run on a GPU yet.
 - **When a picture has it:** with `SoftRenderOptions.indirect = .Traced`, which is the default, with shadows, and after a call of `GpuScene.place_light`. Without it, surfaces have the light of the sky as if nothing stood in its way.
 - **`place_light` is a call of its own** because it needs the meshes, which belong to the engine. A window draws on while a long call holds the engine. Its light then finds things where they were placed last; the camera and the lamps are up to date.
 - **What it costs the processor:** nothing when only the camera or a lamp moved. When a thing moved, all of them are placed anew: 0.12 ms for the standing building of `load_bearing`, and 0.33 ms for its 721 things in the worst moment of the collapse. That grows with the number of things.
@@ -170,9 +172,9 @@ The software renderer's bounced light and mirrors ask two things of a ray: what 
 - **Only the first 32 lamps** give bounced light, like the direct light of a frame.
 - **Checked without a GPU:** `scripts/check_light_frame.py` takes the frame's own list for 38 scenes at 960 × 540, as a driver would get it, and runs all its passes on the processor, with buffers of exactly the sizes in the list and garbage in what nobody wrote. The compiler's address sanitizer stops at the first byte beside a buffer.
   - No pass reads or writes beside a buffer, and three orders of the threads give the same bits.
-  - The light at 113,000 pixels differs from the software's by 0.17 % for an average scene with plain surfaces and by 1 % in the worst. For patterned coats it is 4 %.
-  - What 43,000 pixels mirror differs by less than 2 % in the mean of each scene with plain surfaces, and by 3 to 4 % where the mirror or what it shows has a pattern. The same 1,646 of 1,651 blocks send a ray for each pixel. Of these pixels, 14,500 in all, 394 are more than a tenth off, all of them in the scene of balls and tubes.
-  - The probes are where the software puts them, but for 94 of 7,256 further ones at edges.
+  - The light at 113,000 pixels differs from the software's by 0.20 % for an average scene with plain surfaces and by 1.1 % in the worst, the row of boards. For patterned coats it is 4 %.
+  - What 43,000 pixels mirror differs by less than 2 % in the mean of each scene with plain surfaces, and by 3 to 4 % where the mirror or what it shows has a pattern. The same 1,646 of 1,651 blocks send a ray for each pixel. Of these pixels, 14,500 in all, 431 are more than a tenth off, all of them in the scene of balls and tubes.
+  - The probes are where the software puts them, but for 86 of 7,014 further ones at edges.
   - 220 faults were put into the list on purpose, such as a pass that is missing or two buffers that change places, and 181 were found. Of the others, 28 start half of the threads, where a frame starts enough for full tables and these scenes don't fill them. The rest leave out late rounds that find nearly nothing, swap passes that don't touch each other, or shorten tables that are far from full.
   - 73 faults were put into the passes for mirrors, and this check and `check_mirror_shader.py` found 69. Of the other four, two only send rays that nobody needs, one changes nothing in these scenes, and one leaves out a single tile.
 
@@ -239,7 +241,7 @@ The shader reads 4 × 4 texels around a point and compares each with the depth t
 
 ## Dust and chips
 
-Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked.
+Three more passes draw the dust of what broke, at half the size of the picture or less, and only when there is some. On a GPU they have drawn small pictures, which are [close to the software's](#checks), and the mill coming down on a hidden screen; [the spec for effects](effects-and-weather.md#on-the-gpu) says what they do and what was checked. Since then the second of them looks into the sun's shadow maps where a game has haze, and takes the light from around and the haze in front of the dust from the tables of the air. Both have run on a GPU, in the tests of a dusty gate and in games on a hidden screen, on 2027-01-02. In `first_light` at 1920 × 1080 the second pass took 4.5 ms, and 1.4 ms before. Since then it [does the same with less work](effects-and-weather.md#on-the-gpu), which hasn't run on a GPU yet.
 
 The chips of what broke are placed by one pass of the GPU, on up to four maps of the ground of 1024 × 1024 that are drawn before it, and then drawn like everything else. The placement maps include terrain and its holes. They clip surfaces above the landing range so a roof cannot catch chips falling below it. The house test [compares the chip spray on Metal](#checks) with the software renderer. The terrain placement maps still need a hardware test.
 
@@ -378,6 +380,22 @@ Shot 6 takes the GPU longest. The medians of its passes, added up, and those of 
 
 In shot 6 at 1920 × 1080 two passes take more than a third of the time: rays from places in the air 6.9 ms, rays from cells 4.8 ms.
 
+**With the new light on people and on dust in haze**, 2027-01-02, revision `4171161`, on the same M4 Max: all 35 small tests, `sizes` and the 38 runs of `hidden` ended with the right result. Both games ended with the same hashes as on 2027-01-01. The medians at 1920 × 1080, 600 ticks by the clock at 60 pictures a second, in milliseconds:
+
+| | `load_bearing`: 2027-01-01 | 2027-01-02 | `first_light`: 2027-01-01 | 2027-01-02 |
+| --- | ---: | ---: | ---: | ---: |
+| The whole picture | 12.67 | 17.02 | 11.62 | 15.23 |
+| Slowest hundredth | 15.19 | 19.79 | 14.38 | 16.68 |
+| Dust | 0.00 | 0.00 | 1.39 | 4.53 |
+| `tie_probes` | – | 2.54 | – | 0.78 |
+| `hide_probes` | – | 1.83 | – | 1.26 |
+| `share_light` | 0.07 | 0.46 | 0.09 | 0.28 |
+| Scene | 2.80 | 3.13 | 0.86 | 0.94 |
+| `count_mirrors` | 0.00 | 0.23 | 0.00 | 0.23 |
+| `send_probe_rays` | 0.63 | 0.00 | 0.44 | 0.00 |
+
+In `load_bearing` 385 of 580 pictures took the GPU more than 16.7 ms, and 1 of 600 before. The whole shift hasn't run through with this light: the play at 64 × 64 with Metal's own checks didn't end within its 300 seconds and was stopped.
+
 **Is 12.7 ms what the work costs, or is the GPU slow because pictures come only 60 times a second?** The reports speak for the work:
 
 - **Some passes do the same work in every picture, so they show how fast the GPU is.** `bright` goes over all pixels with the same few steps. In the standing mill it takes 0.12 to 0.15 ms at 60 pictures a second and 0.09 to 0.10 at 120, and the other larger passes slow down by about as much. There the pace does make the picture dearer.
@@ -393,7 +411,7 @@ One run would decide it: the 600 ticks of `load_bearing` above once more, as fas
 **An earlier try that day stopped in `sizes`**, at revision `9661a80`, after all small runs had passed. An assertion of the test with 1,000 things failed, and the mistake was in the test. It moved things without `place_light`, so the next `render` caught up and sent rows of the tree where it expected 0 bytes: it was older than bounced light. Three things were repaired before the runs above:
 
 - The test calls `place_light` after the move, as `cabal play` does for each picture, inside the time it measures. No limit has changed. A second test checks the same with `FrameRecorder`, so CI would notice it.
-- The driver took 64 pipelines in a frame, the planner 128 since light bounces. Counted on the processor at 1920 × 1080, `walker` lists 66, `first_light` 77 and `load_bearing` 90, so the driver would have refused their frames. It takes 128 now, and a test compares its limits with the planner's.
+- The driver took 64 pipelines in a frame, the planner 128 since light bounces. Counted on the processor at 1920 × 1080, `walker` listed 66, `first_light` 77 and `load_bearing` 90, so the driver would have refused their frames. Four kernels for probes came later. It takes 128 now, and a test compares its limits with the planner's.
 - `gpu_passes` kept 48 different passes, and the same frames have up to 68 and the uploads. It left out the last ones, among them the scene itself. It keeps 128 now.
 
 Both times that day the small pictures gave the numbers of 2026-12-25 and 2026-12-29 again, to the digits given below and as far as the tests print them, except for these. In brackets is what the dust or the bent limbs themselves change:

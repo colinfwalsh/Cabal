@@ -178,14 +178,14 @@ static float through_air(const device uint* air, float3 o, float3 d, float from,
     return mean_haze(h, o.y + d.y * from, o.y + d.y * to) * (to - from) + through_boxes(air, o, d, from, to);
 }
 
-// The share of the main light that dust leaves at a place.
-static float left_by_dust(const device uint* air, float3 at) {
+// How much dust the main light has crossed when it gets to a place, and how much when it has left the dust.
+static float2 dust_on_way(const device uint* air, float3 at) {
     const device AirHead& h = *(const device AirHead*)air;
-    if (h.sun == NONE) { return 1.0; }
+    if (h.sun == NONE) { return float2(0.0); }
     float x = (dot(h.shade_x.xyz, at) - h.shade_x.w) * h.shade_fit.x;
     float y = (dot(h.shade_y.xyz, at) - h.shade_y.w) * h.shade_fit.x;
     float z = (h.shade_z.w - dot(h.shade_z.xyz, at)) * h.shade_fit.y;
-    if (!(x > 0.0 && y > 0.0 && z > 0.0 && x < float(h.shade_wide - 1) && y < float(h.shade_high - 1))) { return 1.0; }
+    if (!(x > 0.0 && y > 0.0 && z > 0.0 && x < float(h.shade_wide - 1) && y < float(h.shade_high - 1))) { return float2(0.0); }
     z = min(z, float(SHADE_LAYERS));
     uint cx = min(uint(x), h.shade_wide - 2);
     uint cy = min(uint(y), h.shade_high - 2);
@@ -193,14 +193,25 @@ static float left_by_dust(const device uint* air, float3 at) {
     float fx = x - float(cx);
     float fy = y - float(cy);
     float fz = z - float(k);
-    float sum = 0.0;
+    float2 sum = float2(0.0);
     for (uint i = 0; i < 4; i++) {
         uint column = h.shade_row + ((cy + i / 2) * h.shade_wide + cx + i % 2) * SHADE_LAYERS;
         float before = k == 0 ? 0.0 : as_type<float>(air[column + k - 1]);
         float after = as_type<float>(air[column + k]);
-        sum += (i % 2 == 0 ? 1.0 - fx : fx) * (i / 2 == 0 ? 1.0 - fy : fy) * (before + (after - before) * fz);
+        float all = as_type<float>(air[column + SHADE_LAYERS - 1]);
+        sum += (i % 2 == 0 ? 1.0 - fx : fx) * (i / 2 == 0 ? 1.0 - fy : fy) * float2(before + (after - before) * fz, all);
     }
-    return exp(-DUST_HOLDS * sum);
+    return sum;
+}
+
+// The share of the main light that dust leaves at a place.
+static float left_by_dust(const device uint* air, float3 at) { return exp(-DUST_HOLDS * dust_on_way(air, at).x); }
+
+// The share of light that dust sends on each time it meets a grain, so that a thick cloud has the colour `look`.
+static float3 sent_on(float3 look, float forward) {
+    float3 r = clamp(look, 0.0, 1.0);
+    float3 s = 4.09712 + 4.20863 * r - sqrt(9.59217 + 41.6808 * r + 17.7126 * r * r);
+    return clamp((1.0 - s * s) / (1.0 - forward * s * s), 0.0, 1.0);
 }
 
 // The share of a light that air and dust leave at a place. Haze doesn't dim lights far away: their colour says how
@@ -321,15 +332,36 @@ static float4 air_on_ray(const device AirRay& r, uint k, float s) {
     return float4(mix(from.rgb, to.rgb, lit), mix(from.a, to.a, s));
 }
 
-// The air between the camera and a surface `z` metres in front of it at the place `at` of the picture, in pixels: its
-// light, and in w how much of the light behind gets through.
-static float4 air_until(const device uint* air, const device AirRay* rays, float2 at, float z) {
+// The four rays around a place of the picture, and where between them it is.
+struct AirHere {
+    const device AirRay* first;
+    uint wide;
+    float2 part;
+};
+
+static AirHere air_here(const device uint* air, const device AirRay* rays, float2 at) {
     const device AirHead& h = *(const device AirHead*)air;
     float2 place = at / float(h.side);
     uint x = min(uint(max(place.x, 0.0)), h.wide - 2);
     uint y = min(uint(max(place.y, 0.0)), h.high - 2);
-    float2 part = clamp(place - float2(float(x), float(y)), 0.0, 1.0);
+    AirHere out;
+    out.first = rays + (y * h.wide + x);
+    out.wide = h.wide;
+    out.part = clamp(place - float2(float(x), float(y)), 0.0, 1.0);
+    return out;
+}
 
+// The air there up to the share `s` of step `k`: its light, and in w how much of the light behind gets through.
+static float4 air_to_step(const thread AirHere& here, uint step, float s) {
+    const device AirRay* row = here.first;
+    uint k = min(step, AIR_STEPS);
+    float4 above = mix(air_on_ray(row[0], k, s), air_on_ray(row[1], k, s), here.part.x);
+    float4 below = mix(air_on_ray(row[here.wide], k, s), air_on_ray(row[here.wide + 1], k, s), here.part.x);
+    return mix(above, below, here.part.y);
+}
+
+// The air between the camera and a surface `z` metres in front of it at the place `at` of the picture, in pixels.
+static float4 air_until(const device uint* air, const device AirRay* rays, float2 at, float z) {
     // Step k ends at a depth of 2 * (1.2^(k + 1) - 1) metres.
     uint k = AIR_STEPS;
     float s = 1.0;
@@ -342,10 +374,7 @@ static float4 air_until(const device uint* air, const device AirRay* rays, float
     } else {
         s = 1.0 - last / z;
     }
-    const device AirRay* row = rays + (y * h.wide + x);
-    float4 above = mix(air_on_ray(row[0], k, s), air_on_ray(row[1], k, s), part.x);
-    float4 below = mix(air_on_ray(row[h.wide], k, s), air_on_ray(row[h.wide + 1], k, s), part.x);
-    return mix(above, below, part.y);
+    return air_to_step(air_here(air, rays, at), k, s);
 }
 
 // A surface behind air. Without air nothing changes.

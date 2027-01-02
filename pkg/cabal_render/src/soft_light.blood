@@ -13,9 +13,12 @@ namespace cabal_render
 //    cell: a piece of surface about one metre wide. The first ray to reach a cell decides its place.
 // 4. Each cell sends up to `CELL_RAYS` rays, which end at other cells. A few rounds of adding up give the light
 //    after several bounces.
-// 5. Neighbouring probes on one surface share what their rays found, except for near ends, so that
-//    corners keep their shade. Where only a few of all these rays bring the light, as in a dark room with a
-//    bright crack, the probes spread it further among themselves. Pixels mix the probes around them.
+// 5. Probes that lie near each other on one surface, also around a bend, share what their rays found, except for
+//    near ends, so that corners keep their shade. Where only a few of all these rays bring the light, as in a dark
+//    room with a bright crack, the probes of the grid spread it further among themselves.
+// 6. A pixel mixes the probes of the four tiles around it, those of the grid and the further ones. What one counts
+//    falls to nothing before its tile drops out, so that no edge of a tile shows. Where a wall stands between probes,
+//    it first finds out which of them it sees.
 //
 // There is no chance in it, no history, and no step whose result depends on how work is divided. All
 // tables have a fixed greatest size. A GPU can do the same: the first ray to reach a cell is the one with
@@ -34,8 +37,18 @@ priv const EXTRAS_PER_TILE: u64 = 8
 /// Places that a tile looks at for a surface without a probe, along each side.
 priv const TILE_LOOKS: u64 = 8
 priv const NO_PROBE: u32 = std.u32.MAX
-/// A pixel asks the tile's own probes when those of the grid have less weight than this.
+/// A place has a probe when the weights of those that fit it add up to more than this.
 priv const LEAST_WEIGHT: f64 = 0.05
+/// Weight of a probe beside the grid that fits just as well as one of the grid.
+priv const EXTRA_PART: f64 = 0.5
+/// The weight of the similar probes around where none fits. Where some do, they count for less, and for nothing from the
+/// weight `LEAST_WEIGHT` on.
+priv const LOOSE_WEIGHT: f64 = 0.005
+/// Where a wall may stand, rays ask the heaviest probes first. When those left weigh less than this part of the ones that
+/// see the place, they ask no further, and those left don't count.
+priv const LITTLE_LEFT: f64 = 0.02
+/// The same for the similar probes where none fits: they are a guess anyway.
+priv const LITTLE_LOOSE: f64 = 0.05
 
 /// What one picture's light took.
 @derive(Copy, Eq, Show, std.Json)
@@ -66,6 +79,8 @@ priv struct LightProbe {
 @derive(Copy)
 priv struct ProbeLight {
     used: bool
+    /// Whether something hides it from another probe that would fit its surface. Only then pixels ask if they see it.
+    near_wall: bool
     position: Vec3r
     normal: Vec3r
     /// Share of the sky's light that arrives.
@@ -93,6 +108,8 @@ priv struct LightField {
     spacing: u64
     columns: u64
     rows: u64
+    /// The width of two tiles at a distance of 1 m.
+    reach: f64
     /// The grid row by row, then the extra probes.
     probes: Vec<ProbeLight>
     /// `EXTRAS_PER_TILE` numbers of extra probes for each tile, `NO_PROBE` where there is none.
@@ -102,6 +119,9 @@ priv struct LightField {
     groups: Vec<u8>
     /// Whether something stands between probes of a square that lie on one surface.
     split: Vec<bool>
+    /// Whether probes around each square that would fit each other have something between them. Here only those of them
+    /// that are `near_wall` need a test.
+    cut: Vec<bool>
     /// See `ways_in_square`.
     way: Vec<f64>
     sky: PlacedSky
@@ -222,14 +242,34 @@ priv fn turned_weight(position: Vec3r, normal: Vec3r, at: Vec3r, n: Vec3r, turn:
     (share + 1.0e-3) * (1.0 - off / slack) * (turn - 0.7) / 0.3
 }
 
+/// How well the surface of a probe fits a surface point, 0 to 1. The probe may lie around a bend: between two points of a
+/// round surface the way is square to the mean of their normals. Something in front of the surface is not.
+@inline(always)
+priv fn bent_fit(position: Vec3r, normal: Vec3r, at: Vec3r, n: Vec3r, slack: f64) -> f64 {
+    let turn = normal.dot(n)
+    if !(turn > 0.0) { return 0.0 }
+    // The sum of two unit vectors is as long as the root of 2 + 2 turn.
+    let off = position.sub(at).dot(normal.add(n)).abs() / std.f64.sqrt(2.0 + 2.0 * turn)
+    if off >= slack { return 0.0 }
+    (1.0 - off / slack) * turn * turn * turn * turn
+}
+
+/// Weight of a probe beside the grid by its distance alone: nothing from `reach` on.
+@inline(always)
+priv fn near_part(position: Vec3r, at: Vec3r, reach: f64) -> f64 {
+    let apart = position.sub(at)
+    let near = greater(1.0 - apart.dot(apart) / (reach * reach), 0.0)
+    near * near * near
+}
+
 /// Stands for the weight of a probe that would fit but is behind a wall.
 priv const HIDDEN: f64 = -1.0
 
-/// Weight of a probe for a surface point in a square of the grid that a wall may split.
+/// Weight of a probe for a surface point. `tests` finds out if a wall stands between them.
 @inline(always)
 priv fn weight_of(
     q: ProbeLight,
-    is_split: bool,
+    tests: bool,
     p: RayScene,
     library: MeshLibrary,
     at: Vec3r,
@@ -239,7 +279,25 @@ priv fn weight_of(
     mut scratch: PathScratch,
 ) -> f64 {
     let weight = probe_weight(q.position, q.normal, at, n, slack, share)
-    if weight > 0.0 && is_split && !sees(p, library, at, n, q.position, q.normal, mut scratch) { HIDDEN } else { weight }
+    if weight > 0.0 && tests && !sees(p, library, at, n, q.position, q.normal, mut scratch) { HIDDEN } else { weight }
+}
+
+/// As `weight_of`, for a probe that may lie around a bend. `part` is what a probe that fits perfectly would weigh.
+@inline(always)
+priv fn bent_weight_of(
+    q: ProbeLight,
+    tests: bool,
+    p: RayScene,
+    library: MeshLibrary,
+    at: Vec3r,
+    n: Vec3r,
+    slack: f64,
+    part: f64,
+    mut scratch: PathScratch,
+) -> f64 {
+    if !(part > 0.0) { return 0.0 }
+    let weight = part * bent_fit(q.position, q.normal, at, n, slack)
+    if weight > 0.0 && tests && !sees_around(p, library, at, n, q.position, q.normal, mut scratch) { HIDDEN } else { weight }
 }
 
 /// Distance from the plane of a surface at which a probe no longer counts.
@@ -310,7 +368,18 @@ priv fn probes_around(field: LightField, cx: u64, cy: u64) -> [u32; 4] {
 
 /// Whether two points on one surface see each other a little above it. Probes on two sides of a wall don't.
 priv fn sees(p: RayScene, library: MeshLibrary, at: Vec3r, n: Vec3r, other: Vec3r, other_n: Vec3r, mut scratch: PathScratch) -> bool {
-    let lift = 0.5 * plane_slack(at)
+    sees_above(p, library, at, n, other, other_n, 0.5 * plane_slack(at), mut scratch)
+}
+
+/// As `sees`, for two points that may lie around a bend, as `bent_fit` allows. The way between them goes
+/// over the bend, so that a round thing does not hide its own surface.
+priv fn sees_around(p: RayScene, library: MeshLibrary, at: Vec3r, n: Vec3r, other: Vec3r, other_n: Vec3r, mut scratch: PathScratch) -> bool {
+    let bend = std.f64.sqrt(greater(0.5 - 0.5 * n.dot(other_n), 0.0))
+    sees_above(p, library, at, n, other, other_n, 0.5 * plane_slack(at) + 0.3 * bend * other.sub(at).length(), mut scratch)
+}
+
+/// Whether the way between two points is free at the height `lift` above their surfaces.
+priv fn sees_above(p: RayScene, library: MeshLibrary, at: Vec3r, n: Vec3r, other: Vec3r, other_n: Vec3r, lift: f64, mut scratch: PathScratch) -> bool {
     let from = at.add(n.scale(lift))
     let way = other.add(other_n.scale(lift)).sub(from)
     let distance = way.length()
@@ -374,13 +443,14 @@ priv struct Arriving {
     visible: f64
     /// From surfaces, as the mean over all directions.
     light: RgbColor
-    /// A bit for each probe that would fit but is behind a wall.
-    hidden: u32
+    /// A bit for each probe that would fit but is behind a wall: 4 for the grid, then `EXTRAS_PER_TILE` for each of the
+    /// four tiles around.
+    hidden: u64
 }
 
 /// Weighted sum of probes.
 @derive(Copy)
-priv struct ProbeSum { weight: f64, visible: f64, light: RgbColor, hidden: u32 }
+priv struct ProbeSum { weight: f64, visible: f64, light: RgbColor, hidden: u64 }
 
 @inline(always)
 priv fn add_probe(mut sum: ProbeSum, q: ProbeLight, weight: f64) {
@@ -389,8 +459,33 @@ priv fn add_probe(mut sum: ProbeSum, q: ProbeLight, weight: f64) {
     sum.light = add_color(sum.light, scale_color(q.light, weight))
 }
 
-/// Sum of the probes that fit a surface point: those of the grid, or the tile's own where the grid has
-/// none.
+/// A probe that a wall may hide from a surface point, with its bit of `Arriving.hidden`.
+@derive(Copy)
+priv struct DoubtfulProbe { weight: f64, number: u32, bit: u32 }
+
+/// Adds those of the doubtful probes in `scratch` that see the place, the heaviest first, and notes which don't. It stops
+/// when those left weigh little beside the ones that count. Probes that fit may lie around a bend, `loose` ones may not.
+@overflow(wrap)
+priv fn add_seen(field: LightField, p: RayScene, library: MeshLibrary, at: Vec3r, n: Vec3r, loose: bool, mut sum: ProbeSum, mut scratch: PathScratch) {
+    let little = if loose { LITTLE_LOOSE } else { LITTLE_LEFT }
+    let left = 0.0
+    for d in scratch.doubtful { left += d.weight }
+    while scratch.doubtful.len() > 0u64 && left > little * sum.weight {
+        let next = 0u64
+        for k in 1..scratch.doubtful.len() { if scratch.doubtful[k].weight > scratch.doubtful[next].weight { next = k } }
+        let d = scratch.doubtful[next]
+        let last = scratch.doubtful.len() - 1u64
+        scratch.doubtful[next] = scratch.doubtful[last]
+        scratch.doubtful.truncate(last)
+        left -= d.weight
+        let q: view ProbeLight = field.probes[d.number.to_u64()]
+        let is_seen = if loose { sees(p, library, at, n, q.position, q.normal, mut scratch) } else { sees_around(p, library, at, n, q.position, q.normal, mut scratch) }
+        if is_seen { add_probe(mut sum, q, d.weight) } else { sum.hidden |= 1u64 << d.bit }
+    }
+}
+
+/// Sum of the probes that fit a surface point: the four of the grid around it, and those beside the grid in the four tiles
+/// around, each with the part that its tile's probe has in the grid. So nothing changes at once where one tile ends.
 @overflow(wrap)
 priv fn fitting_probes(
     field: LightField,
@@ -403,29 +498,44 @@ priv fn fitting_probes(
 ) -> ProbeSum {
     let sum = ProbeSum { weight: 0.0, visible: 0.0, light: RgbColor {}, hidden: 0 }
     let slack = plane_slack(at)
-    let is_split = field.split[square_of(field, place)]
+    let square = square_of(field, place)
+    let (is_split, is_cut) = (field.split[square], field.cut[square])
     let numbers = probes_around(field, place.cx, place.cy)
     let shares = shares_at(place)
+    scratch.doubtful.truncate(0)
     for k in 0..4u64 {
         if numbers[k] == NO_PROBE { continue }
         let q: view ProbeLight = field.probes[numbers[k].to_u64()]
         if !q.used { continue }
-        let weight = weight_of(q, is_split, p, library, at, n, slack, shares[k], mut scratch)
-        if weight > 0.0 { add_probe(mut sum, q, weight) } else if weight == HIDDEN { sum.hidden |= 1u32 << k.to_u32() }
+        let weight = shares[k] * bent_fit(q.position, q.normal, at, n, slack)
+        if !(weight > 0.0) { continue }
+        if is_split || is_cut && q.near_wall { scratch.doubtful.push(DoubtfulProbe { weight, number: numbers[k], bit: k.to_u32() }) } else { add_probe(mut sum, q, weight) }
     }
-    if sum.weight > LEAST_WEIGHT { return sum }
-    let first = place.extra
-    for k in 0..EXTRAS_PER_TILE {
-        let number = field.extras[first + k]
-        if number == NO_PROBE { break }
-        let q: view ProbeLight = field.probes[number.to_u64()]
-        let weight = weight_of(q, is_split, p, library, at, n, slack, 1.0, mut scratch)
-        if weight > 0.0 { add_probe(mut sum, q, weight) } else if weight == HIDDEN { sum.hidden |= 16u32 << k.to_u32() }
+    let reach = field.reach * at.length()
+    for tile in 0..4u64 {
+        if numbers[tile] == NO_PROBE { continue }
+        let first = numbers[tile].to_u64() * EXTRAS_PER_TILE
+        for k in 0..EXTRAS_PER_TILE {
+            let number = field.extras[first + k]
+            if number == NO_PROBE { break }
+            let q: view ProbeLight = field.probes[number.to_u64()]
+            let part = EXTRA_PART * shares[tile] * near_part(q.position, at, reach)
+            if !(part > 0.0) { continue }
+            let weight = part * bent_fit(q.position, q.normal, at, n, slack)
+            if !(weight > 0.0) { continue }
+            if is_split || is_cut && q.near_wall { scratch.doubtful.push(DoubtfulProbe { weight, number, bit: hidden_bit(tile, k) }) } else { add_probe(mut sum, q, weight) }
+        }
     }
+    if scratch.doubtful.len() > 0u64 { add_seen(field, p, library, at, n, false, mut sum, mut scratch) }
     sum
 }
 
-/// Whether the probes that `fitting_probes` would add up have enough weight. This one stops as soon as it
+/// The bit of `Arriving.hidden` for the further probe `k` of one of the four tiles around.
+@inline(always)
+@overflow(wrap)
+priv fn hidden_bit(tile: u64, k: u64) -> u32 { (4u64 + tile * EXTRAS_PER_TILE + k).to_u32() }
+
+/// Whether the probes of the grid and of the place's own tile have enough weight for it. This one stops as soon as it
 /// knows.
 @overflow(wrap)
 priv fn has_fitting_probes(
@@ -456,10 +566,14 @@ priv fn has_fitting_probes(
         if sum > LEAST_WEIGHT { return true }
     }
     let first = place.extra
+    let reach = field.reach * at.length()
     for k in 0..EXTRAS_PER_TILE {
         let number = field.extras[first + k]
         if number == NO_PROBE { break }
-        sum += greater(weight_of(field.probes[number.to_u64()], is_split, p, library, at, n, slack, 1.0, mut scratch), 0.0)
+        // Pixels mix probes that face farther apart than this. Places get one of their own sooner.
+        let q: view ProbeLight = field.probes[number.to_u64()]
+        if !(q.normal.dot(n) > 0.7) { continue }
+        sum += greater(bent_weight_of(q, is_split, p, library, at, n, slack, near_part(q.position, at, reach), mut scratch), 0.0)
         if sum > LEAST_WEIGHT { return true }
     }
     false
@@ -476,28 +590,60 @@ priv fn arriving_light(
     mut scratch: PathScratch,
 ) -> Arriving {
     let sum = fitting_probes(field, p, library, place, at, n, mut scratch)
-    if sum.weight > 1.0e-4 {
-        return Arriving { visible: sum.visible / sum.weight, light: scale_color(sum.light, 1.0 / sum.weight), hidden: sum.hidden }
-    }
-    // Nothing fits, because the tile shows too many things or this one is too small to be found. The
-    // most similar probe near the pixel has to do.
-    let best = Arriving { visible: 0.0, light: RgbColor {}, hidden: sum.hidden }
-    let best_score = 0.0
-    let slack = plane_slack(at)
-    let grid = probes_around(field, place.cx, place.cy)
-    let first = place.extra
-    for k in 0..4u64 + EXTRAS_PER_TILE {
-        let number = if k < 4u64 { grid[k] } else { field.extras[first + k - 4u64] }
-        if number == NO_PROBE || (sum.hidden >> k.to_u32()) & 1u32 == 1u32 { continue }
-        let q: view ProbeLight = field.probes[number.to_u64()]
-        if !q.used { continue }
-        let score = (q.normal.dot(n) + 1.1) / (slack + q.position.sub(at).length())
-        if score > best_score {
-            best_score = score
-            best = Arriving { visible: q.visible, light: q.light, hidden: sum.hidden }
+    // Little or nothing fits where a tile shows too many things, or this one is too small to be found. Then the probes
+    // around count by how similar they are. They come in little by little too.
+    let missing = LOOSE_WEIGHT * (1.0 - smooth_step(0.0, LEAST_WEIGHT, sum.weight))
+    if missing > 0.0 {
+        let square = square_of(field, place)
+        let is_split = field.split[square] || field.cut[square]
+        let loose = similar_probes(field, p, library, place, at, n, sum.hidden, is_split, mut scratch)
+        // Behind a wall on all sides: then the ones that do not see the place have to do.
+        if loose.weight == 0.0 && is_split { loose = similar_probes(field, p, library, place, at, n, sum.hidden, false, mut scratch) }
+        if loose.weight > 0.0 {
+            let part = missing / loose.weight
+            sum.weight += missing
+            sum.visible += part * loose.visible
+            sum.light = add_color(sum.light, scale_color(loose.light, part))
         }
     }
-    best
+    if !(sum.weight > 0.0) { return Arriving { visible: 0.0, light: RgbColor {}, hidden: sum.hidden } }
+    Arriving { visible: sum.visible / sum.weight, light: scale_color(sum.light, 1.0 / sum.weight), hidden: sum.hidden }
+}
+
+/// Sum of all probes around a surface point, by how near they are and how alike they face. `tests` leaves out those that
+/// do not see the point.
+@overflow(wrap)
+priv fn similar_probes(
+    field: LightField,
+    p: RayScene,
+    library: MeshLibrary,
+    place: GridPlace,
+    at: Vec3r,
+    n: Vec3r,
+    hidden: u64,
+    tests: bool,
+    mut scratch: PathScratch,
+) -> ProbeSum {
+    let sum = ProbeSum { weight: 0.0, visible: 0.0, light: RgbColor {}, hidden }
+    let slack = plane_slack(at)
+    scratch.doubtful.truncate(0)
+    let grid = probes_around(field, place.cx, place.cy)
+    let shares = shares_at(place)
+    for tile in 0..4u64 {
+        if grid[tile] == NO_PROBE { continue }
+        for k in 0..1u64 + EXTRAS_PER_TILE {
+            let number = if k == 0u64 { grid[tile] } else { field.extras[grid[tile].to_u64() * EXTRAS_PER_TILE + k - 1u64] }
+            if number == NO_PROBE { break }
+            let bit = if k == 0u64 { tile.to_u32() } else { hidden_bit(tile, k - 1u64) }
+            let q: view ProbeLight = field.probes[number.to_u64()]
+            if !q.used || (hidden >> bit) & 1u64 == 1u64 { continue }
+            let alike = (q.normal.dot(n) + 1.1) / (slack + q.position.sub(at).length())
+            let weight = shares[tile] * alike * alike
+            if tests { scratch.doubtful.push(DoubtfulProbe { weight, number, bit }) } else { add_probe(mut sum, q, weight) }
+        }
+    }
+    if tests { add_seen(field, p, library, at, n, true, mut sum, mut scratch) }
+    sum
 }
 
 @inline(always)
@@ -565,45 +711,112 @@ priv fn place_probes(f: PreparedFrame, library: MeshLibrary, mut field: LightFie
 
 priv fn add_place(mut field: LightField, mut probes: Vec<LightProbe>, probe: LightProbe) {
     probes.push(probe)
-    field.probes.push(ProbeLight { used: probe.used, position: probe.s.origin, normal: probe.s.normal, visible: 0.0, light: RgbColor {} })
+    field.probes.push(ProbeLight { used: probe.used, near_wall: false, position: probe.s.origin, normal: probe.s.normal, visible: 0.0, light: RgbColor {} })
 }
 
-/// Adds up the rays of one probe. A ray that ends far away counts together with the same ray of the probes
-/// around, if they lie on the same surface. One that ends near counts alone: it belongs to a corner.
+/// A probe with which another one shares its light.
+@derive(Copy)
+priv struct ProbeTie {
+    other: u32
+    /// How well the two surfaces match, up to 1.
+    part: f64
+}
+
+/// A probe shares its light with so many others at most. The first ones count, in the order of the tiles.
+priv const MOST_TIES: u64 = 24
+
+/// The ties of all probes: those of probe `i` are in `list` from `first[i]` to before `first[i + 1]`.
+priv struct ProbeTies { first: Vec<u32>, list: Vec<ProbeTie> }
+
+/// Ties each probe to those of its tile and of the eight around that lie on the same surface and see it. Two that would
+/// match but don't see each other show that a wall splits the squares between their tiles.
 @overflow(wrap)
-priv fn shared_light(
-    field: LightField,
-    probes: [LightProbe],
-    lists: Vec<ProbeRays>,
-    lights: Vec<Vec<RgbColor>>,
-    index: u64,
-    tiles: u64,
-    pixel_size: f64,
-) -> SharedLight {
-    let probe: view LightProbe = probes[index]
-    let (own_first, own_rays) = lists[index / PROBES_AT_ONCE].spans[index % PROBES_AT_ONCE]
-    let reach = probe.s.origin.length() * pixel_size * field.spacing.to_f64() * 2.0
-    let list_of: [u64; 9] = [index / PROBES_AT_ONCE; 9]
-    let first_of: [u64; 9] = [own_first.to_u64(); 9]
-    let rays_of: [u64; 9] = [own_rays.to_u64(); 9]
-    let sources: u64 = 1
-    if index < tiles {
-        let column = index % field.columns
-        let row = index / field.columns
-        for y in row.saturating_sub(1u64)..std.num.min(row + 2u64, field.rows) {
-            for x in column.saturating_sub(1u64)..std.num.min(column + 2u64, field.columns) {
-                let other = y * field.columns + x
-                let q: view LightProbe = probes[other]
-                if (x == column && y == row) || !q.used { continue }
-                if !lie_together(field, probes, index, other, reach) { continue }
-                let (first, rays) = lists[other / PROBES_AT_ONCE].spans[other % PROBES_AT_ONCE]
-                list_of[sources] = other / PROBES_AT_ONCE
-                first_of[sources] = first.to_u64()
-                rays_of[sources] = rays.to_u64()
-                sources += 1u64
+priv fn tie_probes(f: PreparedFrame, library: MeshLibrary, mut field: LightField, probes: [LightProbe], tiles: u64, mut scratch: PathScratch) -> ProbeTies {
+    let out = ProbeTies { first: [0u32], list: [] }
+    field.cut = Vec.filled(field.split.len(), false)
+    for i in 0..probes.len() {
+        let end = out.list.len() + MOST_TIES
+        if probes[i].used {
+            let tile = if i < tiles { i } else { tile_of(field, probes[i].pixel, f.projection.width) }
+            let (column, row) = (tile % field.columns, tile / field.columns)
+            for y in row.saturating_sub(1u64)..std.num.min(row + 2u64, field.rows) {
+                for x in column.saturating_sub(1u64)..std.num.min(column + 2u64, field.columns) {
+                    let there = y * field.columns + x
+                    for k in 0..1u64 + EXTRAS_PER_TILE {
+                        let number = if k == 0u64 { there.to_u32() } else { field.extras[there * EXTRAS_PER_TILE + k - 1u64] }
+                        if number == NO_PROBE { break }
+                        let other = number.to_u64()
+                        if other == i || !probes[other].used { continue }
+                        let part = tie_between(f.rays, library, field, probes, tiles, std.num.min(i, other), std.num.max(i, other), mut scratch)
+                        if part > 0.0 && out.list.len() < end { out.list.push(ProbeTie { other: number, part }) }
+                        if part == HIDDEN {
+                            field.probes[i].near_wall = true
+                            for cy in std.num.max(row, y)..std.num.min(row, y) + 2u64 {
+                                for cx in std.num.max(column, x)..std.num.min(column, x) + 2u64 { field.cut[cy * (field.columns + 1u64) + cx] = true }
+                            }
+                        }
+                    }
+                }
             }
         }
+        out.first.push(out.list.len().to_u32())
     }
+    out
+}
+
+/// Two probes whose normals have a smaller cosine than this have nothing to do with each other. It isn't 0, because the
+/// sides of a box are often just square to each other, and then rounding would decide.
+priv const LEAST_TURN: f64 = 0.01
+
+/// How well two probes match, 0 to 1, or `HIDDEN`. `a` is the smaller number. Two that face farther apart than probes may
+/// that share their light can still be hidden from each other, because pixels mix them.
+priv fn tie_between(p: RayScene, library: MeshLibrary, field: LightField, probes: [LightProbe], tiles: u64, a: u64, b: u64, mut scratch: PathScratch) -> f64 {
+    let s: view PathSurface = probes[a].s
+    let q: view PathSurface = probes[b].s
+    if b < tiles && lie_together(field, probes, a, b, s.origin.length() * field.reach) { return 1.0 }
+    let turn = s.normal.dot(q.normal)
+    if !(turn > LEAST_TURN) { return 0.0 }
+    let slack = plane_slack(s.origin)
+    let off = q.origin.sub(s.origin).dot(s.normal.add(q.normal)).abs() / std.f64.sqrt(2.0 + 2.0 * turn)
+    if off >= slack { return 0.0 }
+    if !sees_around(p, library, s.origin, s.normal, q.origin, q.normal, mut scratch) { return HIDDEN }
+    std.f64.min(1.0, 2.0 - 2.0 * off / slack) * std.f64.clamp((turn - 0.7) / 0.25, 0.0, 1.0)
+}
+
+/// The place among all `PROBE_RAYS` directions of a set that ray `i` of `wanted` has.
+@inline(always)
+@overflow(wrap)
+priv fn direction_of_ray(saves_rays: bool, i: u64, wanted: u64) -> u64 {
+    let half = wanted / 2u64
+    (if !saves_rays { i } else if i < half { 2u64 * i } else { 2u64 * (i - half) + 1u64 }) * (PROBE_RAYS / wanted)
+}
+
+/// The other way round: which of `wanted` rays has direction `k`, or `NO_RAY`.
+@inline(always)
+@overflow(wrap)
+priv fn ray_of_direction(saves_rays: bool, k: u64, wanted: u64) -> u64 {
+    let step = PROBE_RAYS / wanted
+    if k % step != 0u64 { return NO_RAY }
+    let i = k / step
+    if !saves_rays { i } else if i % 2u64 == 0u64 { i / 2u64 } else { wanted / 2u64 + i / 2u64 }
+}
+
+priv const NO_RAY: u64 = std.u64.MAX
+
+/// Adds up the rays of one probe. A ray that ends far away counts together with the same ray of the probes
+/// that it is tied to. One that ends near counts alone: it belongs to a corner.
+@overflow(wrap)
+priv fn shared_light(j: LightJob, f: PreparedFrame, index: u64) -> SharedLight {
+    let field: view LightField = j.field
+    let lists: view Vec<ProbeRays> = j.probe_rays
+    let lights: view Vec<Vec<RgbColor>> = j.end_light
+    let saves = j.sender.saves_rays
+    let probe: view LightProbe = j.probes[index]
+    let normal = probe.s.normal
+    let (own_first, own_rays) = lists[index / PROBES_AT_ONCE].spans[index % PROBES_AT_ONCE]
+    let own_wanted = if index < j.tiles { PROBE_RAYS } else { FEW_RAYS }
+    let reach = probe.s.origin.length() * field.reach
+    let (first_tie, end_tie) = (j.ties.first[index].to_u64(), j.ties.first[index + 1u64].to_u64())
     let sky_brightness = if field.sky.on { 1.0 } else { luminance(field.sky.ambient) }
     let sky = 0.0
     let open = 0.0
@@ -612,43 +825,65 @@ priv fn shared_light(
     // How bright the light of single far rays is, and its squares.
     let sum_of_rays = 0.0
     let sum_of_squares = 0.0
-    let samples: u64 = 0
+    let samples: f64 = 0.0
     // With a sky of many colours: what came from it, and what would have come if nothing had hidden any of it.
     let found = RgbColor {}
     let whole = RgbColor {}
-    for i in 0..rays_of[0u64] {
-        let is_near = lists[list_of[0u64]].ends[first_of[0u64] + i].t < reach
-        let count: f64 = 0.0
+    for i in 0..own_rays.to_u64() {
+        let is_near = lists[index / PROBES_AT_ONCE].ends[own_first.to_u64() + i].t < reach
+        let direction = direction_of_ray(saves, i, own_wanted)
+        let count = 0.0
         let ray_sky = 0.0
         let ray_open = 0.0
         let sum = RgbColor {}
         let found_here = RgbColor {}
         let whole_here = RgbColor {}
-        for k in 0..sources {
-            if i >= rays_of[k] { continue }
-            let e: view RayEnd = lists[list_of[k]].ends[first_of[k] + i]
-            if k > 0u64 && (is_near || e.t < reach) { continue }
-            count += 1.0
-            ray_sky += e.sky
-            if field.sky.on {
-                let c = lists[list_of[k]].skies[first_of[k] + i]
-                whole_here = add_color(whole_here, c)
-                if e.open { found_here = add_color(found_here, scale_color(c, left_on_way(lists[list_of[k]], first_of[k] + i))) }
-            }
-            let brings = 0.0
-            if e.open {
-                let left = e.sky * left_on_way(lists[list_of[k]], first_of[k] + i)
-                ray_open += left
-                brings = left * sky_brightness
-            } else {
-                let c = lights[list_of[k]][first_of[k] + i]
-                sum = add_color(sum, c)
-                brings = luminance(c)
-            }
-            if !is_near {
-                samples += 1u64
-                sum_of_rays += brings
-                sum_of_squares += brings * brings
+        for m in first_tie..end_tie + 1u64 {
+            let is_own = m == end_tie
+            if is_near && !is_own { continue }
+            let other = if is_own { index } else { j.ties.list[m].other.to_u64() }
+            let part = if is_own { 1.0 } else { j.ties.list[m].part }
+            let list = other / PROBES_AT_ONCE
+            let (first, rays) = lists[list].spans[other % PROBES_AT_ONCE]
+            let wanted = if other < j.tiles { PROBE_RAYS } else { FEW_RAYS }
+            // An extra probe has one ray where those of the grid have two.
+            for twin in 0..(if is_own { 1u64 } else { PROBE_RAYS / own_wanted }) {
+                let ray = ray_of_direction(saves, direction + twin, wanted)
+                if ray >= rays.to_u64() { continue }
+                let at = first.to_u64() + ray
+                let e: view RayEnd = lists[list].ends[at]
+                if !is_own && e.t < reach { continue }
+                let weight = part
+                if !is_own && j.probes[other].s.normal.dot(normal) < 0.9999 {
+                    // More or less of the ray's light falls on a surface that faces another way.
+                    let n = j.probes[other].s.normal
+                    let (x_axis, y_axis) = tangents(n)
+                    let d = turned(j.sender.directions[set_of_probe(j, f, other) % RAY_SETS * PROBE_RAYS + direction + twin], x_axis, y_axis, n)
+                    weight *= greater(normal.dot(d), 0.0) / greater(n.dot(d), LEAST_SLOPE)
+                    if weight == 0.0 { continue }
+                }
+                count += weight
+                ray_sky += weight * e.sky
+                if field.sky.on {
+                    let c = scale_color(lists[list].skies[at], weight)
+                    whole_here = add_color(whole_here, c)
+                    if e.open { found_here = add_color(found_here, scale_color(c, left_on_way(lists[list], at))) }
+                }
+                let brings = 0.0
+                if e.open {
+                    let left = weight * e.sky * left_on_way(lists[list], at)
+                    ray_open += left
+                    brings = left * sky_brightness
+                } else {
+                    let c = scale_color(lights[list][at], weight)
+                    sum = add_color(sum, c)
+                    brings = luminance(c)
+                }
+                if !is_near {
+                    samples += 1.0
+                    sum_of_rays += brings
+                    sum_of_squares += brings * brings
+                }
             }
         }
         sky += ray_sky / count
@@ -659,7 +894,7 @@ priv fn shared_light(
             whole = add_color(whole, scale_color(whole_here, 1.0 / count))
         }
     }
-    let each = 1.0 / rays_of[0u64].to_f64()
+    let each = 1.0 / own_rays.to_f64()
     let doubt = doubt_about(sum_of_rays, sum_of_squares, samples)
     if !field.sky.on { return SharedLight { visible: open / sky, near: scale_color(near, each), far: scale_color(far, each), doubt } }
     // The share is the same for all colours. What the open part of the sky has more or less of a colour than all of it
@@ -668,6 +903,9 @@ priv fn shared_light(
     far = add_color(far, add_color(found, scale_color(whole, -visible)))
     SharedLight { visible, near: scale_color(near, each), far: scale_color(far, each), doubt }
 }
+
+/// A ray that grazes its surface counts for another one at most as if it had this cosine.
+priv const LEAST_SLOPE: f64 = 0.15
 
 /// Whether two neighbouring probes of the grid lie on one surface with nothing between them.
 @inline(always)
@@ -685,16 +923,17 @@ priv const SPREAD_ROUNDS: u64 = 12
 /// See `SharedLight.doubt`. When a few rays bring nearly all light, it depends on chance which probes have them.
 /// `sum` squared by `squares` is the number of rays with equal light that would be as good.
 @inline(always)
-priv fn doubt_about(sum: f64, squares: f64, samples: u64) -> f64 {
-    if samples == 0u64 { return 0.0 }
+priv fn doubt_about(sum: f64, squares: f64, samples: f64) -> f64 {
+    if samples == 0.0 { return 0.0 }
     if !(squares > 0.0) { return 1.0 }
-    std.f64.max(0.0, 1.0 - sum * sum / (squares * std.f64.min(ENOUGH_RAYS, 0.5 * samples.to_f64())))
+    std.f64.max(0.0, 1.0 - sum * sum / (squares * std.f64.min(ENOUGH_RAYS, 0.5 * samples)))
 }
 
 /// Gives the probes their light. The part of it that is in doubt spreads along the surface first; the rest stays.
 /// What one probe loses another one gets, so a surface has as much light as before.
 @overflow(wrap)
-priv fn spread_light(mut field: LightField, probes: [LightProbe], found: [SharedLight], tiles: u64, pixel_size: f64) {
+priv fn spread_light(mut field: LightField, probes: [LightProbe], found: [SharedLight]) {
+    let tiles = field.columns * field.rows
     // The part in doubt of each probe of the grid: its light, and its share of the sky.
     let loose: Vec<(RgbColor, f64)> = Vec.with_capacity(tiles)
     let is_any = false
@@ -707,7 +946,7 @@ priv fn spread_light(mut field: LightField, probes: [LightProbe], found: [Shared
         loose.push((scale_color(f.far, f.doubt), f.visible * f.doubt))
     }
     if !is_any { return }
-    let pairs = neighbours_on_surfaces(field, probes, tiles, pixel_size)
+    let pairs = neighbours_on_surfaces(field, probes, tiles)
     let still = loose.clone()
     for _ in 0..SPREAD_ROUNDS {
         let next = loose.clone()
@@ -731,12 +970,12 @@ priv fn spread_light(mut field: LightField, probes: [LightProbe], found: [Shared
 
 /// All pairs of probes of the grid that lie side by side, also diagonally, on one surface.
 @overflow(wrap)
-priv fn neighbours_on_surfaces(field: LightField, probes: [LightProbe], tiles: u64, pixel_size: f64) -> Vec<(u32, u32)> {
+priv fn neighbours_on_surfaces(field: LightField, probes: [LightProbe], tiles: u64) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
     for i in 0..tiles {
         if !probes[i].used { continue }
         let (column, row) = (i % field.columns, i / field.columns)
-        let reach = probes[i].s.origin.length() * pixel_size * field.spacing.to_f64() * 2.0
+        let reach = probes[i].s.origin.length() * field.reach
         for (x, y) in [(column + 1u64, row), (column.wrapping_sub(1u64), row + 1u64), (column, row + 1u64), (column + 1u64, row + 1u64)] {
             if x >= field.columns || y >= field.rows { continue }
             let other = y * field.columns + x
@@ -748,7 +987,7 @@ priv fn neighbours_on_surfaces(field: LightField, probes: [LightProbe], tiles: u
 
 /// A field for a picture whose surfaces all see the whole sky.
 priv fn open_field() -> LightField {
-    LightField { spacing: 8, columns: 0, rows: 0, probes: [], extras: [], groups: [], split: [], way: [], sky: plain_sky(RgbColor {}), mirrors: no_mirrors(), air: no_air_field(), work: LightWork {} }
+    LightField { spacing: 8, columns: 0, rows: 0, reach: 0.0, probes: [], extras: [], groups: [], split: [], cut: [], way: [], sky: plain_sky(RgbColor {}), mirrors: no_mirrors(), air: no_air_field(), work: LightWork {} }
 }
 
 /// Side of the blocks of pixels that share their light when they lie on one surface.

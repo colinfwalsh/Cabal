@@ -65,6 +65,10 @@ static float2 clamp(float2 a, float low, float high) { return clamp(a, (float2){
 static float3 clamp(float3 a, float low, float high) { return clamp(a, (float3){low, low, low}, (float3){high, high, high}); }
 
 static float saturate(float x) { return clamp(x, 0.0f, 1.0f); }
+static float smoothstep(float low, float high, float x) {
+    float t = saturate((x - low) / (high - low));
+    return t * t * (3.0f - 2.0f * t);
+}
 
 static float mix(float a, float b, float t) { return a + (b - a) * t; }
 static float2 mix(float2 a, float2 b, float t) { return a + (b - a) * t; }
@@ -112,7 +116,13 @@ static uint atomic_fetch_min_explicit(volatile atomic_uint* a, uint other, memor
     a->kept = other < before ? other : before;
     return before;
 }
+static uint atomic_fetch_or_explicit(volatile atomic_uint* a, uint other, memory_order) {
+    uint before = a->kept;
+    a->kept = before | other;
+    return before;
+}
 static uint atomic_load_explicit(const volatile atomic_uint* a, memory_order) { return a->kept; }
+static void atomic_store_explicit(volatile atomic_uint* a, uint wanted, memory_order) { a->kept = wanted; }
 // Every fifth try fails for no reason, as it may on a GPU.
 static bool atomic_compare_exchange_weak_explicit(volatile atomic_uint* a, uint* expected, uint wanted, memory_order, memory_order) {
     static uint tries = 0;

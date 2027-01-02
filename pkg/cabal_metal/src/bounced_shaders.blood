@@ -29,22 +29,38 @@ constant uint LOOKS_ALONG = 8;
 constant uint LOOKS_OF_TILE = 64;
 constant uint EXTRAS_OF_TILE = 8;
 constant uint NO_PROBE = 0xFFFFFFFF;
-/// Less weight than this of the probes around a place means that none fits.
+/// A place has a probe when the weights of those that fit it add up to more than this.
 constant float LEAST_WEIGHT = 0.05f;
+/// Weight of a further probe that fits just as well as one of the grid.
+constant float EXTRA_PART = 0.5f;
+/// The weight of the similar probes around where none fits. Where some do, they count for less, and for nothing from the
+/// weight `LEAST_WEIGHT` on.
+constant float LOOSE_WEIGHT = 0.005f;
 
-/// What a pixel of a tile shows. `hidden` has a bit for each probe that would fit but is behind a wall: four for those
-/// around it, then one for each further one of the tile. Until `cover_looks` it is the `piece_of` what the pixel shows.
+/// What a pixel of a tile shows. `piece` is the `piece_of` it, and from `cover_looks` on whether its square `IS_SPLIT`.
 struct LightLook {
     packed_float3 origin;
     uint skip;
     packed_float3 face;
-    uint hidden;
+    uint piece;
     packed_float3 normal;
     float weight;
 };
 
-/// In a square of the grid that a wall splits. In `LightLook.hidden`, and beside the groups of a square.
+/// What pixels need to know of a look: which probes of the four tiles around it are behind a wall. `hidden` has a bit for
+/// each of the four of the grid, `further` eight for the further ones of each tile. `hidden` is `NO_PROBE` if the look
+/// shows nothing.
+struct WallLook {
+    packed_float3 at;
+    uint hidden;
+    packed_float3 normal;
+    uint further;
+};
+
+/// Beside the groups of a square of the grid: a wall splits it, or stands only between some of the probes of its tiles,
+/// which are marked in their ties.
 constant uint IS_SPLIT = 0x80000000;
+constant uint IS_CUT = 0x40000000;
 
 /// What a pixel needs to know of a probe: the light from surfaces, as the mean over all directions, and the share of the
 /// sky that is visible. `ties` has a bit for each of the eight neighbours that lie on the same surface.
@@ -70,7 +86,33 @@ static float turned_weight(float3 position, float3 normal, float3 at, float3 n, 
     return (share + 1.0e-3f) * (1.0f - off / slack) * ((turn - 0.7f) / 0.3f);
 }
 
-/// The same for a probe, whose surface has one normal.
+/// How well the surface of a probe fits a surface point, 0 to 1. The probe may lie around a bend: between two points of a
+/// round surface the way is square to the mean of their normals. Something in front of the surface is not.
+static float bent_fit(float3 position, float3 normal, float3 at, float3 n, float slack) {
+    const float turn = dot(normal, n);
+    if (!(turn > 0.0f)) { return 0.0f; }
+    // The sum of two unit vectors is as long as the root of 2 + 2 turn.
+    const float off = abs(dot(position - at, normal + n)) / sqrt(2.0f + 2.0f * turn);
+    if (!(off < slack)) { return 0.0f; }
+    return (1.0f - off / slack) * turn * turn * turn * turn;
+}
+
+/// Weight of a further probe by its distance alone: nothing from `reach` on.
+static float near_part(float3 position, float3 at, float reach) {
+    const float3 apart = position - at;
+    const float near = max(1.0f - dot(apart, apart) / (reach * reach), 0.0f);
+    return near * near * near;
+}
+
+/// As wide as two tiles of the picture at the distance of a place.
+static float reach_at(float3 at, float3 shift, const device LightPlan& p) { return length(at - shift) * p.right.w * float(p.spacing) * 2.0f; }
+
+/// What a probe that fits perfectly weighs for a place. `i` is 0 for that of the grid, `share` the part of its tile there.
+static float part_near(float3 position, uint i, float share, float3 at, float reach) {
+    return i == 0 ? share : EXTRA_PART * share * near_part(position, at, reach);
+}
+
+/// The weight by `turned_weight` of a probe, whose surface has one normal.
 static float probe_weight(float3 position, float3 normal, float3 at, float3 n, float slack, float share) {
     return turned_weight(position, normal, at, n, dot(normal, n), slack, share);
 }
@@ -93,6 +135,14 @@ static uint4 probes_around(uint2 square, const device LightPlan& p) {
     return uint4(left && above ? base - p.columns - 1 : NO_PROBE, right && above ? base - p.columns : NO_PROBE,
                  left && below ? base - 1 : NO_PROBE, right && below ? base : NO_PROBE);
 }
+
+/// The number of a probe of a tile: 0 is that of the grid, then come the further ones up to the first `NO_PROBE`.
+static uint probe_near(uint tile, uint i, const device uint* extras, const device LightPlan& p) {
+    return tile >= p.tiles ? NO_PROBE : i == 0 ? tile : extras[(i - 1) * p.tiles + tile];
+}
+
+/// Whether the bits of a `WallLook` hide probe `i` of the tile `k` of the four around.
+static bool is_hidden(uint hidden, uint further, uint k, uint i) { return ((i == 0 ? hidden >> k : further >> (k * EXTRAS_OF_TILE + i - 1)) & 1) != 0; }
 
 static float4 shares_at(float2 way) {
     return float4((1.0f - way.x) * (1.0f - way.y), way.x * (1.0f - way.y), (1.0f - way.x) * way.y, way.x * way.y);
@@ -129,10 +179,10 @@ static uint rows_of_blocks(const device LightPlan& p) { return max(MIRROR_BLOCKS
 
 /// All that a pixel asks for its light. It lies in one buffer, because a pass for drawing has no slots for nine: the
 /// plan, the probes, the squares of the grid, the further probes of the tiles, their looks, and what mirrors show: their
-/// plan, the first block of each look, the blocks and the rays. `pack_light` and `share_mirrors` write it.
+/// plan, the first block of each look, the blocks and the rays. `ask_probes`, `hide_probes`, `pack_light` and `share_mirrors` write it.
 struct ProbeField {
     const device LightPlan* plan;
-    const device LightLook* seen;
+    const device WallLook* seen;
     const device ProbeLit* lit;
     const device uint* squares;
     const device uint* extras;
@@ -147,7 +197,7 @@ static PackedLight packed_light(const device LightPlan& p) {
     at.squares = at.lit + p.probes * (sizeof(ProbeLit) / 4);
     at.extras = at.squares + (p.columns + 1) * (p.rows + 1);
     at.seen = at.extras + p.tiles * EXTRAS_OF_TILE;
-    at.mirrors = at.seen + p.tiles * LOOKS_OF_TILE * (sizeof(LightLook) / 4);
+    at.mirrors = at.seen + p.tiles * LOOKS_OF_TILE * (sizeof(WallLook) / 4);
     at.first = at.mirrors + sizeof(MirrorPlan) / 4;
     at.blocks = at.first + p.tiles * LOOKS_OF_TILE;
     at.found = at.blocks + rows_of_blocks(p) * (sizeof(ShownMirror) / 4);
@@ -157,7 +207,7 @@ static PackedLight packed_light(const device LightPlan& p) {
 static ProbeField probe_field(const device uint* table) {
     const device LightPlan* plan = (const device LightPlan*)table;
     const PackedLight at = packed_light(*plan);
-    return {plan, (const device LightLook*)(table + at.seen), (const device ProbeLit*)(table + at.lit), table + at.squares, table + at.extras};
+    return {plan, (const device WallLook*)(table + at.seen), (const device ProbeLit*)(table + at.lit), table + at.squares, table + at.extras};
 }
 
 /// Light that arrives at a surface other than straight from lamps: the share of the sky's, and that from surfaces, as the
@@ -165,25 +215,25 @@ static ProbeField probe_field(const device uint* table) {
 /// mirrored light that this stands for.
 struct Arriving { float3 light; float visible; float4 mirrored; };
 
-/// What the looks beside a pixel say about walls before probes, in a square that a wall splits.
+/// What the looks beside a pixel say about walls before probes, in a square where there are any.
 struct WallsNear {
-    uint hidden[4];
+    uint hidden[4], further[4];
     float4 ways;
-    bool is_split;
-    /// How much of a surface around the pixel sees the probe with this bit.
-    float seen(uint bit) const {
-        if (!is_split) { return 1.0f; }
+    bool has_walls;
+    /// How much of a surface around the pixel sees a probe, see `probe_near`.
+    float seen(uint k, uint i) const {
+        if (!has_walls) { return 1.0f; }
         float sum = 0.0f;
-        for (uint i = 0; i < 4; i++) { sum += (hidden[i] & bit) == 0 ? ways[i] : 0.0f; }
+        for (uint n = 0; n < 4; n++) { sum += is_hidden(hidden[n], further[n], k, i) ? 0.0f : ways[n]; }
         return sum;
     }
 };
 
-static WallsNear walls_near(uint2 pixel, uint tile, float3 at, float3 n, float slack, bool is_split, const thread ProbeField& f) {
-    WallsNear out = {{0, 0, 0, 0}, float4(0.0f), is_split};
-    if (!is_split) { return out; }
+static WallsNear walls_near(uint2 pixel, uint tile, float3 at, float3 n, float slack, bool has_walls, const thread ProbeField& f) {
+    WallsNear out = {{0, 0, 0, 0}, {0, 0, 0, 0}, float4(0.0f), has_walls};
+    if (!has_walls) { return out; }
     const device LightPlan& p = *f.plan;
-    // A quarter of a tile belongs to one square and one tile. Only there the bits of looks mean the same probes.
+    // A quarter of a tile belongs to one square. Only there the bits of looks mean the same probes.
     const uint step = p.spacing / LOOKS_ALONG;
     const uint2 within = pixel % p.spacing, quarter = within / (p.spacing / 2) * 4;
     const float2 low = float2(float(quarter.x), float(quarter.y));
@@ -192,9 +242,10 @@ static WallsNear walls_near(uint2 pixel, uint tile, float3 at, float3 n, float s
     const float4 ways = shares_at(place - float2(float(before.x), float(before.y)));
     float sum = 0.0f;
     for (uint i = 0; i < 4; i++) {
-        const device LightLook& look = f.seen[tile * LOOKS_OF_TILE + (before.y + i / 2) * LOOKS_ALONG + before.x + i % 2];
-        if (look.weight < 0.0f || !(probe_weight(look.origin, look.normal, at, n, slack, 1.0f) > 0.0f)) { continue; }
+        const device WallLook& look = f.seen[tile * LOOKS_OF_TILE + (before.y + i / 2) * LOOKS_ALONG + before.x + i % 2];
+        if (look.hidden == NO_PROBE || !(probe_weight(look.at, look.normal, at, n, slack, 1.0f) > 0.0f)) { continue; }
         out.hidden[i] = look.hidden;
+        out.further[i] = look.further;
         out.ways[i] = ways[i] + 1.0e-3f;
         sum += out.ways[i];
     }
@@ -205,12 +256,13 @@ static WallsNear walls_near(uint2 pixel, uint tile, float3 at, float3 n, float s
     // None of them shows this surface, so the nearest one of the quarter that does has to say it.
     float nearest = 1.0e30f;
     for (uint i = 0; i < 16; i++) {
-        const device LightLook& look = f.seen[tile * LOOKS_OF_TILE + (quarter.y + i / 4) * LOOKS_ALONG + quarter.x + i % 4];
-        if (look.weight < 0.0f || !(probe_weight(look.origin, look.normal, at, n, slack, 1.0f) > 0.0f)) { continue; }
-        const float distance = length(float3(look.origin) - at);
+        const device WallLook& look = f.seen[tile * LOOKS_OF_TILE + (quarter.y + i / 4) * LOOKS_ALONG + quarter.x + i % 4];
+        if (look.hidden == NO_PROBE || !(probe_weight(look.at, look.normal, at, n, slack, 1.0f) > 0.0f)) { continue; }
+        const float distance = length(float3(look.at) - at);
         if (distance < nearest) {
             nearest = distance;
             out.hidden[0] = look.hidden;
+            out.further[0] = look.further;
         }
     }
     out.ways.x = 1.0f;
@@ -220,43 +272,54 @@ static WallsNear walls_near(uint2 pixel, uint tile, float3 at, float3 n, float s
 /// Light arriving at the surface that a pixel shows. Places are those of the tables.
 static Arriving arriving_light(uint2 pixel, float3 at, float3 n, const thread ProbeField& f) {
     const device LightPlan& p = *f.plan;
-    const float slack = plane_slack(at, float3(p.shift));
+    const float3 shift = p.shift;
+    const float slack = plane_slack(at, shift), reach = reach_at(at, shift, p);
     const GridPlace place = grid_place(pixel, p);
-    const uint4 numbers = probes_around(place.square, p);
+    const uint4 tiles = probes_around(place.square, p);
     const float4 shares = shares_at(place.way);
-    const bool is_split = f.squares[place.square.y * (p.columns + 1) + place.square.x] >= IS_SPLIT;
-    const WallsNear walls = walls_near(pixel, place.tile, at, n, slack, is_split, f);
+    const bool has_walls = (f.squares[place.square.y * (p.columns + 1) + place.square.x] & (IS_SPLIT | IS_CUT)) != 0;
+    const WallsNear walls = walls_near(pixel, place.tile, at, n, slack, has_walls, f);
     float weight = 0.0f;
     float4 sum = float4(0.0f);
-    for (uint k = 0; k < 4 + EXTRAS_OF_TILE; k++) {
-        // Those of the tile count where the grid has none.
-        if (k == 4 && weight > LEAST_WEIGHT) { break; }
-        const uint number = k < 4 ? numbers[k] : f.extras[(k - 4) * p.tiles + place.tile];
-        if (number >= p.probes) { if (k < 4) { continue; } break; }
-        const device ProbeLit& q = f.lit[number];
-        if (q.is_used == 0) { continue; }
-        float own = probe_weight(q.at, q.normal, at, n, slack, k < 4 ? shares[k] : 1.0f);
-        if (!(own > 0.0f)) { continue; }
-        own *= walls.seen(1u << k);
-        weight += own;
-        sum += float4(float3(q.light), q.visible) * own;
-    }
-    if (weight > 1.0e-4f) { return {sum.xyz / weight, sum.w / weight, float4(0.0f)}; }
-    // Nothing fits, because the tile shows too many things or this one is too small to be found. The most similar probe
-    // near the pixel has to do.
-    Arriving best = {float3(0.0f), 0.0f, float4(0.0f)};
-    float best_score = 0.0f;
-    for (uint k = 0; k < 4 + EXTRAS_OF_TILE; k++) {
-        const uint number = k < 4 ? numbers[k] : f.extras[(k - 4) * p.tiles + place.tile];
-        if (number >= p.probes || f.lit[number].is_used == 0 || walls.seen(1u << k) < 0.5f) { continue; }
-        const device ProbeLit& q = f.lit[number];
-        const float score = (dot(float3(q.normal), n) + 1.1f) / (slack + length(float3(q.at) - at));
-        if (score > best_score) {
-            best_score = score;
-            best = {q.light, q.visible, float4(0.0f)};
+    for (uint k = 0; k < 4; k++) {
+        for (uint i = 0; i <= EXTRAS_OF_TILE; i++) {
+            const uint number = probe_near(tiles[k], i, f.extras, p);
+            if (number >= p.probes) { break; }
+            const device ProbeLit& q = f.lit[number];
+            if (q.is_used == 0) { continue; }
+            float own = part_near(q.at, i, shares[k], at, reach);
+            if (own > 0.0f) { own *= bent_fit(q.at, q.normal, at, n, slack); }
+            if (!(own > 0.0f)) { continue; }
+            own *= walls.seen(k, i);
+            weight += own;
+            sum += float4(float3(q.light), q.visible) * own;
         }
     }
-    return best;
+    // Little or nothing fits where a tile shows too many things, or this one is too small to be found. Then the probes
+    // around count by how similar they are. They come in little by little too.
+    const float missing = LOOSE_WEIGHT * (1.0f - smoothstep(0.0f, LEAST_WEIGHT, weight));
+    if (missing > 0.0f) {
+        float loose = 0.0f;
+        float4 similar = float4(0.0f);
+        for (uint k = 0; k < 4; k++) {
+            for (uint i = 0; i <= EXTRAS_OF_TILE; i++) {
+                const uint number = probe_near(tiles[k], i, f.extras, p);
+                if (number >= p.probes) { break; }
+                const device ProbeLit& q = f.lit[number];
+                if (q.is_used == 0) { continue; }
+                const float alike = (dot(float3(q.normal), n) + 1.1f) / (slack + length(float3(q.at) - at));
+                const float own = shares[k] * alike * alike * walls.seen(k, i);
+                loose += own;
+                similar += float4(float3(q.light), q.visible) * own;
+            }
+        }
+        if (loose > 0.0f) {
+            weight += missing;
+            sum += similar * (missing / loose);
+        }
+    }
+    if (!(weight > 0.0f)) { return {float3(0.0f), 0.0f, float4(0.0f)}; }
+    return {sum.xyz / weight, sum.w / weight, float4(0.0f)};
 }
 
 /// All the light around, where nobody knows what stands in its way.
